@@ -55,7 +55,7 @@ static void usage(const char *a0) {
         "      --repeat-penalty F  default 1.05, Qwen generation_config\n"
         "      --repeat-last N  default 64\n"
         "      --seed N\n"
-        "  -n, --n-predict N    max new tokens per turn (default 1024)\n"
+        "  -n, --n-predict N    max new tokens per turn (default 1024; <=0 = until EOS/ctx)\n"
         "      --ctx N          context size (default 8192, `auto` = fit VRAM)\n"
         "      --n-gpu-layers N, -ngl N  last N layers on GPU (0=CPU, default auto)\n"
         "      --raw            no chat template\n"
@@ -153,7 +153,7 @@ static int generate(Chat *c, const char *pre, int close_msg, char **asst,
     double t0 = now_ms(), first = -1;
     int tok;
     int in_think = c->think;  // при think=true открывающий тег уже в промпте
-    while (c->npred < 0 || gen < c->npred) {
+    while (c->npred <= 0 || gen < c->npred) {   // <=0: until EOS/context
         if (g_intr) break;
         tok = (c->greedy || c->sp.temp <= 0.0f) ? rt_greedy(c->rt) : rt_sample(c->rt, &c->sp);
         if (tok < 0) break;
@@ -345,12 +345,18 @@ static int handle_cmd(Chat *c, char *line) {
         printf("[seed=%llu]\n", (unsigned long long)c->sp.seed);
     } else if (!strcmp(cmd, "think")) {
         c->think = !strcmp(arg, "on") || !strcmp(arg, "1");
-        printf("[think=%s]\n", c->think ? "on" : "off");
+        if (c->think && c->raw) {
+            c->think = 0;
+            printf("[think unavailable in raw mode]\n");
+        } else {
+            printf("[think=%s]\n", c->think ? "on" : "off");
+        }
     } else if (!strcmp(cmd, "greedy")) {
         c->greedy = !strcmp(arg, "on") || !strcmp(arg, "1");
         printf("[greedy=%s]\n", c->greedy ? "on" : "off");
     } else if (!strcmp(cmd, "raw")) {
         c->raw = !strcmp(arg, "on") || !strcmp(arg, "1");
+        if (c->raw && c->think) { c->think = 0; printf("[think off: raw mode]\n"); }
         printf("[raw=%s]\n", c->raw ? "on" : "off");
     } else if (!strcmp(cmd, "stats")) {
         c->stats_on = !strcmp(arg, "on") || !strcmp(arg, "1");
@@ -382,9 +388,9 @@ static char *read_message(void) {
         if (!cont) break;
     }
     free(line);
-    if (!buf || n == 0) { free(buf); return NULL; }
+    if (!buf) return NULL;                     // real EOF
     buf[n] = 0;
-    return buf;
+    return buf;                                // empty line is a valid message
 }
 
 static void repl(Chat *c) {
@@ -397,6 +403,7 @@ static void repl(Chat *c) {
             if (g_intr) { g_intr = 0; printf("\n"); continue; }
             break;
         }
+        if (!line[0]) { free(line); continue; }
         if (line[0] == '/') { int ex = handle_cmd(c, line); free(line); if (ex) break; continue; }
 
         g_intr = 0;
@@ -513,7 +520,13 @@ int main(int argc, char **argv) {
     c.sys = sys ? strdup(sys) : NULL;
     rt_seed(c.rt, c.sp.seed);
 
+    if (c.raw && c.think) {
+        fprintf(stderr, "chat: --think is ignored with --raw (no template to open it)\n");
+        c.think = 0;
+    }
+
     int interactive = repl_forced || (!prompt && isatty(fileno(stdin)));
+    int exit_code = 0;
 
     if (!interactive) {
         char *text = prompt ? strdup(prompt) : read_all_stdin();
@@ -524,6 +537,7 @@ int main(int argc, char **argv) {
         char *asst = NULL;
         if (generate(&c, pre, 1, &asst, &pt, &pms, &gt, &gms, &ttfb)) {
             fprintf(stderr, "generation failed (context full?)\n");
+            exit_code = 1;
         } else {
             printf("\n");
             print_stats(&c, pt, pms, gt, gms, ttfb);
@@ -537,5 +551,5 @@ int main(int argc, char **argv) {
     free(c.h_role); free(c.h_text);
     free(c.sys); free(c.model);
     rt_free(c.rt);
-    return 0;
+    return exit_code;
 }

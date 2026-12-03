@@ -57,6 +57,21 @@ A Qwen3.5-2B Q4_0 model also fits entirely in the same 2 GB and decodes at
 measured 24.6 GB/s memory ceiling. Full profile:
 [docs/architecture.md](docs/architecture.md).
 
+Chat and HTTP API, greedy, short prompts, context 2048:
+
+| path | model | prefill | decode |
+|---|---|---:|---:|
+| `kepler chat` | 0.8B Q4_K_M | 31.6 tok/s | 19.3 tok/s |
+| `/api/chat` | 0.8B Q4_K_M | 32.1 tok/s | 19.5 tok/s |
+| `/api/generate` (raw) | 0.8B Q4_K_M | 30.2 tok/s | 19.7 tok/s |
+| `kepler chat` | 2B Q4_0 | 15.1 tok/s | 10.2 tok/s |
+| `/api/generate` (raw) | 2B Q4_0 | 14.4 tok/s | 10.4 tok/s |
+| `kepler chat` (CPU) | 0.8B Q4_K_M | 5.1 tok/s | 6.7 tok/s |
+
+The CLI and the API return the same text for the same prompt, seed and
+temperature (checked byte-for-byte on greedy prompts). A client that closes a
+streaming response stops generation instead of blocking the next request.
+
 ## Install
 
 Requirements: Linux x86-64, NVIDIA driver with `libcuda` (Kepler or newer),

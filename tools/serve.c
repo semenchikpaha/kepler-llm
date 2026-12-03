@@ -31,6 +31,7 @@ static Runtime *g_rt = NULL;
 static const char *g_model_name = "qwen3.5-0.8b";
 static int g_ctx = 8192;
 static volatile int g_done = 0;
+static int g_status = 0;             // HTTP status of the last reply, for logs
 
 // Prefix snapshots: for a batch whose requests share a long header (system
 // prompt + few-shot examples), the header is prefilled once and its KV +
@@ -139,6 +140,7 @@ static int swrite(int fd, const char *s, size_t n) {
 static int swrite_s(int fd, const char *s) { return swrite(fd, s, strlen(s)); }
 
 static int http_reply(int fd, int code, const char *status, const char *body) {
+    g_status = code;
     char head[512];
     int h = snprintf(head, sizeof head,
         "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
@@ -149,10 +151,12 @@ static int http_reply(int fd, int code, const char *status, const char *body) {
 }
 
 static int http_stream_start(int fd) {
-    return swrite_s(fd,
+    int rc = swrite_s(fd,
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: application/x-ndjson\r\n"
         "Connection: close\r\n\r\n");
+    if (!rc) g_status = 200;
+    return rc;
 }
 
 // Think/session splitter: separates reasoning from the final answer, like Ollama.
@@ -189,6 +193,7 @@ static void think_feed(ThinkSplit *ts, const char *s, int len,
 
 typedef struct {
     int fd, chat, wire_oai;
+    int aborted;                 // client closed the socket: stop generating
     const char *model, *created;
     const char *oai_id;
     long oai_ts;
@@ -207,8 +212,9 @@ static void sink_think(void *ctx, const char *s, int len) {
     char *buf = malloc((size_t)len + 1);
     if (!buf) return;
     memcpy(buf, s, (size_t)len); buf[len] = 0;
-    ndjson_chunk(c->fd, c->chat, c->model, c->created, NULL, buf, 0, NULL,
-                 0, 0, 0, 0, 0);
+    if (ndjson_chunk(c->fd, c->chat, c->model, c->created, NULL, buf, 0, NULL,
+                     0, 0, 0, 0, 0))
+        c->aborted = 1;
     free(buf);
 }
 
@@ -218,10 +224,12 @@ static void sink_content(void *ctx, const char *s, int len) {
     if (!buf) return;
     memcpy(buf, s, (size_t)len); buf[len] = 0;
     if (c->wire_oai) {
-        oai_chunk(c->fd, c->model, c->oai_id, c->oai_ts, buf, 0, NULL);
+        if (oai_chunk(c->fd, c->model, c->oai_id, c->oai_ts, buf, 0, NULL))
+            c->aborted = 1;
     } else {
-        ndjson_chunk(c->fd, c->chat, c->model, c->created, buf, NULL, 0, NULL,
-                     0, 0, 0, 0, 0);
+        if (ndjson_chunk(c->fd, c->chat, c->model, c->created, buf, NULL, 0, NULL,
+                         0, 0, 0, 0, 0))
+            c->aborted = 1;
     }
     free(buf);
 }
@@ -521,8 +529,10 @@ static int has_stop(char *resp, size_t len, char **stop, int nstop) {
 static long unix_now(void) { return (long)time(NULL); }
 
 static int oai_sse_start(int fd) {
-    return swrite_s(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                        "Cache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    int rc = swrite_s(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                          "Cache-Control: no-cache\r\nConnection: close\r\n\r\n");
+    if (!rc) g_status = 200;
+    return rc;
 }
 
 static int oai_chunk(int fd, const char *model, const char *id, long created,
@@ -753,7 +763,7 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
     }
     ThinkSplit ts; think_reset(&ts);
     if (think) ts.state = 1;  // think=true: сгенерированное до  answer — это рассуждение
-    SinkCtx sc = {fd, chat, wire_oai, model, created, oai_id, oai_ts};
+    SinkCtx sc = {fd, chat, wire_oai, 0, model, created, oai_id, oai_ts};
     while (npred < 0 || gen < npred) {
         if (g_done) { stop_reason = 3; break; }
         if (json) {
@@ -783,6 +793,7 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
         if (stream) {
             if (pn > 0)
                 think_feed(&ts, piece, pn, sink_think, sink_content, &sc);
+            if (sc.aborted) { stop_reason = 2; break; }   // client is gone
         }
         if (rt_feed(rt, tok)) { stop_reason = 3; break; }
     }
@@ -845,12 +856,12 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
         int w = swrite_s(fd, head) || swrite(fd, b, nb);
         free(b);
         if (w) { free(ids); free(resp); jm_free(jm); return -1; }
-    } else if (wire_oai) {
+    } else if (!sc.aborted && wire_oai) {
         if (oai_chunk(fd, model, oai_id, oai_ts, "", 0, reason)) {
             free(ids); free(resp); jm_free(jm); return -1;
         }
         swrite_s(fd, "data: [DONE]\n\n");
-    } else {
+    } else if (!sc.aborted) {
         ndjson_chunk(fd, chat, model, created, "", NULL, 1, reason, gen, gen_ns, n, (uint64_t)(prefill_t1 - prefill_t0), cached);
     }
 
@@ -1298,6 +1309,8 @@ int main(int argc, char **argv) {
         int cl = get_content_length(head);
         char *body = NULL; size_t blen = 0;
         if (cl > 0) { if (read_body(c, &body, &blen, cl) < 0) blen = 0; }
+        uint64_t req_t0 = now_ns();
+        g_status = 0;
 
         int rc = -1;
         if (!strcmp(path, "/api/version") && method == 0)
@@ -1338,9 +1351,17 @@ int main(int argc, char **argv) {
         else
             rc = http_reply(c, 404, "Not Found", "{\"error\":\"not found\"}\n");
 
+        if (rc && !g_status)
+            http_reply(c, 500, "Internal Server Error",
+                       "{\"error\":\"generation failed\"}\n");
+        double req_ms = (double)(now_ns() - req_t0) / 1e6;
+        fprintf(stderr, "serve: %s %s -> %d%s (%.1f ms)\n",
+                method == 0 ? "GET" : method == 1 ? "POST" : "OTHER", path,
+                g_status ? g_status : (rc ? 499 : 200),
+                rc && !g_status ? " client-gone" : "", req_ms);
         free(body);
         close(c);
-        if (rc) break;
+        if (g_done) break;          // only a signal stops the server
     }
 
     for (int i = 0; i < SNAP_MAX; i++) rt_snapshot_free(g_snap[i]);
