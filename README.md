@@ -1,12 +1,18 @@
 # kepler-llm
 
+**English** · [Русский](README.ru.md)
+
 **LLM inference for NVIDIA Kepler (sm_30) — no CUDA toolkit, no nvcc, no Vulkan.**
 
 kepler-llm talks to `libcuda` directly and ships its own PTX kernels, which the
 driver JIT-compiles at startup. It is a small, readable C engine built for old
 GPUs that modern stacks no longer support well.
 
-> Русская версия: [README.ru.md](README.ru.md)
+> Documentation is available in both languages: **English** (this file) and
+> **Russian** ([README.ru.md](README.ru.md)).
+>
+> **Русская документация:** [README.ru.md](README.ru.md) — это английский
+> README, русская версия доступна по ссылке.
 >
 > New to Linux or LLMs? Step-by-step beginner guide (in Russian):
 > [docs/beginner.ru.md](docs/beginner.ru.md).

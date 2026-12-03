@@ -1,12 +1,18 @@
 # kepler-llm
 
+[English](README.md) · **Русский**
+
 **Инференс LLM на NVIDIA Kepler (sm_30) — без CUDA toolkit, без nvcc, без Vulkan.**
 
 Движок работает с `libcuda` напрямую и несёт собственные PTX-ядра, которые
 драйвер JIT-компилирует при старте. Это небольшой читаемый C-движок для старых
 GPU, которые современные стеки уже плохо поддерживают.
 
-> English version: [README.md](README.md)
+> Документация есть на двух языках: **русский** (этот файл) и **английский**
+> ([README.md](README.md)).
+>
+> **English documentation:** [README.md](README.md) — this is the Russian
+> README; the English version is one click away.
 >
 > **Впервые запускаете LLM?** Пошаговая инструкция для новичков, без опыта
 > Linux и программирования: [docs/beginner.ru.md](docs/beginner.ru.md).
