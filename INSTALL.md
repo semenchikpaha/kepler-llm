@@ -1,8 +1,22 @@
 # Installing kepler-llm
 
+> **Absolute beginner?** There is a Russian step-by-step guide with terminal
+> basics, driver setup, model download and first chat:
+> [docs/beginner.ru.md](docs/beginner.ru.md).
+
 kepler-llm is a from-source project. There are no prebuilt binaries: the build
 generates PTX kernels for your target GPU and compiles a small C runtime. You
 do **not** need the CUDA toolkit, `nvcc`, Vulkan or a C++ compiler.
+
+> **Experimental status.** The engine works and its forward pass is verified
+> against llama.cpp, but it is not a product: the CLI/API may change and only
+> one GPU family has been tested deeply. Keep backups.
+
+Reference setup used for the benchmarks: Ubuntu 26.04.1 LTS, mainline kernel
+`7.2.6-070206-generic`, a custom DKMS build of NVIDIA `470.256.02`, GCC 15.2,
+Core i3-3217U + GeForce GT 740M (2 GB). A stock Ubuntu 22.04 install with the
+distribution's 470 driver is the easier path; the custom build is only needed
+when a very new kernel no longer accepts the stock package.
 
 ## Requirements
 
@@ -114,7 +128,7 @@ Configuration lives in `~/.config/kepler/kepler.conf` (or
 [model]
 dir = /home/you/models
 file = Qwen3.5-0.8B-Q4_K_M.gguf
-ctx = 2048
+ctx = 8192               # or `auto` to fit the remaining VRAM
 n_gpu_layers = -1       # -1 = auto, 0 = CPU only
 backend = auto
 
@@ -134,6 +148,11 @@ port = 11435
 
 Use `kepler config show`, `kepler config set <key> <value>` and
 `kepler config path`.
+
+Set `ctx = auto` (or pass `--ctx auto`) to size the context from free VRAM at
+startup. The planner already reserves `reserve_mb` for the driver; auto mode
+subtracts another 5% for allocator fragmentation. The default is a fixed
+8192-token context with `q8_0` K/V and flash attention enabled.
 
 ## Updating
 
@@ -156,17 +175,17 @@ KLLM_CPU=1 kepler chat <model.gguf>
 
 **PTX fails to load on an old driver.** The default target is `sm_30` with PTX
 the 470 driver accepts. For a newer card, rebuild with, for example,
-`KLLM_SM=61 make`. `make lint` shows which kernel fails.
+`make SM=61` (or `KLLM_SM=61 make`). `make lint` shows which kernel fails.
 
 **`kepler` cannot find kernels.** Run the real binary from
 `$PREFIX/lib/kepler-llm/bin`, or reinstall. The lookup is relative to the
 resolved executable: `bin/../kernels`.
 
-**Out of VRAM.** Lower the context (`--ctx 2048`), use a smaller quantization,
+**Out of VRAM.** Lower the context (`--ctx 4096`), use a smaller quantization,
 or force CPU/partial offload:
 
 ```sh
-kepler run <model.gguf> --ctx 2048 --n-gpu-layers 0
+kepler run <model.gguf> --ctx 4096 --n-gpu-layers 0
 ```
 
 `kepler doctor <model.gguf>` prints the memory plan and a suggested context.

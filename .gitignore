@@ -22,6 +22,7 @@ tests/test_logits
 tests/test_ops
 tests/test_attn
 tests/test_attn_q8
+tests/test_decode_cpu
 tests/test_config
 tests/test_gemv_cpu_b
 tests/test_embed
@@ -32,8 +33,6 @@ tests/test_snapshot
 tests/test_prefill_b
 tests/test_prefill_hyb
 tests/test_offload
-tests/test_logits
-tests/test_attn_q8
 
 # Distribution
 dist/

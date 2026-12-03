@@ -8,7 +8,7 @@
 typedef struct Runtime Runtime;
 typedef struct { const char *role, *content; } ChatMsg;
 
-Runtime *rt_new(const char *model_path, int n_ctx);   // n_ctx <= 1 => 2048
+Runtime *rt_new(const char *model_path, int n_ctx);   // n_ctx <= 1 => auto (8192 fallback)
 void     rt_free(Runtime *rt);
 
 int      rt_n_ctx(Runtime *rt);

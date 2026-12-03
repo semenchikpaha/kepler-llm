@@ -152,7 +152,7 @@ kepler stop all             # движок + все разовые сервер�
 [model]
 dir = ~/models          # где искать *.gguf
 file =                  # модель по умолчанию (пусто = спрашивать/искать)
-ctx = 2048              # контекст, токенов
+ctx = 8192              # контекст, токенов (или `auto` — под свободную VRAM)
 backend = auto          # auto | gpu | cpu
 n_gpu_layers = -1       # -1 все, 0 cpu, N первых слоёв (см. Roadmap)
 kv_k = q8_0            # f16 | q8_0
@@ -208,9 +208,9 @@ port = 11435            # 11434 обычно занят Ollama
 arch:    qwen35
 layout:  24 layers (6 attn + 18 recurrent), hidden 1024, vocab 248320
 weights: 513.8 MB
-ctx:     2048 tokens, kv 24.0 MB (2 B/value), state 19.3 MB
-scratch: 33.1 MB compute + 256.0 MB reserve
-gpu:     846.1 MB needed (24/24 layers on gpu)
+ctx:     8192 tokens, kv 96.0 MB (2 B/value), state 19.3 MB
+scratch: 33.3 MB compute + 256.0 MB reserve
+gpu:     918.4 MB needed (24/24 layers on gpu)
 device:  NVIDIA GeForce GT 740M total, 2.0 GB free 1.2 GB
 verdict: fits in VRAM
 ```

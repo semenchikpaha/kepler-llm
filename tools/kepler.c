@@ -53,8 +53,8 @@ static void help(FILE *f) {
 "  help                     this text\n"
 "\n"
 "run options:\n"
-"  -m, --model PATH   --port N   --ctx N   --chat   --foreground   --force\n"
-"  --n-gpu-layers N, -ngl N   layers to keep on the GPU (0=CPU, default auto)\n"
+"  -m, --model PATH   --port N   --ctx N|auto   --chat   --foreground   --force\n"
+"  --n-gpu-layers N, -ngl N   last N layers on GPU (0=CPU, default auto)\n"
 "\n"
 "start options:\n"
 "  --port N   --ctx N   --idle SEC   --foreground, -f\n"
@@ -297,6 +297,10 @@ static int cmd_info(const KeplerConfig *c0, const char *arg) {
     const KeplerConfig *c = &cbuf;
     char *path = resolve_model(c, arg, arg == NULL && isatty(fileno(stdin)));
     if (!path) return 1;
+    if (cbuf.ctx <= 0) {
+        cbuf.ctx = 0;
+        kc_ctx_auto(path, &cbuf);
+    }
     KcPlan pl;
     if (kc_plan(path, c, &pl)) {
         fprintf(stderr, "kepler: cannot read %s\n", path);
@@ -333,6 +337,10 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
     if (ge && *ge) kc.n_gpu_layers = atoi(ge);
     char *path = resolve_model(&kc, arg, arg == NULL && isatty(fileno(stdin)));
     if (!path) return 1;
+    if (kc.ctx <= 0) {
+        kc.ctx = 0;
+        kc_ctx_auto(path, &kc);
+    }
     KcPlan pl;
     int have = kc_plan(path, &kc, &pl) == 0;
 
@@ -467,6 +475,14 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
     c->ctx = ctx;
     char *path = resolve_model(c, arg, 1);
     if (!path) return 1;
+    if (ctx <= 0) {
+        c->ctx = 0;
+        kc_ctx_auto(path, c);
+        ctx = c->ctx;
+        fprintf(stderr, "kepler: ctx auto -> %d tokens (5%% margin, reserve %d MB)\n",
+                ctx, c->reserve_mb);
+    }
+    c->ctx = ctx;
 
     KcPlan pl;
     int have_plan = kc_plan(path, c, &pl) == 0;

@@ -13,10 +13,12 @@ static void ok(int cond, const char *what) {
 int main(void) {
     KeplerConfig c;
     kc_defaults(&c);
-    ok(c.ctx == 2048 && c.top_k == 40, "defaults: ctx/top_k");
+    ok(c.ctx == 8192 && c.top_k == 20, "defaults: ctx/top_k");
     ok(c.backend[0] && !strcmp(c.backend, "auto"), "defaults: backend=auto");
-    ok(c.flash == 1 && c.kv_type[0], "defaults: flash on, kv f16");
+    ok(c.flash == 1 && !strcmp(c.kv_k, "q8_0") && !strcmp(c.kv_v, "q8_0"),
+       "defaults: flash on, kv q8_0");
 
+    ok(kc_set(&c, "model.ctx", "auto") == 0 && c.ctx == 0, "set model.ctx=auto");
     ok(kc_set(&c, "model.ctx", "4096") == 0 && c.ctx == 4096, "set model.ctx");
     ok(kc_set(&c, "sampling.temperature", "0.25") == 0 && c.temp > 0.24f, "set sampling.temperature");
     ok(kc_set(&c, "runtime.reserve_mb", "512") == 0 && c.reserve_mb == 512, "set runtime.reserve_mb");

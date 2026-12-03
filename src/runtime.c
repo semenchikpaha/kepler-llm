@@ -69,9 +69,20 @@ static int pick_il0(Runtime *rt, const char *path, int ctx, int *out) {
 
 Runtime *rt_new(const char *path, int n_ctx) {
     if (!path) return NULL;
+    if (n_ctx <= 1) {
+        // --ctx auto / ctx = auto: size the context from live free VRAM.
+        KeplerConfig kc;
+        kc_defaults(&kc);
+        kc.ctx = 0;
+        const char *gl = getenv("KLLM_GPU_LAYERS");
+        if (gl && *gl) kc.n_gpu_layers = atoi(gl);
+        plan_cfg_kv(&kc);
+        kc_ctx_auto(path, &kc);
+        n_ctx = kc.ctx;
+    }
     Runtime *rt = calloc(1, sizeof *rt);
     if (!rt) return NULL;
-    rt->n_ctx = n_ctx > 1 ? n_ctx : 2048;
+    rt->n_ctx = n_ctx > 1 ? n_ctx : 8192;
     rt->rng = 0x9E3779B97F4A7C15ull;
 
     // Tokenizer first: load it, then release the file copy before weights land.

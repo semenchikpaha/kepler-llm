@@ -5,8 +5,13 @@
 
 ## 0. Статус сборки (2026-12-03)
 
-- `make` — чисто, `make lint` — 130/130, `test_matrix` 32/32,
-  `test_fmt` на 0.8B — все тензоры OK.
+- Проект помечен как **экспериментальный**: работает и проверен, но API и
+  поддержка моделей могут меняться; в глубину проверено одно семейство GPU.
+- Эталонное окружение: Ubuntu 26.04.1 LTS, mainline-ядро
+  `7.2.6-070206-generic`, кастомная DKMS-сборка NVIDIA `470.256.02`, GCC 15.2,
+  Core i3-3217U + GT 740M 2 ГБ, 8 ГБ RAM.
+- `make` — чисто, `make lint` — 130/130, `make test` — зелёный,
+  `test_matrix` 32/32, `test_fmt` на 0.8B — все тензоры OK.
 - Исправлены три структурных дефекта (подробности — `history.md`,
   запись «GDN beta/alpha, растяжка Q5_K и масштаб Q8_0»):
   1. Q5_K при repack писал блоки с шагом 16 вместо 32 байт;
@@ -415,7 +420,7 @@ int  sp_sample(float *logits, int n, const int *hist, int n_hist,
 typedef struct Runtime Runtime;
 typedef struct { const char *role, *content; } ChatMsg;
 
-Runtime *rt_new(const char *model_path, int n_ctx);   // n_ctx<=0 => 2048
+Runtime *rt_new(const char *model_path, int n_ctx);   // n_ctx<=1 => auto/8192
 void     rt_free(Runtime *rt);
 int      rt_n_ctx(Runtime*); int rt_n_vocab(Runtime*); int rt_pos(Runtime*);
 int      rt_gpu_active(Runtime*);
@@ -471,7 +476,7 @@ EOS модели = 248046 (`<|im_end|>`), add_bos=0 — BOS не добавля�
 Флаги: `-p/--prompt`, `--sys`, `--raw` (без шаблона), `--think`,
 `--greedy`, `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`,
 `--repeat-last`, `--seed`, `-n/--n-predict` (default **1024**), `--ctx`
-(default 2048), `--stats`, `--no-stats`, `--repl`.
+(default 8192, `auto` = fit VRAM), `--stats`, `--no-stats`, `--repl`.
 
 Без `-p` на TTY (или с `--repl`) — интерактивный REPL в стиле Ollama.
 Состояние KV не пересобирается: каждый следующий ход докидывает только
@@ -559,8 +564,9 @@ config`. `run` на TTY показывает меню моделей, подни
 - `K_M` модель: Q4_K 209.4 МБ (32.7%), Q5_K 40.5 (6.3%), Q6_K 388.7 (60.7%);
   Q8_0 в этой модели нет. Вес head/tok_embd 272.8 МБ — обычно Q6_K (tied).
 - Резидентная память: weights 640.5 МБ + GDN state 36.0 + conv ring 2.5 +
-  KV 23.4 МБ/1k; при ctx 2048 ≈ 750 МБ. На GT 740M (2 ГБ) влезает,
-  но запас небольшой: `n_ctx` по умолчанию 2048.
+  KV 23.4 МБ/1k в f16 (~11.7 МБ/1k в q8_0); при ctx 8192 с q8_0 ≈ 773 МБ.
+  На GT 740M (2 ГБ) влезает с большим запасом; `n_ctx` по умолчанию 8192,
+  `auto` — максимальный контекст под свободную VRAM с резервом и 5% запасом.
 - B=2: Q6_K 1.55–1.63×, Q5_K ~1.68×, Q4_K 1.0×; B=4 хуже.
   Полезен для параллельных запросов и prefill, не для одиночного decode.
 - MTP отложен: окупается при acceptance ≥ ~28–58%; стоп-критерий < 50%.

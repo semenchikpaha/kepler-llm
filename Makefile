@@ -13,7 +13,8 @@ CFLAGS  ?= -O2 -g
 # Host SIMD: Ivy Bridge (the reference machine) has SSE4.1 + AVX but no AVX2.
 # Without these flags GCC keeps the target("sse4.1") helpers out of line and
 # the GEMV inner loop pays a call per 32-weight block (~15% on CPU decode).
-# Both are x86-64 baseline-ish; override ARCHFLAGS="" on other hosts.
+# SSE4.1 is required by the int8 path; use ARCHFLAGS="-msse4.1" on a CPU
+# without AVX (Nehalem/Westmere), and override with the host's real flags.
 ARCHFLAGS ?= -msse4.1 -mavx
 CFLAGS  += $(ARCHFLAGS) -pthread -Iinclude -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation
 LDLIBS  += -ldl -lm -pthread
@@ -21,7 +22,7 @@ LDLIBS  += -ldl -lm -pthread
 PY      ?= python3
 GEN     := kernels/gen_gemv.py
 GENF    := kernels/gen_gemv_f32.py
-SM      ?= 30
+SM      ?= $(if $(KLLM_SM),$(KLLM_SM),30)
 
 # launch config: R rows per warp (ILP), W warps per block
 R ?= 4

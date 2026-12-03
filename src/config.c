@@ -22,7 +22,7 @@ void kc_defaults(KeplerConfig *c) {
     memset(c, 0, sizeof *c);
     snprintf(c->model_dir, sizeof c->model_dir, "%s/models", home_dir());
     c->model[0] = 0;
-    c->ctx = 2048;
+    c->ctx = 8192;
     c->n_gpu_layers = -1;
     copy_str(c->backend, sizeof c->backend, "auto");
     copy_str(c->kv_type, sizeof c->kv_type, "q8_0");
@@ -94,7 +94,7 @@ int kc_set(KeplerConfig *c, const char *key, const char *val) {
     } else if (!strcmp(key, "model.file") || !strcmp(key, "model")) {
         expand_tilde(val, c->model, sizeof c->model);
     } else if (!strcmp(key, "model.ctx") || !strcmp(key, "ctx")) {
-        c->ctx = atoi(val);
+        c->ctx = !strcmp(val, "auto") ? 0 : atoi(val);
     } else if (!strcmp(key, "model.n_gpu_layers") || !strcmp(key, "n_gpu_layers")) {
         c->n_gpu_layers = atoi(val);
     } else if (!strcmp(key, "model.backend") || !strcmp(key, "backend")) {
@@ -224,7 +224,8 @@ int kc_save(const KeplerConfig *c, const char *path) {
     fprintf(f, "[model]\n");
     fprintf(f, "dir = %s\n", c->model_dir);
     fprintf(f, "file = %s\n", c->model);
-    fprintf(f, "ctx = %d\n", c->ctx);
+    if (c->ctx > 0) fprintf(f, "ctx = %d\n", c->ctx);
+    else fprintf(f, "ctx = auto\n");
     fprintf(f, "backend = %s\n", c->backend);
     fprintf(f, "n_gpu_layers = %d\n", c->n_gpu_layers);
     fprintf(f, "kv_k = %s\n", c->kv_k);
@@ -250,8 +251,11 @@ int kc_save(const KeplerConfig *c, const char *path) {
 }
 
 void kc_print(FILE *f, const KeplerConfig *c) {
+    char ctxs[16];
+    if (c->ctx > 0) snprintf(ctxs, sizeof ctxs, "%d", c->ctx);
+    else snprintf(ctxs, sizeof ctxs, "auto");
     fprintf(f, "# %s\n", g_path[0] ? g_path : "(defaults)");
-    fprintf(f, "[model]\n  dir = %s\n  file = %s\n  ctx = %d\n", c->model_dir, c->model, c->ctx);
+    fprintf(f, "[model]\n  dir = %s\n  file = %s\n  ctx = %s\n", c->model_dir, c->model, ctxs);
     fprintf(f, "  backend = %s\n  n_gpu_layers = %d\n  kv_k = %s\n  kv_v = %s\n  flash = %s\n",
             c->backend, c->n_gpu_layers, c->kv_k, c->kv_v, c->flash ? "on" : "off");
     fprintf(f, "[runtime]\n  threads = %d\n  reserve_mb = %d\n  seed = %llu\n",
@@ -560,6 +564,27 @@ int kc_plan(const char *path, const KeplerConfig *c, KcPlan *p) {
 // model servers later, and cheap enough for /api/show).
 int kc_plan_meta(const char *path, const KeplerConfig *c, KcPlan *p) {
     return plan_core(path, c, p, 0);
+}
+
+// Opt-in auto context: use the largest context that fits the current GPU
+// budget after weights, KV, state, scratch and reserve_mb. The planner already
+// reserves memory for the driver; the extra 5% margin covers allocation
+// fragmentation, so auto mode still leaves tens of MB free on a 2 GB card.
+int kc_ctx_auto(const char *path, KeplerConfig *c) {
+    if (!path || !c) return -1;
+    int probe = c->ctx > 1 ? c->ctx : 8192;
+    c->ctx = probe;
+    KcPlan pl;
+    int rc = kc_plan(path, c, &pl);
+    int out = probe;
+    if (rc == 0 && pl.budget_bytes && pl.ctx_max_fit > 0) {
+        out = pl.ctx_max_fit;
+        if (out > 512) out -= out / 20;      // 5% safety margin
+        if (out < 512) out = 512;
+        if (pl.ctx_train > 0 && out > pl.ctx_train) out = pl.ctx_train;
+    }
+    c->ctx = out;
+    return rc;
 }
 
 static void fmt_bytes(char *out, size_t cap, unsigned long long b) {

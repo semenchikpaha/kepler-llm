@@ -29,7 +29,7 @@
 
 static Runtime *g_rt = NULL;
 static const char *g_model_name = "qwen3.5-0.8b";
-static int g_ctx = 2048;
+static int g_ctx = 8192;
 static volatile int g_done = 0;
 
 // Prefix snapshots: for a batch whose requests share a long header (system
@@ -1216,7 +1216,7 @@ int main(int argc, char **argv) {
                    "usage: serve -m MODEL.gguf [options]\n"
                    "\n"
                    "  -m, --model PATH   GGUF file (or KLLM_MODEL)\n"
-                   "      --ctx N        context size (default from kepler.conf, else 2048)\n"
+                   "      --ctx N        context size (default 8192, `auto` = fit VRAM)\n"
                    "      --port N       listen port (default from kepler.conf, else 11435)\n"
                    "      --config FILE  alternate kepler.conf\n"
                    "  -h, --help         this text\n"
@@ -1265,6 +1265,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "serve: no model selected\n"
                         "       use --model PATH, set KLLM_MODEL, or `kepler run <model>`\n");
         return 1;
+    }
+    if (ctx <= 0) {
+        const char *gl = getenv("KLLM_GPU_LAYERS");
+        if (gl && *gl) kc.n_gpu_layers = atoi(gl);
+        kc.ctx = 0;
+        kc_ctx_auto(model, &kc);
+        ctx = kc.ctx;
     }
     g_rt = rt_new(model, ctx);
     if (!g_rt) { fprintf(stderr, "serve: failed to load model\n"); return 1; }

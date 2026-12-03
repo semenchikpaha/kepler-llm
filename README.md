@@ -7,6 +7,15 @@ driver JIT-compiles at startup. It is a small, readable C engine built for old
 GPUs that modern stacks no longer support well.
 
 > Русская версия: [README.ru.md](README.ru.md)
+>
+> New to Linux or LLMs? Step-by-step beginner guide (in Russian):
+> [docs/beginner.ru.md](docs/beginner.ru.md).
+
+> **Status: experimental.** This is a working engine, not a product. The
+> forward pass is checked against llama.cpp and the test suite is green on the
+> reference machine, but the API and model support may change, and only one GPU
+> family has been tested in depth. Treat it as a serious experiment: keep
+> backups and verify important output.
 
 ## Why
 
@@ -16,19 +25,47 @@ Vulkan/Metal/CUDA 12. This project keeps those cards usable with a plain C
 runtime, hand-written PTX and a GGUF loader — and leaves the door open for
 other legacy GPUs.
 
-Verified on a GT 740M (GK107, CC 3.0, driver 470) with Qwen3.5-0.8B Q4_K_M:
+It started with an old laptop and a stubborn question: why should a 2 GB
+GT 740M be useless for local LLMs? Modern stacks either did not see the card
+or crawled through Vulkan, so the runtime was rebuilt from `libcuda`, PTX and
+measurements. It was built by a human and an AI agent in a tight loop: every
+kernel was checked against a reference, not against a feeling that it looked
+right.
+
+It also runs models that are larger than VRAM. If the whole model does not
+fit, the engine keeps the largest suffix of layers that does on the GPU and
+runs the rest on the CPU. The GPU still owns the LM head, so a token crosses
+PCIe only once.
+
+The reference machine is a 2012 laptop: Intel Core i3-3217U (Ivy Bridge,
+2C/4T, SSE4.1 + AVX, **no AVX2/FMA**), 8 GB RAM, and GeForce GT 740M (GK107,
+2 GB). It runs Ubuntu 26.04.1 LTS on the mainline `7.2.6-070206-generic` kernel
+with a custom DKMS build of the NVIDIA `470.256.02` driver (the stock 470
+package predates that kernel), and GCC 15.2. The default build targets that
+baseline — SSE4.1+AVX on the host and PTX `sm_30` on the GPU. AVX2 and `sm_35`
+are not required; newer cards can be targeted with `KLLM_SM`.
+
+Verified on that machine with Qwen3.5-0.8B Q4_K_M:
 
 | metric | kepler-llm | llama.cpp Vulkan | llama.cpp CPU (4 threads) |
 |---|---:|---:|---:|
-| decode | **21.4 tok/s** (46.8 ms/tok) | 9.51 tok/s | 8.12 tok/s |
+| decode (short ctx) | **21.4 tok/s** (46.8 ms/tok) | 9.51 tok/s | 8.12 tok/s |
+| prefill, ~1k tokens | 28.4 tok/s | 7.0 tok/s | — |
 
-The LM head (248320×1024) runs at 22.1 GB/s, ~90% of the measured 24.6 GB/s
-memory ceiling. Full profile: [docs/architecture.md](docs/architecture.md).
+A Qwen3.5-2B Q4_0 model also fits entirely in the same 2 GB and decodes at
+**10.3 tok/s**. The LM head (248320×1024) runs at 22.1 GB/s, ~90% of the
+measured 24.6 GB/s memory ceiling. Full profile:
+[docs/architecture.md](docs/architecture.md).
 
 ## Install
 
 Requirements: Linux x86-64, NVIDIA driver with `libcuda` (Kepler or newer),
 `gcc`, `make`, `python3`. **The CUDA toolkit is not required.**
+
+The default host build uses SSE4.1 + AVX (Ivy Bridge class). SSE4.1 is the
+minimum; on a CPU with SSE4.1 but no AVX, build with
+`make ARCHFLAGS="-msse4.1"`. PTX targets `sm_30` by default; build with
+`make SM=61` (or `KLLM_SM=61 make`) for a newer card.
 
 ### One command (builds from source)
 
@@ -95,12 +132,40 @@ kepler doctor -m models/Qwen3.5-0.8B-Q4_K_M.gguf
 kepler info   -m models/Qwen3.5-0.8B-Q4_K_M.gguf
 ```
 
+Context defaults to **8192 tokens**, with `q8_0` K/V cache and flash attention
+enabled. On a 2 GB card that leaves plenty of headroom. If you prefer to use
+the free VRAM instead, `--ctx auto` (or `ctx = auto` in the config) picks the
+largest context that fits after weights, state and the `reserve_mb` reserve,
+then keeps an extra 5% margin for allocation fragmentation:
+
+```sh
+kepler chat model.gguf --ctx auto
+```
+
+## Bigger models than VRAM
+
+When the model fits, the whole forward pass stays on the GPU. When it does
+not, kepler-llm automatically keeps the largest layer suffix that fits and
+runs the prefix on the CPU — no flags needed:
+
+```sh
+kepler run model.gguf
+
+# or pin the split explicitly: keep the last N layers on the GPU
+kepler run model.gguf --n-gpu-layers 20
+```
+
+The GPU still holds the LM head, so only the hidden state crosses PCIe once
+per token. On the 2 GB GT 740M a 2.2 GB f32 model runs with 20/24 layers on
+the GPU at 6.9 tok/s (Ollama: 5.5 tok/s on the same machine).
+
 ## Features
 
 - Hybrid Qwen3.5 forward: full attention + gated delta-net (GDN) layers.
 - Quantization: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, F16/F32; GGUF tensor types are
   repacked into GPU-native layouts at load time.
-- Whole model on GPU, CPU-only, or partial offload (`--n-gpu-layers N`).
+- Whole model on GPU, CPU-only, or an automatic GPU+CPU layer split for
+  models larger than VRAM (`--n-gpu-layers N` to pin it).
 - Batched prefill, CUDA graphs per token, argmax LM head on device.
 - KV cache in f16, Q8_0 or Q4_0; prefix snapshots for fast follow-up prompts.
 - Tokenizer, sampler, JSON grammar, embeddings.
@@ -110,6 +175,10 @@ kepler info   -m models/Qwen3.5-0.8B-Q4_K_M.gguf
   by the installed driver.
 
 ## Status
+
+**Experimental.** The numbers below are real, but they come from one machine
+(and one GPU architecture). Expect rough edges, keep backups, and do not use it
+where a wrong answer is expensive.
 
 Validated against llama.cpp tensor dumps on the same GGUF and prompt:
 
@@ -121,6 +190,15 @@ Validated against llama.cpp tensor dumps on the same GGUF and prompt:
 `test_matrix` 32/32, `test_fmt` all tensors OK. See
 [docs/state.md](docs/state.md) and [docs/open-issues.md](docs/open-issues.md).
 
+## Hardware compatibility
+
+The reference target is a GT 740M (GK107, `sm_30`, driver 470). The engine is
+not tied to that chip: `KLLM_SM` selects the PTX target at build time, without
+changing the C code. Use `35` for Tesla K80, `50` for GTX 750 Ti, `52` for
+GTX 960, `61` for GTX 1060 / 1080 Ti / P102-100 / P106, and `75`/`86` for
+newer cards (with a matching newer driver). Only `sm_30` is validated on real
+hardware here; reports from other cards are very welcome.
+
 ## Environment variables
 
 | variable | meaning |
@@ -131,7 +209,7 @@ Validated against llama.cpp tensor dumps on the same GGUF and prompt:
 | `KLLM_QMOD=lu` | weight load cache modifier (`.lu`/`cg`/`cs`) |
 | `KLLM_NOGRAPH=1` | disable the CUDA graph |
 | `KLLM_PROF=1` / `2` | token time / per-stage profile |
-| `KLLM_SM=30` | PTX target (`35`/`50`/`61` for newer cards) |
+| `KLLM_SM=30` | PTX target at build time (`35`/`50`/`52`/`61`/`75`/`86`) |
 | `KLLM_GPU_LAYERS=N` | layers kept on the GPU (`0` = CPU only) |
 | `KLLM_PREFILL_B=N` | CPU prefill chunk size (1..4) |
 | `KLLM_GBATCH=1/0` | force GPU batched prefill on/off |
@@ -157,5 +235,5 @@ performance numbers.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Same spirit as llama.cpp and Ollama: use it,
+MIT — see [LICENSE](LICENSE). Same spirit as llama.cpp: use it,
 embed it, fork it, ship it, and send improvements back.

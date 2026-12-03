@@ -56,8 +56,8 @@ static void usage(const char *a0) {
         "      --repeat-last N  default 64\n"
         "      --seed N\n"
         "  -n, --n-predict N    max new tokens per turn (default 1024)\n"
-        "      --ctx N          context size (default 2048)\n"
-"      --n-gpu-layers N, -ngl N  layers on GPU (0=CPU, default auto)\n"
+        "      --ctx N          context size (default 8192, `auto` = fit VRAM)\n"
+        "      --n-gpu-layers N, -ngl N  last N layers on GPU (0=CPU, default auto)\n"
         "      --raw            no chat template\n"
         "      --repl           force the interactive loop even without a TTY\n"
         "      --no-stats       hide the per-turn stats line\n", a0);
@@ -496,6 +496,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "chat: no model selected\n"
                         "      use -m PATH, set KLLM_MODEL, or run `kepler chat <model>`\n");
         return 1;
+    }
+    if (ctx <= 0) {
+        const char *gl = getenv("KLLM_GPU_LAYERS");
+        if (gl && *gl) kc.n_gpu_layers = atoi(gl);
+        kc.ctx = 0;
+        kc_ctx_auto(model, &kc);
+        ctx = kc.ctx;
     }
 
     c.rt = rt_new(model, ctx);
