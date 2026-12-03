@@ -177,6 +177,39 @@ KLLM_CPU=1 kepler chat <model.gguf>
 the 470 driver accepts. For a newer card, rebuild with, for example,
 `make SM=61` (or `KLLM_SM=61 make`). `make lint` shows which kernel fails.
 
+**Driver 470 does not build on kernel 6.15 or newer.** The stock 470 package
+predates those kernels, so `dkms` fails on renamed/removed kernel APIs. Use the
+community patch sets (Fedora/Debian packaging by Joan Bruguera Mico and Andreas
+Beckmann) and build the module with DKMS:
+
+```sh
+sudo dkms add nvidia/470.256.02
+sudo dkms build nvidia/470.256.02 -k "$(uname -r)"
+sudo dkms install nvidia/470.256.02 -k "$(uname -r)"
+```
+
+This is the setup used for the reference machine (Ubuntu 26.04, kernel 7.x). A
+working patch table and the exact build steps are in
+[this write-up](https://gist.github.com/skyne/fa150c6e4b025903a2dc0d34d1d9065f).
+The easier path is still an older LTS whose 470 package matches its kernel.
+
+**`nvidia-smi` works, but CUDA fails with error 802.** Some Kepler cards
+(GTX 770 and similar early GK104 boards) hit a known false-positive in the 470
+userspace library: the resource manager returns status 2 during `cuInit`, which
+`libcuda.so` treats as fatal. The driver module is fine at that point. There is
+a well-known five-byte patch to `libcuda.so.470.256.02` that turns that branch
+into success; it is unofficial and modifies a proprietary binary, so keep a
+backup and read the full write-up first:
+[Resurrecting Kepler on kernel 7.x](https://dev.to/skyne/resurrecting-kepler-getting-modern-llms-running-on-a-gtx-770-kernel-7x-4na).
+The GT 740M used as the reference here does not need the patch — stock
+`libcuda.so.470.256.02` works.
+
+**`graphs unavailable; running eagerly`.** CUDA graph capture is optional. If
+the driver cannot capture or instantiate the per-token graph (for example when
+VRAM is nearly full), the engine keeps running the same kernels eagerly and
+prints this warning once. It is not an error; set `KLLM_NOGRAPH=1` to silence
+it deliberately.
+
 **`kepler` cannot find kernels.** Run the real binary from
 `$PREFIX/lib/kepler-llm/bin`, or reinstall. The lookup is relative to the
 resolved executable: `bin/../kernels`.
