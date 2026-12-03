@@ -43,15 +43,15 @@ typedef struct {
 static void usage(const char *a0) {
     fprintf(stderr,
         "usage: %s [options]        (no -p on a TTY -> interactive chat)\n"
-        "  -m, --model PATH     GGUF (default $KLLM_MODEL or ~/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf)\n"
+        "  -m, --model PATH     GGUF file (or set KLLM_MODEL)\n"
         "  -p, --prompt TEXT    one-shot prompt\n"
         "      --sys TEXT       system message\n"
         "      --think          enable thinking prefix\n"
         "      --greedy         argmax decoding\n"
-        "      --temp F         temperature (default 0.8, <=0 => greedy)\n"
-        "      --top-k N        default 40\n"
-        "      --top-p F        default 0.95\n"
-        "      --min-p F        default 0.05\n"
+        "      --temp F         temperature (default 0.7, <=0 => greedy)\n"
+        "      --top-k N        default 20\n"
+        "      --top-p F        default 0.8\n"
+        "      --min-p F        default 0.0\n"
         "      --repeat-penalty F  default 1.05, Qwen generation_config\n"
         "      --repeat-last N  default 64\n"
         "      --seed N\n"
@@ -450,7 +450,6 @@ int main(int argc, char **argv) {
 
     const char *model = getenv("KLLM_MODEL");
     if (!model && kc.model[0]) model = kc.model;
-    if (!model) model = "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
     const char *prompt = NULL, *sys = NULL;
     int repl_forced = 0, ctx = kc.ctx;
 
@@ -491,6 +490,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--config") && i + 1 < argc)        { i++; }
         else if (!strcmp(a, "-h") || !strcmp(a, "--help"))      { usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown argument: %s\n", a); usage(argv[0]); return 1; }
+    }
+
+    if (!model) {
+        fprintf(stderr, "chat: no model selected\n"
+                        "      use -m PATH, set KLLM_MODEL, or run `kepler chat <model>`\n");
+        return 1;
     }
 
     c.rt = rt_new(model, ctx);

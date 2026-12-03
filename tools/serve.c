@@ -26,9 +26,6 @@
 #ifndef PORT
 #define PORT 11434
 #endif
-#ifndef DEFAULT_MODEL
-#define DEFAULT_MODEL "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf"
-#endif
 
 static Runtime *g_rt = NULL;
 static const char *g_model_name = "qwen3.5-0.8b";
@@ -1212,6 +1209,24 @@ static int srv_listen(int port) {
 }
 
 int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            printf("serve - OpenAI/Ollama-compatible HTTP server for kepler-llm\n"
+                   "\n"
+                   "usage: serve -m MODEL.gguf [options]\n"
+                   "\n"
+                   "  -m, --model PATH   GGUF file (or KLLM_MODEL)\n"
+                   "      --ctx N        context size (default from kepler.conf, else 2048)\n"
+                   "      --port N       listen port (default from kepler.conf, else 11435)\n"
+                   "      --config FILE  alternate kepler.conf\n"
+                   "  -h, --help         this text\n"
+                   "\n"
+                   "Endpoints: /api/generate /api/chat /api/embed /v1/chat/completions\n"
+                   "           /v1/embeddings /v1/models /api/tags /api/ps /api/version\n");
+            return 0;
+        }
+    }
+
     KeplerConfig kc;
     kc_defaults(&kc);
     for (int i = 1; i < argc; i++)
@@ -1222,7 +1237,6 @@ int main(int argc, char **argv) {
 
     const char *model = getenv("KLLM_MODEL");
     if (!model && kc.model[0]) model = kc.model;
-    if (!model) model = DEFAULT_MODEL;
     int port = kc.port;
     const char *ep = getenv("KLLM_PORT");
     if (ep) port = atoi(ep);
@@ -1231,7 +1245,7 @@ int main(int argc, char **argv) {
     if (ec) ctx = atoi(ec);
 
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--model") && i + 1 < argc) { model = argv[++i]; }
+        if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--model")) && i + 1 < argc) { model = argv[++i]; }
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) { port = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) { ctx = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--config") && i + 1 < argc) { i++; }
@@ -1246,6 +1260,11 @@ int main(int argc, char **argv) {
         char tb[16];
         snprintf(tb, sizeof tb, "%d", kc.threads);
         setenv("KLLM_THREADS", tb, 1);
+    }
+    if (!model) {
+        fprintf(stderr, "serve: no model selected\n"
+                        "       use --model PATH, set KLLM_MODEL, or `kepler run <model>`\n");
+        return 1;
     }
     g_rt = rt_new(model, ctx);
     if (!g_rt) { fprintf(stderr, "serve: failed to load model\n"); return 1; }

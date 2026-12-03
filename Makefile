@@ -170,24 +170,29 @@ src/%.o: src/%.c $(wildcard include/*.h)
 lint: kernels $(BINS)
 	@./tools/lint_ptx kernels
 
+# Model used by the correctness tests. Override for a different GGUF:
+#   make test MODEL=/path/to/model.gguf
+MODEL ?= $(HOME)/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf
+
 test: all
-	./tests/test_matrix
-	./tests/test_gemv_b
-	./tests/test_gemv_cpu_b
+	./tests/test_matrix "$(MODEL)"
+	./tests/test_gemv_b "$(MODEL)"
+	./tests/test_gemv_cpu_b "$(MODEL)"
 	./tests/test_ops
 	./tests/test_attn
 	./tests/test_attn_q8
 	./tests/test_jsongram
 	./tests/test_think
 	./tests/test_sampler
-	./tests/test_embed
-	./tests/test_snapshot
-	./tests/test_prefill_b
-	./tests/test_prefill_hyb
-	./tests/test_decode_cpu
-	./tests/test_offload
+	./tests/test_embed "$(MODEL)"
+	./tests/test_snapshot "$(MODEL)"
+	./tests/test_prefill_b "$(MODEL)"
+	./tests/test_prefill_hyb "$(MODEL)"
+	./tests/test_decode_cpu "$(MODEL)"
+	./tests/test_offload "$(MODEL)"
 
 PREFIX ?= $(HOME)/.local
+LIBDIR ?= $(PREFIX)/lib/kepler-llm
 
 DIST ?= kepler-llm-$(shell date +%Y%m%d)
 
@@ -205,11 +210,18 @@ dist: all
 	@ls -lh $(DIST).tar.gz
 
 install: all
-	mkdir -p $(PREFIX)/bin
-	ln -sf $(CURDIR)/tools/kepler $(PREFIX)/bin/kepler
+	mkdir -p $(PREFIX)/bin $(LIBDIR)/bin $(LIBDIR)/kernels
+	cp tools/kepler tools/chat tools/serve tools/engine tools/tokenize $(LIBDIR)/bin/
+	cp kernels/*.ptx $(LIBDIR)/kernels/
+	cp README.md README.ru.md INSTALL.md CONTRIBUTING.md LICENSE $(LIBDIR)/
+	cp -r docs $(LIBDIR)/
+	for t in kepler chat serve engine tokenize; do ln -sf $(LIBDIR)/bin/$$t $(PREFIX)/bin/$$t; done
+	@echo "installed into $(LIBDIR); binaries linked from $(PREFIX)/bin"
 
 uninstall:
-	rm -f $(PREFIX)/bin/kepler
+	rm -f $(PREFIX)/bin/kepler $(PREFIX)/bin/chat $(PREFIX)/bin/serve \
+	      $(PREFIX)/bin/engine $(PREFIX)/bin/tokenize
+	rm -rf $(LIBDIR)
 
 .PHONY: dist
 

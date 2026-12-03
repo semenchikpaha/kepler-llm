@@ -4,6 +4,30 @@
 Каждое крупное изменение — отдельный коммит; запись ниже описывает его
 так, чтобы можно было воспроизвести проверку и понять решение.
 
+## 2026-12-03 — установка, лицензия и публикация
+
+Проект подготовлен к публичному использованию, а не только к запуску из
+рабочего дерева.
+
+- `install.sh`: одна команда `curl … | sh`; собирает из git-клона (или из
+  текущего checkout, если скрипт запущен рядом с `Makefile`) и ставит в
+  `~/.local` либо в `PREFIX=/usr/local`.
+- `make install` раскладывает бинари и PTX в `$(PREFIX)/lib/kepler-llm/`
+  (`bin/`, `kernels/`), а в `$(PREFIX)/bin` кладёт симлинки `kepler`, `chat`,
+  `serve`, `engine`, `tokenize`. `kllm_kernels_dir` идёт от
+  `/proc/self/exe`, поэтому симлинки работают из любого каталога.
+- Убраны жёсткие пути `/home/semen4ik/...` из `chat` и `serve`: модель
+  берётся из `-m`, `KLLM_MODEL` или конфига; без неё печатается понятная
+  ошибка. `kepler chat/run` понимает `-m/--model` и позиционный путь.
+- `make test` принимает `MODEL=...` (по умолчанию
+  `$HOME/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf`) и передаёт его тестам.
+- Добавлены `LICENSE` (MIT, как у llama.cpp/Ollama), `INSTALL.md`,
+  `CONTRIBUTING.md`, английский `README.md` и русский `README.ru.md`,
+  CI-сборка `.github/workflows/build.yml`.
+- Проверено: `make` после `rm -f src/*.o`, `make install
+  PREFIX=/tmp/...`, запуск установленного `chat` из `/tmp` (ядра находятся),
+  `kepler --help`, `serve --help`.
+
 ## 2026-12-03 — GDN beta/alpha, растяжка Q5_K и масштаб Q8_0 в int8-полосе
 
 ### Симптом

@@ -53,7 +53,7 @@ static void help(FILE *f) {
 "  help                     this text\n"
 "\n"
 "run options:\n"
-"  --port N   --ctx N   --chat   --foreground   --force\n"
+"  -m, --model PATH   --port N   --ctx N   --chat   --foreground   --force\n"
 "  --n-gpu-layers N, -ngl N   layers to keep on the GPU (0=CPU, default auto)\n"
 "\n"
 "start options:\n"
@@ -928,6 +928,10 @@ int main(int argc, char **argv) {
         const char *model = NULL;
         int i = 2;
         if (i < argc && argv[i][0] != '-') { model = argv[i]; i++; }
+        for (int j = i; j < argc; j++) {
+            if ((!strcmp(argv[j], "-m") || !strcmp(argv[j], "--model")) && j + 1 < argc)
+                model = argv[++j];
+        }
         return cmd_run(&c, model, argc - i, argv + i, !strcmp(cmd, "chat"));
     }
     if (!strcmp(cmd, "config")) {
