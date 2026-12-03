@@ -67,13 +67,13 @@ LM-голова (248320×1024) идёт на 22.1 ГБ/с — около 90% и�
 ### Одной командой (сборка из исходников)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
 ```
 
 По умолчанию ставится в `~/.local`. Для системной установки:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/master/install.sh | PREFIX=/usr/local sh
+curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | PREFIX=/usr/local sh
 ```
 
 ### Вручную

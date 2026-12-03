@@ -115,7 +115,7 @@ sudo dnf install -y git make gcc python3 curl
 Одна команда:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
 ```
 
 Скрипт сам скачает исходники, соберёт движок и установит его в `~/.local`.
@@ -308,7 +308,7 @@ kepler chat ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --n-gpu-layers 16
 Обновить:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
 ```
 
 Удалить программу (модели останутся в `~/models`):

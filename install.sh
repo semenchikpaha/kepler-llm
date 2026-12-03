@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build and install kepler-llm from source.
 #
-#   curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/master/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
 #   PREFIX=/usr/local sh install.sh
 #
 # Requirements: Linux x86-64, gcc/clang, make, python3.  The CUDA toolkit is
@@ -9,7 +9,7 @@
 set -eu
 
 REPO=${KEPLER_REPO:-semenchikpaha/kepler-llm}
-REF=${KEPLER_REF:-master}
+REF=${KEPLER_REF:-main}
 PREFIX=${PREFIX:-"$HOME/.local"}
 JOBS=${JOBS:-}
 

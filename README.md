@@ -70,14 +70,14 @@ minimum; on a CPU with SSE4.1 but no AVX, build with
 ### One command (builds from source)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
 ```
 
 Installs into `~/.local` by default. Use `PREFIX=/usr/local` for a system-wide
 install:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/master/install.sh | PREFIX=/usr/local sh
+curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | PREFIX=/usr/local sh
 ```
 
 ### Manual

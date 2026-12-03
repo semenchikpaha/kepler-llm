@@ -34,7 +34,7 @@ need a working GPU at runtime.
 ## One-command install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
 ```
 
 This clones the repository into a temporary directory, builds it, and installs
@@ -54,7 +54,7 @@ The binaries are symlinked into `~/.local/bin`, and resolve their kernels from
 For a system-wide install:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/master/install.sh | PREFIX=/usr/local sh
+curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | PREFIX=/usr/local sh
 ```
 
 If `~/.local/bin` is not on your `PATH`, add it:
