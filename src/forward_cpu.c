@@ -1,0 +1,450 @@
+// forward_cpu.c — scalar reference implementation of the Qwen3.5 graph.
+// Purpose: prove the architecture (GDN, MRoPE, gated attention) against
+// libllama logits before moving each op to PTX.
+#include "forward.h"
+#include "gpu_model.h"
+#include "gpu_ops.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+#include "clocksub.h"
+
+struct QwState {
+    int max_t;
+    int n_past;
+    float **conv;       // [n_layer] -> [conv_kernel-1][conv_dim] or NULL
+    float **gdn;        // [n_layer] -> [n_vheads][d_state*d_state] or NULL
+    float **kcache;     // [n_layer] -> [max_t][n_kv][head_dim] or NULL
+    float **vcache;
+};
+
+static int conv_dim_of(const QwHparams *h) {
+    return h->ssm_d_state * h->ssm_n_group * 2 + h->ssm_d_inner;
+}
+
+QwState *qw_state_new(const QwModel *m, int max_t) {
+    const QwHparams *h = &m->hp;
+    QwState *s = calloc(1, sizeof *s);
+    s->max_t = max_t;
+    s->conv = calloc(h->n_layer, sizeof(float*));
+    s->gdn = calloc(h->n_layer, sizeof(float*));
+    s->kcache = calloc(h->n_layer, sizeof(float*));
+    s->vcache = calloc(h->n_layer, sizeof(float*));
+    int cd = conv_dim_of(h);
+    int kv = h->n_head_kv * h->head_dim;
+    for (int il = 0; il < h->n_layer; il++) {
+        if (m->layers[il].is_recr) {
+            s->conv[il] = calloc((size_t)(h->ssm_conv_kernel - 1) * cd, 4);
+            s->gdn[il] = calloc((size_t)h->ssm_dt_rank * h->ssm_d_state * h->ssm_d_state, 4);
+        } else {
+            s->kcache[il] = calloc((size_t)max_t * kv, 4);
+            s->vcache[il] = calloc((size_t)max_t * kv, 4);
+        }
+    }
+    return s;
+}
+
+void qw_state_free(QwState *s, const QwModel *m) {
+    if (!s) return;
+    for (int il = 0; il < m->hp.n_layer; il++) {
+        free(s->conv[il]); free(s->gdn[il]); free(s->kcache[il]); free(s->vcache[il]);
+    }
+    free(s->conv); free(s->gdn); free(s->kcache); free(s->vcache);
+    free(s);
+}
+
+// Clear the recurrent state so the next token starts at position 0. The KV
+// caches only get read below the current position, so they need no clearing.
+void qw_state_reset(QwState *s, const QwModel *m) {
+    if (!s) return;
+    const QwHparams *h = &m->hp;
+    const size_t cd = (size_t)(h->ssm_conv_kernel - 1) * conv_dim_of(h);
+    const size_t gdn = (size_t)h->ssm_dt_rank * h->ssm_d_state * h->ssm_d_state;
+    for (int il = 0; il < h->n_layer; il++) {
+        if (s->conv[il]) memset(s->conv[il], 0, cd * 4);
+        if (s->gdn[il])  memset(s->gdn[il], 0, gdn * 4);
+    }
+    s->n_past = 0;
+}
+
+static void rmsnorm(const float *x, const float *w, int n, float eps, float *out) {
+    double ss = 0;
+    for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
+    float inv = 1.0f / sqrtf((float)(ss / n) + eps);
+    for (int i = 0; i < n; i++) out[i] = x[i] * inv * w[i];
+}
+
+static void l2norm(float *x, int n, float eps) {
+    double ss = 0;
+    for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
+    float inv = 1.0f / sqrtf((float)ss + eps);
+    for (int i = 0; i < n; i++) x[i] *= inv;
+}
+
+static float silu_f(float x) { return x / (1.0f + expf(-x)); }
+
+static void rope_neox(float *x, int n_dims, int pos, float freq_base) {
+    int half = n_dims / 2;
+    for (int i = 0; i < half; i++) {
+        float theta = powf(freq_base, -2.0f * i / n_dims);
+        float ang = pos * theta;
+        float c = cosf(ang), s = sinf(ang);
+        float a = x[i], b = x[i + half];
+        x[i]        = a * c - b * s;
+        x[i + half] = a * s + b * c;
+    }
+}
+
+// ggml_gated_delta_net for one head; state s[j*S+i] = S[i][j].
+static void gdn_head(float *s, const float *q, const float *k, const float *v,
+                     float scale, float beta, int S, float *out, int lda) {
+    for (int j = 0; j < S; j++) {
+        float *row = s + (size_t)j * S;
+        for (int i = 0; i < S; i++) row[i] *= scale;
+    }
+    for (int j = 0; j < S; j++) {
+        float *row = s + (size_t)j * S;
+        double sum = 0;
+        for (int i = 0; i < S; i++) sum += (double)row[i] * k[i];
+        float d = (v[j] - (float)sum) * beta;
+        for (int i = 0; i < S; i++) row[i] += k[i] * d;
+    }
+    float inv = 1.0f / sqrtf((float)S);
+    for (int j = 0; j < S; j++) {
+        const float *row = s + (size_t)j * S;
+        double sum = 0;
+        for (int i = 0; i < S; i++) sum += (double)row[i] * q[i];
+        out[j] = (float)sum * inv;
+    }
+}
+
+static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec*1000.0 + ts.tv_nsec/1e6; }
+
+static double prof_gemv, prof_total, prof_gdn, prof_conv, prof_attn, prof_norm, prof_ffn, prof_gdngpu, prof_cpugdn;
+
+#define GEMV(m, g, w, gw, x, y) do { \
+    double _t0 = now_ms(); \
+    gemv((m), (g), (w), (gw), (x), (y)); \
+    prof_gemv += kllm_dt_ms(_t0); \
+} while (0)
+
+static void gemv(QwModel *m, QwGpu *g, const QTensor *w, GpuTensor *gw,
+                 const float *x, float *y) {
+    if (g && gw && gw->ready) gpu_gemv_sync(gw, x, y);
+    else qf_gemv_cpu(w, x, y);
+}
+
+void qw_attn_decode(QwModel *m, QwState *st, int il, int pos,
+                    const float *qg_in, const float *kk_in, const float *vv_in, float *out) {
+    const QwHparams *h = &m->hp;
+    const int H = h->n_head, KVH = h->n_head_kv, D = h->head_dim;
+    const float kq_scale = 1.0f / sqrtf((float)D);
+    QwLayer *L = &m->layers[il];
+    float *qg = (float *)qg_in, *kk = (float *)kk_in, *vv = (float *)vv_in;
+    float *tmp = malloc((size_t)D * 4);
+
+    for (int hh = 0; hh < KVH; hh++) {
+        float *kh = kk + hh * D;
+        rmsnorm(kh, L->k_norm, D, h->eps, tmp);
+        memcpy(kh, tmp, D * 4);
+        rope_neox(kh, h->n_rot, pos, h->freq_base);
+        memcpy(st->kcache[il] + (size_t)pos * KVH * D + hh * D, kh, D * 4);
+        memcpy(st->vcache[il] + (size_t)pos * KVH * D + hh * D, vv + hh * D, D * 4);
+    }
+    // q projection rows are [q_0..q_{H-1}|gate_0..gate_{H-1}] (see
+    // mat_deinterleave_qgate), so the gate of head hh is at row H+hh.
+    float *qrow = qg;
+    for (int hh = 0; hh < H; hh++) {
+        qrow = qg + (size_t)hh * D;
+        rmsnorm(qrow, L->q_norm, D, h->eps, tmp);
+        memcpy(qrow, tmp, D * 4);
+        rope_neox(qrow, h->n_rot, pos, h->freq_base);
+    }
+    int rep = H / KVH;
+    float *scores = malloc((size_t)(pos + 1) * 4);
+    memset(out, 0, (size_t)H * D * 4);
+    for (int hh = 0; hh < H; hh++) {
+        float *qh = qg + (size_t)hh * D;
+        int kvh = hh / rep;
+        float maxs = -INFINITY;
+        for (int t = 0; t <= pos; t++) {
+            const float *kt = st->kcache[il] + (size_t)t * KVH * D + kvh * D;
+            double d = 0;
+            for (int i = 0; i < D; i++) d += (double)qh[i] * kt[i];
+            scores[t] = (float)d * kq_scale;
+            if (scores[t] > maxs) maxs = scores[t];
+        }
+        double sum = 0;
+        for (int t = 0; t <= pos; t++) { scores[t] = expf(scores[t] - maxs); sum += scores[t]; }
+        float invs = 1.0f / (float)sum;
+        float *oh = out + (size_t)hh * D;
+        for (int t = 0; t <= pos; t++) {
+            float p = scores[t] * invs;
+            const float *vt = st->vcache[il] + (size_t)t * KVH * D + kvh * D;
+            for (int i = 0; i < D; i++) oh[i] += p * vt[i];
+        }
+        for (int i = 0; i < D; i++) {
+            float gv = qg[(size_t)H * D + (size_t)hh * D + i];
+            oh[i] *= 1.0f / (1.0f + expf(-gv));
+        }
+    }
+    free(scores); free(tmp);
+}
+
+static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, float *logits,
+                         int il_end, float *out_x, QwPart2Out *o2) {
+    double _t_start = now_ms();
+    const QwHparams *h = &m->hp;
+    const int E = h->n_embd, F = h->n_ff;
+    const int H = h->n_head, KVH = h->n_head_kv, D = h->head_dim;
+    const int KD = h->ssm_d_state;                    // 128
+    const int VH = h->ssm_dt_rank;                    // 16
+    const int CD = conv_dim_of(h);                    // 6144
+    const int KEYD = KD * h->ssm_n_group;             // 2048
+    const float kq_scale = 1.0f / sqrtf((float)D);
+
+    float *x      = calloc(E, 4);
+    float *xn     = calloc(E, 4);
+    float *proj   = calloc(F > CD ? F : CD + E, 4);
+    float *tmp    = calloc(F, 4);
+    float *attn   = calloc(E, 4);
+
+    qw_embed_row(m, token, x);
+
+    for (int il = 0; il < il_end; il++) {
+        QwLayer *L = &m->layers[il];
+        if (getenv("KLLM_DUMP_WQ") && !getenv("KLLM_DUMP_DONE")) qw_dump_wq_rows(m, il);
+        QwGpuLayer *G = g ? &g->layers[il] : NULL;
+        float *inpSA = malloc(E * 4);
+        memcpy(inpSA, x, E * 4);
+
+        rmsnorm(x, L->attn_norm, E, h->eps, xn);
+
+        if (L->is_recr) {
+            double _tg = now_ms(); double _gg = prof_gemv;
+            float *qkv = malloc(CD * 4), *z = malloc(m->hp.ssm_d_inner * 4);
+            GEMV(m, g, &L->wqkv, G ? &G->wqkv : NULL, xn, qkv);
+
+            GEMV(m, g, &L->wgate, G ? &G->wgate : NULL, xn, z);
+
+
+            double _tc = now_ms();
+            // conv1d over history + current, then SiLU
+            float *cs = st->conv[il];
+            int hist = h->ssm_conv_kernel - 1;
+            float *cout = qkv;  // reuse in place: compute into a temp first
+            float *ctmp = malloc(CD * 4);
+            for (int c = 0; c < CD; c++) {
+                float v = 0;
+                for (int k = 0; k < h->ssm_conv_kernel; k++) {
+                    float xv = (k < hist) ? cs[(size_t)k * CD + c] : qkv[c];
+                    v += L->conv1d[(size_t)c * h->ssm_conv_kernel + k] * xv;
+                }
+                ctmp[c] = silu_f(v);
+            }
+            // shift history and store the raw current token
+            for (int k = 0; k < hist - 1; k++)
+                memcpy(cs + (size_t)k * CD, cs + (size_t)(k + 1) * CD, CD * 4);
+            if (hist > 0) memcpy(cs + (size_t)(hist - 1) * CD, qkv, CD * 4);
+            memcpy(cout, ctmp, CD * 4);
+
+            free(ctmp);
+
+            float *q = cout, *k = cout + KEYD, *v = cout + 2 * KEYD;
+            float alpha[64], beta[64], ba[128];
+            qf_gemv_cpu(&L->w_ba, xn, ba);
+
+            // ssm_beta_alpha rows are stored as (beta, alpha) pairs.
+            for (int hh = 0; hh < VH; hh++) { beta[hh] = ba[2 * hh]; alpha[hh] = ba[2 * hh + 1]; }
+
+            float *Sall = st->gdn[il];
+            float *gout = malloc(KEYD * 4);
+            float decay[64], bt[64];
+            for (int hh = 0; hh < VH; hh++) {
+                float a = alpha[hh] + L->ssm_dt[hh];
+                float sp = a > 20.0f ? a : log1pf(expf(a));
+                decay[hh] = expf(sp * L->ssm_a[hh]);
+                bt[hh] = 1.0f / (1.0f + expf(-beta[hh]));
+            }
+            if (g) {
+                double _tgd = now_ms();
+                if (gpu_ops_gdn_host(g->gdn_state[il], cout, decay, bt, KD, VH, gout)) {
+                    fprintf(stderr, "gpu gdn: %s\n", gpu_last_error());
+                }
+                prof_gdngpu += kllm_dt_ms(_tgd);
+            } else {
+                for (int hh = 0; hh < VH; hh++) {
+                    float *qh = q + hh * KD, *kh = k + hh * KD, *vh = v + hh * KD;
+                    l2norm(qh, KD, h->eps);
+                    l2norm(kh, KD, h->eps);
+                    float *s = Sall + (size_t)hh * KD * KD;
+                    gdn_head(s, qh, kh, vh, decay[hh], bt[hh], KD, gout + hh * KD, 1);
+                }
+            }
+            memcpy(q, gout, KEYD * 4);
+            free(gout);
+            // gated RMSNorm per head with z
+            for (int hh = 0; hh < VH; hh++) {
+                float *oh = q + hh * KD;
+                float *zh = z + hh * KD;
+                double ss = 0;
+                for (int i = 0; i < KD; i++) ss += (double)oh[i] * oh[i];
+                float inv = 1.0f / sqrtf((float)(ss / KD) + h->eps);
+                for (int i = 0; i < KD; i++)
+                    oh[i] = oh[i] * inv * L->ssm_norm[i] * silu_f(zh[i]);
+            }
+            GEMV(m, g, &L->w_ssm_out, G ? &G->w_ssm_out : NULL, q, attn);
+
+            free(qkv); free(z);
+            prof_gdn += (kllm_dt_ms(_tg)) - (prof_gemv - _gg);
+        } else {
+            double _ta = now_ms(); double _ga = prof_gemv;
+            float *qg = malloc((size_t)H * D * 2 * 4);
+            float *kk = malloc((size_t)KVH * D * 4), *vv = malloc((size_t)KVH * D * 4);
+            float *out = malloc((size_t)H * D * 4);
+            GEMV(m, g, &L->wq, G ? &G->wq : NULL, xn, qg);
+            GEMV(m, g, &L->wk, G ? &G->wk : NULL, xn, kk);
+            GEMV(m, g, &L->wv, G ? &G->wv : NULL, xn, vv);
+            qw_attn_decode(m, st, il, pos, qg, kk, vv, out);
+            GEMV(m, g, &L->wo, G ? &G->wo : NULL, out, attn);
+            prof_attn += (kllm_dt_ms(_ta)) - (prof_gemv - _ga);
+            free(out); free(qg); free(kk); free(vv);
+        }
+
+        for (int i = 0; i < E; i++) x[i] = inpSA[i] + attn[i];
+        free(inpSA);
+
+        float *res = malloc(E * 4);
+        memcpy(res, x, E * 4);
+        rmsnorm(x, L->post_attention_norm, E, h->eps, xn);
+        float *fg = malloc(F * 4), *fu = malloc(F * 4);
+        GEMV(m, g, &L->w_ffn_gate, G ? &G->w_ffn_gate : NULL, xn, fg);
+        GEMV(m, g, &L->w_ffn_up, G ? &G->w_ffn_up : NULL, xn, fu);
+        for (int i = 0; i < F; i++) fg[i] = silu_f(fg[i]) * fu[i];
+        GEMV(m, g, &L->w_ffn_down, G ? &G->w_ffn_down : NULL, fg, attn);
+        for (int i = 0; i < E; i++) x[i] = res[i] + attn[i];
+        free(res); free(fg); free(fu);
+    }
+
+    if (out_x) {
+        if (o2) { o2->x = x; o2->attn = attn; }
+        // Partial offload: hand the hidden state to the GPU suffix as-is.
+        memcpy(out_x, x, (size_t)E * 4);
+    } else {
+        rmsnorm(x, m->output_norm, E, h->eps, xn);
+        if (logits) {
+            const QTensor *hm = qw_head_matrix(m);
+            GpuTensor *hgm = g ? (m->has_output ? &g->out_head : &g->tok_embd) : NULL;
+            GEMV(m, g, hm, hgm, xn, logits);
+        }
+    }
+    if (getenv("KLLM_PROF") && !out_x) {
+        double tot = kllm_dt_ms(_t_start);
+        prof_total += tot;
+        fprintf(stderr, "[prof] token: %.2f  gemv: %.2f  gdn: %.2f (gpu %.2f)  attn: %.2f  other: %.2f ms\n",
+                tot, prof_gemv, prof_gdn, prof_gdngpu, prof_attn,
+                tot - prof_gemv - prof_gdn - prof_attn);
+        prof_gemv = prof_gdn = prof_conv = prof_attn = prof_gdngpu = 0;
+    }
+    free(x); free(xn); free(proj); free(tmp); free(attn);
+}
+
+void qw_forward(QwModel *m, QwState *st, int token, int pos, float *logits) {
+    forward_impl(m, st, NULL, token, pos, logits, m->hp.n_layer, NULL, NULL);
+}
+
+// Snapshot helpers for the CPU prefix of a hybrid split: expose just the
+// recurrent and KV bytes of one layer without leaking QwState's layout.
+size_t qw_state_layer_bytes(const QwModel *m, int il, int n, size_t *rec, size_t *kv) {
+    const QwHparams *h = &m->hp;
+    size_t KD = (size_t)h->ssm_d_state, VH = (size_t)h->ssm_dt_rank;
+    size_t CD = KD * (size_t)h->ssm_n_group * 2 + (size_t)h->ssm_d_inner;
+    size_t row = (size_t)n * (size_t)h->n_head_kv * (size_t)h->head_dim * 4;
+    if (m->layers[il].is_recr) { *rec = VH * KD * KD * 4 + (size_t)(h->ssm_conv_kernel - 1) * CD * 4; *kv = 0; }
+    else { *rec = 0; *kv = 2 * row; }
+    return *rec + *kv;
+}
+
+void qw_state_copy_out(QwState *st, const QwModel *m, int il, int n,
+                       unsigned char *rec, unsigned char *kv) {
+    size_t r, k; qw_state_layer_bytes(m, il, n, &r, &k);
+    if (r) {
+        const QwHparams *h = &m->hp;
+        size_t KD = (size_t)h->ssm_d_state, VH = (size_t)h->ssm_dt_rank;
+        size_t CD = KD * (size_t)h->ssm_n_group * 2 + (size_t)h->ssm_d_inner;
+        size_t sb = VH * KD * KD * 4, cb = (size_t)(h->ssm_conv_kernel - 1) * CD * 4;
+        memcpy(rec, st->gdn[il], sb); memcpy(rec + sb, st->conv[il], cb);
+    }
+    if (k) {
+        size_t row = (size_t)n * m->hp.n_head_kv * m->hp.head_dim * 4;
+        memcpy(kv, st->kcache[il], row); memcpy(kv + row, st->vcache[il], row);
+    }
+}
+
+void qw_state_copy_in(QwState *st, const QwModel *m, int il, int n,
+                      const unsigned char *rec, const unsigned char *kv) {
+    size_t r, k; qw_state_layer_bytes(m, il, n, &r, &k);
+    if (r) {
+        const QwHparams *h = &m->hp;
+        size_t KD = (size_t)h->ssm_d_state, VH = (size_t)h->ssm_dt_rank;
+        size_t CD = KD * (size_t)h->ssm_n_group * 2 + (size_t)h->ssm_d_inner;
+        size_t sb = VH * KD * KD * 4, cb = (size_t)(h->ssm_conv_kernel - 1) * CD * 4;
+        memcpy(st->gdn[il], rec, sb); memcpy(st->conv[il], rec + sb, cb);
+    }
+    if (k) {
+        size_t row = (size_t)n * m->hp.n_head_kv * m->hp.head_dim * 4;
+        memcpy(st->kcache[il], kv, row); memcpy(st->vcache[il], kv + row, row);
+    }
+}
+
+static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos,
+                         float *logits, int il_end, float *out_x, QwPart2Out *o2);
+
+void qw_forward_cpu_part(QwModel *m, QwState *st, int token, int pos,
+                         float *out_x, int il_end) {
+    if (!m || !st || !out_x) return;
+    if (il_end < 0) il_end = 0;
+    if (il_end > m->hp.n_layer) il_end = m->hp.n_layer;
+    forward_impl(m, st, NULL, token, pos, NULL, il_end, out_x, NULL);
+}
+
+void qw_forward_cpu_part2(QwModel *m, QwState *st, int token, int pos,
+                          float *out_x, int il_end, QwPart2Out *o2) {
+    if (!m || !st || !out_x) return;
+    if (il_end < 0) il_end = 0;
+    if (il_end > m->hp.n_layer) il_end = m->hp.n_layer;
+    forward_impl(m, st, NULL, token, pos, NULL, il_end, out_x, o2);
+}
+// Batched CPU prefix for hybrid prefill.
+//
+// Everything a chunk shares -- the conv history, the delta-net state and, for
+// attention layers, the KV cache -- is per-token state that the next layer and
+// the next token both consume. So the chunk runs token by token, in order:
+// each token goes end to end through the CPU layers before the next one
+// starts. That is what keeps the recurrent scan bit-identical to the
+// token-sequential path; the same call also serves the suffix hand-off.
+void qw_forward_cpu_part_batch(QwModel *m, QwState *st, const int *tokens,
+                               int B, int pos0, float *hx, int il_end) {
+    qw_forward_cpu_part_batch2(m, st, tokens, B, pos0, hx, il_end, NULL);
+}
+
+void qw_forward_cpu_part_batch2(QwModel *m, QwState *st, const int *tokens,
+                                int B, int pos0, float *hx, int il_end,
+                                QwPart2Out *o2) {
+    if (!m || !st || !tokens || B <= 0) return;
+    const int E = m->hp.n_embd;
+    if (il_end < 0) il_end = 0;
+    if (il_end > m->hp.n_layer) il_end = m->hp.n_layer;
+
+    // Everything a chunk shares -- the conv history, the delta-net state and,
+    // for attention layers, the KV cache -- is per-token state that the next
+    // token already consumes, so the chunk has to run one token end to end
+    // before starting the next. That is what keeps the recurrent scan
+    // bit-identical to the token-sequential path; the same call also serves
+    // the suffix hand-off.
+    for (int j = 0; j < B; j++)
+        qw_forward_cpu_part2(m, st, tokens[j], pos0 + j, hx + (size_t)j * E,
+                             il_end, j + 1 == B ? o2 : NULL);
+}

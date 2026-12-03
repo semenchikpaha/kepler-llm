@@ -1,0 +1,2209 @@
+#!/usr/bin/env python3
+"""Elementwise / recurrent ops for Kepler (sm_30), emitted as one PTX module.
+
+    gen_ops.py <out.ptx> [sm]
+
+Entry points
+------------
+  gdn            gated delta-net recurrence for one layer, all heads in parallel
+  l2norm_heads   in-place per-head l2 normalisation
+  rmsnorm_w      out = x * rsqrt(mean(x^2)+eps) * w          (n elements)
+  conv_silu      depthwise conv (kernel 4) over history+current, then SiLU,
+                 and shift the 3-token state ring
+  gdn_prep       alpha/beta projections -> decay=exp(softplus(a+dt)*ssm_a), beta=sigmoid
+  gated_rmsnorm  out = rmsnorm(out) * w * silu(z), per head
+  silu_mul       fg = silu(fg) * fu
+  add            dst = a + b
+
+Layouts follow ggml / the CPU reference in src/forward_cpu.c.
+"""
+import hashlib
+import os
+import sys
+
+OUT = sys.argv[1]
+SM = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("KLLM_SM", "30")
+
+L = []
+e = L.append
+
+e(".version 6.0")
+e(f".target sm_{SM}")
+e(".address_size 64")
+e("")
+e(f"// kepler-llm ops  sm={SM}")
+e(f"// gen_sha={hashlib.sha256(open(__file__,'rb').read()).hexdigest()[:16]}")
+
+
+def log(s_):
+    e(f"    // gen {s_}")
+
+
+def bfly(facc, ftmp, reg_r, reg_t):
+    """Butterfly all-reduce (sum); every lane ends with the total."""
+    for off in (16, 8, 4, 2, 1):
+        e(f"    mov.b32 %r{reg_r}, %f{facc};")
+        e(f"    shfl.sync.bfly.b32 %r{reg_t}, %r{reg_r}, {off}, 0x1f, 0xffffffff;")
+        e(f"    mov.b32 %f{ftmp}, %r{reg_t};")
+        e(f"    add.f32 %f{facc}, %f{facc}, %f{ftmp};")
+
+
+def bfly_ord(fval, fidx, fout, reg_r, reg_t):
+    """Butterfly f32 all-reduce where ties go to the lower index: after a few
+    `bfly` steps CUDA shfl.bfly returns an unspecified lane's value (unlike
+    shfl.down, it is not exact under divergence), so re-derive the value from
+    the agreed index instead of trusting the copy."""
+    for off in (16, 8, 4, 2, 1):
+        e(f"    mov.u32 %r{reg_r}, %r{fidx};")
+        e(f"    shfl.sync.bfly.b32 %r{reg_t}, %r{reg_r}, {off}, 0x1f, 0xffffffff;")
+        e(f"    min.u32 %r{reg_r}, %r{reg_r}, %r{reg_t};")
+        e(f"    mov.u32 %r{reg_t}, %r{reg_r};")
+        e(f"    mov.b32 %r{reg_r}, %f{fval};")   # shfl's source must be .u32
+        e(f"    shfl.sync.idx.b32 %r{reg_r}, %r{reg_r}, %r{reg_t}, 0x1f, 0xffffffff;")
+        e(f"    mov.b32 %f{fout}, %r{reg_r};")
+
+# ---------------------------------------------------------------- gdn --------
+e(".visible .entry gdn(")
+e("    .param .u64 s_ptr,")
+e("    .param .u64 q_ptr,")
+e("    .param .u64 k_ptr,")
+e("    .param .u64 v_ptr,")
+e("    .param .u64 decay_ptr,")
+e("    .param .u64 beta_ptr,")
+e("    .param .u64 out_ptr,")
+e("    .param .u32 kdim,")
+e("    .param .u32 nheads,")
+e("    .param .u32 wpb,")
+e("    .param .u32 bph,")
+e("    .param .f32 oscale")
+e(")")
+e("{")
+e("    .reg .u32 %r<48>;")
+e("    .reg .u64 %rd<32>;")
+e("    .reg .f32 %f<32>;")
+e("    .reg .pred %p<8>;")
+e("    ld.param.u32 %r0, [kdim];")
+e("    ld.param.u32 %r1, [nheads];")
+e("    ld.param.u32 %r2, [wpb];")
+e("    ld.param.u32 %r3, [bph];")
+e("    mov.u32 %r4, %tid.x;")
+e("    mov.u32 %r5, %ctaid.x;")
+e("    shr.u32 %r6, %r4, 5;")
+e("    and.b32 %r7, %r4, 31;")
+e("    div.u32 %r8, %r5, %r3;")
+e("    rem.u32 %r9, %r5, %r3;")
+e("    mul.lo.u32 %r10, %r9, %r2;")
+e("    add.u32 %r11, %r10, %r6;")
+e("    shl.b32 %r12, %r7, 2;")
+e("    mul.lo.u32 %r13, %r8, %r0;")
+e("    add.u32 %r14, %r13, %r11;")
+e("    mul.lo.u32 %r15, %r14, %r0;")
+e("    add.u32 %r16, %r15, %r12;")
+e("    mul.wide.u32 %rd1, %r16, 4;")
+e("    ld.param.u64 %rd0, [s_ptr];")
+e("    add.s64 %rd2, %rd0, %rd1;")
+e("    mul.lo.u32 %r17, %r8, %r0;")
+e("    add.u32 %r18, %r17, %r12;")
+e("    mul.wide.u32 %rd3, %r18, 4;")
+e("    ld.param.u64 %rd4, [k_ptr];")
+e("    add.s64 %rd5, %rd4, %rd3;")
+e("    ld.param.u64 %rd6, [q_ptr];")
+e("    add.s64 %rd7, %rd6, %rd3;")
+e("    mul.wide.u32 %rd8, %r14, 4;")
+e("    ld.param.u64 %rd9, [v_ptr];")
+e("    add.s64 %rd10, %rd9, %rd8;")
+e("    ld.param.u64 %rd11, [out_ptr];")
+e("    add.s64 %rd12, %rd11, %rd8;")
+e("    mul.wide.u32 %rd13, %r8, 4;")
+e("    ld.param.u64 %rd14, [decay_ptr];")
+e("    add.s64 %rd14, %rd14, %rd13;")
+e("    ld.global.f32 %f12, [%rd14];")
+e("    ld.param.u64 %rd15, [beta_ptr];")
+e("    add.s64 %rd15, %rd15, %rd13;")
+e("    ld.global.f32 %f13, [%rd15];")
+e("    ld.global.f32 %f14, [%rd10];")
+e("    ld.global.f32 %f0, [%rd2+0];")
+e("    ld.global.f32 %f1, [%rd2+4];")
+e("    ld.global.f32 %f2, [%rd2+8];")
+e("    ld.global.f32 %f3, [%rd2+12];")
+e("    ld.global.f32 %f4, [%rd5+0];")
+e("    ld.global.f32 %f5, [%rd5+4];")
+e("    ld.global.f32 %f6, [%rd5+8];")
+e("    ld.global.f32 %f7, [%rd5+12];")
+e("    ld.global.f32 %f8, [%rd7+0];")
+e("    ld.global.f32 %f9, [%rd7+4];")
+e("    ld.global.f32 %f10, [%rd7+8];")
+e("    ld.global.f32 %f11, [%rd7+12];")
+e("    mul.f32 %f0, %f0, %f12;")
+e("    mul.f32 %f1, %f1, %f12;")
+e("    mul.f32 %f2, %f2, %f12;")
+e("    mul.f32 %f3, %f3, %f12;")
+e("    mul.f32 %f16, %f0, %f4;")
+e("    mul.f32 %f18, %f1, %f5;")
+e("    add.f32 %f16, %f16, %f18;")
+e("    mul.f32 %f18, %f2, %f6;")
+e("    add.f32 %f16, %f16, %f18;")
+e("    mul.f32 %f18, %f3, %f7;")
+e("    add.f32 %f16, %f16, %f18;")
+e("    mov.f32 %f17, %f16;")
+bfly(17, 18, 24, 25)
+e("    sub.f32 %f15, %f14, %f17;")
+e("    mul.f32 %f15, %f15, %f13;")
+e("    fma.rn.f32 %f0, %f4, %f15, %f0;")
+e("    fma.rn.f32 %f1, %f5, %f15, %f1;")
+e("    fma.rn.f32 %f2, %f6, %f15, %f2;")
+e("    fma.rn.f32 %f3, %f7, %f15, %f3;")
+e("    st.global.f32 [%rd2+0], %f0;")
+e("    st.global.f32 [%rd2+4], %f1;")
+e("    st.global.f32 [%rd2+8], %f2;")
+e("    st.global.f32 [%rd2+12], %f3;")
+e("    mul.f32 %f16, %f0, %f8;")
+e("    mul.f32 %f18, %f1, %f9;")
+e("    add.f32 %f16, %f16, %f18;")
+e("    mul.f32 %f18, %f2, %f10;")
+e("    add.f32 %f16, %f16, %f18;")
+e("    mul.f32 %f18, %f3, %f11;")
+e("    add.f32 %f16, %f16, %f18;")
+e("    mov.f32 %f17, %f16;")
+bfly(17, 18, 24, 25)
+e("    ld.param.f32 %f19, [oscale];")
+e("    mul.f32 %f17, %f17, %f19;")
+e("    setp.eq.u32 %p0, %r7, 0;")
+e("    @%p0 st.global.f32 [%rd12], %f17;")
+e("    ret;")
+e("}")
+e("")
+
+
+# ------------------------------------------------------- l2norm_heads --------
+e(".visible .entry l2norm_heads(")
+e("    .param .u64 x_ptr,")
+e("    .param .u32 kdim,")
+e("    .param .u32 nheads,")
+e("    .param .f32 eps")
+e(")")
+e("{")
+e("    .reg .u32 %r<32>;")
+e("    .reg .u64 %rd<16>;")
+e("    .reg .f32 %f<16>;")
+e("    .reg .pred %p<4>;")
+e("    ld.param.u32 %r0, [kdim];")
+e("    mov.u32 %r1, %tid.x;")
+e("    mov.u32 %r2, %ctaid.x;")
+e("    shl.b32 %r3, %r1, 2;")
+e("    mul.lo.u32 %r4, %r2, %r0;")
+e("    add.u32 %r4, %r4, %r3;")
+e("    mul.wide.u32 %rd1, %r4, 4;")
+e("    ld.param.u64 %rd0, [x_ptr];")
+e("    add.s64 %rd2, %rd0, %rd1;")
+e("    ld.global.f32 %f0, [%rd2+0];")
+e("    ld.global.f32 %f1, [%rd2+4];")
+e("    ld.global.f32 %f2, [%rd2+8];")
+e("    ld.global.f32 %f3, [%rd2+12];")
+e("    mul.f32 %f4, %f0, %f0;")
+e("    mul.f32 %f5, %f1, %f1;")
+e("    add.f32 %f4, %f4, %f5;")
+e("    mul.f32 %f5, %f2, %f2;")
+e("    add.f32 %f4, %f4, %f5;")
+e("    mul.f32 %f5, %f3, %f3;")
+e("    add.f32 %f4, %f4, %f5;")
+e("    mov.f32 %f6, %f4;")
+bfly(6, 7, 24, 25)
+e("    ld.param.f32 %f8, [eps];")
+e("    add.f32 %f6, %f6, %f8;")
+e("    rsqrt.approx.f32 %f8, %f6;")
+e("    mul.f32 %f0, %f0, %f8;")
+e("    mul.f32 %f1, %f1, %f8;")
+e("    mul.f32 %f2, %f2, %f8;")
+e("    mul.f32 %f3, %f3, %f8;")
+e("    st.global.f32 [%rd2+0], %f0;")
+e("    st.global.f32 [%rd2+4], %f1;")
+e("    st.global.f32 [%rd2+8], %f2;")
+e("    st.global.f32 [%rd2+12], %f3;")
+e("    ret;")
+e("}")
+e("")
+
+
+# ------------------------------------------------------------ rmsnorm_w ------
+e(".visible .entry rmsnorm_w(")
+e("    .param .u64 x_ptr,")
+e("    .param .u64 w_ptr,")
+e("    .param .u64 o_ptr,")
+e("    .param .u32 n,")
+e("    .param .f32 eps")
+e(")")
+e("{")
+e("    .shared .align 4 .b8 sh[32];")
+e("    .reg .u32 %r<32>;")
+e("    .reg .u64 %rd<16>;")
+e("    .reg .f32 %f<20>;")
+e("    .reg .pred %p<8>;")
+e("    .shared .align 4 .f32 sv[128];")
+e("    .shared .align 4 .u32 si[128];")
+e("    ld.param.u32 %r0, [n];")
+e("    mov.u32 %r1, %tid.x;")
+e("    shr.u32 %r2, %r1, 5;")
+e("    and.b32 %r3, %r1, 31;")
+e("    ld.param.u64 %rd0, [x_ptr];")
+e("    ld.param.u64 %rd1, [w_ptr];")
+e("    ld.param.u64 %rd2, [o_ptr];")
+e("    mov.f32 %f0, 0f00000000;")
+e("    mov.u32 %r4, %r1;")
+e("RMSL:")
+e("    setp.ge.u32 %p0, %r4, %r0;")
+e("    @%p0 bra RMSD;")
+e("    mul.wide.u32 %rd3, %r4, 4;")
+e("    add.s64 %rd4, %rd0, %rd3;")
+e("    ld.global.f32 %f1, [%rd4];")
+e("    fma.rn.f32 %f0, %f1, %f1, %f0;")
+e("    add.u32 %r4, %r4, 256;")
+e("    bra RMSL;")
+e("RMSD:")
+bfly(0, 2, 10, 11)
+e("    setp.eq.u32 %p1, %r3, 0;")
+e("    mov.u32 %r5, sh;")
+e("    mad.lo.u32 %r6, %r2, 4, %r5;")
+e("    @%p1 st.shared.f32 [%r6], %f0;")
+e("    bar.sync 0;")
+e("    setp.ne.u32 %p2, %r2, 0;")
+e("    @%p2 bra RMSW;")
+e("    mov.f32 %f3, 0f00000000;")
+e("    mad.lo.u32 %r6, %r3, 4, %r5;")
+e("    setp.lt.u32 %p3, %r3, 8;")
+e("    @%p3 ld.shared.f32 %f3, [%r6];")
+bfly(3, 2, 10, 11)
+e("    setp.eq.u32 %p4, %r3, 0;")
+e("    mov.u32 %r7, sh;")
+e("    @%p4 st.shared.f32 [%r7], %f3;")
+e("RMSW:")
+e("    bar.sync 0;")
+e("    mov.u32 %r8, sh;")
+e("    ld.shared.f32 %f4, [%r8];")
+e("    cvt.rn.f32.u32 %f5, %r0;")
+e("    div.rn.f32 %f6, %f4, %f5;")
+e("    ld.param.f32 %f7, [eps];")
+e("    add.f32 %f6, %f6, %f7;")
+e("    rsqrt.approx.f32 %f6, %f6;")
+e("    mov.u32 %r9, %r1;")
+e("RMSL2:")
+e("    setp.ge.u32 %p5, %r9, %r0;")
+e("    @%p5 bra RMSD2;")
+e("    mul.wide.u32 %rd3, %r9, 4;")
+e("    add.s64 %rd4, %rd0, %rd3;")
+e("    add.s64 %rd5, %rd1, %rd3;")
+e("    add.s64 %rd6, %rd2, %rd3;")
+e("    ld.global.f32 %f8, [%rd4];")
+e("    ld.global.f32 %f9, [%rd5];")
+e("    mul.f32 %f8, %f8, %f6;")
+e("    mul.f32 %f8, %f8, %f9;")
+e("    st.global.f32 [%rd6], %f8;")
+e("    add.u32 %r9, %r9, 256;")
+e("    bra RMSL2;")
+e("RMSD2:")
+e("    ret;")
+e("}")
+e("")
+
+
+# ------------------------------------------------------------ conv_silu -----
+e(".visible .entry conv_silu(")
+e("    .param .u64 o_ptr,")
+e("    .param .u64 x_ptr,")
+e("    .param .u64 w_ptr,")
+e("    .param .u64 h_ptr,")
+e("    .param .u32 cd")
+e(")")
+e("{")
+e("    .reg .u32 %r<24>;")
+e("    .reg .u64 %rd<24>;")
+e("    .reg .f32 %f<16>;")
+e("    .reg .pred %p<4>;")
+e("    ld.param.u32 %r0, [cd];")
+e("    mov.u32 %r1, %tid.x;")
+e("    mov.u32 %r2, %ctaid.x;")
+e("    shl.b32 %r2, %r2, 8;")
+e("    add.u32 %r1, %r1, %r2;")
+e("    setp.ge.u32 %p0, %r1, %r0;")
+e("    @%p0 bra CVD;")
+e("    ld.param.u64 %rd0, [o_ptr];")
+e("    ld.param.u64 %rd1, [x_ptr];")
+e("    ld.param.u64 %rd2, [w_ptr];")
+e("    ld.param.u64 %rd3, [h_ptr];")
+e("    mul.wide.u32 %rd4, %r1, 4;")
+e("    add.s64 %rd5, %rd1, %rd4;")
+e("    add.s64 %rd6, %rd0, %rd4;")
+e("    add.s64 %rd7, %rd3, %rd4;")
+e("    mul.wide.u32 %rd8, %r0, 4;")
+e("    ld.global.f32 %f0, [%rd5];")
+e("    ld.global.f32 %f1, [%rd7];")
+e("    add.s64 %rd9, %rd7, %rd8;")
+e("    ld.global.f32 %f2, [%rd9];")
+e("    add.s64 %rd10, %rd9, %rd8;")
+e("    ld.global.f32 %f3, [%rd10];")
+e("    mul.lo.u32 %r3, %r1, 4;")
+e("    mul.wide.u32 %rd11, %r3, 4;")
+e("    add.s64 %rd12, %rd2, %rd11;")
+e("    ld.global.f32 %f4, [%rd12+0];")
+e("    ld.global.f32 %f5, [%rd12+4];")
+e("    ld.global.f32 %f6, [%rd12+8];")
+e("    ld.global.f32 %f7, [%rd12+12];")
+e("    mul.f32 %f8, %f1, %f4;")
+e("    fma.rn.f32 %f8, %f2, %f5, %f8;")
+e("    fma.rn.f32 %f8, %f3, %f6, %f8;")
+e("    fma.rn.f32 %f8, %f0, %f7, %f8;")
+e("    neg.f32 %f9, %f8;")
+e("    mul.f32 %f9, %f9, 0f3FB8AA3B;")   # log2(e)
+e("    ex2.approx.f32 %f9, %f9;")
+e("    add.f32 %f9, %f9, 0f3F800000;")   # 1 + exp(-x)
+e("    div.rn.f32 %f10, %f8, %f9;")      # silu
+e("    st.global.f32 [%rd6], %f10;")
+e("    st.global.f32 [%rd7], %f2;")
+e("    st.global.f32 [%rd9], %f3;")
+e("    st.global.f32 [%rd10], %f0;")
+e("CVD:")
+e("    ret;")
+e("}")
+e("")
+
+
+# ------------------------------------------------------------- gdn_prep -----
+e(".visible .entry gdn_prep(")
+e("    .param .u64 wa,")
+e("    .param .u64 wb,")
+e("    .param .u64 x,")
+e("    .param .u64 dt,")
+e("    .param .u64 sa,")
+e("    .param .u64 decay,")
+e("    .param .u64 bt,")
+e("    .param .u32 m,")
+e("    .param .u32 k")
+e(")")
+e("{")
+e("    .reg .u32 %r<32>;")
+e("    .reg .u64 %rd<24>;")
+e("    .reg .f32 %f<32>;")
+e("    .reg .pred %p<8>;")
+e("    ld.param.u32 %r0, [k];")
+e("    mov.u32 %r1, %tid.x;")
+e("    mov.u32 %r2, %ctaid.x;")
+e("    ld.param.u64 %rd0, [wa];")
+e("    ld.param.u64 %rd1, [wb];")
+e("    ld.param.u64 %rd2, [x];")
+e("    mul.lo.u32 %r3, %r2, %r0;")
+e("    add.u32 %r4, %r3, %r1;")
+e("    mul.wide.u32 %rd3, %r4, 4;")
+e("    add.s64 %rd4, %rd0, %rd3;")
+e("    add.s64 %rd5, %rd1, %rd3;")
+e("    mov.f32 %f0, 0f00000000;")
+e("    mov.f32 %f1, 0f00000000;")
+e("    mov.u32 %r5, %r1;")
+e("GPL:")
+e("    setp.ge.u32 %p0, %r5, %r0;")
+e("    @%p0 bra GPD;")
+e("    mul.wide.u32 %rd6, %r5, 4;")
+e("    add.s64 %rd7, %rd2, %rd6;")
+e("    mul.wide.u32 %rd8, %r3, 4;")
+e("    add.s64 %rd8, %rd8, %rd6;")
+e("    add.s64 %rd9, %rd0, %rd8;")
+e("    add.s64 %rd10, %rd1, %rd8;")
+e("    ld.global.f32 %f2, [%rd7];")
+e("    ld.global.f32 %f3, [%rd9];")
+e("    ld.global.f32 %f4, [%rd10];")
+e("    fma.rn.f32 %f0, %f2, %f3, %f0;")
+e("    fma.rn.f32 %f1, %f2, %f4, %f1;")
+e("    add.u32 %r5, %r5, 32;")
+e("    bra GPL;")
+e("GPD:")
+bfly(0, 5, 20, 21)
+bfly(1, 5, 20, 21)
+e("    setp.eq.u32 %p1, %r1, 0;")
+e("    @!%p1 bra GPE;")
+e("    mul.wide.u32 %rd11, %r2, 4;")
+e("    ld.param.u64 %rd12, [dt];")
+e("    add.s64 %rd12, %rd12, %rd11;")
+e("    ld.global.f32 %f6, [%rd12];")
+e("    add.f32 %f6, %f6, %f0;")                # a = alpha + dt
+e("    mov.f32 %f7, %f6;")
+e("    setp.gt.f32 %p2, %f6, 0f41A00000;")     # 20.0
+e("    @%p2 bra GPS;")
+e("    mul.f32 %f8, %f6, 0f3FB8AA3B;")
+e("    ex2.approx.f32 %f8, %f8;")
+e("    add.f32 %f8, %f8, 0f3F800000;")
+e("    lg2.approx.f32 %f8, %f8;")
+e("    mul.f32 %f7, %f8, 0f3F317218;")         # ln 2
+e("GPS:")
+e("    ld.param.u64 %rd13, [sa];")
+e("    add.s64 %rd13, %rd13, %rd11;")
+e("    ld.global.f32 %f9, [%rd13];")
+e("    mul.f32 %f7, %f7, %f9;")                # softplus(alpha+dt) * ssm_a
+e("    mul.f32 %f7, %f7, 0f3FB8AA3B;")
+e("    ex2.approx.f32 %f7, %f7;")              # decay = exp(softplus(x) * ssm_a)
+e("    ld.param.u64 %rd14, [decay];")
+e("    add.s64 %rd14, %rd14, %rd11;")
+e("    st.global.f32 [%rd14], %f7;")
+e("    neg.f32 %f10, %f1;")
+e("    mul.f32 %f10, %f10, 0f3FB8AA3B;")
+e("    ex2.approx.f32 %f10, %f10;")
+e("    add.f32 %f10, %f10, 0f3F800000;")
+e("    div.rn.f32 %f10, 0f3F800000, %f10;")   # sigmoid(beta)
+e("    ld.param.u64 %rd15, [bt];")
+e("    add.s64 %rd15, %rd15, %rd11;")
+e("    st.global.f32 [%rd15], %f10;")
+e("GPE:")
+e("    ret;")
+e("}")
+e("")
+
+
+# --------------------------------------------------------- gated_rmsnorm ----
+e(".visible .entry gated_rmsnorm(")
+e("    .param .u64 o_ptr,")
+e("    .param .u64 z_ptr,")
+e("    .param .u64 w_ptr,")
+e("    .param .u32 hd,")
+e("    .param .f32 eps")
+e(")")
+e("{")
+e("    .reg .u32 %r<32>;")
+e("    .reg .u64 %rd<16>;")
+e("    .reg .f32 %f<20>;")
+e("    .reg .pred %p<8>;")
+e("    ld.param.u32 %r0, [hd];")
+e("    mov.u32 %r1, %tid.x;")
+e("    mov.u32 %r2, %ctaid.x;")
+e("    mul.lo.u32 %r3, %r2, %r0;")
+e("    ld.param.u64 %rd0, [o_ptr];")
+e("    ld.param.u64 %rd1, [z_ptr];")
+e("    ld.param.u64 %rd2, [w_ptr];")
+e("    mov.f32 %f0, 0f00000000;")
+e("    mov.u32 %r4, %r1;")
+e("GRL:")
+e("    setp.ge.u32 %p0, %r4, %r0;")
+e("    @%p0 bra GRD;")
+e("    add.u32 %r5, %r3, %r4;")
+e("    mul.wide.u32 %rd3, %r5, 4;")
+e("    add.s64 %rd4, %rd0, %rd3;")
+e("    ld.global.f32 %f1, [%rd4];")
+e("    fma.rn.f32 %f0, %f1, %f1, %f0;")
+e("    add.u32 %r4, %r4, 32;")
+e("    bra GRL;")
+e("GRD:")
+bfly(0, 2, 10, 11)
+e("    cvt.rn.f32.u32 %f3, %r0;")
+e("    div.rn.f32 %f3, %f0, %f3;")
+e("    ld.param.f32 %f4, [eps];")
+e("    add.f32 %f3, %f3, %f4;")
+e("    rsqrt.approx.f32 %f3, %f3;")
+e("    mov.u32 %r6, %r1;")
+e("GRL2:")
+e("    setp.ge.u32 %p1, %r6, %r0;")
+e("    @%p1 bra GRD2;")
+e("    add.u32 %r7, %r3, %r6;")
+e("    mul.wide.u32 %rd3, %r7, 4;")
+e("    add.s64 %rd4, %rd0, %rd3;")
+e("    add.s64 %rd5, %rd1, %rd3;")
+e("    mul.wide.u32 %rd6, %r6, 4;")
+e("    add.s64 %rd7, %rd2, %rd6;")
+e("    ld.global.f32 %f5, [%rd4];")
+e("    ld.global.f32 %f6, [%rd5];")
+e("    ld.global.f32 %f7, [%rd7];")
+e("    mul.f32 %f5, %f5, %f3;")
+e("    mul.f32 %f5, %f5, %f7;")
+e("    neg.f32 %f8, %f6;")
+e("    mul.f32 %f8, %f8, 0f3FB8AA3B;")
+e("    ex2.approx.f32 %f8, %f8;")
+e("    add.f32 %f8, %f8, 0f3F800000;")
+e("    div.rn.f32 %f8, %f6, %f8;")
+e("    mul.f32 %f5, %f5, %f8;")
+e("    st.global.f32 [%rd4], %f5;")
+e("    add.u32 %r6, %r6, 32;")
+e("    bra GRL2;")
+e("GRD2:")
+e("    ret;")
+e("}")
+e("")
+
+
+# ------------------------------------------------------------- silu_mul -----
+e(".visible .entry silu_mul(")
+e("    .param .u64 fg_ptr,")
+e("    .param .u64 fu_ptr,")
+e("    .param .u32 n")
+e(")")
+e("{")
+e("    .reg .u32 %r<16>;")
+e("    .reg .u64 %rd<8>;")
+e("    .reg .f32 %f<12>;")
+e("    .reg .pred %p<4>;")
+e("    ld.param.u32 %r0, [n];")
+e("    mov.u32 %r1, %tid.x;")
+e("    mov.u32 %r2, %ctaid.x;")
+e("    shl.b32 %r2, %r2, 8;")
+e("    add.u32 %r1, %r1, %r2;")
+e("    setp.ge.u32 %p0, %r1, %r0;")
+e("    @%p0 bra SMD;")
+e("    ld.param.u64 %rd0, [fg_ptr];")
+e("    ld.param.u64 %rd1, [fu_ptr];")
+e("    mul.wide.u32 %rd2, %r1, 4;")
+e("    add.s64 %rd3, %rd0, %rd2;")
+e("    add.s64 %rd4, %rd1, %rd2;")
+e("    ld.global.f32 %f0, [%rd3];")
+e("    ld.global.f32 %f1, [%rd4];")
+e("    neg.f32 %f2, %f0;")
+e("    mul.f32 %f2, %f2, 0f3FB8AA3B;")
+e("    ex2.approx.f32 %f2, %f2;")
+e("    add.f32 %f2, %f2, 0f3F800000;")
+e("    div.rn.f32 %f3, %f0, %f2;")
+e("    mul.f32 %f3, %f3, %f1;")
+e("    st.global.f32 [%rd3], %f3;")
+e("SMD:")
+e("    ret;")
+e("}")
+e("")
+
+
+# ------------------------------------------------------------------ add -----
+e(".visible .entry vadd(")
+e("    .param .u64 d_ptr,")
+e("    .param .u64 a_ptr,")
+e("    .param .u64 b_ptr,")
+e("    .param .u32 n")
+e(")")
+e("{")
+e("    .reg .u32 %r<16>;")
+e("    .reg .u64 %rd<8>;")
+e("    .reg .f32 %f<4>;")
+e("    .reg .pred %p<4>;")
+e("    ld.param.u32 %r0, [n];")
+e("    mov.u32 %r1, %tid.x;")
+e("    mov.u32 %r2, %ctaid.x;")
+e("    shl.b32 %r2, %r2, 8;")
+e("    add.u32 %r1, %r1, %r2;")
+e("    setp.ge.u32 %p0, %r1, %r0;")
+e("    @%p0 bra VAD;")
+e("    ld.param.u64 %rd0, [d_ptr];")
+e("    ld.param.u64 %rd1, [a_ptr];")
+e("    ld.param.u64 %rd2, [b_ptr];")
+e("    mul.wide.u32 %rd3, %r1, 4;")
+e("    add.s64 %rd4, %rd0, %rd3;")
+e("    add.s64 %rd5, %rd1, %rd3;")
+e("    add.s64 %rd6, %rd2, %rd3;")
+e("    ld.global.f32 %f0, [%rd5];")
+e("    ld.global.f32 %f1, [%rd6];")
+e("    add.f32 %f0, %f0, %f1;")
+e("    st.global.f32 [%rd4], %f0;")
+e("VAD:")
+e("    ret;")
+e("}")
+e("")
+
+# ------------------------------------------------------------ attn_prep ------
+# One block per q head (first nhead blocks) and per kv head (next nkv blocks).
+# q blocks: per-head rmsnorm with q_norm, then RoPE (NEOX), in place.
+# kv blocks: same for k with k_norm, result written into the KV cache at `pos`;
+#            the matching v row is copied into the cache untouched.
+e(".visible .entry attn_prep(")
+e("    .param .u64 q_ptr,")
+e("    .param .u64 k_ptr,")
+e("    .param .u64 v_ptr,")
+e("    .param .u64 kc_ptr,")
+e("    .param .u64 vc_ptr,")
+e("    .param .u64 qwn_ptr,")
+e("    .param .u64 kwn_ptr,")
+e("    .param .u64 rope_ptr,")
+e("    .param .u64 pos_ptr,")
+e("    .param .u32 hd,")
+e("    .param .u32 nrot,")
+e("    .param .u32 nhead,")
+e("    .param .u32 nkv,")
+e("    .param .f32 eps")
+e(")")
+e("{")
+e("    .shared .align 4 .f32 sh[1024];")
+e("    .shared .align 4 .f32 red[32];")
+e("    .reg .u32 %r<48>;")
+e("    .reg .u64 %rd<48>;")
+e("    .reg .f32 %f<32>;")
+e("    .reg .b16 %rs<4>;")
+e("    .reg .pred %p<16>;")
+e("    ld.param.u32 %r0, [hd];")
+e("    ld.param.u32 %r1, [nrot];")
+e("    ld.param.u32 %r2, [nhead];")
+e("    ld.param.u32 %r3, [nkv];")
+e("    ld.param.u64 %rd32, [pos_ptr];")
+e("    ld.global.u32 %r4, [%rd32];")
+e("    mov.u32 %r5, %tid.x;")
+e("    mov.u32 %r6, %ctaid.x;")
+e("    shr.u32 %r7, %r5, 5;")
+e("    and.b32 %r8, %r5, 31;")
+e("    setp.ge.u32 %p12, %r6, %r2;")      # p12: this block is a KV head (f16 store)
+e("    setp.ge.u32 %p0, %r6, %r2;")
+e("    @%p0 bra APK;")
+# ---- q head: x = q + hh*hd*2, weight = q_norm, dst = same
+e("    ld.param.u64 %rd0, [q_ptr];")
+e("    mul.lo.u32 %r9, %r6, %r0;")
+e("    add.u32 %r9, %r9, %r9;")
+e("    mul.wide.u32 %rd1, %r9, 4;")
+e("    add.s64 %rd2, %rd0, %rd1;")
+e("    ld.param.u64 %rd3, [qwn_ptr];")
+e("    add.s64 %rd4, %rd2, 0;")
+e("    bra APRMS;")
+e("APK:")
+# ---- kv head: hh = block - nhead
+e("    ld.param.u64 %rd5, [k_ptr];")
+e("    sub.u32 %r10, %r6, %r2;")
+e("    mul.lo.u32 %r11, %r10, %r0;")
+e("    mul.wide.u32 %rd6, %r11, 4;")
+e("    add.s64 %rd2, %rd5, %rd6;")
+e("    ld.param.u64 %rd3, [kwn_ptr];")
+e("    mul.lo.u32 %r12, %r4, %r3;")
+e("    add.u32 %r12, %r12, %r10;")
+e("    mul.lo.u32 %r12, %r12, %r0;")
+e("    mul.wide.u32 %rd7, %r12, 2;")
+e("    ld.param.u64 %rd8, [kc_ptr];")
+e("    add.s64 %rd4, %rd8, %rd7;")
+e("APRMS:")
+e("    mov.f32 %f0, 0f00000000;")
+e("    mov.u32 %r13, %r5;")
+e("APL:")
+e("    setp.ge.u32 %p1, %r13, %r0;")
+e("    @%p1 bra APD;")
+e("    mul.wide.u32 %rd9, %r13, 4;")
+e("    add.s64 %rd10, %rd2, %rd9;")
+e("    ld.global.f32 %f1, [%rd10];")
+e("    fma.rn.f32 %f0, %f1, %f1, %f0;")
+e("    add.u32 %r13, %r13, 256;")
+e("    bra APL;")
+e("APD:")
+bfly(0, 2, 40, 41)
+e("    setp.eq.u32 %p2, %r8, 0;")
+e("    mov.u32 %r14, red;")
+e("    mad.lo.u32 %r15, %r7, 4, %r14;")
+e("    @%p2 st.shared.f32 [%r15], %f0;")
+e("    bar.sync 0;")
+e("    setp.ne.u32 %p3, %r7, 0;")
+e("    @%p3 bra APW;")
+e("    mov.f32 %f3, 0f00000000;")
+e("    mad.lo.u32 %r15, %r8, 4, %r14;")
+e("    setp.lt.u32 %p4, %r8, 8;")
+e("    @%p4 ld.shared.f32 %f3, [%r15];")
+bfly(3, 2, 40, 41)
+e("    setp.eq.u32 %p5, %r8, 0;")
+e("    @%p5 st.shared.f32 [%r14], %f3;")
+e("APW:")
+e("    bar.sync 0;")
+e("    mov.u32 %r16, red;")
+e("    ld.shared.f32 %f4, [%r16];")
+e("    cvt.rn.f32.u32 %f5, %r0;")
+e("    div.rn.f32 %f6, %f4, %f5;")
+e("    ld.param.f32 %f7, [eps];")
+e("    add.f32 %f6, %f6, %f7;")
+e("    rsqrt.approx.f32 %f6, %f6;")
+e("    mov.u32 %r17, %r5;")
+e("APN:")
+e("    setp.ge.u32 %p6, %r17, %r0;")
+e("    @%p6 bra APND;")
+e("    mul.wide.u32 %rd9, %r17, 4;")
+e("    add.s64 %rd10, %rd2, %rd9;")
+e("    add.s64 %rd11, %rd3, %rd9;")
+e("    ld.global.f32 %f8, [%rd10];")
+e("    ld.global.f32 %f9, [%rd11];")
+e("    mul.f32 %f8, %f8, %f6;")
+e("    mul.f32 %f8, %f8, %f9;")
+e("    mov.u32 %r19, sh;")
+e("    mad.lo.u32 %r18, %r17, 4, %r19;")
+e("    st.shared.f32 [%r18], %f8;")
+e("    add.u32 %r17, %r17, 256;")
+e("    bra APN;")
+e("APND:")
+e("    bar.sync 0;")
+e("    shr.u32 %r20, %r1, 1;")
+e("    mov.u32 %r21, %r5;")
+e("APR:")
+e("    setp.ge.u32 %p7, %r21, %r0;")
+e("    @%p7 bra APRD;")
+e("    setp.lt.u32 %p8, %r21, %r20;")
+e("    @!%p8 bra APCOPY;")
+e("    mov.u32 %r22, sh;")
+e("    mad.lo.u32 %r23, %r21, 4, %r22;")
+e("    ld.shared.f32 %f10, [%r23];")
+e("    add.u32 %r24, %r21, %r20;")
+e("    mad.lo.u32 %r25, %r24, 4, %r22;")
+e("    ld.shared.f32 %f11, [%r25];")
+e("    ld.param.u64 %rd14, [rope_ptr];")
+e("    mul.lo.u32 %r26, %r4, %r1;")
+e("    add.u32 %r26, %r26, %r21;")
+e("    mul.wide.u32 %rd15, %r26, 4;")
+e("    add.s64 %rd16, %rd14, %rd15;")
+e("    ld.global.f32 %f12, [%rd16];")
+e("    add.u32 %r28, %r26, %r20;")
+e("    mul.wide.u32 %rd17, %r28, 4;")
+e("    add.s64 %rd18, %rd14, %rd17;")
+e("    ld.global.f32 %f13, [%rd18];")
+e("    mul.f32 %f14, %f10, %f12;")
+e("    mul.f32 %f15, %f11, %f13;")
+e("    sub.f32 %f14, %f14, %f15;")
+e("    mul.f32 %f15, %f10, %f13;")
+e("    mul.f32 %f16, %f11, %f12;")
+e("    add.f32 %f15, %f15, %f16;")
+e("    mul.wide.u32 %rd19, %r21, 4;")
+e("    @%p12 mul.wide.u32 %rd19, %r21, 2;")
+e("    add.s64 %rd20, %rd4, %rd19;")
+e("    cvt.rn.f16.f32 %rs1, %f14;")
+e("    @%p12 st.global.u16 [%rd20], %rs1;")
+e("    @!%p12 st.global.f32 [%rd20], %f14;")
+e("    mul.wide.u32 %rd21, %r24, 4;")
+e("    @%p12 mul.wide.u32 %rd21, %r24, 2;")
+e("    add.s64 %rd22, %rd4, %rd21;")
+e("    cvt.rn.f16.f32 %rs2, %f15;")
+e("    @%p12 st.global.u16 [%rd22], %rs2;")
+e("    @!%p12 st.global.f32 [%rd22], %f15;")
+e("    bra APNEXT;")
+e("APCOPY:")
+e("    setp.lt.u32 %p9, %r21, %r1;")
+e("    @%p9 bra APNEXT;")
+e("    mov.u32 %r22, sh;")
+e("    mad.lo.u32 %r23, %r21, 4, %r22;")
+e("    ld.shared.f32 %f10, [%r23];")
+e("    mul.wide.u32 %rd19, %r21, 4;")
+e("    @%p12 mul.wide.u32 %rd19, %r21, 2;")
+e("    add.s64 %rd20, %rd4, %rd19;")
+e("    cvt.rn.f16.f32 %rs1, %f10;")
+e("    @%p12 st.global.u16 [%rd20], %rs1;")
+e("    @!%p12 st.global.f32 [%rd20], %f10;")
+e("APNEXT:")
+e("    add.u32 %r21, %r21, 256;")
+e("    bra APR;")
+e("APRD:")
+# ---- kv blocks also copy v into the cache
+e("    setp.lt.u32 %p10, %r6, %r2;")
+e("    @%p10 bra APEND;")
+e("    sub.u32 %r10, %r6, %r2;")
+e("    ld.param.u64 %rd23, [v_ptr];")
+e("    mul.lo.u32 %r11, %r10, %r0;")
+e("    mul.wide.u32 %rd24, %r11, 4;")
+e("    add.s64 %rd25, %rd23, %rd24;")
+e("    mul.lo.u32 %r12, %r4, %r3;")
+e("    add.u32 %r12, %r12, %r10;")
+e("    mul.lo.u32 %r12, %r12, %r0;")
+e("    mul.wide.u32 %rd26, %r12, 2;")
+e("    ld.param.u64 %rd27, [vc_ptr];")
+e("    add.s64 %rd28, %rd27, %rd26;")
+e("    mov.u32 %r29, %r5;")
+e("APV:")
+e("    setp.ge.u32 %p11, %r29, %r0;")
+e("    @%p11 bra APEND;")
+e("    mul.wide.u32 %rd29, %r29, 4;")
+e("    mul.wide.u32 %rd33, %r29, 2;")
+e("    add.s64 %rd30, %rd25, %rd29;")
+e("    add.s64 %rd31, %rd28, %rd33;")
+e("    ld.global.f32 %f17, [%rd30];")
+e("    cvt.rn.f16.f32 %rs1, %f17;")
+e("    st.global.u16 [%rd31], %rs1;")
+e("    add.u32 %r29, %r29, 256;")
+e("    bra APV;")
+e("APEND:")
+e("    ret;")
+e("}")
+e("")
+
+
+# ---------------------------------------------------------- attn_decode ------
+# One warp per query head. Scores live in dynamic shared memory (8 warps).
+# out[hh] = sigmoid(gate) * softmax(q.K^T / sqrt(hd)) V
+e(".visible .entry attn_decode(")
+e("    .param .u64 q_ptr,")
+e("    .param .u64 kc_ptr,")
+e("    .param .u64 vc_ptr,")
+e("    .param .u64 out_ptr,")
+e("    .param .u64 sc_ptr,")
+e("    .param .u64 pos_ptr,")
+e("    .param .u32 hd,")
+e("    .param .u32 nkv,")
+e("    .param .u32 rep,")
+e("    .param .u32 nhead,")
+e("    .param .u32 smax,")
+e("    .param .f32 scale")
+e(")")
+e("{")
+e("    .reg .u32 %r<48>;")
+e("    .reg .u64 %rd<48>;")
+e("    .reg .f32 %f<48>;")
+e("    .reg .b16 %rs<4>;")
+e("    .reg .pred %p<16>;")
+e("    ld.param.u32 %r0, [hd];")
+e("    ld.param.u32 %r1, [nkv];")
+e("    ld.param.u32 %r2, [rep];")
+e("    ld.param.u32 %r3, [nhead];")
+e("    ld.param.u64 %rd32, [pos_ptr];")
+e("    ld.global.u32 %r4, [%rd32];")
+e("    mov.u32 %r5, %tid.x;")
+e("    mov.u32 %r6, %ctaid.x;")
+e("    shr.u32 %r8, %r5, 5;")
+e("    and.b32 %r9, %r5, 31;")
+e("    mul.lo.u32 %r10, %r6, 8;")
+e("    add.u32 %r10, %r10, %r8;")
+e("    setp.lt.u32 %p0, %r10, %r3;")
+e("    @%p0 bra ADVLD;")
+e("    sub.u32 %r10, %r3, 1;")
+e("ADVLD:")
+e("    div.u32 %r11, %r10, %r2;")
+e("    ld.param.u64 %rd0, [q_ptr];")
+e("    mul.lo.u32 %r12, %r10, %r0;")
+e("    add.u32 %r12, %r12, %r12;")
+e("    mul.wide.u32 %rd1, %r12, 4;")
+e("    add.s64 %rd2, %rd0, %rd1;")
+e("    ld.param.u32 %r14, [smax];")
+e("    mul.lo.u32 %r15, %r8, %r14;")
+e("    mul.lo.u32 %r15, %r15, 4;")
+e("    ld.param.u64 %rd22, [sc_ptr];")
+e("    add.s64 %rd23, %rd22, 0;")
+e("    mov.u32 %r13, 0;")
+e("    mul.wide.u32 %rd24, %r15, 1;")
+e("    add.s64 %rd25, %rd22, %rd24;")
+e("    mul.lo.u32 %r16, %r1, %r0;")
+e("    mul.lo.u32 %r16, %r16, 2;")
+e("    mul.lo.u32 %r17, %r11, %r0;")
+e("    mul.wide.u32 %rd3, %r17, 2;")
+e("    ld.param.u64 %rd4, [kc_ptr];")
+e("    add.s64 %rd5, %rd4, %rd3;")
+e("    ld.param.u64 %rd6, [vc_ptr];")
+e("    add.s64 %rd7, %rd6, %rd3;")
+e("    ld.param.f32 %f20, [scale];")
+e("    mov.f32 %f1, 0fFF800000;")
+e("    mov.u32 %r18, 0;")
+e("ADL:")
+e("    setp.gt.u32 %p1, %r18, %r4;")
+e("    @%p1 bra ADD;")
+e("    mul.wide.u32 %rd8, %r18, %r16;")
+e("    add.s64 %rd9, %rd5, %rd8;")
+e("    mov.f32 %f0, 0f00000000;")
+e("    mov.u32 %r20, %r9;")
+e("ADK:")
+e("    setp.ge.u32 %p2, %r20, %r0;")
+e("    @%p2 bra ADKD;")
+e("    mul.wide.u32 %rd10, %r20, 4;")
+e("    mul.wide.u32 %rd33, %r20, 2;")
+e("    add.s64 %rd11, %rd2, %rd10;")
+e("    add.s64 %rd12, %rd9, %rd33;")
+e("    ld.global.f32 %f2, [%rd11];")
+e("    ld.global.u16 %rs1, [%rd12];")
+e("    cvt.f32.f16 %f3, %rs1;")
+e("    fma.rn.f32 %f0, %f2, %f3, %f0;")
+e("    add.u32 %r20, %r20, 32;")
+e("    bra ADK;")
+e("ADKD:")
+bfly(0, 2, 30, 31)
+e("    mul.f32 %f0, %f0, %f20;")
+e("    setp.eq.u32 %p3, %r9, 0;")
+e("    mul.wide.u32 %rd26, %r18, 4;")
+e("    add.s64 %rd27, %rd25, %rd26;")
+e("    @%p3 st.global.f32 [%rd27], %f0;")
+e("    @%p3 max.f32 %f1, %f1, %f0;")
+e("    add.u32 %r18, %r18, 1;")
+e("    bra ADL;")
+e("ADD:")
+e("    shfl.sync.idx.b32 %f4, %f1, 0, 0x1f, 0xffffffff;")
+e("    setp.eq.u32 %p4, %r9, 0;")
+e("    mov.f32 %f7, 0f00000000;")
+e("    @!%p4 bra ADEEND;")
+e("    mov.f32 %f5, 0f00000000;")
+e("    mov.u32 %r22, 0;")
+e("ADEL:")
+e("    setp.gt.u32 %p5, %r22, %r4;")
+e("    @%p5 bra ADED;")
+e("    mul.wide.u32 %rd28, %r22, 4;")
+e("    add.s64 %rd29, %rd25, %rd28;")
+e("    ld.global.f32 %f6, [%rd29];")
+e("    sub.f32 %f6, %f6, %f4;")
+e("    mul.f32 %f6, %f6, 0f3FB8AA3B;")
+e("    ex2.approx.f32 %f6, %f6;")
+e("    st.global.f32 [%rd29], %f6;")
+e("    add.f32 %f5, %f5, %f6;")
+e("    add.u32 %r22, %r22, 1;")
+e("    bra ADEL;")
+e("ADED:")
+e("    div.rn.f32 %f7, 0f3F800000, %f5;")
+e("ADEEND:")
+e("    bar.sync 0;")
+e("    shfl.sync.idx.b32 %f8, %f7, 0, 0x1f, 0xffffffff;")
+e("    mov.u32 %r24, %r9;")
+e("ADV1:")
+e("    setp.ge.u32 %p6, %r24, %r0;")
+e("    @%p6 bra ADV1D;")
+e("    mov.f32 %f10, 0f00000000;")
+e("    mov.u32 %r25, 0;")
+e("ADV2:")
+e("    setp.gt.u32 %p7, %r25, %r4;")
+e("    @%p7 bra ADV2D;")
+e("    mul.wide.u32 %rd30, %r25, 4;")
+e("    add.s64 %rd31, %rd25, %rd30;")
+e("    ld.global.f32 %f11, [%rd31];")
+e("    mul.f32 %f11, %f11, %f8;")
+e("    mul.wide.u32 %rd13, %r25, %r16;")
+e("    add.s64 %rd14, %rd7, %rd13;")
+e("    mul.wide.u32 %rd15, %r24, 2;")
+e("    add.s64 %rd16, %rd14, %rd15;")
+e("    ld.global.u16 %rs2, [%rd16];")
+e("    cvt.f32.f16 %f12, %rs2;")
+e("    fma.rn.f32 %f10, %f11, %f12, %f10;")
+e("    add.u32 %r25, %r25, 1;")
+e("    bra ADV2;")
+e("ADV2D:")
+e("    add.u32 %r27, %r24, %r0;")
+e("    mul.wide.u32 %rd17, %r27, 4;")
+e("    add.s64 %rd18, %rd2, %rd17;")
+e("    ld.global.f32 %f13, [%rd18];")
+e("    neg.f32 %f14, %f13;")
+e("    mul.f32 %f14, %f14, 0f3FB8AA3B;")
+e("    ex2.approx.f32 %f14, %f14;")
+e("    add.f32 %f14, %f14, 0f3F800000;")
+e("    div.rn.f32 %f15, 0f3F800000, %f14;")
+e("    mul.f32 %f10, %f10, %f15;")
+e("    ld.param.u64 %rd19, [out_ptr];")
+e("    mul.lo.u32 %r28, %r10, %r0;")
+e("    add.u32 %r28, %r28, %r24;")
+e("    mul.wide.u32 %rd20, %r28, 4;")
+e("    add.s64 %rd21, %rd19, %rd20;")
+e("    @%p0 st.global.f32 [%rd21], %f10;")
+e("    add.u32 %r24, %r24, 32;")
+e("    bra ADV1;")
+e("ADV1D:")
+e("    ret;")
+e("}")
+e("")
+
+# ---------------------------------------------------------- q8/q4 KV ------
+# Separate-array KV layout (kc/ks/vc/vs) with a split-K decode. This is a
+# direct port of the kernels that passed tests/test_attn_q8 in the snapshot;
+# see docs/state.md 1.1 for the layout and the three split-K bugs fixed here.
+_Q8_SRC = r"""
+// ---- q8 KV cache entries -------------------------------------------------
+// K is always int8 with one f32 scale per (position, kv head). V is int8
+// (vtype=0) or packed 4-bit +8 (vtype=1). Layouts:
+//   kc: s8[pos*nkv*hd + kvh*hd + i]
+//   ks: f32[pos*nkv + kvh]
+//   vc: same as kc (q8), or u8[pos*(nkv*hd/2) + kvh*(hd/2) + i/2] (q4)
+//   vs: f32[pos*nkv + kvh]
+
+.visible .entry attn_prep_q8(
+    .param .u64 q_ptr,
+    .param .u64 k_ptr,
+    .param .u64 v_ptr,
+    .param .u64 kc_ptr,
+    .param .u64 ks_ptr,
+    .param .u64 vc_ptr,
+    .param .u64 vs_ptr,
+    .param .u64 qwn_ptr,
+    .param .u64 kwn_ptr,
+    .param .u64 rope_ptr,
+    .param .u64 pos_ptr,
+    .param .u32 hd,
+    .param .u32 nrot,
+    .param .u32 nhead,
+    .param .u32 nkv,
+    .param .u32 vtype,
+    .param .f32 eps
+)
+{
+    .shared .align 4 .f32 sh[1024];
+    .shared .align 4 .f32 red[32];
+    .reg .u32 %r<64>;
+    .reg .u64 %rd<64>;
+    .reg .f32 %f<48>;
+    .reg .s32 %s<8>;
+    .reg .pred %p<24>;
+
+    ld.param.u32 %r0, [hd];
+    ld.param.u32 %r1, [nrot];
+    ld.param.u32 %r2, [nhead];
+    ld.param.u32 %r3, [nkv];
+    ld.param.u32 %r30, [vtype];
+    ld.param.u64 %rd32, [pos_ptr];
+    ld.global.u32 %r4, [%rd32];
+    mov.u32 %r5, %tid.x;
+    mov.u32 %r6, %ctaid.x;
+    shr.u32 %r7, %r5, 5;
+    and.b32 %r8, %r5, 31;
+    setp.ge.u32 %p12, %r6, %r2;
+    setp.lt.u32 %p0, %r6, %r2;
+    setp.ge.u32 %p14, %r30, 2;
+    @%p0 bra PQ8_Q;
+    // ---- K head block ----
+    ld.param.u64 %rd5, [k_ptr];
+    sub.u32 %r10, %r6, %r2;
+    mul.lo.u32 %r11, %r10, %r0;
+    mul.wide.u32 %rd6, %r11, 4;
+    add.s64 %rd2, %rd5, %rd6;
+    ld.param.u64 %rd3, [kwn_ptr];
+    mul.lo.u32 %r12, %r4, %r3;
+    add.u32 %r12, %r12, %r10;
+    mul.lo.u32 %r12, %r12, %r0;
+    mul.wide.u32 %rd7, %r12, 1;
+    ld.param.u64 %rd8, [kc_ptr];
+    add.s64 %rd4, %rd8, %rd7;
+    bra PQ8_RMS;
+PQ8_Q:
+    ld.param.u64 %rd0, [q_ptr];
+    mul.lo.u32 %r9, %r6, %r0;
+    add.u32 %r9, %r9, %r9;
+    mul.wide.u32 %rd1, %r9, 4;
+    add.s64 %rd2, %rd0, %rd1;
+    ld.param.u64 %rd3, [qwn_ptr];
+    add.s64 %rd4, %rd2, 0;   // q is stored in place
+
+PQ8_RMS:
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r13, %r5;
+PQ8_L:
+    setp.ge.u32 %p1, %r13, %r0;
+    @%p1 bra PQ8_D;
+    mul.wide.u32 %rd9, %r13, 4;
+    add.s64 %rd10, %rd2, %rd9;
+    ld.global.f32 %f1, [%rd10];
+    fma.rn.f32 %f0, %f1, %f1, %f0;
+    add.u32 %r13, %r13, 256;
+    bra PQ8_L;
+PQ8_D:
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    setp.eq.u32 %p2, %r8, 0;
+    mov.u32 %r14, red;
+    mad.lo.u32 %r15, %r7, 4, %r14;
+    @%p2 st.shared.f32 [%r15], %f0;
+    bar.sync 0;
+    setp.ne.u32 %p3, %r7, 0;
+    @%p3 bra PQ8_W;
+    mov.f32 %f3, 0f00000000;
+    mad.lo.u32 %r15, %r8, 4, %r14;
+    setp.lt.u32 %p4, %r8, 8;
+    @%p4 ld.shared.f32 %f3, [%r15];
+    mov.b32 %r40, %f3;
+    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f3, %f3, %f2;
+    mov.b32 %r40, %f3;
+    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f3, %f3, %f2;
+    mov.b32 %r40, %f3;
+    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f3, %f3, %f2;
+    mov.b32 %r40, %f3;
+    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f3, %f3, %f2;
+    mov.b32 %r40, %f3;
+    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f3, %f3, %f2;
+    setp.eq.u32 %p5, %r8, 0;
+    @%p5 st.shared.f32 [%r14], %f3;
+PQ8_W:
+    bar.sync 0;
+    mov.u32 %r16, red;
+    ld.shared.f32 %f4, [%r16];
+    cvt.rn.f32.u32 %f5, %r0;
+    div.rn.f32 %f6, %f4, %f5;
+    ld.param.f32 %f7, [eps];
+    add.f32 %f6, %f6, %f7;
+    rsqrt.approx.f32 %f6, %f6;
+    mov.u32 %r17, %r5;
+PQ8_N:
+    setp.ge.u32 %p6, %r17, %r0;
+    @%p6 bra PQ8_ND;
+    mul.wide.u32 %rd9, %r17, 4;
+    add.s64 %rd10, %rd2, %rd9;
+    add.s64 %rd11, %rd3, %rd9;
+    ld.global.f32 %f8, [%rd10];
+    ld.global.f32 %f9, [%rd11];
+    mul.f32 %f8, %f8, %f6;
+    mul.f32 %f8, %f8, %f9;
+    mov.u32 %r19, sh;
+    mad.lo.u32 %r18, %r17, 4, %r19;
+    st.shared.f32 [%r18], %f8;
+    add.u32 %r17, %r17, 256;
+    bra PQ8_N;
+PQ8_ND:
+    bar.sync 0;
+    shr.u32 %r20, %r1, 1;
+    mov.u32 %r21, %r5;
+PQ8_R:
+    setp.ge.u32 %p7, %r21, %r0;
+    @%p7 bra PQ8_RD;
+    setp.lt.u32 %p8, %r21, %r20;
+    @!%p8 bra PQ8_COPY;
+    mov.u32 %r22, sh;
+    mad.lo.u32 %r23, %r21, 4, %r22;
+    ld.shared.f32 %f10, [%r23];
+    add.u32 %r24, %r21, %r20;
+    mad.lo.u32 %r25, %r24, 4, %r22;
+    ld.shared.f32 %f11, [%r25];
+    ld.param.u64 %rd14, [rope_ptr];
+    mul.lo.u32 %r26, %r4, %r1;
+    add.u32 %r26, %r26, %r21;
+    mul.wide.u32 %rd15, %r26, 4;
+    add.s64 %rd16, %rd14, %rd15;
+    ld.global.f32 %f12, [%rd16];
+    add.u32 %r28, %r26, %r20;
+    mul.wide.u32 %rd17, %r28, 4;
+    add.s64 %rd18, %rd14, %rd17;
+    ld.global.f32 %f13, [%rd18];
+    mul.f32 %f14, %f10, %f12;
+    mul.f32 %f15, %f11, %f13;
+    sub.f32 %f14, %f14, %f15;
+    mul.f32 %f15, %f10, %f13;
+    mul.f32 %f16, %f11, %f12;
+    add.f32 %f15, %f15, %f16;
+    @%p12 bra PQ8_RK;
+    mul.wide.u32 %rd19, %r21, 4;
+    add.s64 %rd20, %rd4, %rd19;
+    st.global.f32 [%rd20], %f14;
+    mul.wide.u32 %rd21, %r24, 4;
+    add.s64 %rd22, %rd4, %rd21;
+    st.global.f32 [%rd22], %f15;
+    bra PQ8_NEXT;
+PQ8_RK:
+    mov.u32 %r22, sh;
+    mad.lo.u32 %r23, %r21, 4, %r22;
+    st.shared.f32 [%r23], %f14;
+    mad.lo.u32 %r23, %r24, 4, %r22;
+    st.shared.f32 [%r23], %f15;
+    bra PQ8_NEXT;
+PQ8_COPY:
+    setp.lt.u32 %p9, %r21, %r1;
+    @%p9 bra PQ8_NEXT;
+    mov.u32 %r22, sh;
+    mad.lo.u32 %r23, %r21, 4, %r22;
+    ld.shared.f32 %f10, [%r23];
+    @%p12 bra PQ8_NEXT;
+    mul.wide.u32 %rd19, %r21, 4;
+    add.s64 %rd20, %rd4, %rd19;
+    st.global.f32 [%rd20], %f10;
+PQ8_NEXT:
+    add.u32 %r21, %r21, 256;
+    bra PQ8_R;
+PQ8_RD:
+    bar.sync 0;
+    @!%p12 bra PQ8_END;
+
+    // ---- K: absmax over the row, quantize to int8 ----
+    mov.f32 %f20, 0f00000000;
+    mov.u32 %r21, %r5;
+PQ8_MAX:
+    setp.ge.u32 %p7, %r21, %r0;
+    @%p7 bra PQ8_MAXD;
+    mov.u32 %r22, sh;
+    mad.lo.u32 %r23, %r21, 4, %r22;
+    ld.shared.f32 %f21, [%r23];
+    abs.f32 %f21, %f21;
+    max.f32 %f20, %f20, %f21;
+    add.u32 %r21, %r21, 256;
+    bra PQ8_MAX;
+PQ8_MAXD:
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    setp.eq.u32 %p2, %r8, 0;
+    mov.u32 %r14, red;
+    mad.lo.u32 %r15, %r7, 4, %r14;
+    @%p2 st.shared.f32 [%r15], %f20;
+    bar.sync 0;
+    setp.ne.u32 %p3, %r7, 0;
+    @%p3 bra PQ8_KSCALE;
+    mov.f32 %f20, 0f00000000;
+    mad.lo.u32 %r15, %r8, 4, %r14;
+    setp.lt.u32 %p4, %r8, 8;
+    @%p4 ld.shared.f32 %f20, [%r15];
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    setp.eq.u32 %p5, %r8, 0;
+    @%p5 st.shared.f32 [%r14], %f20;
+PQ8_KSCALE:
+    bar.sync 0;
+    ld.shared.f32 %f22, [%r14];
+    setp.eq.f32 %p6, %f22, 0f00000000;
+    mov.f32 %f24, 0f00000000;
+    div.rn.f32 %f24, 0f42FE0000, %f22;
+    @%p6 mov.f32 %f24, 0f00000000;
+    mov.f32 %f26, 0f3F800000;
+    setp.eq.f32 %p11, %f24, 0f00000000;
+    div.rn.f32 %f26, 0f3F800000, %f24;
+    @%p11 mov.f32 %f26, 0f3F800000;
+    mul.lo.u32 %r12, %r4, %r3;
+    add.u32 %r12, %r12, %r10;
+    mul.wide.u32 %rd10, %r12, 4;
+    ld.param.u64 %rd11, [ks_ptr];
+    add.s64 %rd12, %rd11, %rd10;
+    setp.eq.u32 %p13, %r5, 0;
+    @%p13 st.global.f32 [%rd12], %f26;
+    mov.u32 %r21, %r5;
+PQ8_QK:
+    setp.ge.u32 %p7, %r21, %r0;
+    @%p7 bra PQ8_QKD;
+    mov.u32 %r22, sh;
+    mad.lo.u32 %r23, %r21, 4, %r22;
+    ld.shared.f32 %f27, [%r23];
+    mul.f32 %f27, %f27, %f24;
+    cvt.rni.s32.f32 %s1, %f27;
+    max.s32 %s1, %s1, -127;
+    min.s32 %s1, %s1, 127;
+    and.b32 %r24, %s1, 255;
+    mul.wide.u32 %rd14, %r21, 1;
+    add.s64 %rd13, %rd4, %rd14;
+    st.global.u8 [%rd13], %r24;
+    add.u32 %r21, %r21, 256;
+    bra PQ8_QK;
+PQ8_QKD:
+    bar.sync 0;
+
+    // ---- V ----
+    ld.param.u64 %rd15, [v_ptr];
+    mul.lo.u32 %r11, %r10, %r0;          // kvh*hd
+    mul.wide.u32 %rd16, %r11, 4;
+    add.s64 %rd17, %rd15, %rd16;         // this kv head's v row
+    mul.lo.u32 %r12, %r4, %r3;           // t*nkv
+    add.u32 %r12, %r12, %r10;            // t*nkv + kvh
+    @%p14 bra PQ8_VQ4B;
+
+    // ---- q8 V: one scale per row, folded into the softmax weights ----
+    mov.f32 %f20, 0f00000000;
+    mov.u32 %r21, %r5;
+PQ8_VMAX:
+    setp.ge.u32 %p7, %r21, %r0;
+    @%p7 bra PQ8_VMAXD;
+    mul.wide.u32 %rd18, %r21, 4;
+    add.s64 %rd19, %rd17, %rd18;
+    ld.global.f32 %f21, [%rd19];
+    abs.f32 %f21, %f21;
+    max.f32 %f20, %f20, %f21;
+    add.u32 %r21, %r21, 256;
+    bra PQ8_VMAX;
+PQ8_VMAXD:
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    setp.eq.u32 %p2, %r8, 0;
+    mov.u32 %r14, red;
+    mad.lo.u32 %r15, %r7, 4, %r14;
+    @%p2 st.shared.f32 [%r15], %f20;
+    bar.sync 0;
+    setp.ne.u32 %p3, %r7, 0;
+    @%p3 bra PQ8_VSCALE;
+    mov.f32 %f20, 0f00000000;
+    mad.lo.u32 %r15, %r8, 4, %r14;
+    setp.lt.u32 %p4, %r8, 8;
+    @%p4 ld.shared.f32 %f20, [%r15];
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    setp.eq.u32 %p5, %r8, 0;
+    @%p5 st.shared.f32 [%r14], %f20;
+PQ8_VSCALE:
+    bar.sync 0;
+    ld.shared.f32 %f22, [%r14];
+    setp.eq.f32 %p6, %f22, 0f00000000;
+    div.rn.f32 %f24, 0f42FE0000, %f22;   // 127/absmax
+    @%p6 mov.f32 %f24, 0f00000000;
+    mov.f32 %f26, 0f3F800000;
+    setp.eq.f32 %p11, %f24, 0f00000000;
+    div.rn.f32 %f26, 0f3F800000, %f24;
+    @%p11 mov.f32 %f26, 0f3F800000;
+    mul.wide.u32 %rd10, %r12, 4;
+    ld.param.u64 %rd11, [vs_ptr];
+    add.s64 %rd12, %rd11, %rd10;
+    setp.eq.u32 %p13, %r5, 0;
+    @%p13 st.global.f32 [%rd12], %f26;
+    mul.lo.u32 %r13, %r12, %r0;
+    mul.wide.u32 %rd20, %r13, 1;
+    ld.param.u64 %rd21, [vc_ptr];
+    add.s64 %rd22, %rd21, %rd20;
+    mov.u32 %r21, %r5;
+PQ8_VQ8:
+    setp.ge.u32 %p7, %r21, %r0;
+    @%p7 bra PQ8_END;
+    mul.wide.u32 %rd18, %r21, 4;
+    add.s64 %rd19, %rd17, %rd18;
+    ld.global.f32 %f27, [%rd19];
+    mul.f32 %f27, %f27, %f24;
+    cvt.rni.s32.f32 %s1, %f27;
+    max.s32 %s1, %s1, -127;
+    min.s32 %s1, %s1, 127;
+    and.b32 %r24, %s1, 255;
+    mul.wide.u32 %rd18, %r21, 1;
+    add.s64 %rd23, %rd22, %rd18;
+    st.global.u8 [%rd23], %r24;
+    add.u32 %r21, %r21, 256;
+    bra PQ8_VQ8;
+
+    // ---- q4 V: one f32 scale per 32 values (llama.cpp-style blocks) ----
+    // Block b covers values [32b, 32b+32) of the row, so one warp == one block
+    // on hd=256. d = absmax/7 is stored; the decode kernel multiplies by it.
+PQ8_VQ4B:
+    shl.b32 %r40, %r7, 5;                // 32*warp
+    setp.ge.u32 %p17, %r40, %r0;         // hd < 256: extra warps sit idle
+    mov.f32 %f30, 0f00000000;
+    @%p17 bra PQ8_VBDONE;
+    add.u32 %r41, %r40, %r8;
+    mul.wide.u32 %rd18, %r41, 4;
+    add.s64 %rd19, %rd17, %rd18;
+    ld.global.f32 %f30, [%rd19];
+PQ8_VBDONE:
+    abs.f32 %f30, %f30;
+    mov.b32 %r40, %f30;
+    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
+    mov.b32 %f34, %r41;
+    max.f32 %f30, %f30, %f34;
+    mov.b32 %r40, %f30;
+    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
+    mov.b32 %f34, %r41;
+    max.f32 %f30, %f30, %f34;
+    mov.b32 %r40, %f30;
+    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
+    mov.b32 %f34, %r41;
+    max.f32 %f30, %f30, %f34;
+    mov.b32 %r40, %f30;
+    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
+    mov.b32 %f34, %r41;
+    max.f32 %f30, %f30, %f34;
+    mov.b32 %r40, %f30;
+    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
+    mov.b32 %f34, %r41;
+    max.f32 %f30, %f30, %f34;
+    shr.u32 %r44, %r0, 5;                // nb = hd/32
+    mad.lo.u32 %r45, %r12, %r44, %r7;    // (t*nkv+kvh)*nb + warp
+    mul.wide.u32 %rd40, %r45, 4;
+    ld.param.u64 %rd41, [vs_ptr];
+    add.s64 %rd42, %rd41, %rd40;
+    div.rn.f32 %f31, %f30, 0f40E00000;   // d = absmax/7
+    setp.eq.u32 %p16, %r8, 0;
+    setp.lt.u32 %p18, %r7, %r44;
+    and.pred %p16, %p16, %p18;
+    @%p16 st.global.f32 [%rd42], %f31;
+    bar.sync 0;                          // scales are read back below
+    mul.lo.u32 %r13, %r12, %r0;
+    shr.u32 %r13, %r13, 1;               // bytes per row
+    mul.wide.u32 %rd20, %r13, 1;
+    ld.param.u64 %rd21, [vc_ptr];
+    add.s64 %rd22, %rd21, %rd20;
+    shr.u32 %r25, %r0, 1;
+    mul.lo.u32 %r46, %r12, %r44;
+    mov.u32 %r21, %r5;
+PQ8_VQ4L:
+    setp.ge.u32 %p7, %r21, %r25;
+    @%p7 bra PQ8_END;
+    shr.u32 %r45, %r21, 4;               // block of this byte
+    add.u32 %r45, %r45, %r46;
+    mul.wide.u32 %rd40, %r45, 4;
+    ld.param.u64 %rd41, [vs_ptr];
+    add.s64 %rd42, %rd41, %rd40;
+    ld.global.f32 %f29, [%rd42];
+    mov.f32 %f33, 0f3F800000;
+    setp.eq.f32 %p17, %f29, 0f00000000;
+    div.rn.f32 %f33, 0f3F800000, %f29;
+    @%p17 mov.f32 %f33, 0f3F800000;
+    shl.b32 %r26, %r21, 1;
+    mul.wide.u32 %rd18, %r26, 4;
+    add.s64 %rd19, %rd17, %rd18;
+    ld.global.f32 %f27, [%rd19];
+    add.u32 %r27, %r26, 1;
+    mul.wide.u32 %rd24, %r27, 4;
+    add.s64 %rd25, %rd17, %rd24;
+    ld.global.f32 %f28, [%rd25];
+    mul.f32 %f27, %f27, %f33;
+    mul.f32 %f28, %f28, %f33;
+    cvt.rni.s32.f32 %s1, %f27;
+    max.s32 %s1, %s1, -7;
+    min.s32 %s1, %s1, 7;
+    add.s32 %s1, %s1, 8;
+    cvt.rni.s32.f32 %s2, %f28;
+    max.s32 %s2, %s2, -7;
+    min.s32 %s2, %s2, 7;
+    add.s32 %s2, %s2, 8;
+    shl.b32 %s2, %s2, 4;
+    or.b32 %r24, %s1, %s2;
+    mul.wide.u32 %rd18, %r21, 1;
+    add.s64 %rd23, %rd22, %rd18;
+    st.global.u8 [%rd23], %r24;
+    add.u32 %r21, %r21, 256;
+    bra PQ8_VQ4L;
+PQ8_END:
+    ret;
+}
+
+.visible .entry attn_decode_q8(
+    .param .u64 q_ptr,
+    .param .u64 kc_ptr,
+    .param .u64 ks_ptr,
+    .param .u64 vc_ptr,
+    .param .u64 vs_ptr,
+    .param .u64 out_ptr,
+    .param .u64 sc_ptr,
+    .param .u64 pos_ptr,
+    .param .u32 hd,
+    .param .u32 nkv,
+    .param .u32 rep,
+    .param .u32 nhead,
+    .param .u32 smax,
+    .param .u32 vtype,
+    .param .f32 scale
+)
+{
+    .reg .u32 %r<64>;
+    .reg .u64 %rd<64>;
+    .reg .f32 %f<48>;
+    .reg .s32 %s<8>;
+    .reg .pred %p<24>;
+    ld.param.u32 %r0, [hd];
+    ld.param.u32 %r1, [nkv];
+    ld.param.u32 %r2, [rep];
+    ld.param.u32 %r3, [nhead];
+    ld.param.u32 %r30, [vtype];
+    ld.param.u64 %rd32, [pos_ptr];
+    ld.global.u32 %r4, [%rd32];
+    mov.u32 %r5, %tid.x;
+    mov.u32 %r6, %ctaid.x;
+    shr.u32 %r8, %r5, 5;
+    and.b32 %r9, %r5, 31;
+    mul.lo.u32 %r10, %r6, 8;
+    add.u32 %r10, %r10, %r8;
+    setp.lt.u32 %p0, %r10, %r3;
+    @%p0 bra DQ8_H;
+    sub.u32 %r10, %r3, 1;
+DQ8_H:
+    div.u32 %r11, %r10, %r2;
+    setp.ge.u32 %p14, %r30, 2;
+    ld.param.u64 %rd0, [q_ptr];
+    mul.lo.u32 %r12, %r10, %r0;
+    add.u32 %r12, %r12, %r12;
+    mul.wide.u32 %rd1, %r12, 4;
+    add.s64 %rd2, %rd0, %rd1;
+    ld.param.u32 %r14, [smax];
+    mul.lo.u32 %r15, %r8, %r14;
+    mul.lo.u32 %r15, %r15, 4;
+    ld.param.u64 %rd22, [sc_ptr];
+    mul.wide.u32 %rd24, %r15, 1;
+    add.s64 %rd25, %rd22, %rd24;
+    mul.lo.u32 %r16, %r1, %r0;
+    mul.lo.u32 %r17, %r11, %r0;
+    mov.u32 %r33, %r16;
+    mov.u32 %r34, %r17;
+    @!%p14 bra DQ8_VSTR;
+    shr.u32 %r33, %r33, 1;
+    shr.u32 %r34, %r34, 1;
+DQ8_VSTR:
+    mul.wide.u32 %rd3, %r17, 1;
+    ld.param.u64 %rd4, [kc_ptr];
+    add.s64 %rd5, %rd4, %rd3;
+    mul.wide.u32 %rd6, %r34, 1;
+    ld.param.u64 %rd7, [vc_ptr];
+    add.s64 %rd8, %rd7, %rd6;
+    ld.param.u64 %rd27, [ks_ptr];
+    mov.b64 %rd28, %rd27;
+    ld.param.u64 %rd29, [vs_ptr];
+    mov.b64 %rd30, %rd29;
+    shr.u32 %r50, %r0, 5;
+    mul.lo.u32 %r50, %r1, %r50;
+    mul.lo.u32 %r51, %r11, %r0;
+    shr.u32 %r51, %r51, 5;
+    ld.param.f32 %f20, [scale];
+    mov.f32 %f1, 0fFF800000;
+    mov.u32 %r18, 0;
+DQ8_L:
+    setp.gt.u32 %p1, %r18, %r4;
+    @%p1 bra DQ8_D;
+    mul.wide.u32 %rd40, %r18, %r16;
+    add.s64 %rd9, %rd5, %rd40;
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r20, %r9;
+DQ8_K:
+    setp.ge.u32 %p2, %r20, %r0;
+    @%p2 bra DQ8_KD;
+    mul.wide.u32 %rd10, %r20, 1;
+    add.s64 %rd11, %rd9, %rd10;
+    ld.global.s8 %s1, [%rd11];
+    cvt.rn.f32.s32 %f3, %s1;
+    mul.wide.u32 %rd12, %r20, 4;
+    add.s64 %rd13, %rd2, %rd12;
+    ld.global.f32 %f2, [%rd13];
+    fma.rn.f32 %f0, %f2, %f3, %f0;
+    add.u32 %r20, %r20, 32;
+    bra DQ8_K;
+DQ8_KD:
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mul.lo.u32 %r22, %r18, %r1;
+    add.u32 %r22, %r22, %r11;
+    mul.wide.u32 %rd14, %r22, 4;
+    add.s64 %rd15, %rd28, %rd14;
+    ld.global.f32 %f4, [%rd15];
+    mul.f32 %f0, %f0, %f4;
+    mul.f32 %f0, %f0, %f20;
+    setp.eq.u32 %p3, %r9, 0;
+    mul.wide.u32 %rd16, %r18, 4;
+    add.s64 %rd17, %rd25, %rd16;
+    @%p3 st.global.f32 [%rd17], %f0;
+    @%p3 max.f32 %f1, %f1, %f0;
+    add.u32 %r18, %r18, 1;
+    bra DQ8_L;
+DQ8_D:
+    shfl.sync.idx.b32 %f4, %f1, 0, 0x1f, 0xffffffff;
+    setp.eq.u32 %p4, %r9, 0;
+    mov.f32 %f7, 0f00000000;
+    @!%p4 bra DQ8_EXPD;
+    mov.f32 %f5, 0f00000000;
+    mov.u32 %r22, 0;
+DQ8_EXP:
+    setp.gt.u32 %p5, %r22, %r4;
+    @%p5 bra DQ8_EXPD;
+    mul.wide.u32 %rd28, %r22, 4;
+    add.s64 %rd29, %rd25, %rd28;
+    ld.global.f32 %f6, [%rd29];
+    sub.f32 %f6, %f6, %f4;
+    mul.f32 %f6, %f6, 0f3FB8AA3B;
+    ex2.approx.f32 %f6, %f6;
+    st.global.f32 [%rd29], %f6;
+    add.f32 %f5, %f5, %f6;
+    add.u32 %r22, %r22, 1;
+    bra DQ8_EXP;
+DQ8_EXPD:
+    div.rn.f32 %f7, 0f3F800000, %f5;
+    @!%p4 bra DQ8_NORMD;
+    mov.u32 %r25, 0;
+DQ8_NORM:
+    setp.gt.u32 %p5, %r25, %r4;
+    @%p5 bra DQ8_NORMD;
+    mul.wide.u32 %rd18, %r25, 4;
+    add.s64 %rd19, %rd25, %rd18;
+    ld.global.f32 %f11, [%rd19];
+    mul.f32 %f11, %f11, %f7;
+    @%p14 bra DQ8_NORMW;
+    mul.lo.u32 %r26, %r25, %r1;
+    add.u32 %r26, %r26, %r11;
+    mul.wide.u32 %rd20, %r26, 4;
+    add.s64 %rd21, %rd30, %rd20;
+    ld.global.f32 %f12, [%rd21];
+    mul.f32 %f11, %f11, %f12;
+DQ8_NORMW:
+    st.global.f32 [%rd19], %f11;
+    add.u32 %r25, %r25, 1;
+    bra DQ8_NORM;
+DQ8_NORMD:
+    bar.sync 0;
+    mov.u32 %r24, %r9;
+DQ8_V1:
+    setp.ge.u32 %p6, %r24, %r0;
+    @%p6 bra DQ8_V1D;
+    mov.f32 %f10, 0f00000000;
+    mov.u32 %r25, 0;
+DQ8_V2:
+    setp.gt.u32 %p7, %r25, %r4;
+    @%p7 bra DQ8_V2D;
+    mul.wide.u32 %rd18, %r25, 4;
+    add.s64 %rd19, %rd25, %rd18;
+    ld.global.f32 %f11, [%rd19];
+    mul.wide.u32 %rd22, %r25, %r33;
+    add.s64 %rd23, %rd8, %rd22;
+    @%p14 bra DQ8_V2Q4;
+    mul.wide.u32 %rd40, %r24, 1;
+    add.s64 %rd41, %rd23, %rd40;
+    ld.global.s8 %s1, [%rd41];
+    cvt.rn.f32.s32 %f13, %s1;
+    bra DQ8_V2A;
+DQ8_V2Q4:
+    shr.u32 %r27, %r24, 1;
+    mul.wide.u32 %rd40, %r27, 1;
+    add.s64 %rd41, %rd23, %rd40;
+    ld.global.u8 %r28, [%rd41];
+    and.b32 %r29, %r24, 1;
+    shl.b32 %r29, %r29, 2;
+    shr.u32 %r28, %r28, %r29;
+    and.b32 %r28, %r28, 15;
+    sub.s32 %s2, %r28, 8;
+    cvt.rn.f32.s32 %f13, %s2;
+    mul.lo.u32 %r43, %r25, %r50;
+    add.u32 %r43, %r43, %r51;
+    shr.u32 %r44, %r24, 5;
+    add.u32 %r43, %r43, %r44;
+    mul.wide.u32 %rd44, %r43, 4;
+    add.s64 %rd44, %rd44, %rd30;
+    ld.global.f32 %f16, [%rd44];
+    mul.f32 %f13, %f13, %f16;
+DQ8_V2A:
+    fma.rn.f32 %f10, %f11, %f13, %f10;
+    add.u32 %r25, %r25, 1;
+    bra DQ8_V2;
+DQ8_V2D:
+    add.u32 %r27, %r24, %r0;
+    mul.wide.u32 %rd42, %r27, 4;
+    add.s64 %rd43, %rd2, %rd42;
+    ld.global.f32 %f13, [%rd43];
+    neg.f32 %f14, %f13;
+    mul.f32 %f14, %f14, 0f3FB8AA3B;
+    ex2.approx.f32 %f14, %f14;
+    add.f32 %f14, %f14, 0f3F800000;
+    div.rn.f32 %f15, 0f3F800000, %f14;
+    mul.f32 %f10, %f10, %f15;
+    ld.param.u64 %rd44, [out_ptr];
+    mul.lo.u32 %r28, %r10, %r0;
+    add.u32 %r28, %r28, %r24;
+    mul.wide.u32 %rd45, %r28, 4;
+    add.s64 %rd46, %rd44, %rd45;
+    @%p0 st.global.f32 [%rd46], %f10;
+    add.u32 %r24, %r24, 32;
+    bra DQ8_V1;
+DQ8_V1D:
+    ret;
+}
+
+// ---- split-K attention decode over a quantized KV cache ----------------------
+// One block per (chunk of keys, group of 8 heads); each warp keeps one head.
+// Each block writes a partial (m, l, out) and a tiny merge kernel combines the
+// chunks with online softmax. This is what keeps 16k-40k contexts usable: the
+// old kernel had a single block per layer serially scanning the whole history.
+.visible .entry attn_decode_part_q8(
+    .param .u64 q_ptr,
+    .param .u64 kc_ptr,
+    .param .u64 ks_ptr,
+    .param .u64 vc_ptr,
+    .param .u64 vs_ptr,
+    .param .u64 part_ptr,
+    .param .u64 ml_ptr,
+    .param .u64 pos_ptr,
+    .param .u32 hd,
+    .param .u32 nkv,
+    .param .u32 rep,
+    .param .u32 nhead,
+    .param .u32 smax,
+    .param .u32 vtype,
+    .param .f32 scale,
+    .param .u32 chunk
+)
+{
+    .shared .align 4 .f32 shs[4096];
+    .reg .u32 %r<64>;
+    .reg .u64 %rd<64>;
+    .reg .f32 %f<48>;
+    .reg .s32 %s<8>;
+    .reg .pred %p<24>;
+
+    ld.param.u32 %r0, [hd];
+    ld.param.u32 %r1, [nkv];
+    ld.param.u32 %r2, [rep];
+    ld.param.u32 %r3, [nhead];
+    ld.param.u32 %r30, [vtype];
+    ld.param.u64 %rd32, [pos_ptr];
+    ld.global.u32 %r4, [%rd32];
+    ld.param.u32 %r50, [chunk];
+    mov.u32 %r5, %tid.x;
+    mov.u32 %r6, %ctaid.x;               // chunk index
+    mov.u32 %r54, %ctaid.y;              // head group
+    mul.lo.u32 %r51, %r6, %r50;          // t0 = chunk*chunk
+    add.u32 %r52, %r51, %r50;            // t0+chunk
+    add.u32 %r53, %r4, 1;
+    min.u32 %r52, %r52, %r53;            // t1 = min(t0+chunk, pos+1)
+    shl.b32 %r50, %r50, 2;               // warp region stride (bytes)
+    shr.u32 %r8, %r5, 5;
+    and.b32 %r9, %r5, 31;
+    mul.lo.u32 %r10, %r54, 8;
+    add.u32 %r10, %r10, %r8;             // head
+    setp.lt.u32 %p0, %r10, %r3;
+    @%p0 bra DQ8P_H;
+    sub.u32 %r10, %r3, 1;
+DQ8P_H:
+    div.u32 %r11, %r10, %r2;             // kvh
+    setp.ge.u32 %p14, %r30, 2;
+    mov.u32 %r15, shs;
+    mad.lo.u32 %r15, %r8, %r50, %r15;    // this warp's score region
+    setp.gt.u32 %p15, %r51, %r4;         // t0 > pos: nothing to do
+    @%p15 bra DQ8P_EMPTY;
+    sub.u32 %r53, %r52, %r51;            // len
+
+    ld.param.u64 %rd0, [q_ptr];
+    mul.lo.u32 %r12, %r10, %r0;
+    add.u32 %r12, %r12, %r12;
+    mul.wide.u32 %rd1, %r12, 4;
+    add.s64 %rd2, %rd0, %rd1;
+    mul.lo.u32 %r16, %r1, %r0;
+    mul.lo.u32 %r17, %r11, %r0;
+    mov.u32 %r33, %r16;
+    mov.u32 %r34, %r17;
+    @!%p14 bra DQ8P_VSTR;
+    shr.u32 %r33, %r33, 1;
+    shr.u32 %r34, %r34, 1;
+DQ8P_VSTR:
+    mul.wide.u32 %rd3, %r17, 1;
+    ld.param.u64 %rd4, [kc_ptr];
+    add.s64 %rd5, %rd4, %rd3;
+    mul.wide.u32 %rd6, %r34, 1;
+    ld.param.u64 %rd7, [vc_ptr];
+    add.s64 %rd8, %rd7, %rd6;
+    ld.param.u64 %rd27, [ks_ptr];
+    mov.b64 %rd28, %rd27;
+    ld.param.u64 %rd29, [vs_ptr];
+    mov.b64 %rd30, %rd29;
+    ld.param.f32 %f20, [scale];
+    shr.u32 %r58, %r0, 5;                // nb = hd/32
+    mul.lo.u32 %r59, %r1, %r58;          // nkv*nb
+    mul.lo.u32 %r60, %r11, %r0;
+    shr.u32 %r60, %r60, 5;               // kvh*nb
+    mov.f32 %f1, 0fF149F2CA;             // -1e30
+    mov.u32 %r18, %r51;                  // t
+DQ8P_L:
+    setp.ge.u32 %p1, %r18, %r52;
+    @%p1 bra DQ8P_D;
+    mul.wide.u32 %rd40, %r18, %r16;
+    add.s64 %rd9, %rd5, %rd40;
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r20, %r9;
+DQ8P_K:
+    setp.ge.u32 %p2, %r20, %r0;
+    @%p2 bra DQ8P_KD;
+    mul.wide.u32 %rd10, %r20, 1;
+    add.s64 %rd11, %rd9, %rd10;
+    ld.global.s8 %s1, [%rd11];
+    cvt.rn.f32.s32 %f3, %s1;
+    mul.wide.u32 %rd12, %r20, 4;
+    add.s64 %rd13, %rd2, %rd12;
+    ld.global.f32 %f2, [%rd13];
+    fma.rn.f32 %f0, %f2, %f3, %f0;
+    add.u32 %r20, %r20, 32;
+    bra DQ8P_K;
+DQ8P_KD:
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mul.lo.u32 %r22, %r18, %r1;
+    add.u32 %r22, %r22, %r11;
+    mul.wide.u32 %rd14, %r22, 4;
+    add.s64 %rd15, %rd28, %rd14;
+    ld.global.f32 %f4, [%rd15];
+    mul.f32 %f0, %f0, %f4;
+    mul.f32 %f0, %f0, %f20;
+    setp.eq.u32 %p3, %r9, 0;
+    sub.u32 %r61, %r18, %r51;
+    mad.lo.u32 %r62, %r61, 4, %r15;
+    @%p3 st.shared.f32 [%r62], %f0;
+    @%p3 max.f32 %f1, %f1, %f0;
+    add.u32 %r18, %r18, 1;
+    bra DQ8P_L;
+DQ8P_D:
+    shfl.sync.idx.b32 %f4, %f1, 0, 0x1f, 0xffffffff;
+    setp.eq.u32 %p4, %r9, 0;
+    mov.f32 %f7, 0f00000000;
+    @!%p4 bra DQ8P_EXPD;
+    mov.f32 %f5, 0f00000000;
+    mov.u32 %r22, 0;
+DQ8P_EXP:
+    setp.ge.u32 %p5, %r22, %r53;
+    @%p5 bra DQ8P_EXPD;
+    mad.lo.u32 %r62, %r22, 4, %r15;
+    ld.shared.f32 %f6, [%r62];
+    sub.f32 %f6, %f6, %f4;
+    mul.f32 %f6, %f6, 0f3FB8AA3B;
+    ex2.approx.f32 %f6, %f6;
+    st.shared.f32 [%r62], %f6;
+    add.f32 %f5, %f5, %f6;
+    add.u32 %r22, %r22, 1;
+    bra DQ8P_EXP;
+DQ8P_EXPD:
+    div.rn.f32 %f7, 0f3F800000, %f5;
+    @!%p4 bra DQ8P_NORMD;
+    mov.u32 %r25, 0;
+DQ8P_NORM:
+    setp.ge.u32 %p5, %r25, %r53;
+    @%p5 bra DQ8P_NORMD;
+    mad.lo.u32 %r62, %r25, 4, %r15;
+    ld.shared.f32 %f11, [%r62];
+    mul.f32 %f11, %f11, %f7;
+    @%p14 bra DQ8P_NORMW;
+    add.u32 %r26, %r25, %r51;
+    mul.lo.u32 %r26, %r26, %r1;
+    add.u32 %r26, %r26, %r11;
+    mul.wide.u32 %rd20, %r26, 4;
+    add.s64 %rd21, %rd30, %rd20;
+    ld.global.f32 %f12, [%rd21];
+    mul.f32 %f11, %f11, %f12;
+DQ8P_NORMW:
+    st.shared.f32 [%r62], %f11;
+    add.u32 %r25, %r25, 1;
+    bra DQ8P_NORM;
+DQ8P_NORMD:
+    bar.sync 0;
+    mov.u32 %r24, %r9;
+DQ8P_V1:
+    setp.ge.u32 %p6, %r24, %r0;
+    @%p6 bra DQ8P_V1D;
+    mov.f32 %f10, 0f00000000;
+    mov.u32 %r25, 0;
+DQ8P_V2:
+    setp.ge.u32 %p7, %r25, %r53;
+    @%p7 bra DQ8P_V2D;
+    mad.lo.u32 %r62, %r25, 4, %r15;
+    ld.shared.f32 %f11, [%r62];
+    add.u32 %r61, %r25, %r51;
+    mul.wide.u32 %rd22, %r61, %r33;
+    add.s64 %rd23, %rd8, %rd22;
+    @%p14 bra DQ8P_V2Q4;
+    mul.wide.u32 %rd40, %r24, 1;
+    add.s64 %rd41, %rd23, %rd40;
+    ld.global.u8 %r28, [%rd41];
+    shl.b32 %r28, %r28, 24;
+    shr.s32 %s2, %r28, 24;
+    cvt.rn.f32.s32 %f13, %s2;
+    bra DQ8P_V2A;
+DQ8P_V2Q4:
+    shr.u32 %r27, %r24, 1;
+    mul.wide.u32 %rd40, %r27, 1;
+    add.s64 %rd41, %rd23, %rd40;
+    ld.global.u8 %r28, [%rd41];
+    and.b32 %r29, %r24, 1;
+    shl.b32 %r29, %r29, 2;
+    shr.u32 %r28, %r28, %r29;
+    and.b32 %r28, %r28, 15;
+    sub.s32 %s2, %r28, 8;
+    cvt.rn.f32.s32 %f13, %s2;
+    mul.lo.u32 %r43, %r61, %r59;
+    add.u32 %r43, %r43, %r60;
+    shr.u32 %r44, %r24, 5;
+    add.u32 %r43, %r43, %r44;
+    mul.wide.u32 %rd44, %r43, 4;
+    add.s64 %rd44, %rd44, %rd30;
+    ld.global.f32 %f16, [%rd44];
+    mul.f32 %f13, %f13, %f16;
+DQ8P_V2A:
+    fma.rn.f32 %f10, %f11, %f13, %f10;
+    add.u32 %r25, %r25, 1;
+    bra DQ8P_V2;
+DQ8P_V2D:
+    add.u32 %r27, %r24, %r0;
+    mul.wide.u32 %rd42, %r27, 4;
+    add.s64 %rd43, %rd2, %rd42;
+    ld.global.f32 %f13, [%rd43];
+    neg.f32 %f14, %f13;
+    mul.f32 %f14, %f14, 0f3FB8AA3B;
+    ex2.approx.f32 %f14, %f14;
+    add.f32 %f14, %f14, 0f3F800000;
+    div.rn.f32 %f15, 0f3F800000, %f14;
+    mul.f32 %f10, %f10, %f15;
+    ld.param.u64 %rd44, [part_ptr];
+    mul.lo.u32 %r28, %r6, %r3;
+    add.u32 %r28, %r28, %r10;
+    mul.lo.u32 %r28, %r28, %r0;
+    add.u32 %r28, %r28, %r24;
+    mul.wide.u32 %rd45, %r28, 4;
+    add.s64 %rd46, %rd44, %rd45;
+    @%p0 st.global.f32 [%rd46], %f10;
+    add.u32 %r24, %r24, 32;
+    bra DQ8P_V1;
+DQ8P_V1D:
+    setp.ne.u32 %p17, %r9, 0;
+    @%p17 bra DQ8P_END;
+    mul.lo.u32 %r28, %r6, %r3;
+    add.u32 %r28, %r28, %r10;
+    mul.lo.u32 %r28, %r28, 2;
+    mul.wide.u32 %rd45, %r28, 4;
+    ld.param.u64 %rd47, [ml_ptr];
+    add.s64 %rd45, %rd47, %rd45;
+    st.global.f32 [%rd45], %f4;
+    add.s64 %rd46, %rd45, 4;
+    st.global.f32 [%rd46], %f5;
+    bra DQ8P_END;
+
+    // Chunks past the current position write a neutral partial.
+DQ8P_EMPTY:
+    mul.lo.u32 %r28, %r6, %r3;
+    add.u32 %r28, %r28, %r10;
+    mul.lo.u32 %r28, %r28, %r0;
+    add.u32 %r28, %r28, %r9;
+    ld.param.u64 %rd44, [part_ptr];
+    mov.u32 %r57, 0;
+DQ8P_E0:
+    setp.ge.u32 %p16, %r57, %r0;
+    @%p16 bra DQ8P_E1;
+    mul.wide.u32 %rd45, %r28, 4;
+    add.s64 %rd46, %rd44, %rd45;
+    st.global.f32 [%rd46], 0f00000000;
+    add.u32 %r28, %r28, 32;
+    add.u32 %r57, %r57, 32;
+    bra DQ8P_E0;
+DQ8P_E1:
+    setp.ne.u32 %p17, %r9, 0;
+    @%p17 bra DQ8P_END;
+    mul.lo.u32 %r28, %r6, %r3;
+    add.u32 %r28, %r28, %r10;
+    mul.lo.u32 %r28, %r28, 2;
+    mul.wide.u32 %rd45, %r28, 4;
+    ld.param.u64 %rd47, [ml_ptr];
+    add.s64 %rd45, %rd47, %rd45;
+    st.global.f32 [%rd45], 0fF149F2CA;
+    add.s64 %rd46, %rd45, 4;
+    st.global.f32 [%rd46], 0f00000000;
+DQ8P_END:
+    ret;
+}
+
+.visible .entry attn_merge_q8(
+    .param .u64 part_ptr,
+    .param .u64 ml_ptr,
+    .param .u64 out_ptr,
+    .param .u32 hd,
+    .param .u32 nhead,
+    .param .u32 nchunks
+)
+{
+    .reg .u32 %r<24>;
+    .reg .u64 %rd<16>;
+    .reg .f32 %f<16>;
+    .reg .pred %p<8>;
+    ld.param.u32 %r0, [hd];
+    ld.param.u32 %r1, [nhead];
+    ld.param.u32 %r2, [nchunks];
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %tid.x;
+    ld.param.u64 %rd0, [part_ptr];
+    ld.param.u64 %rd1, [ml_ptr];
+    ld.param.u64 %rd2, [out_ptr];
+    setp.ge.u32 %p0, %r4, %r0;
+    @%p0 ret;
+    mov.f32 %f0, 0fF149F2CA;
+    mov.u32 %r5, 0;
+DQM_M:
+    setp.ge.u32 %p1, %r5, %r2;
+    @%p1 bra DQM_MD;
+    mul.lo.u32 %r6, %r5, %r1;
+    add.u32 %r6, %r6, %r3;
+    mul.lo.u32 %r6, %r6, 2;
+    mul.wide.u32 %rd3, %r6, 4;
+    add.s64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    max.f32 %f0, %f0, %f1;
+    add.u32 %r5, %r5, 1;
+    bra DQM_M;
+DQM_MD:
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f3, 0f00000000;
+    mov.u32 %r5, 0;
+DQM_S:
+    setp.ge.u32 %p1, %r5, %r2;
+    @%p1 bra DQM_SD;
+    mul.lo.u32 %r6, %r5, %r1;
+    add.u32 %r6, %r6, %r3;
+    mul.lo.u32 %r7, %r6, 2;
+    mul.wide.u32 %rd3, %r7, 4;
+    add.s64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    sub.f32 %f4, %f1, %f0;
+    mul.f32 %f4, %f4, 0f3FB8AA3B;
+    ex2.approx.f32 %f4, %f4;
+    add.s64 %rd5, %rd4, 4;
+    ld.global.f32 %f5, [%rd5];
+    mul.f32 %f5, %f5, %f4;
+    add.f32 %f2, %f2, %f5;
+    mul.lo.u32 %r7, %r6, %r0;
+    add.u32 %r7, %r7, %r4;
+    mul.wide.u32 %rd6, %r7, 4;
+    add.s64 %rd7, %rd0, %rd6;
+    ld.global.f32 %f6, [%rd7];
+    fma.rn.f32 %f3, %f6, %f5, %f3;
+    add.u32 %r5, %r5, 1;
+    bra DQM_S;
+DQM_SD:
+    div.rn.f32 %f7, %f3, %f2;
+    mul.lo.u32 %r6, %r3, %r0;
+    add.u32 %r6, %r6, %r4;
+    mul.wide.u32 %rd8, %r6, 4;
+    add.s64 %rd9, %rd2, %rd8;
+    st.global.f32 [%rd9], %f7;
+    ret;
+}
+"""
+L.extend(_Q8_SRC.splitlines())
+e("")
+
+
+# ---------------------------------------------------------- argmax_f32 -----
+e(".visible .entry argmax_f32(")
+e("    .param .u64 x_ptr,")
+e("    .param .u64 val_ptr,")
+e("    .param .u64 idx_ptr,")
+e("    .param .u32 n")
+e(")")
+e("{")
+e("    .reg .u32 %r<32>;")
+e("    .reg .u64 %rd<16>;")
+e("    .reg .f32 %f<16>;")
+e("    .reg .pred %p<8>;")
+e("    ld.param.u32 %r0, [n];")
+e("    ld.param.u64 %rd0, [x_ptr];")
+e("    ld.param.u64 %rd1, [val_ptr];")
+e("    ld.param.u64 %rd2, [idx_ptr];")
+e("    mov.u32 %r1, %tid.x;")
+e("    mov.f32 %f0, 0fFF800000;")          # best value of this lane
+e("    mov.u32 %r2, 0;")                   # best index of this lane
+e("    mov.u32 %r3, %r1;")                 # i = lane
+e("ARL:")
+e("    setp.ge.u32 %p1, %r3, %r0;")
+e("    @%p1 bra ARD;")
+e("    mul.wide.u32 %rd3, %r3, 4;")
+e("    add.s64 %rd4, %rd0, %rd3;")
+e("    ld.global.f32 %f1, [%rd4];")
+e("    setp.gt.f32 %p2, %f1, %f0;")
+e("    @%p2 mov.f32 %f0, %f1;")
+e("    @%p2 mov.u32 %r2, %r3;")
+e("    add.u32 %r3, %r3, 32;")
+e("    bra ARL;")
+e("ARD:")
+# Butterfly all-reduce over (value, index) pairs. Both registers travel
+# together: a lane takes the partner's pair only when its value is larger,
+# or equal and its index is smaller. (bfly_ord is NOT usable here: it
+# re-derives the value from a lane id, while our index is a global element
+# index.)
+for off in (16, 8, 4, 2, 1):
+    e("    mov.b32 %r4, %f0;")
+    e(f"    shfl.sync.bfly.b32 %r5, %r4, {off}, 0x1f, 0xffffffff;")
+    e("    mov.b32 %f2, %r5;")
+    e(f"    shfl.sync.bfly.b32 %r6, %r2, {off}, 0x1f, 0xffffffff;")
+    e("    setp.gt.f32 %p3, %f2, %f0;")
+    e("    setp.eq.f32 %p4, %f2, %f0;")
+    e("    setp.lt.u32 %p5, %r6, %r2;")
+    e("    and.pred %p4, %p4, %p5;")
+    e("    or.pred %p3, %p3, %p4;")
+    e("    @%p3 mov.f32 %f0, %f2;")
+    e("    @%p3 mov.u32 %r2, %r6;")
+e("    setp.eq.u32 %p0, %r1, 0;")
+e("    @!%p0 bra AREND;")
+e("    st.global.f32 [%rd1], %f0;")
+e("    st.global.u32 [%rd2], %r2;")
+e("AREND:")
+e("    ret;")
+e("}")
+e("")
+
+with open(OUT, "w") as f:
+    f.write("\n".join(L) + "\n")
+print(f"wrote {OUT}  ({len(L)} lines)")

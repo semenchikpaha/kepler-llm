@@ -1,0 +1,75 @@
+// gpu.h — minimal libcuda driver wrapper for the Qwen engine.
+#ifndef GPU_H
+#define GPU_H
+#include "qfmt.h"
+
+typedef struct {
+    unsigned long long s, mn, q, x, y;
+    int M, K;      // M == padded rows used by the kernel
+    int Mlog;      // logical rows (<= M); what the caller's y actually holds
+    qfmt_t fmt;
+    int ready;
+} GpuTensor;
+
+int  gpu_init(void);
+// Directory that holds the generated *.ptx files (resolved from the exe path).
+const char *kllm_kernels_dir(void);
+int  gpu_mem_info(unsigned long long *free_b, unsigned long long *total_b);
+int  gpu_device_name(char *out, int cap);
+int  gpu_upload(GpuTensor *g, const QTensor *t);
+void gpu_free_tensor(GpuTensor *g);
+int  gpu_alloc_xy(int kmax, int mmax);
+void gpu_gemv_sync(GpuTensor *g, const float *x, float *y);
+// launch with device x/y, no host transfer or sync
+int  gpu_gemv_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev);
+// Batched GEMV: one weight pass for B tokens. x is B*K floats, y is B*M floats,
+// both contiguous (token-major). Falls back to the single-token kernel at B=1.
+int  gpu_gemv_b_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev, int B);
+double gpu_bench_b(GpuTensor *g, int B, int iters);
+double gpu_bench(GpuTensor *g, int iters);
+double gpu_bench_async(GpuTensor *g, int iters);
+int  gpu_set_launch(int R, int W);        // override rows/warp + warps/block for all formats
+int  gpu_set_launch_fmt(qfmt_t f, int R, int W);
+// Per-shape launch configs: the measured table in include/launch_plan.h, or
+// one known good pair via gpu_set_launch_shape. gpu_gemv_cfg launches an
+// explicit (R,W) without touching the per-shape rules.
+int  gpu_gemv_cfg(GpuTensor *g, int R, int W,
+                  unsigned long long xdev, unsigned long long ydev);
+int  gpu_set_launch_shape(qfmt_t f, int M, int K, int R, int W);
+int  gpu_apply_launch_plan(void);   // include/launch_plan.h -> shape rules
+void gpu_clear_shapes(void);
+// Launch config a shape would use, or NULL for the per-format default.
+const char *gpu_shape_cfg(qfmt_t f, int M, int K, int *R, int *W);
+const char *gpu_last_error(void);
+// --- low-level primitives for extra kernels (gpu_ops.c) -------------------
+int  gpu_load_module(const char *path, const char *entry, void **fnout);
+int  gpu_load_module_multi(const char *path, const char *const *names, void **fns, int n);
+int  gpu_mem_alloc(size_t bytes, unsigned long long *out);
+void gpu_mem_free(unsigned long long p);
+int  gpu_mem_h2d(unsigned long long dst, const void *src, size_t n);
+int  gpu_mem_d2h(void *dst, unsigned long long src, size_t n);
+int  gpu_kernel_launch(void *fn, unsigned gx, unsigned gy, unsigned gz,
+                       unsigned bx, unsigned by, unsigned bz,
+                       unsigned smem, void **args);
+void gpu_ctx_sync(void);
+int  gpu_mem_copy(unsigned long long dst, unsigned long long src, size_t n);
+
+// Sessions / CUDA graphs: capture one decode token, then replay it per token.
+int  gpu_use_stream(void);
+int  gpu_capture_begin(void);
+int  gpu_capture_end(void);
+int  gpu_graph_launch(void);
+int  gpu_graph_active(void);
+// Slot variants: 0 = full decode graph, 1 = prefill graph without the output head.
+int  gpu_capture_begin_slot(int slot);
+int  gpu_capture_end_slot(int slot);
+int  gpu_graph_launch_slot(int slot);
+int  gpu_graph_active_slot(int slot);
+void gpu_graph_free(void);
+int  gpu_mem_h2d_async(unsigned long long dst, const void *src, size_t n);
+int  gpu_mem_d2h_async(void *dst, unsigned long long src, size_t n);
+int  gpu_stream_sync(void);
+
+int  gpu_lint_file(const char *path, const char *entry, int *regs, int *smem, char *err, int errlen);
+
+#endif

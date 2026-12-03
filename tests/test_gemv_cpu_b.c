@@ -1,0 +1,76 @@
+// test_gemv_cpu_b.c — the batched CPU GEMV must match the single-row GEMV.
+// It streams each weight block once for B activation rows; a layout or scale
+// mistake shows up immediately as a large relative error on real tensors.
+#include "model.h"
+#include "qfmt.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <unistd.h>
+#include <time.h>
+static double now_ms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000.0+t.tv_nsec/1e6;}
+
+static int check(const char *name, const QTensor *t) {
+    const int K = t->K, M = t->M, B = 4;
+    float *x = malloc((size_t)B * K * 4);
+    float *yb = malloc((size_t)B * M * 4);
+    float *ys = malloc((size_t)M * 4);
+    if (!x || !yb || !ys) return 1;
+    for (int j = 0; j < B; j++)
+        for (int i = 0; i < K; i++)
+            x[(size_t)j * K + i] = sinf((float)(i * 7 + j * 13) * 0.017f) * 0.9f;
+    qf_gemv_cpu_b(t, x, B, yb);
+    double worst = 0;
+    for (int j = 0; j < B; j++) {
+        qf_gemv_cpu(t, x + (size_t)j * K, ys);
+        for (int i = 0; i < M; i++) {
+            double d = fabs((double)yb[(size_t)j * M + i] - ys[i]);
+            double s = fabs((double)ys[i]) + 1.0;
+            if (d / s > worst) worst = d / s;
+        }
+    }
+    double t0 = now_ms();
+    for (int it = 0; it < 3; it++)
+        for (int j = 0; j < B; j++) qf_gemv_cpu(t, x + (size_t)j * K, ys);
+    double single = (now_ms() - t0) / 3;
+    t0 = now_ms();
+    for (int it = 0; it < 3; it++) qf_gemv_cpu_b(t, x, B, yb);
+    double batch = (now_ms() - t0) / 3;
+    double gb = (double)M * K * B * 2.0 * 1e-9;   // weight bytes read once for B
+    printf("  %-18s %-5s M=%-6d K=%-5d rel=%.1e  single=%.2fms batch=%.2fms speedup=%.2fx (%.1f GB/s) %s\n",
+           name, qf_name(t->fmt), M, K, worst, single, batch, single / batch,
+           (double)M * K * B * 1e-9 / (batch * 1e-3), worst < 2e-3 ? "OK" : "FAIL");
+    free(x); free(yb); free(ys);
+    return worst < 2e-3 ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    QwModel m;
+    if (qw_load(&m, path)) { fprintf(stderr, "load failed: %s\n", path); return 1; }
+    int recr = -1, attn = -1;
+    for (int il = 0; il < m.hp.n_layer && (recr < 0 || attn < 0); il++) {
+        if (m.layers[il].is_recr && recr < 0) recr = il;
+        if (!m.layers[il].is_recr && attn < 0) attn = il;
+    }
+    int fail = 0;
+    if (recr >= 0) {
+        QwLayer *L = &m.layers[recr];
+        fail |= check("recr.wqkv", &L->wqkv);
+        fail |= check("recr.wgate", &L->wgate);
+        fail |= check("recr.w_ssm_out", &L->w_ssm_out);
+    }
+    if (attn >= 0) {
+        QwLayer *L = &m.layers[attn];
+        fail |= check("attn.wq", &L->wq);
+        fail |= check("attn.wo", &L->wo);
+        fail |= check("attn.ffn_gate", &L->w_ffn_gate);
+        fail |= check("attn.ffn_down", &L->w_ffn_down);
+    }
+    fail |= check("tok_embd", &m.tok_embd);
+    printf("  batched CPU GEMV: %s\n", fail ? "FAIL" : "OK");
+    qw_free(&m);
+    return fail ? 1 : 0;
+}

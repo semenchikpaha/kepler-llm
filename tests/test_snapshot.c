@@ -1,0 +1,117 @@
+// test_snapshot.c — a restored prefix snapshot must be equivalent to having
+// prefilled that prefix in this very process.
+//
+// The snapshot holds the KV rows [0,P), the conv ring and delta-net matrices of
+// every recurrent layer, and the token history. Restoring it must produce the
+// same next-token distribution as a cold prefill of the same prompt.
+//
+//   test_snapshot [model.gguf] [H ...]
+#include "runtime.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <unistd.h>
+
+static int compare(const float *a, const float *b, int n, double *cos_out) {
+    double dot = 0, na = 0, nb = 0;
+    int ia = 0, ib = 0;
+    for (int i = 0; i < n; i++) {
+        dot += (double)a[i] * b[i];
+        na  += (double)a[i] * a[i];
+        nb  += (double)b[i] * b[i];
+        if (a[i] > a[ia]) ia = i;
+        if (b[i] > b[ib]) ib = i;
+    }
+    *cos_out = (na > 0 && nb > 0) ? dot / sqrt(na * nb) : 0.0;
+    return ia == ib;
+}
+
+// 0 = f16, 1 = 8-bit KV, 2 = 4-bit V. A quantised cache is discontinuous:
+// a 1e-7 change in the f32 K/V can cross an int8 rounding boundary, so the
+// two prefill call layouts (one long call vs two shorter ones) no longer agree
+// to the 1e-6 needed by the f16 threshold. The snapshot restore itself (A/B)
+// must still be exact for every format.
+static int kv_bits(void) {
+    const char *k = getenv("KLLM_KV_K"), *v = getenv("KLLM_KV_V");
+    int kk = k ? atoi(k) : 1, vv = v ? atoi(v) : 1;  // gpu_model defaults
+    if (kk == 0) vv = 0; else if (vv == 0) vv = 1;
+    return (kk > 1 || vv > 1) ? 2 : (kk || vv) ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+
+    Runtime *rt = rt_new(path, 1024);
+    if (!rt) { fprintf(stderr, "load failed: %s\n", path); return 1; }
+    if (!rt_gpu_active(rt)) { printf("  SKIP (CPU path has no snapshot support)\n"); rt_free(rt); return 0; }
+    int kvb = kv_bits();
+    printf("  kv=%s\n", kvb == 0 ? "f16" : kvb == 1 ? "q8" : "q4");
+
+    int V = rt_n_vocab(rt);
+    float *ref = malloc((size_t)V * 4), *a = malloc((size_t)V * 4), *b = malloc((size_t)V * 4);
+    if (!ref || !a || !b) return 1;
+
+    static const int defH[] = { 24, 80, 200 };
+    int H[16], nh = 0;
+    for (int i = 2; i < argc && nh < 16; i++) H[nh++] = atoi(argv[i]);
+    if (!nh) { for (size_t i = 0; i < sizeof defH / sizeof *defH; i++) H[nh++] = defH[i]; }
+    const int T = 17;
+    int fails = 0;
+
+    for (int hi = 0; hi < nh; hi++) {
+        int h = H[hi];
+        static int ids[1024];
+        for (int i = 0; i < h + T; i++) ids[i] = 1 + (i * 37) % 500;
+
+        rt_reset(rt);
+        if (rt_prefill(rt, ids, h + T)) { fprintf(stderr, "prefill failed\n"); return 1; }
+        memcpy(ref, rt_logits(rt), (size_t)V * 4);
+
+        rt_reset(rt);
+        if (rt_prefill(rt, ids, h)) { fprintf(stderr, "prefill H failed\n"); return 1; }
+        if (rt_lcp(rt, ids, h + T) != h) { printf("  FAIL H=%d lcp\n", h); fails++; }
+        RtSnap *snap = rt_snapshot(rt);
+        if (!snap) { printf("  FAIL H=%d snapshot\n", h); fails++; continue; }
+        if (rt_snapshot_len(snap) != h || rt_snapshot_match(snap, ids, h + T) != h) {
+            printf("  FAIL H=%d snapshot metadata\n", h); fails++;
+        }
+        if (rt_prefill(rt, ids + h, T)) { fprintf(stderr, "prefill T failed\n"); return 1; }
+        memcpy(a, rt_logits(rt), (size_t)V * 4);
+
+        rt_reset(rt);
+        if (rt_restore(rt, snap) || rt_pos(rt) != h) {
+            printf("  FAIL H=%d restore pos=%d\n", h, rt_pos(rt)); fails++;
+            rt_snapshot_free(snap); continue;
+        }
+        if (rt_prefill(rt, ids + h, T)) { fprintf(stderr, "prefill T2 failed\n"); return 1; }
+        memcpy(b, rt_logits(rt), (size_t)V * 4);
+
+        double c1, c2, c3;
+        int t1 = compare(ref, a, V, &c1);
+        int t2 = compare(ref, b, V, &c2);
+        int t3 = compare(a, b, V, &c3);
+        double need = kvb == 0 ? 0.999999 : 0.9999;
+        int ok = t1 && t2 && t3 && c1 >= need && c2 >= need && c3 >= 0.999999;
+
+        // A diverging prompt must not claim the prefix.
+        int bad = rt_lcp(rt, ids, h + T);
+        if (bad < h) { printf("  FAIL H=%d lcp after restore\n", h); fails++; }
+        if (h > 0) {
+            int save = ids[h - 1];
+            ids[h - 1] = (save + 1) % 500 + 1;
+            if (rt_lcp(rt, ids, h + T) != h - 1) { printf("  FAIL H=%d lcp diff\n", h); fails++; }
+            ids[h - 1] = save;
+        }
+
+        printf("  %s H=%-4d cos ref/A=%.8f ref/B=%.8f A/B=%.8f top=%s\n",
+               ok ? "PASS" : "FAIL", h, c1, c2, c3, (t1 && t2 && t3) ? "same" : "differ");
+        if (!ok) fails++;
+        rt_snapshot_free(snap);
+    }
+
+    printf("%d length(s), %d failure(s)\n", nh, fails);
+    rt_free(rt);
+    return fails ? 1 : 0;
+}

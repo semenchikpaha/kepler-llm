@@ -1,0 +1,319 @@
+// test_attn_q8.c — quantized KV cache vs the f16 path.
+//
+// K is int8 with a per-(token,head) scale; V is int8 or packed q4 (+8, two
+// nibbles per byte). No dp4a on Kepler: bytes are unpacked with shifts/masks.
+// Acceptance: cosine similarity of the attention output vs f16 > 0.999.
+#include "gpu.h"
+#include "gpu_ops.h"
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <unistd.h>
+
+#define H 8
+#define KVH 2
+#define HD 256
+#define NROT 64
+#define EPS 1e-6f
+#define BASE 1e7f
+#define SMAX 40960
+
+static uint64_t rng_state = 0x123456789abcdefULL;
+static float frand(void) {
+    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 7; rng_state ^= rng_state << 17;
+    return (float)((int)(rng_state >> 40) % 2000 - 1000) / 400.0f;
+}
+static float h2f(uint16_t h) {
+    int s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+    if (e == 0) {
+        if (!m) return s ? -0.0f : 0.0f;
+        float v = (float)m / 1024.0f * powf(2.0f, -14.0f);
+        return s ? -v : v;
+    }
+    if (e == 31) return s ? -INFINITY : INFINITY;
+    float v = (1.0f + (float)m / 1024.0f) * powf(2.0f, (float)(e - 15));
+    return s ? -v : v;
+}
+// The card has 2 GB; on failure say how much is still free so a leak is obvious.
+static void alloc_note(const char *what) {
+    unsigned long long fr = 0, tot = 0;
+    gpu_mem_info(&fr, &tot);
+    fprintf(stderr, "[attn_q8] %s: %s  (free %llu MB)\n", what, gpu_last_error(), fr >> 20);
+}
+static unsigned long long allocf(size_t n) {
+    unsigned long long p = 0;
+    if (gpu_ops_alloc(n * 4, &p)) { alloc_note("allocf"); _exit(1); }
+    return p;
+}
+static void putf(unsigned long long p, const float *s, size_t n) { gpu_mem_h2d(p, s, n * 4); }
+static void getf(unsigned long long p, float *d, size_t n) { gpu_mem_d2h(d, p, n * 4); }
+static void get16(unsigned long long p, float *d, size_t n) {
+    uint16_t *t = malloc(n * 2);
+    gpu_mem_d2h(t, p, n * 2);
+    for (size_t i = 0; i < n; i++) d[i] = h2f(t[i]);
+    free(t);
+}
+static void rms(const float *x, const float *w, int n, float *o) {
+    double ss = 0;
+    for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
+    float inv = 1.0f / sqrtf((float)(ss / n) + EPS);
+    for (int i = 0; i < n; i++) o[i] = x[i] * inv * w[i];
+}
+static void rope(float *x, int pos) {
+    int half = NROT / 2;
+    for (int i = 0; i < half; i++) {
+        float th = powf(BASE, -2.0f * i / NROT);
+        float a = x[i], b = x[i + half], c = cosf(pos * th), s = sinf(pos * th);
+        x[i] = a * c - b * s;
+        x[i + half] = a * s + b * c;
+    }
+}
+static double cosine(const float *a, const float *b, int n) {
+    double ab = 0, aa = 0, bb = 0;
+    for (int i = 0; i < n; i++) { ab += (double)a[i] * b[i]; aa += (double)a[i] * a[i]; bb += (double)b[i] * b[i]; }
+    return ab / (sqrt(aa) * sqrt(bb) + 1e-30);
+}
+
+typedef struct {
+    unsigned long long d_rope, dq, dk, dv, dqw, dkw, dpos, dsc, dout;
+} Bufs;
+
+// kk: 0=f16, 1=q8. vv: 1=q8, 2=q4 (ignored when kk=0).
+static void run_pipeline(const Bufs *b, int kk, int vv, int T,
+                         const float *kraw, const float *vraw, const float *qlast,
+                         float *out, int split) {
+    size_t row = (size_t)SMAX * KVH * HD;
+    unsigned long long dkc = 0, dvc = 0, dks = 0, dvs = 0;
+    if (kk == 0) {
+        if (gpu_ops_alloc(row * 2, &dkc) || gpu_ops_alloc(row * 2, &dvc)) {
+            alloc_note("kv alloc"), _exit(1);
+        }
+    } else {
+        size_t vb = vv == 1 ? row : (row + 1) / 2;
+        if (gpu_ops_alloc(row, &dkc) || gpu_ops_alloc(vb, &dvc) ||
+            gpu_ops_alloc((size_t)SMAX * KVH * 4, &dks) ||
+            gpu_ops_alloc((size_t)SMAX * KVH * 4 * (vv == 2 ? HD / 32 : 1), &dvs)) {
+            alloc_note("kv alloc"), _exit(1);
+        }
+    }
+    for (int t = 0; t < T; t++) {
+        putf(b->dq, qlast, (size_t)H * HD * 2);
+        putf(b->dk, kraw + (size_t)t * KVH * HD, KVH * HD);
+        putf(b->dv, vraw + (size_t)t * KVH * HD, KVH * HD);
+        putf(b->dpos, (float *)&t, 1);
+        int rc;
+        if (kk == 0)
+            rc = gpu_ops_attn_prep(b->dq, b->dk, b->dv, dkc, dvc, b->dqw, b->dkw,
+                                   b->d_rope, b->dpos, HD, NROT, H, KVH, EPS);
+        else {
+            rc = gpu_ops_attn_prep_q8(b->dq, b->dk, b->dv, dkc, dks, dvc, dvs,
+                                      b->dqw, b->dkw, b->d_rope, b->dpos, HD, NROT, H, KVH, vv, EPS);
+        }
+        if (rc) { printf("prep: %s\n", gpu_last_error()); _exit(1); }
+    }
+    int prev = T - 1;
+    putf(b->dpos, (float *)&prev, 1);
+    int rc;
+    if (kk == 0)
+        rc = gpu_ops_attn_decode(b->dq, dkc, dvc, b->dout, b->dsc, b->dpos,
+                                 HD, KVH, H / KVH, H, SMAX, 1.0f / sqrtf((float)HD));
+    else if (split) {
+        unsigned long long dpart = 0, dml = 0;
+        int ch = 128, nch = (SMAX + ch - 1) / ch;
+        int smax_arg = getenv("KLLM_TEST_SMAX") ? atoi(getenv("KLLM_TEST_SMAX")) : SMAX;
+        int nch_arg = (smax_arg + ch - 1) / ch;
+        if (gpu_ops_alloc((size_t)nch_arg * H * HD * 4, &dpart) ||
+            gpu_ops_alloc((size_t)nch_arg * H * 2 * 4, &dml)) {
+            alloc_note("part alloc"), _exit(1);
+        }
+        rc = gpu_ops_attn_decode_split_q8(b->dq, dkc, dks, dvc, dvs, dpart, dml, b->dout,
+                                          b->dpos, HD, KVH, H / KVH, H, smax_arg, vv,
+                                          1.0f / sqrtf((float)HD), ch);
+        gpu_stream_sync();          // partials are still in flight: free after
+        gpu_ops_free(dpart); gpu_ops_free(dml);
+    } else
+        rc = gpu_ops_attn_decode_q8(b->dq, dkc, dks, dvc, dvs, b->dout, b->dsc,
+                                    b->dpos, HD, KVH, H / KVH, H, SMAX, vv, 1.0f / sqrtf((float)HD));
+    if (rc) { printf("decode rc: %s\n", gpu_last_error()); _exit(1); }
+    gpu_stream_sync();
+    getf(b->dout, out, (size_t)H * HD);
+    gpu_ops_free(dkc); gpu_ops_free(dvc);
+    if (dks) gpu_ops_free(dks);
+    if (dvs) gpu_ops_free(dvs);
+}
+
+int main(int argc, char **argv) {
+    if (gpu_init() || gpu_ops_init()) { printf("init: %s\n", gpu_last_error()); return 1; }
+    Bufs b = {0};
+    float *rope_tab = malloc((size_t)SMAX * NROT * 4);
+    for (int t = 0; t < SMAX; t++)
+        for (int i = 0; i < NROT / 2; i++) {
+            float th = powf(BASE, -2.0f * i / NROT);
+            rope_tab[(size_t)t * NROT + i] = cosf(t * th);
+            rope_tab[(size_t)t * NROT + NROT / 2 + i] = sinf(t * th);
+        }
+    b.d_rope = allocf((size_t)SMAX * NROT);
+    putf(b.d_rope, rope_tab, (size_t)SMAX * NROT);
+    b.dq = allocf((size_t)H * HD * 2);
+    b.dk = allocf((size_t)KVH * HD);
+    b.dv = allocf((size_t)KVH * HD);
+    b.dqw = allocf(HD); b.dkw = allocf(HD);
+    b.dpos = allocf(1);
+    b.dsc = allocf((size_t)8 * SMAX);
+    b.dout = allocf((size_t)H * HD);
+
+    float *qw = malloc(HD * 4), *kw = malloc(HD * 4);
+    for (int i = 0; i < HD; i++) { qw[i] = frand() * 0.1f; kw[i] = frand() * 0.1f; }
+    putf(b.dqw, qw, HD); putf(b.dkw, kw, HD);
+
+    float *qlast = malloc((size_t)H * HD * 2 * 4);
+    for (int i = 0; i < H * HD * 2; i++) qlast[i] = frand();
+
+    int fails = 0;
+    // 511/3001: lengths that are not multiples of 4 and end mid-chunk, to prove
+    // the unrolled K/V loops fall back cleanly instead of reading past pos.
+    int sizes[8] = {511, 1013, 2048};
+    int nsizes = 3;
+    if (argc > 1) { nsizes = argc - 1; for (int a = 1; a < argc; a++) sizes[a - 1] = atoi(argv[a]); }
+    for (int si = 0; si < nsizes; si++) {
+        int T = sizes[si];
+        float *kraw = malloc((size_t)T * KVH * HD * 4);
+        float *vraw = malloc((size_t)T * KVH * HD * 4);
+        float *kref = calloc((size_t)T * KVH * HD, 4);
+        float *vref = calloc((size_t)T * KVH * HD, 4);
+        for (int t = 0; t < T; t++)
+            for (int i = 0; i < KVH * HD; i++) {
+                kraw[(size_t)t * KVH * HD + i] = frand();
+                vraw[(size_t)t * KVH * HD + i] = frand();
+            }
+        for (int t = 0; t < T; t++)
+            for (int hh = 0; hh < KVH; hh++) {
+                rms(kraw + ((size_t)t * KVH + hh) * HD, kw, HD, kref + ((size_t)t * KVH + hh) * HD);
+                rope(kref + ((size_t)t * KVH + hh) * HD, t);
+                memcpy(vref + ((size_t)t * KVH + hh) * HD, vraw + ((size_t)t * KVH + hh) * HD, HD * 4);
+            }
+
+        float *out_f16 = malloc((size_t)H * HD * 4);
+        float *out_q8 = malloc((size_t)H * HD * 4);
+        float *out_q4 = malloc((size_t)H * HD * 4);
+        printf("T=%d f16/ref...\n", T); fflush(stdout);
+        {
+            float *_qg = malloc((size_t)H * HD * 2 * 4), *_ref = calloc((size_t)H * HD, 4);
+            printf("T=%d f16...\n", T); fflush(stdout);
+            run_pipeline(&b, 0, 0, T, kraw, vraw, qlast, out_f16, 0);
+            // dq now holds the query normed+roped at position T-1; read it
+            // after the pipeline, never before.
+            getf(b.dq, _qg, (size_t)H * HD * 2);
+            for (int hh = 0; hh < H; hh++) {
+                int kvh = hh / (H / KVH);
+                float *qh = _qg + (size_t)hh * HD * 2, sc[SMAX], mx = -INFINITY;
+                for (int t = 0; t < T; t++) {
+                    double d = 0;
+                    for (int i = 0; i < HD; i++) d += (double)qh[i] * kref[((size_t)t * KVH + kvh) * HD + i];
+                    sc[t] = (float)d / sqrtf((float)HD);
+                    if (sc[t] > mx) mx = sc[t];
+                }
+                double sum = 0;
+                for (int t = 0; t < T; t++) { sc[t] = expf(sc[t] - mx); sum += sc[t]; }
+                for (int t = 0; t < T; t++) {
+                    float p = (float)(sc[t] / sum);
+                    for (int i = 0; i < HD; i++) _ref[(size_t)hh * HD + i] += p * vref[((size_t)t * KVH + kvh) * HD + i];
+                }
+                for (int i = 0; i < HD; i++) _ref[(size_t)hh * HD + i] *= 1.0f / (1.0f + expf(-qh[HD + i]));
+            }
+            free(_qg);
+            double cf = cosine(out_f16, _ref, H * HD);
+            printf("T=%-5d cos f16/ref=%.6f%s\n", T, cf, cf < 0.999 ? " FAIL" : "");
+            if (cf < 0.999) fails++;
+            free(_ref);
+        }
+        {   // 21.5 MB of fp16 cache for f16 + 10 MB q8 + 5 MB q4; the card has 2 GB
+            unsigned long long fr = 0, tot = 0;
+            gpu_mem_info(&fr, &tot);
+            if (fr < 48ull << 20) { printf("skip T=%d: only %llu MB free\n", T, fr >> 20); continue; }
+        }
+        printf("T=%d q8...\n", T); fflush(stdout);
+        run_pipeline(&b, 1, 1, T, kraw, vraw, qlast, out_q8, getenv("KLLM_NOSPLIT") ? 0 : 1);
+        printf("T=%d q4...\n", T); fflush(stdout);
+        run_pipeline(&b, 1, 2, T, kraw, vraw, qlast, out_q4, 1);
+
+        float *qg = malloc((size_t)H * HD * 2 * 4);
+        getf(b.dq, qg, (size_t)H * HD * 2);
+        float *ref = calloc((size_t)H * HD, 4);
+        for (int hh = 0; hh < H; hh++) {
+            int kvh = hh / (H / KVH);
+            float *qh = qg + (size_t)hh * HD * 2;
+            float sc[SMAX], mx = -INFINITY;
+            for (int t = 0; t < T; t++) {
+                double d = 0;
+                for (int i = 0; i < HD; i++) d += (double)qh[i] * kref[((size_t)t * KVH + kvh) * HD + i];
+                sc[t] = (float)d / sqrtf((float)HD);
+                if (sc[t] > mx) mx = sc[t];
+            }
+            double sum = 0;
+            for (int t = 0; t < T; t++) { sc[t] = expf(sc[t] - mx); sum += sc[t]; }
+            for (int t = 0; t < T; t++) {
+                float p = (float)(sc[t] / sum);
+                for (int i = 0; i < HD; i++) ref[(size_t)hh * HD + i] += p * vref[((size_t)t * KVH + kvh) * HD + i];
+            }
+            for (int i = 0; i < HD; i++) ref[(size_t)hh * HD + i] *= 1.0f / (1.0f + expf(-qh[HD + i]));
+        }
+        // The same 4-bit quantizer applied on the CPU, to separate kernel
+        // error from the intrinsic error of a 4-bit V cache.
+        float *vq4 = malloc((size_t)T * KVH * HD * 4);
+        for (int t = 0; t < T; t++)
+            for (int hh = 0; hh < KVH; hh++)
+                for (int b = 0; b < HD / 32; b++) {
+                    float mx = 0;
+                    for (int i = 0; i < 32; i++) {
+                        float a = fabsf(vref[((size_t)t * KVH + hh) * HD + b * 32 + i]);
+                        if (a > mx) mx = a;
+                    }
+                    float d = mx / 7.0f, mul = d > 0 ? 1.0f / d : 0;
+                    for (int i = 0; i < 32; i++) {
+                        int q = (int)lrintf(vref[((size_t)t * KVH + hh) * HD + b * 32 + i] * mul);
+                        if (q < -7) q = -7; if (q > 7) q = 7;
+                        vq4[((size_t)t * KVH + hh) * HD + b * 32 + i] = q * d;
+                    }
+                }
+        float *refq4 = calloc((size_t)H * HD, 4);
+        for (int hh = 0; hh < H; hh++) {
+            int kvh = hh / (H / KVH);
+            float *qh = qg + (size_t)hh * HD * 2;
+            float sc[SMAX], mx = -INFINITY;
+            for (int t = 0; t < T; t++) {
+                double d = 0;
+                for (int i = 0; i < HD; i++) d += (double)qh[i] * kref[((size_t)t * KVH + kvh) * HD + i];
+                sc[t] = (float)d / sqrtf((float)HD);
+                if (sc[t] > mx) mx = sc[t];
+            }
+            double sum = 0;
+            for (int t = 0; t < T; t++) { sc[t] = expf(sc[t] - mx); sum += sc[t]; }
+            for (int t = 0; t < T; t++) {
+                float pp = (float)(sc[t] / sum);
+                for (int i = 0; i < HD; i++) refq4[(size_t)hh * HD + i] += pp * vq4[((size_t)t * KVH + kvh) * HD + i];
+            }
+            for (int i = 0; i < HD; i++) refq4[(size_t)hh * HD + i] *= 1.0f / (1.0f + expf(-qh[HD + i]));
+        }
+        double cq4lim = cosine(refq4, ref, H * HD);
+        double c4kern = cosine(out_q4, refq4, H * HD);
+        free(vq4); free(refq4);
+        double c8 = cosine(out_q8, out_f16, H * HD);
+        double c4 = cosine(out_q4, out_f16, H * HD);
+        double cf = cosine(out_f16, ref, H * HD);
+        double cr8 = cosine(out_q8, ref, H * HD);
+        double cr4 = cosine(out_q4, ref, H * HD);
+        printf("T=%-5d cos f16/ref=%.6f q8/f16=%.6f q4/f16=%.6f | q8/ref=%.6f q4/ref=%.6f\n",
+               T, cf, c8, c4, cr8, cr4);
+        printf("        q4 4-bit limit/ref=%.6f  kernel/q4-limit=%.6f\n", cq4lim, c4kern);
+        // split-K exponentiates twice (per chunk, then in the merge). Measured
+        // 0.99985-0.99989 from 511 to 40960 keys, so 0.9998 is a tight bar.
+        if (cf < 0.999 || c8 < 0.999 || c4kern < 0.9998) fails++;
+        free(kraw); free(vraw); free(kref); free(vref);
+        free(out_f16); free(out_q8); free(out_q4); free(qg); free(ref);
+    }
+    printf("%s\n", fails ? "q8 attention FAIL" : "q8 attention OK");
+    return fails ? 1 : 0;
+}

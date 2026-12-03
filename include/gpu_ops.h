@@ -1,0 +1,80 @@
+// gpu_ops.h — device-resident helper kernels (elementwise, norms, GDN).
+// All pointers are CUdeviceptr values (unsigned long long).
+#ifndef KLLM_GPU_OPS_H
+#define KLLM_GPU_OPS_H
+
+#include <stddef.h>
+
+int  gpu_ops_init(void);
+
+// persistent buffers
+int  gpu_ops_alloc(size_t bytes, unsigned long long *out);
+void gpu_ops_free(unsigned long long p);
+
+// device-resident kernels (no host transfers, no implicit sync)
+int gpu_ops_rmsnorm(unsigned long long x, unsigned long long w, unsigned long long out,
+                    int n, float eps);
+int gpu_ops_conv_silu(unsigned long long out, unsigned long long xin,
+                      unsigned long long w, unsigned long long hist, int cd);
+int gpu_ops_gdn_prep(unsigned long long wa, unsigned long long wb, unsigned long long x,
+                     unsigned long long dt, unsigned long long sa,
+                     unsigned long long decay, unsigned long long bt, int m, int k);
+int gpu_ops_l2norm(unsigned long long x, int kdim, int nheads, float eps);
+int gpu_ops_gdn_dev(unsigned long long state, unsigned long long q, unsigned long long k,
+                    unsigned long long v, unsigned long long decay, unsigned long long bt,
+                    int kdim, int nheads, unsigned long long out);
+int gpu_ops_gated_rmsnorm(unsigned long long out, unsigned long long z, unsigned long long w,
+                          int nheads, int hd, float eps);
+int gpu_ops_silu_mul(unsigned long long fg, unsigned long long fu, int n);
+int gpu_ops_add(unsigned long long dst, unsigned long long a, unsigned long long b, int n);
+
+// argmax over `n` f32 values; writes max value and its (lowest) index.
+int gpu_ops_argmax(unsigned long long x, unsigned long long val_out,
+                   unsigned long long idx_out, int n);
+
+// full attention, device-resident (q/k/v already projected on the device)
+int gpu_ops_attn_prep(unsigned long long q, unsigned long long k, unsigned long long v,
+                      unsigned long long kc, unsigned long long vc,
+                      unsigned long long qw, unsigned long long kw,
+                      unsigned long long rope, unsigned long long pos_ptr, int hd, int nrot,
+                      int nhead, int nkv, float eps);
+int gpu_ops_attn_decode(unsigned long long q, unsigned long long kc, unsigned long long vc,
+                        unsigned long long out, unsigned long long scores,
+                        unsigned long long pos_ptr, int hd, int nkv, int rep, int nhead, int smax, float scale);
+// int8 K + int8/q4 V cache (Kepler has no dp4a; bytes are unpacked with shifts).
+int gpu_ops_attn_prep_q8(unsigned long long q, unsigned long long k, unsigned long long v,
+                         unsigned long long kc, unsigned long long ks,
+                         unsigned long long vc, unsigned long long vs,
+                         unsigned long long qw, unsigned long long kw,
+                         unsigned long long rope, unsigned long long pos_ptr, int hd, int nrot,
+                         int nhead, int nkv, int vtype, float eps);
+int gpu_ops_attn_decode_q8(unsigned long long q, unsigned long long kc, unsigned long long ks,
+                           unsigned long long vc, unsigned long long vs, unsigned long long out,
+                           unsigned long long scores, unsigned long long pos_ptr, int hd, int nkv,
+                           int rep, int nhead, int smax, int vtype, float scale);
+// Split-K decode: nchunks blocks per head group write partial softmaxes, then a
+// merge kernel combines them. Turns the old single-block serial scan of the KV
+// cache into a bandwidth-bound pass.
+int gpu_ops_attn_decode_split_q8(unsigned long long q, unsigned long long kc, unsigned long long ks,
+                                 unsigned long long vc, unsigned long long vs,
+                                 unsigned long long part, unsigned long long ml,
+                                 unsigned long long out, unsigned long long pos_ptr,
+                                 int hd, int nkv, int rep, int nhead, int smax, int vtype,
+                                 float scale, int chunk);
+// Split-K decode: nchunks blocks per head group write partial softmaxes, then a
+// merge kernel combines them. Turns the old single-block serial scan of the KV
+// cache into a bandwidth-bound pass.
+int gpu_ops_attn_decode_split_q8(unsigned long long q, unsigned long long kc, unsigned long long ks,
+                                 unsigned long long vc, unsigned long long vs,
+                                 unsigned long long part, unsigned long long ml,
+                                 unsigned long long out, unsigned long long pos_ptr,
+                                 int hd, int nkv, int rep, int nhead, int smax, int vtype,
+                                 float scale, int chunk);
+
+// legacy host-facing GDN (used by the CPU-validation path)
+int  gpu_ops_gdn_host(void *state, const float *qkv, const float *decay,
+                      const float *beta, int kdim, int nheads, float *out);
+void *gpu_ops_state_alloc(size_t bytes);
+void  gpu_ops_state_free(void *p);
+
+#endif

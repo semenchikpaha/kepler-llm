@@ -1,0 +1,67 @@
+// gpu_model.h — resident GPU copy of the weights and the per-token buffers.
+#ifndef KLLM_GPU_MODEL_H
+#define KLLM_GPU_MODEL_H
+
+#include "model.h"
+#include "gpu.h"
+
+typedef struct {
+    GpuTensor wqkv, wgate, w_ssm_out;
+    GpuTensor wq, wk, wv, wo;
+    GpuTensor w_ffn_gate, w_ffn_up, w_ffn_down;
+
+    // small F32 weights kept on the device for the fused forward
+    unsigned long long d_attn_norm, d_post_norm;
+    unsigned long long d_ssm_norm, d_conv1d, d_w_alpha, d_w_beta, d_dt, d_ssm_a;
+    unsigned long long d_q_norm, d_k_norm;
+    unsigned long long d_conv_state;   // ring of (kernel-1) tokens
+    int ready;
+} QwGpuLayer;
+
+typedef struct {
+    GpuTensor tok_embd;
+    GpuTensor out_head;                 // untied LM head, only if m->has_output
+    int has_output;
+    QwGpuLayer layers[QW_MAX_LAYER];
+    void   *gdn_state[QW_MAX_LAYER];   // resident delta-net state per recurrent layer
+    unsigned long long d_output_norm;
+    unsigned long long d_rope;                  // [max_t][n_rot] cos|sin table
+    unsigned long long d_kcache[QW_MAX_LAYER];
+    unsigned long long d_vcache[QW_MAX_LAYER];
+    unsigned long long d_kscale[QW_MAX_LAYER];   // f32 per (token, kv head), q8 K
+    unsigned long long d_vscale[QW_MAX_LAYER];   // f32 per (token, kv head), q8/q4 V
+    unsigned long long d_apart[QW_MAX_LAYER];    // split-K partial outputs
+    unsigned long long d_aml[QW_MAX_LAYER];      // split-K partial (m, l)
+    int kv_ktype, kv_vtype;                      // 0=f16, 1=q8, 2=q4 (K never 2)
+    int kv_chunk;                                // keys per split-K block
+    int kv_nchunk;                               // chunks per head at max_t
+    unsigned long long d_scores;                // f16-decode score stage (n_head*max_t)
+    unsigned long long d_pos;                   // current position (device scalar)
+    int max_t;
+
+    // per-token scratch (persistent, reused every layer)
+    unsigned long long d_x, d_xn, d_attn, d_qkv_raw, d_qkv, d_z, d_out;
+    unsigned long long d_fg, d_fu, d_decay, d_bt, d_logits;
+    unsigned long long d_arg_val, d_arg_idx;   // LM-head argmax on device
+
+    int n_layer;
+    int il0;                           // first layer resident on the GPU (0 = all)
+    int max_m, max_k;
+    int full_ready;                    // set when the whole chain is resident
+} QwGpu;
+
+// Upload every quantized weight. Returns NULL on failure (gpu_last_error()).
+QwGpu *qw_gpu_new(QwModel *m, int max_t);
+// Partial offload: keep only layers [il0, n_layer) resident on the GPU. The
+// LM head and the token embedding still live on the device, so the suffix can
+// finish a token without another host round trip.
+QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0);
+void   qw_gpu_free(QwGpu *g);
+
+// Zero the recurrent state (conv ring + delta-net state) for a new sequence.
+void   qw_gpu_reset(QwGpu *g, const QwModel *m);
+
+// y = W x on the GPU (falls back to the CPU path if W is F32/not resident).
+void   qw_gemv_gpu(QwGpu *g, GpuTensor *t, const float *x, float *y);
+
+#endif

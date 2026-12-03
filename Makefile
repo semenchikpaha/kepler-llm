@@ -1,0 +1,217 @@
+# kepler-llm — LLM inference on NVIDIA Kepler (sm_30) via libcuda + hand-written PTX.
+#
+# No CUDA toolkit, no nvcc, no Vulkan: we talk to the driver directly and JIT
+# our own PTX. Any Kepler+ card with a working driver can run it.
+#
+#   make                 # generate kernels + build everything
+#   make lint            # JIT-assemble every kernel (invalid PTX = hard fail)
+#   make test            # correctness/throughput on a real GGUF
+#   ./tools/sweep.sh     # generate -> lint -> correctness matrix (acceptance gate)
+
+CC      ?= cc
+CFLAGS  ?= -O2 -g
+# Host SIMD: Ivy Bridge (the reference machine) has SSE4.1 + AVX but no AVX2.
+# Without these flags GCC keeps the target("sse4.1") helpers out of line and
+# the GEMV inner loop pays a call per 32-weight block (~15% on CPU decode).
+# Both are x86-64 baseline-ish; override ARCHFLAGS="" on other hosts.
+ARCHFLAGS ?= -msse4.1 -mavx
+CFLAGS  += $(ARCHFLAGS) -pthread -Iinclude -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation
+LDLIBS  += -ldl -lm -pthread
+
+PY      ?= python3
+GEN     := kernels/gen_gemv.py
+GENF    := kernels/gen_gemv_f32.py
+SM      ?= 30
+
+# launch config: R rows per warp (ILP), W warps per block
+R ?= 4
+W ?= 4
+
+SRC_CORE := src/gguf.c src/qfmt.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c
+SRC_MODEL := src/model.c src/runtime.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_model.c src/gpu_ops.c
+OBJ_CORE := $(SRC_CORE:.c=.o)
+OBJ_MODEL := $(SRC_MODEL:.c=.o)
+
+FMTS    := q4 q4k q5k q6k q8
+CONFIGS ?= 1:2 1:4 2:2 2:4 4:2 4:4 4:8 8:2 8:4
+# batched kernels keep B*R <= 8 live accumulators; B*R > 8 uses the folded
+# (2-chain) plan, so B=2 R=8 is valid and needed for Q8 (g_R[Q8]=8).
+BCONFIGS ?= 1:2 1:4 2:2 2:4 4:2 4:4 4:8 8:4
+# B=4 with R=4 needs the folded (2-chain) accumulator plan; keep R*B <= 16.
+B4CONFIGS ?= 1:2 1:4 2:2 2:4 4:2 4:4 4:8
+GENB    := kernels/gen_gemv_b.py
+BS      ?= 2
+
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tools/bench_bw tools/sweep_model tools/budget
+
+OPS_PTX := kernels/ops.ptx
+
+.PHONY: all kernels clean test lint install uninstall
+
+all: kernels $(BINS)
+
+kernels: $(GEN) $(GENF) $(GENB) $(OPS_PTX)
+	@mkdir -p kernels
+	@for c in $(CONFIGS); do \
+	    r=$${c%%:*}; w=$${c##*:}; \
+	    for f in $(FMTS); do \
+	        $(PY) $(GEN) $$f $$r $$w kernels/gemv_$${f}_R$${r}W$${w}.ptx $(SM) >/dev/null; \
+	    done; \
+	done
+	@for c in $(CONFIGS); do \
+	    r=$${c%%:*}; w=$${c##*:}; \
+	    $(PY) $(GENF) $$r $$w kernels/gemv_f32_R$${r}W$${w}.ptx $(SM) >/dev/null; \
+	done
+	@for c in $(BCONFIGS); do \
+	    r=$${c%%:*}; w=$${c##*:}; \
+	    for f in $(FMTS); do \
+	        $(PY) $(GENB) $$f $$r $$w kernels/gemv_b$(BS)_$${f}_R$${r}W$${w}.ptx $(SM) $(BS) >/dev/null; \
+	    done; \
+	done
+	@for c in $(B4CONFIGS); do \
+	    r=$${c%%:*}; w=$${c##*:}; \
+	    for f in $(FMTS); do \
+	        $(PY) $(GENB) $$f $$r $$w kernels/gemv_b4_$${f}_R$${r}W$${w}.ptx $(SM) 4 >/dev/null; \
+	    done; \
+	done
+	@echo "kernels: $(CONFIGS) + batched $(BCONFIGS)/b4 + ops"
+
+$(OPS_PTX): kernels/gen_ops.py
+	$(PY) $< $@ $(SM)
+
+tests/test_fmt: tests/test_fmt.c $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_matrix: tests/test_matrix.c $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_gemv_b: tests/test_gemv_b.c $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_sampler: tests/test_sampler.c src/sampler.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_logits: tests/test_logits.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tools/lint_ptx: tools/lint_ptx.c $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_ops: tests/test_ops.c src/gpu_ops.o $(OBJ_CORE)
+
+tests/test_attn: tests/test_attn.c src/gpu_ops.o $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_jsongram: tests/test_jsongram.c src/jsongram.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_embed: tests/test_embed.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_think: tests/test_think.c src/think.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_prefill_b: tests/test_prefill_b.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_prefill_hyb: tests/test_prefill_hyb.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_decode_cpu: tests/test_decode_cpu.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_gemv_cpu_b: tests/test_gemv_cpu_b.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_offload: tests/test_offload.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_snapshot: tests/test_snapshot.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_attn_q8: tests/test_attn_q8.c src/gpu_ops.o $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+# Independent repack check: link against ggml's dequantizers, not our own code path.
+GGML_DIR ?= $(HOME)/llama.cpp/build-v2/bin
+tools/check_quant: tools/check_quant.c src/gguf.o src/qfmt.o
+	$(CC) $(CFLAGS) -o $@ $^ -L$(GGML_DIR) -lggml-base -Wl,-rpath,$(GGML_DIR) $(LDLIBS)
+
+tools/bench_bw: tools/bench_bw.c $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tools/sweep_model: tools/sweep_model.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tools/tokenize: tools/tokenize.c $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tools/chat: tools/chat.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tools/serve: tools/serve.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tools/kepler: tools/kepler.c $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tools/engine: tools/engine.c $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_config: tests/test_config.c $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tools/budget: tools/budget.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+src/%.o: src/%.c $(wildcard include/*.h)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+lint: kernels $(BINS)
+	@./tools/lint_ptx kernels
+
+test: all
+	./tests/test_matrix
+	./tests/test_gemv_b
+	./tests/test_gemv_cpu_b
+	./tests/test_ops
+	./tests/test_attn
+	./tests/test_attn_q8
+	./tests/test_jsongram
+	./tests/test_think
+	./tests/test_sampler
+	./tests/test_embed
+	./tests/test_snapshot
+	./tests/test_prefill_b
+	./tests/test_prefill_hyb
+	./tests/test_decode_cpu
+	./tests/test_offload
+
+PREFIX ?= $(HOME)/.local
+
+DIST ?= kepler-llm-$(shell date +%Y%m%d)
+
+# Self-contained tarball: bin/ next to kernels/ (kllm_kernels_dir looks at
+# ../kernels from the executable), so it runs after unpacking without a build.
+dist: all
+	rm -rf $(DIST) $(DIST).tar.gz
+	mkdir -p $(DIST)/bin $(DIST)/kernels
+	cp tools/kepler tools/chat tools/serve tools/engine tools/tokenize $(DIST)/bin/
+	cp kernels/*.ptx $(DIST)/kernels/
+	cp README.md $(DIST)/
+	cp -r docs $(DIST)/docs
+	tar czf $(DIST).tar.gz $(DIST)
+	rm -rf $(DIST)
+	@ls -lh $(DIST).tar.gz
+
+install: all
+	mkdir -p $(PREFIX)/bin
+	ln -sf $(CURDIR)/tools/kepler $(PREFIX)/bin/kepler
+
+uninstall:
+	rm -f $(PREFIX)/bin/kepler
+
+.PHONY: dist
+
+clean:
+	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(BINS) kernels/*.ptx

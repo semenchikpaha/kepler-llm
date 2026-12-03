@@ -1,0 +1,64 @@
+// runtime.h — model + tokenizer + state in one object; same API on CPU and GPU.
+#ifndef KLLM_RUNTIME_H
+#define KLLM_RUNTIME_H
+#include <stddef.h>
+#include <stdint.h>
+#include "sampler.h"
+
+typedef struct Runtime Runtime;
+typedef struct { const char *role, *content; } ChatMsg;
+
+Runtime *rt_new(const char *model_path, int n_ctx);   // n_ctx <= 1 => 2048
+void     rt_free(Runtime *rt);
+
+int      rt_n_ctx(Runtime *rt);
+int      rt_n_vocab(Runtime *rt);
+int      rt_pos(Runtime *rt);
+size_t   rt_kv_bytes_per_token(Runtime *rt);
+int      rt_gpu_active(Runtime *rt);
+int      rt_eos(Runtime *rt);
+int      rt_is_eog(Runtime *rt, int id);
+
+int      rt_encode(Runtime *rt, const char *text, int *ids, int max_ids);
+int      rt_piece(Runtime *rt, int id, char *buf, int cap);
+
+void     rt_reset(Runtime *rt);
+void     rt_seed(Runtime *rt, uint64_t seed);
+int      rt_feed(Runtime *rt, int token);      // forward + append to history
+int      rt_feed_prefill(Runtime *rt, int token);  // same, without the LM head
+// Feed a prompt chunk; the last token goes through the LM head, the rest use
+// the batched prefill path.
+int      rt_prefill(Runtime *rt, const int *ids, int n);
+// Length of `ids` already reflected in the live state, or 0 when the cache
+// cannot be reused (diverging or shorter prompt needs a full reset).
+int      rt_reusable_prefix(Runtime *rt, const int *ids, int n);
+// Longest common prefix of `ids` and the live history (0..min(pos,n)).
+int      rt_lcp(Runtime *rt, const int *ids, int n);
+
+// Snapshot of everything that makes position `pos` reproducible: KV cache for
+// the first `pos` tokens, recurrent (GDN/conv) state, history. Used to keep a
+// shared prompt header hot across independent requests.
+typedef struct RtSnap RtSnap;
+RtSnap  *rt_snapshot(Runtime *rt);           // NULL on CPU-only/OOM/empty
+void     rt_snapshot_free(RtSnap *s);
+int      rt_snapshot_len(const RtSnap *s);
+// len if `ids[0..len)` matches the snapshot, else 0.
+int      rt_snapshot_match(const RtSnap *s, const int *ids, int n);
+int      rt_restore(Runtime *rt, const RtSnap *s);   // pos becomes len
+const float *rt_logits(Runtime *rt);
+
+int      rt_sample(Runtime *rt, const SampleParams *p);
+// Same, restricted to ids with allow[i] != 0 (JSON grammar).
+int      rt_sample_allow(Runtime *rt, const SampleParams *p, const unsigned char *allow);
+// Borrow one token's raw bytes (no copy); -1 if out of range.
+int      rt_token_bytes(Runtime *rt, int id, const unsigned char **out);
+int      rt_greedy(Runtime *rt);
+// Mean-pooled, L2-normalised embedding of `ids` (n tokens). Resets the runtime
+// state. Writes n_embd floats to `out`; returns the dimension or -1.
+int      rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap);
+
+// Build the Qwen3.5 chat prompt. Returns the byte length, or -1 if `cap` is
+// think=1 opens a reasoning block; think=0 embeds an empty closed block.
+int      rt_chat_prompt(Runtime *rt, const ChatMsg *msgs, int n,
+                        char *out, size_t cap, int think);
+#endif

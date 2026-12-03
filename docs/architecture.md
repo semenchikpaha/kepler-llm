@@ -1,0 +1,109 @@
+# Архитектура
+
+Один decode-шаг = один проход по 24 trunk-слоям qwen3.5 + LM head. Prefill (батч)
+пока не реализован: prompt подаётся по одному токену, состояние рекуррентное.
+
+## Поток одного токена
+
+```
+host:  token id -> embedding row (f32)          (4 KB H2D)
+       pos -> d_pos                              (4 B H2D)
+gate:  весь граф слоёв на устройстве            (CUDA graph replay)
+       argmax по логитам на устройстве           (1 блок, 1024 потока)
+       индекс следующего токена <- d_arg_idx     (4 B D2H, жадный режим)
+       логиты <- d_logits                        (только для parity-тестов)
+       stream sync
+```
+
+В жадном режиме host↔device трафика на токен: 4 КБ вток + 4 Б позиции +
+**4 Б индекса**. Копирование ~1 МБ логитов осталось только в тестах
+(`qw_forward_gpu(..., logits)`), для генерации используется
+`qw_forward_gpu_greedy`.
+
+### Слой (порядок важен, сверен с CPU-эталоном)
+
+```
+xn  = rmsnorm(x, attn_norm)
+attn-ветка (full attention каждые 4 слоя) или GDN-ветка:
+  GDN:    qkv  = W_qkv @ xn                 (Q6_K)
+          z    = W_gate @ xn                (Q4_K)
+          qkv  = conv_silu(qkv, conv1d, conv_state)
+          decay, beta = gdn_prep(W_alpha, W_beta, xn, dt, ssm_a, ssm_dt)
+          q,k  = l2norm(q), l2norm(k)
+          gdn(q, k, v, state, decay, beta, out)
+          out  = gated_rmsnorm(out, z, ssm_norm)
+          attn = W_ssm_out @ out            (Q5_K)
+  ATTN:   qg = W_q @ xn; k = W_k @ xn; v = W_v @ xn   (qg = [q | gate], 4096)
+          q,k = rmsnorm_heads, rope(q), rope(k), k/v -> KV cache
+          out = attn_decode(q, kcache, vcache, pos)   (один warp на голову)
+          out *= sigmoid(gate)               (внутри attn_decode, ДО o-proj)
+          attn = W_o @ out
+x += attn
+ffn_res = x
+xn2 = rmsnorm(x, post_attention_norm)
+fg, fu = W_gate @ xn2, W_up @ xn2            (Q4_K)
+attn = W_down @ silu_mul(fg, fu)             (Q6_K)
+x = ffn_res + attn
+```
+
+Финал: `xn = rmsnorm(x, output_norm)`, `logits = head @ xn`, где `head` —
+`output.weight`, если он есть в GGUF (untied, как у Qwen3.8-27B), иначе
+`token_embd` (tied Q6_K). Затем `argmax_f32` по `n_vocab` на устройстве;
+tie-break — меньший индекс, как у `if (v[i] > best)` на хосте.
+
+RoPE cos/sin считается на CPU один раз в таблицу `[max_t][n_rot]` — точно, без
+approx-тригонометрии. `pos` в attention-ядрах читается из device-скаляра
+`G->d_pos`, поэтому граф капчурится один раз и переиспользуется на всех позициях.
+
+## Память
+
+| буфер | что |
+|---|---|
+| веса | по тензору: `sc` (fp16), `mn` (fp16, только Q4_K/Q5_K), `q` |
+| KV-кэш | `d_kcache[il]`, `d_vcache[il]`, `max_t × n_kv × head_dim` |
+| GDN-состояние | `gdn_state[il]`, персистентное, 18 слоёв |
+| скретч | `d_x`, `d_xn`, `d_attn`, `d_qkv*`, `d_z`, `d_fg`, `d_fu`, `d_decay`, `d_bt`, `d_scores`, `d_logits` |
+| argmax | `d_arg_val` (f32), `d_arg_idx` (u32) — результат LM head |
+
+`d_scores` (attention-скоры) лежит в глобальной памяти: `.extern .shared` этот
+ptxas (драйвер 470) не парсит.
+
+`max_t` задаётся при `qw_gpu_new(m, max_t)` и определяет размер KV-кэша.
+
+## CUDA graph
+
+Первый токен исполняется и одновременно капчурится (`gpu_capture_begin` /
+`emit_token` / `gpu_capture_end`), дальше каждый токен — `gpu_graph_launch`.
+Capture работает на CC 3.0 с драйвером 11040 (CUDA 11.4), проверено отдельным
+тестом. Выигрыш маленький (~1.1 мс), но бесплатный. `KLLM_NOGRAPH=1` — A/B.
+
+## Профиль (KLLM_PROF=2, 14 токенов, после unroll/интерливания)
+
+Профиль снимается в no-graph режиме с sync после стадий, поэтому включает
+накладные расходы на ~380 запусков; продакшн-режим с графом немного быстрее.
+
+| стадия | мс | доля | что входит |
+|---|---|---|---|
+| `proj_gemv` | 27.2 | 58% | qkv/gate/ssm_out, q/k/v/o, ffn_gate/up + rmsnorm |
+| `head` | 13.1 | 28% | LM head Q6_K (22.1 ГБ/с) + argmax |
+| `ffn_down` | 5.0 | 11% | `W_down @ silu_mul(...)` + residual |
+| `gdn_ops` | 1.5 | 3% | conv_silu, gdn_prep, l2norm, gdn, gated_rmsnorm, attn prep/decode |
+| `attn_add` | 0.3 | 1% | 24 residual add (в основном launch overhead) |
+| **итого** | **47.2** | | 46.8 мс/токен с графом = 21.4 tok/s |
+
+Вывод не изменился: двигать надо байты на токен и распаковку, а не накладные
+расходы. Подробности — [formats.md](formats.md); бюджет считается
+`./tools/budget`.
+
+## Файлы
+
+| файл | роль |
+|---|---|
+| `src/gguf.c` | парсер GGUF (метаданные + тензоры) |
+| `src/qfmt.c` | ggml -> внутренний репак, CPU-декодеры |
+| `src/gpu.c` | libcuda-обёртка, JIT PTX, GEMV, граф, bench, lint |
+| `src/model.c` | hparams и веса из GGUF, arch из `general.architecture`, tied/untied head |
+| `src/forward_cpu.c` | CPU-эталон (якорь корректности) |
+| `src/gpu_model.c` | загрузка всех тензоров на GPU, KV-кэш, rope-таблица |
+| `src/gpu_ops.c` | обёртки elementwise/GDN/attention-ядер |
+| `src/forward_gpu.c` | единый device-резидентный decode-шаг |

@@ -1,0 +1,61 @@
+// qfmt.h — universal GGUF quant -> GPU-native repack layer.
+#ifndef QFMT_H
+#define QFMT_H
+#include <stdint.h>
+#include <stddef.h>
+
+#define QF_PAD 16
+
+typedef enum { QF_Q4 = 0, QF_Q4K, QF_Q5K, QF_Q6K, QF_Q8, QF_F32, QF_NFMT } qfmt_t;
+
+// ggml type ids we understand
+enum {
+    GG_F32 = 0, GG_F16 = 1, GG_Q4_0 = 2, GG_Q8_0 = 8,
+    GG_Q4_K = 12, GG_Q5_K = 13, GG_Q6_K = 14, GG_BF16 = 30
+};
+
+typedef struct {
+    qfmt_t   fmt;
+    int      M, K;      // logical rows, cols
+    int      Mp;        // rows padded to a multiple of QF_PAD so row guards scale
+    int      nb;        // scale entries per row
+    // ONE allocation per tensor; see qf_alloc()/qf_free().  `raw` is the
+    // malloc base when a tensor is sliced into independent owners.
+    void     *raw;
+    uint16_t *sc;       // [M*nb] fp16 scales (decoded in-kernel; cvt.f16 is broken on sm_30)
+    uint16_t *mn;       // [M*nb] fp16, already negated; or NULL
+    uint8_t *q;         // packed quants (NULL for QF_F32 -> use fp32 in sc? no)
+    float   *f32;       // [M*K] only for QF_F32
+    float   *f32_il;    // optional interleaved copy for the GPU (see mat_deinterleave_qgate)
+    void    *raw_il;    // optional interleaved packed block (quantized q|gate, GPU only)
+    float   *scf;       // [Mp*nb] fp32 copy of sc for the CPU hot path
+    float   *mnf;       // [Mp*nb] fp32 copy of mn (or NULL)
+} QTensor;
+
+int    qf_ggml_is_matrix_type(int t);
+size_t qf_ggml_block_vals(int t);
+size_t qf_ggml_block_bytes(int t);
+const char *qf_name(qfmt_t f);
+
+// Repack raw ggml row-major data [M][K] into internal layout.
+int  qf_repack(QTensor *t, int ggml_type, const uint8_t *src, int M, int K);
+void qf_free(QTensor *t);
+
+// CPU helpers (reference / validation)
+void qf_row_f32(const QTensor *t, int row, float *out);
+void qf_build_scf(const QTensor *t);   // fill scf/mnf (fp32 scale copies)
+void qf_gemv_cpu(const QTensor *t, const float *x, float *y);
+// B rows at once: one weight pass for the whole batch (CPU prefill).
+void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y);
+// Exact int16 reference (no int8 activation quantisation); used by tests and
+// by KLLM_CPU_ACCURATE=1.
+void qf_gemv_cpu_ref(const QTensor *t, const float *x, float *y);
+// Worker-thread count for qf_gemv_cpu (<= 1 = disabled). Defaults to the
+// online CPU count, capped at 8; KLLM_THREADS overrides.
+void qf_set_threads(int n);
+int  qf_threads(void);
+
+float qf_half2float(uint16_t h);
+uint16_t qf_float2half(float f);
+
+#endif

@@ -1,0 +1,49 @@
+# Build artifacts
+*.o
+*.ptx
+*.d
+
+# Binaries
+tools/engine
+tools/chat
+tools/serve
+tools/kepler
+tools/bench_bw
+tools/budget
+tools/check_quant
+tools/dump_row
+tools/ref_dump
+tools/sweep_model
+tools/tokenize
+tools/lint_ptx
+tests/test_fmt
+tests/test_matrix
+tests/test_logits
+tests/test_ops
+tests/test_attn
+tests/test_attn_q8
+tests/test_config
+tests/test_gemv_cpu_b
+tests/test_embed
+tests/test_think
+tests/test_jsongram
+tests/test_gemv_b
+tests/test_snapshot
+tests/test_prefill_b
+tests/test_prefill_hyb
+tests/test_offload
+tests/test_logits
+tests/test_attn_q8
+
+# Distribution
+dist/
+*.tar.gz
+
+# Models are never part of the repo
+models/*
+!models/.gitkeep
+
+# Editor / OS
+*.swp
+*~
+.DS_Store
