@@ -96,10 +96,10 @@ The LM head (248320×1024) runs at 22.1 GB/s, about 90% of the measured
 
 ## Documentation
 
-- [README](../README.md) — English overview and benchmarks.
-- [README.ru.md](../README.ru.md) — русская версия.
-- [INSTALL.md](../INSTALL.md) — install, configuration, troubleshooting.
-- [docs/beginner.ru.md](beginner.ru.md) — пошаговая инструкция для новичков.
-- [docs/architecture.md](architecture.md) — decode step, memory, profile.
-- [docs/acceptance.md](acceptance.md) — correctness gates.
-- [docs/open-issues.md](open-issues.md) — known defects and roadmap.
+- [README](https://github.com/semenchikpaha/kepler-llm/blob/main/README.md) — English overview and benchmarks.
+- [README.ru.md](https://github.com/semenchikpaha/kepler-llm/blob/main/README.ru.md) — русская версия.
+- [INSTALL.md](https://github.com/semenchikpaha/kepler-llm/blob/main/INSTALL.md) — install, configuration, troubleshooting.
+- [docs/beginner.ru.md](https://github.com/semenchikpaha/kepler-llm/blob/main/docs/beginner.ru.md) — пошаговая инструкция для новичков.
+- [docs/architecture.md](https://github.com/semenchikpaha/kepler-llm/blob/main/docs/architecture.md) — decode step, memory, profile.
+- [docs/acceptance.md](https://github.com/semenchikpaha/kepler-llm/blob/main/docs/acceptance.md) — correctness gates.
+- [docs/open-issues.md](https://github.com/semenchikpaha/kepler-llm/blob/main/docs/open-issues.md) — known defects and roadmap.

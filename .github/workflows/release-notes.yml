@@ -1,0 +1,30 @@
+name: sync-release-notes
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'docs/release-v*.md'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update the body of an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for notes in docs/release-v*.md; do
+            tag="$(basename "$notes" .md)"
+            tag="${tag#release-}"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release edit "$tag" --notes-file "$notes"
+              echo "updated $tag"
+            fi
+          done
