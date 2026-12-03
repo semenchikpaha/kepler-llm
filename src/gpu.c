@@ -277,7 +277,17 @@ int gpu_init(void) {
     if (!cuInit || !cuDeviceGet || !cuCtxCreate || !cuModuleLoadData || !cuModuleGetFunction ||
         !cuMemAlloc || !cuMemcpyHtoD || !cuMemcpyDtoH || !cuLaunchKernel || !cuCtxSynchronize) return -1;
     CUdevice dev; CUcontext ctx;
-    if (cuInit(0)) { snprintf(errbuf, sizeof errbuf, "cuInit failed"); return -1; }
+    CUresult rc = cuInit(0);
+    if (rc) {
+        if (rc == 802)   // CUDA_ERROR_SYSTEM_NOT_YET_INITIALIZED
+            snprintf(errbuf, sizeof errbuf,
+                     "cuInit failed: error 802. On some Kepler cards this is a known "
+                     "driver 470 userspace bug (nvidia-smi works, CUDA does not). "
+                     "See INSTALL.md; CPU mode still works with KLLM_CPU=1");
+        else
+            snprintf(errbuf, sizeof errbuf, "cuInit failed: %d", (int)rc);
+        return -1;
+    }
     if (cuDeviceGet(&dev, 0)) { snprintf(errbuf, sizeof errbuf, "no device"); return -1; }
     if (cuCtxCreate(&ctx, 0, dev)) { snprintf(errbuf, sizeof errbuf, "ctx create failed"); return -1; }
     g_dev = dev;
