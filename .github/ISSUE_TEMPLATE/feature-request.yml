@@ -1,0 +1,58 @@
+name: Feature request
+description: Suggest a model, backend, API endpoint, or hardware target
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        kepler-llm stays deliberately small. Before proposing a large change,
+        describe the use case and why the existing tools do not cover it.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and where does kepler-llm get in the way?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: A command, API endpoint, model family, or hardware target
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing flags, other engines, or workarounds
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Model architecture / GGUF
+        - GPU kernels / PTX
+        - CPU path
+        - Chat CLI
+        - HTTP API
+        - Build / install
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I checked docs/open-issues.md and existing issues.
+          required: true

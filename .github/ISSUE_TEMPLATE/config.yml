@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Install and troubleshooting
+    url: https://github.com/semenchikpaha/kepler-llm/blob/main/INSTALL.md
+    about: Driver setup, build failures, VRAM sizing and known error codes
+  - name: Beginner guide (Russian)
+    url: https://github.com/semenchikpaha/kepler-llm/blob/main/docs/beginner.ru.md
+    about: Step-by-step setup for people new to Linux and local LLMs

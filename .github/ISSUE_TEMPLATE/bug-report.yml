@@ -1,0 +1,90 @@
+name: Bug report
+description: Something crashed, hung, or produced wrong output
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please include the exact command and enough
+        environment detail to reproduce the problem. If the model output is
+        wrong, say which prompt and what you expected.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The actual behaviour, including any error message
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Start from a clean checkout or the installed binary
+      render: shell
+      placeholder: |
+        make -j"$(nproc)"
+        ./tools/chat -m ~/models/model.gguf --ctx 2048 -p "Hello"
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver
+      placeholder: GeForce GT 740M, 470.256.02
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, kernel and compiler
+      placeholder: Ubuntu 26.04, 7.2.6-070206-generic, GCC 15.2
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model and quantization
+      placeholder: Qwen3.5-0.8B-MTP-Q4_K_M.gguf
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: kepler-llm version or commit
+      description: Output of `git rev-parse --short HEAD` or the release tag
+      placeholder: v0.1.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Full stderr, including the `[gpu]` lines and any warning
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues for the same problem.
+          required: true
+        - label: I can reproduce it with the command above.
+          required: true

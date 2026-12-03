@@ -55,8 +55,12 @@ Verified on that machine with Qwen3.5-0.8B Q4_K_M:
 
 | metric | kepler-llm | llama.cpp Vulkan | llama.cpp CPU (4 threads) |
 |---|---:|---:|---:|
-| decode (short ctx) | **21.4 tok/s** (46.8 ms/tok) | 9.51 tok/s | 8.12 tok/s |
+| decode (ctx≈0, graph) | **21.4 tok/s** (46.8 ms/tok) | 9.51 tok/s | 8.12 tok/s |
 | prefill, ~1k tokens | 28.4 tok/s | 7.0 tok/s | — |
+
+21.4 tok/s is the decode-only ceiling at near-zero context with the CUDA graph
+enabled. A real chat at context 2048 measures 19.3–19.7 tok/s; see the table
+below.
 
 A Qwen3.5-2B Q4_0 model also fits entirely in the same 2 GB and decodes at
 **10.3 tok/s**. The LM head (248320×1024) runs at 22.1 GB/s, ~90% of the

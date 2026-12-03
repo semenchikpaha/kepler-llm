@@ -1,0 +1,129 @@
+name: Hardware report
+description: Share kepler-llm results on your GPU or help debug a Kepler/Maxwell/Pascal machine
+title: "[hardware] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing kepler-llm on real hardware. A report is most useful
+        when it includes the exact GPU, driver, model and the measured numbers.
+        Please do not paste secrets or API tokens.
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU model
+      description: As printed by nvidia-smi -L
+      placeholder: NVIDIA GeForce GT 740M
+    validations:
+      required: true
+
+  - type: dropdown
+    id: cc
+    attributes:
+      label: Compute capability
+      description: From `kepler info` or the GPU spec sheet
+      options:
+        - sm_30 (Kepler)
+        - sm_35 (Kepler)
+        - sm_50 (Maxwell)
+        - sm_52 (Maxwell)
+        - sm_61 (Pascal)
+        - sm_75 (Turing)
+        - sm_86 (Ampere)
+        - other / not sure
+    validations:
+      required: true
+
+  - type: input
+    id: vram
+    attributes:
+      label: VRAM
+      placeholder: 2 GB
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: NVIDIA driver
+      description: Version from `nvidia-smi` (for example 470.256.02)
+      placeholder: 470.256.02
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, kernel and compiler
+      placeholder: Ubuntu 26.04, 7.2.6-070206-generic, GCC 15.2
+    validations:
+      required: true
+
+  - type: input
+    id: cpu
+    attributes:
+      label: CPU and RAM
+      placeholder: Core i3-3217U, 8 GB
+    validations:
+      required: false
+
+  - type: input
+    id: model
+    attributes:
+      label: Model and quantization
+      description: The GGUF file name is enough
+      placeholder: Qwen3.5-0.8B-MTP-Q4_K_M.gguf
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and settings
+      description: Paste the exact command, including --ctx and --n-gpu-layers
+      render: shell
+      placeholder: ./tools/chat -m ~/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf --ctx 2048 -p "Name one color."
+    validations:
+      required: true
+
+  - type: textarea
+    id: numbers
+    attributes:
+      label: Measurements
+      description: Decode and prefill tok/s, plus the first-token time if you have them
+      placeholder: |
+        prefill: 28.4 tok/s
+        decode: 19.5 tok/s
+        first token: 2 ms
+    validations:
+      required: true
+
+  - type: textarea
+    id: correctness
+    attributes:
+      label: Correctness check
+      description: Output of `make test`, `test_fmt`, or a short prompt with the produced text
+      render: shell
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Anything printed by the engine, including warnings
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I read the troubleshooting section in INSTALL.md and docs/beginner.ru.md.
+          required: true
+        - label: I removed private data from the logs.
+          required: true
