@@ -229,16 +229,17 @@ e("    bra STLOOP;")
 e("STDONE:")
 e("    bar.sync 0;")
 
-# sum(x) over this lane's slice, per token
-for b in range(B):
-    e(f"    mov.f32 {XS(b)}, 0f00000000;")
-    for j in range(NVL):
-        e(f"    mul.lo.u32 %r39, {j * B + b}, 32;")
-        e("    add.u32 %r39, %r39, %r6;")
-        e("    shl.b32 %r39, %r39, 2;")
-        e("    add.u32 %r39, %r39, %r20;")
-        e("    ld.shared.f32 %f127, [%r39];")
-        e(f"    add.f32 {XS(b)}, {XS(b)}, %f127;")
+# sum(x) over this lane's slice, per token.  Every slot for this lane is a
+# compile-time offset from xs + 4*lane, so the whole pass is one address and
+# NVL*B immediate-offset loads instead of four instructions per element.
+# One shared base for this lane: every slot is xs + 4*lane + constant.
+e("    mad.lo.u32 %r39, %r6, 4, %r20;")
+if HM:
+    for b in range(B):
+        e(f"    mov.f32 {XS(b)}, 0f00000000;")
+        for j in range(NVL):
+            e(f"    ld.shared.f32 %f127, [%r39+{(j * B + b) * 128}];")
+            e(f"    add.f32 {XS(b)}, {XS(b)}, %f127;")
 
 for r in range(R):
     qw = "%r12"
@@ -268,17 +269,9 @@ for r in range(R):
             e(f"    cvt.rn.f32.s32 {TW0}, %r42;")
             e(f"    cvt.rn.f32.s32 {TW1}, %r43;")
             for b in range(B):
-                e(f"    mul.lo.u32 %r39, {b4 * B + b}, 32;")
-                e("    add.u32 %r39, %r39, %r6;")
-                e("    shl.b32 %r39, %r39, 2;")
-                e("    add.u32 %r39, %r39, %r20;")
-                e("    ld.shared.f32 %f127, [%r39];")
+                e(f"    ld.shared.f32 %f127, [%r39+{(b4 * B + b) * 128}];")
                 e(f"    fma.rn.f32 {ACC(r, b)}, {TW0}, %f127, {ACC(r, b)};")
-                e(f"    mul.lo.u32 %r39, {(4 + b4) * B + b}, 32;")
-                e("    add.u32 %r39, %r39, %r6;")
-                e("    shl.b32 %r39, %r39, 2;")
-                e("    add.u32 %r39, %r39, %r20;")
-                e("    ld.shared.f32 %f127, [%r39];")
+                e(f"    ld.shared.f32 %f127, [%r39+{((4 + b4) * B + b) * 128}];")
                 e(f"    fma.rn.f32 {ACC(r, b)}, {TW1}, %f127, {ACC(r, b)};")
         else:
             if SGN:
@@ -286,11 +279,7 @@ for r in range(R):
                 e("    shr.s32 %r41, %r41, 24;")
             e(f"    cvt.rn.f32.s32 {TW0}, %r41;")
             for b in range(B):
-                e(f"    mul.lo.u32 %r39, {b4 * B + b}, 32;")
-                e("    add.u32 %r39, %r39, %r6;")
-                e("    shl.b32 %r39, %r39, 2;")
-                e("    add.u32 %r39, %r39, %r20;")
-                e("    ld.shared.f32 %f127, [%r39];")
+                e(f"    ld.shared.f32 %f127, [%r39+{(b4 * B + b) * 128}];")
                 e(f"    fma.rn.f32 {ACC(r, b)}, {TW0}, %f127, {ACC(r, b)};")
     for b in range(B):
         e(f"    fma.rn.f32 {RD(r, b)}, {FSC}, {ACC(r, b)}, {RD(r, b)};")
