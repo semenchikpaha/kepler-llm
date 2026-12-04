@@ -138,7 +138,12 @@ static int g_W[QF_NFMT] = { [QF_Q4] = 4, [QF_Q4K] = 4, [QF_Q5K] = 4, [QF_Q6K] = 
 // Batched kernels can need a different tile than the single-row one: Q8 uses
 // R=8, but B=4 with R=8 needs 292 registers on sm_30. The B=4 Q8 kernel is
 // generated as R=4W4 instead, so remember the tile actually loaded.
-static int g_Rb[QF_NFMT][3], g_Wb[QF_NFMT][3];
+static int g_Rb[QF_NFMT][15], g_Wb[QF_NFMT][15];
+// Shared-memory batched tile (kernels/gen_gemm_smem.py). For B>=3 the x tile
+// lives in shared memory instead of registers, so the 63-register cap no longer
+// limits the batch width. Measured best tile for q4k/q5k/q6k on this card.
+static int g_Rs[QF_NFMT] = { [QF_Q4K] = 2, [QF_Q5K] = 2, [QF_Q6K] = 2 };
+static int g_Ws[QF_NFMT] = { [QF_Q4K] = 32, [QF_Q5K] = 32, [QF_Q6K] = 32 };
 
 // Launch geometry space shared by the per-shape tuner and tools/sweep_model.
 // 8:8 is deliberately absent: measured 2x slower than 4:4 on every format
@@ -207,8 +212,8 @@ const char *kllm_kernels_dir(void) {
 static CUfunction fn[QF_NFMT];
 static int fn_ok[QF_NFMT];
 // Batched (B>=2) variants: same weights, same launch geometry, B inputs.
-static CUfunction fnb[QF_NFMT][3];   // indexed by B-2 for B = 2,3,4
-static int fnb_ok[QF_NFMT][3];
+static CUfunction fnb[QF_NFMT][15];   // indexed by B-2
+static int fnb_ok[QF_NFMT][15];
 
 static double now_ms(void) { return kllm_now_ms(); }
 
@@ -228,7 +233,7 @@ int gpu_set_launch(int R, int W) {   // explicit override for every format
 }
 int gpu_set_launch_fmt(qfmt_t f, int R, int W) {
     g_R[f] = R; g_W[f] = W; fn_ok[f] = 0;
-    for (int b = 0; b < 3; b++) fnb_ok[f][b] = 0;
+    for (int b = 0; b < 15; b++) fnb_ok[f][b] = 0;
     return 0;
 }
 
@@ -341,7 +346,7 @@ static CUfunction get_fn(qfmt_t f) {
 // identical to the single-token kernel -- only the body repeats the FMA over B
 // input rows, so the weight load and the nibble/scale decode are amortised.
 static CUfunction get_fnb(qfmt_t f, int B) {
-    if (B < 2 || B > 4) { snprintf(errbuf, sizeof errbuf, "unsupported batch %d", B); return NULL; }
+    if (B < 2 || B > 16) { snprintf(errbuf, sizeof errbuf, "unsupported batch %d", B); return NULL; }
     int bi = B - 2;
     if (fnb_ok[f][bi]) return fnb[f][bi];
     const char *base = fmt_file(f);
@@ -349,6 +354,16 @@ static CUfunction get_fnb(qfmt_t f, int B) {
     char path[512];
     int rr = g_R[f], ww = g_W[f];
     snprintf(path, sizeof path, "%s/gemv_b%d_%s_R%dW%d.ptx", kllm_kernels_dir(), B, base + 5, rr, ww);
+    // B>=3: prefer the shared-memory tile when this format has one. It keeps the
+    // batch width off the 63-register budget; the register kernel stays the B=2
+    // path and the fallback for formats without a shared-memory generator.
+    if (B >= 3 && g_Rs[f] > 0) {
+        int sr = g_Rs[f], sw = g_Ws[f];
+        char spath[512];
+        snprintf(spath, sizeof spath, "%s/gemv_b%d_%s_R%dW%d.ptx", kllm_kernels_dir(), B, base + 5, sr, sw);
+        FILE *sfp = fopen(spath, "rb");
+        if (sfp) { fclose(sfp); rr = sr; ww = sw; snprintf(path, sizeof path, "%s", spath); }
+    }
     FILE *fp = fopen(path, "rb");
     if (!fp && B == 4 && f == QF_Q8) {
         rr = 4; ww = 4;
@@ -391,7 +406,7 @@ static int launch_b(GpuTensor *g, unsigned long long xdev, unsigned long long yd
 int gpu_gemv_b_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev, int B) {
     errbuf[0] = 0;
     if (B == 1) return gpu_gemv_dev(g, xdev, ydev);
-    if (B < 2 || B > 4) { snprintf(errbuf, sizeof errbuf, "unsupported batch %d", B); return -1; }
+    if (B < 2 || B > 16) { snprintf(errbuf, sizeof errbuf, "unsupported batch %d", B); return -1; }
     if (!get_fnb(g->fmt, B)) {
         // A missing batched .ptx must never turn into silent zeros: run B
         // single-row launches instead. The caller (prefill) keeps its state

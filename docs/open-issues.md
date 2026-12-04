@@ -74,7 +74,7 @@ interleaved mrope. Не блокирует текстовый инференс �
 
 Сделано: GPU `gemv_b2`/`gemv_b4` (`tests/test_gemv_b`), CPU `qf_gemv_cpu_b`
 (`tests/test_gemv_cpu_b`), `qw_forward_cpu_part_batch`, hybrid prefill
-(CPU-префикс + GPU-suffix одним проходом), см. `docs/state.md` §1.2/§1.2.1.
+(CPU-префикс + GPU-suffix одним проходом), см. `docs/state.md` §1.2/§1.2.2.
 Итог prefill: f32 20/24 ×1.73, v64 12/24 ×1.67 к пошаговому; генерация
 побитово та же. MTP по-прежнему не окупается (~1.1x на токен в B=2, verify
 2 токенов ≈ 0.9 стоимости двух обычных + draft), поэтому выключен.

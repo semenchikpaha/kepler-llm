@@ -41,7 +41,13 @@ BCONFIGS ?= 1:2 1:4 2:2 2:4 4:2 4:4 4:8 8:4
 # B=4 with R=4 needs the folded (2-chain) accumulator plan; keep R*B <= 16.
 B4CONFIGS ?= 1:2 1:4 2:2 2:4 4:2 4:4 4:8
 GENB    := kernels/gen_gemv_b.py
+GENSMEM := kernels/gen_gemm_smem.py
 BS      ?= 2
+# Shared-memory batched kernels for B=3..8. Only the formats the generator
+# supports are emitted; gpu.c falls back to per-row launches otherwise.
+SMB      ?= 3 4 5 6 7 8
+SMFMTS   ?= q4k q5k q6k
+SMRW     ?= 2:32
 
 BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tools/bench_bw tools/sweep_model tools/budget
 
@@ -75,7 +81,15 @@ kernels: $(GEN) $(GENF) $(GENB) $(OPS_PTX)
 	        $(PY) $(GENB) $$f $$r $$w kernels/gemv_b4_$${f}_R$${r}W$${w}.ptx $(SM) 4 >/dev/null; \
 	    done; \
 	done
-	@echo "kernels: $(CONFIGS) + batched $(BCONFIGS)/b4 + ops"
+	@for b in $(SMB); do \
+	    for c in $(SMRW); do \
+	        r=$${c%%:*}; w=$${c##*:}; \
+	        for f in $(SMFMTS); do \
+	            $(PY) $(GENSMEM) $$f $$r $$w kernels/gemv_b$${b}_$${f}_R$${r}W$${w}.ptx $(SM) $$b >/dev/null; \
+	        done; \
+	    done; \
+	done
+	@echo "kernels: $(CONFIGS) + batched $(BCONFIGS)/b4 + smem $(SMB) + ops"
 
 $(OPS_PTX): kernels/gen_ops.py
 	$(PY) $< $@ $(SM)

@@ -57,7 +57,7 @@ Verified on that machine with Qwen3.5-0.8B Q4_K_M:
 | metric | kepler-llm | llama.cpp Vulkan, default | llama.cpp Vulkan, `-b 128 -ub 64` | llama.cpp CPU (4 threads) |
 |---|---:|---:|---:|---:|
 | decode (ctx≈0, graph) | **21.4 tok/s** (46.8 ms/tok) | 9.5 tok/s | 9.4–9.6 tok/s | 8.12 tok/s |
-| prefill, ~1k tokens | 28.4 tok/s | ~7 tok/s | 61.4 tok/s | — |
+| prefill, ~1k tokens | 36.8 tok/s | ~7 tok/s | 61.4 tok/s | — |
 
 21.4 tok/s is the decode-only ceiling at near-zero context with the CUDA graph
 enabled. A real chat at context 2048 measures 19.3–19.7 tok/s; see the table
@@ -72,9 +72,10 @@ around 9.5 tok/s either way.
 
 So the honest picture is: **kepler-llm is roughly 2× faster at generation in
 any configuration**, beats stock Vulkan at reading, and loses to hand-tuned
-llama.cpp at reading by about 2×. The reason is architectural: batched prefill
-here is B=2 versus ubatch 64 in llama.cpp. Wide batched prefill is a known
-limitation and the next step, not a hidden defect.
+llama.cpp at reading by about 1.7×. The reason is architectural: batched
+prefill here is B=6 versus ubatch 64 in llama.cpp, and the per-token GDN scan
+and KV append still run one token at a time. Wider tiles are the next step, not
+a hidden defect.
 
 A Qwen3.5-2B Q4_0 model also fits entirely in the same 2 GB and decodes at
 **10.3 tok/s**. The LM head (248320×1024) runs at 22.1 GB/s, ~90% of the
@@ -85,7 +86,7 @@ Chat and HTTP API, greedy, short prompts, context 2048:
 
 | path | model | prefill | decode |
 |---|---|---:|---:|
-| `kepler chat` | 0.8B Q4_K_M | 31.6 tok/s | 19.3 tok/s |
+| `kepler chat` | 0.8B Q4_K_M | 38.1 tok/s | 19.3 tok/s |
 | `/api/chat` | 0.8B Q4_K_M | 32.1 tok/s | 19.5 tok/s |
 | `/api/generate` (raw) | 0.8B Q4_K_M | 30.2 tok/s | 19.7 tok/s |
 | `kepler chat` | 2B Q4_0 | 15.1 tok/s | 10.2 tok/s |
@@ -254,6 +255,7 @@ hardware here; reports from other cards are very welcome.
 | `KLLM_SM=30` | PTX target at build time (`35`/`50`/`52`/`61`/`75`/`86`) |
 | `KLLM_GPU_LAYERS=N` | layers kept on the GPU (`0` = CPU only) |
 | `KLLM_PREFILL_B=N` | CPU prefill chunk size (1..4) |
+| `KLLM_GBATCH_B=N` | GPU prefill batch width, default 6 (2..6) |
 | `KLLM_GBATCH=1/0` | force GPU batched prefill on/off |
 | `KLLM_CPU_ACCURATE=1` | use the exact int16 CPU GEMV path |
 

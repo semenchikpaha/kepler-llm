@@ -299,16 +299,29 @@ int qw_forward_gpu_greedy(QwModel *m, QwState *st, QwGpu *G, int token, int pos)
 // projections consume [B][K] and produce [B][M]. Everything inherently
 // sequential per token (conv ring, GDN scan, KV append + attention) still runs
 // token by token, in order, so the recurrent state stays exact.
-// Prefill batch width. B=4 kernels exist and pass test_gemv_b, but on this card
-// B=4 measured *slower* than B=2 (12.9 vs 28.4 tok/s at ~1k), so the runtime
-// stays at the proven B=2 until the per-row state/attention loop is batched too.
-#define BB_CAP 2
+// Prefill batch width. B=4 register-batched kernels measured slower than B=2 on
+// this card (63-register cap spills accumulators), but the shared-memory tiles
+// (gen_gemm_smem.py) keep x out of registers and B=6 is the sweet spot: one
+// weight pass per 6 tokens, lmem=8 bytes/lane. Narrower batches stay correct via
+// the same fallback path.
+#define BB_CAP 6
 typedef struct {
     int cap;
     unsigned long long x, xn, attn, qkv_raw, qkv, z, out, fg, fu, decay, bt, q, k, v;
     size_t dx, dxn, dattn, dqr, dq, dz, dout, dfg, dfu, ddec, dbt, dqq, dkk, dvv;
 } BatchBuf;
 static BatchBuf BB;
+
+// Runtime batch width for A/B measurements; defaults to the compiled cap.
+static int bb_cap(void) {
+    static int c = -1;
+    if (c < 0) {
+        const char *v = getenv("KLLM_GBATCH_B");
+        int n = v ? atoi(v) : 0;
+        c = (n >= 1 && n <= BB_CAP) ? n : BB_CAP;
+    }
+    return c;
+}
 
 static void bb_release(void) {
     gpu_ops_free(BB.x); gpu_ops_free(BB.xn); gpu_ops_free(BB.attn);
@@ -519,8 +532,9 @@ void qw_forward_gpu_prefill_batch(QwModel *m, QwState *st, QwGpu *G,
 
     int done = 0;
     while (done < n) {
-        int nb = n - done; if (nb > BB.cap) nb = BB.cap;
-        // Only B=1/2/4 kernels exist; a remainder of 3 is split as 2+1.
+        int nb = n - done; if (nb > bb_cap()) nb = bb_cap();
+        // A remainder of 3 is split as 2+1: the batch kernels for B=3 exist
+        // only for q4k/q5k/q6k, and a 2+1 tail is never worse than a fallback.
         if (nb == 3) nb = 2;
         for (int j = 0; j < nb; j++) {
             qw_embed_row(m, tokens[done + j], xh);
@@ -545,7 +559,7 @@ void qw_forward_gpu_suffix_prefill_batch(QwModel *m, QwGpu *G,
     }
     int done = 0;
     while (done < n) {
-        int nb = n - done; if (nb > BB.cap) nb = BB.cap;
+        int nb = n - done; if (nb > bb_cap()) nb = bb_cap();
         if (nb == 3) nb = 2;
         for (int j = 0; j < nb; j++)
             gpu_mem_h2d_async(BB.x + (size_t)j * BB.dx * 4,
@@ -564,7 +578,7 @@ static void gpu_hidden_chunks(QwModel *m, QwGpu *G, int il_start,
     const int E = m->hp.n_embd;
     int done = 0;
     while (done < n) {
-        int nb = n - done; if (nb > BB.cap) nb = BB.cap;
+        int nb = n - done; if (nb > bb_cap()) nb = bb_cap();
         if (nb == 3) nb = 2;
         for (int j = 0; j < nb; j++) {
             if (tokens) {
