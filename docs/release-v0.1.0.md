@@ -57,8 +57,15 @@ GCC 15.2. Qwen3.5-0.8B Q4_K_M:
 
 The 21.4 tok/s figure is the decode-only ceiling at near-zero context with the
 CUDA graph enabled; a real chat at ctx 2048 lands at 19.3–19.7 tok/s. Against
-llama.cpp on the same laptop, the ceiling is 21.4 vs 9.51 tok/s (Vulkan) and
-8.12 tok/s (CPU, 4 threads); prefill at ~1k tokens is 28.4 vs 7.0 tok/s.
+llama.cpp on the same laptop, the ceiling is 21.4 vs ~9.5 tok/s (Vulkan) and
+8.12 tok/s (CPU, 4 threads). Generation is ~2× faster in every configuration.
+
+Prefill needs two numbers, not one. With stock `ubatch 512`, Vulkan on Kepler
+collapses to ~7 tok/s at ~1k tokens (and to 3.8 at pp256): 28.4 vs ~7. With a
+hand-set `-ub 64`, the same llama.cpp reaches 61.4 tok/s and beats kepler-llm's
+28.4.
+The reason is that kepler-llm currently does batched prefill with B=2.
+Wide batched prefill is a known limitation and the next step.
 
 Other configurations:
 
