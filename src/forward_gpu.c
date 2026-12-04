@@ -304,7 +304,7 @@ int qw_forward_gpu_greedy(QwModel *m, QwState *st, QwGpu *G, int token, int pos)
 // (gen_gemm_smem.py) keep x out of registers and B=6 is the sweet spot: one
 // weight pass per 6 tokens, lmem=8 bytes/lane. Narrower batches stay correct via
 // the same fallback path.
-#define BB_CAP 6
+#define BB_CAP 7
 typedef struct {
     int cap;
     unsigned long long x, xn, attn, qkv_raw, qkv, z, out, fg, fu, decay, bt, q, k, v;

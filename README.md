@@ -57,7 +57,7 @@ Verified on that machine with Qwen3.5-0.8B Q4_K_M:
 | metric | kepler-llm | llama.cpp Vulkan, default | llama.cpp Vulkan, `-b 128 -ub 64` | llama.cpp CPU (4 threads) |
 |---|---:|---:|---:|---:|
 | decode (ctx≈0, graph) | **21.4 tok/s** (46.8 ms/tok) | 9.5 tok/s | 9.4–9.6 tok/s | 8.12 tok/s |
-| prefill, ~1k tokens | 39.3 tok/s | ~7 tok/s | 61.4 tok/s | — |
+| prefill, ~1k tokens | 40.5 tok/s | ~7 tok/s | 61.4 tok/s | — |
 
 21.4 tok/s is the decode-only ceiling at near-zero context with the CUDA graph
 enabled. A real chat at context 2048 measures 19.3–19.7 tok/s; see the table
@@ -72,7 +72,7 @@ around 9.5 tok/s either way.
 
 So the honest picture is: **kepler-llm is roughly 2× faster at generation in
 any configuration**, beats stock Vulkan at reading, and loses to hand-tuned
-llama.cpp at reading by about 1.6×. The reason is architectural: batched
+llama.cpp at reading by about 1.5×. The reason is architectural: batched
 prefill here is B=6 versus ubatch 64 in llama.cpp; the GDN scan inside a chunk
 is now one launch but still walks the tokens in order, and the KV append runs
 one token at a time. Wider tiles are the next step, not a hidden defect.
