@@ -51,13 +51,13 @@ static void emit_token(QwModel *m, QwGpu *G, int with_head) {
             gpu_ops_conv_silu(G->d_qkv, G->d_qkv_raw, GL->d_conv1d, GL->d_conv_state, CD);
             gpu_ops_gdn_prep(GL->d_w_alpha, GL->d_w_beta, G->d_xn, GL->d_dt,
                              GL->d_ssm_a, G->d_decay, G->d_bt, VH, E);
-            gpu_ops_l2norm(G->d_qkv, KD, VH, eps);
-            gpu_ops_l2norm(G->d_qkv + (unsigned long long)KEYD * 4, KD, VH, eps);
+            gpu_ops_l2norm(G->d_qkv, KD, h->ssm_n_group, eps);
+            gpu_ops_l2norm(G->d_qkv + (unsigned long long)KEYD * 4, KD, h->ssm_n_group, eps);
             PMARK(P_GOPS);
             gpu_ops_gdn_dev(DPTR(G->gdn_state[il]),
                             G->d_qkv, G->d_qkv + (unsigned long long)KEYD * 4,
                             G->d_qkv + (unsigned long long)2 * KEYD * 4,
-                            G->d_decay, G->d_bt, KD, VH, G->d_out);
+                            G->d_decay, G->d_bt, KD, VH, h->ssm_n_group, G->d_out);
             gpu_ops_gated_rmsnorm(G->d_out, G->d_z, GL->d_ssm_norm, VH, KD, eps);
             gpu_gemv_dev(&GL->w_ssm_out, G->d_out, G->d_attn);
             PMARK(P_GGEMV);
@@ -65,8 +65,8 @@ static void emit_token(QwModel *m, QwGpu *G, int with_head) {
             // [q_0..q_{H-1}|gate_0..gate_{H-1}] out of the deinterleaved wq;
             // the attention kernels form the sigmoid gate themselves.
             unsigned long long dqg = G->d_qkv;
-            unsigned long long dkk = dqg + (unsigned long long)(H * D * 2) * 4;
-            unsigned long long dvv = dkk + (unsigned long long)(KVH * D) * 4;
+            unsigned long long dkk = G->d_k;
+            unsigned long long dvv = G->d_v;
             gpu_gemv_dev(&GL->wq, G->d_xn, dqg);
             gpu_gemv_dev(&GL->wk, G->d_xn, dkk);
             gpu_gemv_dev(&GL->wv, G->d_xn, dvv);
@@ -260,6 +260,9 @@ int qw_forward_gpu_greedy(QwModel *m, QwState *st, QwGpu *G, int token, int pos)
 // projections consume [B][K] and produce [B][M]. Everything inherently
 // sequential per token (conv ring, GDN scan, KV append + attention) still runs
 // token by token, in order, so the recurrent state stays exact.
+// Prefill batch width. B=4 kernels exist and pass test_gemv_b, but on this card
+// B=4 measured *slower* than B=2 (12.9 vs 28.4 tok/s at ~1k), so the runtime
+// stays at the proven B=2 until the per-row state/attention loop is batched too.
 #define BB_CAP 2
 typedef struct {
     int cap;
@@ -283,8 +286,11 @@ static int bb_ensure(const QwHparams *h) {
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
     const int KEYD = KD * h->ssm_n_group;
     const int CD = KEYD * 2 + h->ssm_d_inner;
+    // GDN writes one vector per value head (ssm_d_inner); attention writes
+    // n_embd. 4B has 4096 vs 2560, so KEYD (grouped q/k) is too small.
     size_t dx = E, dxn = E, dattn = E, dqr = CD, dq = CD, dz = h->ssm_d_inner,
-           dout = KEYD, dfg = F, dfu = F, ddec = VH, dbt = VH,
+           dout = E > h->ssm_d_inner ? E : h->ssm_d_inner,
+           dfg = F, dfu = F, ddec = VH, dbt = VH,
            dqq = (size_t)H * D * 2, dkk = (size_t)KVH * D, dvv = (size_t)KVH * D;
     if (BB.cap == BB_CAP && BB.dx == dx && BB.dz == dz && BB.dqq == dqq &&
         BB.dkk == dkk && BB.dvv == dvv && BB.dout == dout && BB.dfg == dfg) return 0;
@@ -347,13 +353,13 @@ static void prefill_batch_rows(QwModel *m, QwGpu *G, int il_start, int nb, int p
                                  BB.xn + (size_t)j * BB.dxn * 4, GL->d_dt, GL->d_ssm_a,
                                  BB.decay + (size_t)j * BB.ddec * 4,
                                  BB.bt + (size_t)j * BB.dbt * 4, VH, E);
-                gpu_ops_l2norm(qkv, KD, VH, eps);
-                gpu_ops_l2norm(qkv + (unsigned long long)KEYD * 4, KD, VH, eps);
+                gpu_ops_l2norm(qkv, KD, h->ssm_n_group, eps);
+                gpu_ops_l2norm(qkv + (unsigned long long)KEYD * 4, KD, h->ssm_n_group, eps);
                 gpu_ops_gdn_dev(DPTR(G->gdn_state[il]),
                                 qkv, qkv + (unsigned long long)KEYD * 4,
                                 qkv + (unsigned long long)2 * KEYD * 4,
                                 BB.decay + (size_t)j * BB.ddec * 4,
-                                BB.bt + (size_t)j * BB.dbt * 4, KD, VH, oj);
+                                BB.bt + (size_t)j * BB.dbt * 4, KD, VH, h->ssm_n_group, oj);
                 gpu_ops_gated_rmsnorm(oj, zj, GL->d_ssm_norm, VH, KD, eps);
             }
             PMARK(P_GOPS);

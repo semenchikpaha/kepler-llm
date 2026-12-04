@@ -66,11 +66,11 @@ int gpu_ops_l2norm(unsigned long long x, int kdim, int nheads, float eps) {
 
 int gpu_ops_gdn_dev(unsigned long long state, unsigned long long q, unsigned long long k,
                     unsigned long long v, unsigned long long decay, unsigned long long bt,
-                    int kdim, int nheads, unsigned long long out) {
+                    int kdim, int nheads, int nkgroup, unsigned long long out) {
     int wpb = 4, bph = kdim / wpb;
     float oscale = 1.0f / sqrtf((float)kdim);
     void *args[] = { &state, &q, &k, &v, &decay, &bt, &out,
-                     &kdim, &nheads, &wpb, &bph, &oscale };
+                     &kdim, &nheads, &nkgroup, &wpb, &bph, &oscale };
     return gpu_kernel_launch(fn_gdn, (unsigned)(nheads * bph), 1, 1,
                              (unsigned)(wpb * 32), 1, 1, 0, args);
 }
@@ -157,8 +157,6 @@ int gpu_ops_attn_decode_q8(unsigned long long q, unsigned long long kc, unsigned
 
 // ---------------------------------------------------------------- legacy -----
 static unsigned long long d_qkv, d_out, d_decay, d_beta;
-static int scratch_ready;
-
 void *gpu_ops_state_alloc(size_t bytes) {
     unsigned long long p = 0;
     if (gpu_mem_alloc(bytes, &p)) return NULL;
@@ -167,23 +165,37 @@ void *gpu_ops_state_alloc(size_t bytes) {
 void gpu_ops_state_free(void *p) { gpu_mem_free((unsigned long long)(uintptr_t)p); }
 
 int gpu_ops_gdn_host(void *state, const float *qkv, const float *decay,
-                     const float *beta, int kdim, int nheads, float *out) {
-    if (!scratch_ready) {
-        size_t nqkv = (size_t)3 * kdim * nheads;
-        if (gpu_mem_alloc(nqkv * 4, &d_qkv)) return -1;
-        if (gpu_mem_alloc((size_t)kdim * nheads * 4, &d_out)) return -1;
-        if (gpu_mem_alloc((size_t)nheads * 4, &d_decay)) return -1;
-        if (gpu_mem_alloc((size_t)nheads * 4, &d_beta)) return -1;
-        scratch_ready = 1;
+                     const float *beta, int kdim, int nheads, int nkgroup, float *out) {
+    // q/k have nkgroup heads, v/out/state have nheads value heads. The layout
+    // is [q nkgroup*kdim][k nkgroup*kdim][v nheads*kdim] — not 3 equal blocks.
+    const size_t nq = (size_t)kdim * nkgroup;
+    const size_t nv = (size_t)kdim * nheads;
+    const size_t nqkv = 2 * nq + nv;
+    static size_t cap_qkv, cap_out, cap_heads;
+    if (cap_qkv < nqkv) {
+        if (d_qkv) gpu_mem_free(d_qkv);
+        if (gpu_mem_alloc(nqkv * 4, &d_qkv)) { cap_qkv = 0; return -1; }
+        cap_qkv = nqkv;
     }
-    size_t hd = (size_t)kdim * nheads;
-    if (gpu_mem_h2d(d_qkv, qkv, 3 * hd * 4)) return -1;
+    if (cap_out < nv) {
+        if (d_out) gpu_mem_free(d_out);
+        if (gpu_mem_alloc(nv * 4, &d_out)) { cap_out = 0; return -1; }
+        cap_out = nv;
+    }
+    if (cap_heads < (size_t)nheads) {
+        if (d_decay) gpu_mem_free(d_decay);
+        if (d_beta) gpu_mem_free(d_beta);
+        if (gpu_mem_alloc((size_t)nheads * 4, &d_decay)) { cap_heads = 0; return -1; }
+        if (gpu_mem_alloc((size_t)nheads * 4, &d_beta)) { cap_heads = 0; return -1; }
+        cap_heads = (size_t)nheads;
+    }
+    if (gpu_mem_h2d(d_qkv, qkv, nqkv * 4)) return -1;
     if (gpu_mem_h2d(d_decay, decay, (size_t)nheads * 4)) return -1;
     if (gpu_mem_h2d(d_beta, beta, (size_t)nheads * 4)) return -1;
-    if (gpu_ops_l2norm(d_qkv, kdim, nheads, 1e-6f)) return -1;
-    if (gpu_ops_l2norm(d_qkv + hd * 4, kdim, nheads, 1e-6f)) return -1;
-    if (gpu_ops_gdn_dev((unsigned long long)(uintptr_t)state, d_qkv, d_qkv + hd * 4,
-                        d_qkv + 2 * hd * 4, d_decay, d_beta, kdim, nheads, d_out)) return -1;
-    if (gpu_mem_d2h(out, d_out, hd * 4)) return -1;
+    if (gpu_ops_l2norm(d_qkv, kdim, nkgroup, 1e-6f)) return -1;
+    if (gpu_ops_l2norm(d_qkv + nq * 4, kdim, nkgroup, 1e-6f)) return -1;
+    if (gpu_ops_gdn_dev((unsigned long long)(uintptr_t)state, d_qkv, d_qkv + nq * 4,
+                        d_qkv + 2 * nq * 4, d_decay, d_beta, kdim, nheads, nkgroup, d_out)) return -1;
+    if (gpu_mem_d2h(out, d_out, nv * 4)) return -1;
     return 0;
 }

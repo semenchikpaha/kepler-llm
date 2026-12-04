@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
 
     // 2) Same tokens with the first half of the layers on the CPU and the
     //    rest resident on the GPU (the suffix writes its own KV/state).
-    int il0 = m.hp.n_layer / 2;
+    int il0 = argc > 2 ? atoi(argv[2]) : m.hp.n_layer / 2;
     if (il0 < 1) il0 = 1;
     if (il0 >= m.hp.n_layer) il0 = m.hp.n_layer - 1;
     QwGpu *g = qw_gpu_new_layers(&m, ctx, il0);

@@ -46,21 +46,26 @@ static int upf_tensor(unsigned long long *dst, const QTensor *t, const char *nam
 // interleaved rows here (works for both the quantized v64 layout and the
 // f32 fallback built in model.c).
 static int upf_ba_split(unsigned long long *da, unsigned long long *db,
-                        const QTensor *t, const char *name) {
-    int R = t->M / 2, K = t->K;
-    if (R * 2 != t->M || R <= 0 || K <= 0) return -1;
-    float *alpha = malloc((size_t)R * K * 4);
-    float *beta  = malloc((size_t)R * K * 4);
+                        const QTensor *t, int n_group, const char *name) {
+    int VH = t->M / 2, K = t->K;
+    if (VH * 2 != t->M || VH <= 0 || K <= 0) return -1;
+    int rep = (n_group > 0 && VH % n_group == 0) ? VH / n_group : 1;
+    float *alpha = malloc((size_t)VH * K * 4);
+    float *beta  = malloc((size_t)VH * K * 4);
     float *row   = malloc((size_t)K * 4);
     if (!alpha || !beta || !row) { free(alpha); free(beta); free(row); return -1; }
-    for (int r = 0; r < R; r++) {
-        qf_row_f32(t, 2 * r, row);
-        memcpy(beta + (size_t)r * K, row, (size_t)K * 4);
-        qf_row_f32(t, 2 * r + 1, row);
-        memcpy(alpha + (size_t)r * K, row, (size_t)K * 4);
+    for (int j = 0; j < VH / rep; j++) {
+        int base = j * 2 * rep;
+        for (int r = 0; r < rep; r++) {
+            int v = j * rep + r;
+            qf_row_f32(t, base + r, row);
+            memcpy(beta + (size_t)v * K, row, (size_t)K * 4);
+            qf_row_f32(t, base + rep + r, row);
+            memcpy(alpha + (size_t)v * K, row, (size_t)K * 4);
+        }
     }
-    int rc = upf(da, alpha, (size_t)R * K, name) ||
-             upf(db, beta, (size_t)R * K, name);
+    int rc = upf(da, alpha, (size_t)VH * K, name) ||
+             upf(db, beta, (size_t)VH * K, name);
     free(alpha); free(beta); free(row);
     return rc;
 }
@@ -75,6 +80,102 @@ static void install_launch_plan(void) {
 }
 
 QwGpu *qw_gpu_new(QwModel *m, int max_t) { return qw_gpu_new_layers(m, max_t, 0); }
+
+// ---- exact VRAM accounting ------------------------------------------------
+//
+// The config planner works from GGUF file bytes, but the GPU does not hold the
+// file layout: quantised tensors are repacked (Q6_K expands to one byte per
+// weight, Q4_K/Q5_K get a packed scale+min word per block, every row is
+// padded to QF_PAD). On a 2 GB card that difference is several whole layers,
+// so the split has to be planned from the same numbers gpu_upload() actually
+// asks cuMemAlloc for. These two helpers mirror gpu_upload()/qw_gpu_new_layers()
+// and must be kept in sync with them.
+
+static void gpu_kv_types(const QwHparams *h, int *kk, int *vv) {
+    const char *ev;
+    int k = (ev = getenv("KLLM_KV_K")) ? atoi(ev) : 1;
+    int v = (ev = getenv("KLLM_KV_V")) ? atoi(ev) : 1;
+    if (k != 0) k = 1;                   // K is never quantized below q8
+    if (v < 0 || v > 2) v = 1;
+    if (k == 0) v = 0;                   // f16 K only pairs with f16 V
+    else if (v == 0) v = 1;
+    // q4 V kernel maps one warp to one 32-value block; only hd=256.
+    if (v == 2 && (h->head_dim != 256 || h->head_dim % 32)) v = 1;
+    *kk = k; *vv = v;
+}
+
+static size_t qt_gpu_bytes(const QTensor *t) {
+    if (!t || t->M <= 0 || t->K <= 0) return 0;
+    if (t->fmt == QF_F32) return (size_t)t->Mp * t->K * 4;
+    size_t nb = (size_t)t->nb;
+    size_t sc = (size_t)t->Mp * nb * (t->mn ? 4 : 2);
+    size_t qb = (t->fmt == QF_Q4 || t->fmt == QF_Q4K)
+              ? (size_t)t->Mp * nb * 16 : (size_t)t->Mp * t->K;
+    return sc + qb;
+}
+
+size_t qw_gpu_layer_bytes(const QwModel *m, int il, int max_t) {
+    if (!m || il < 0 || il >= m->hp.n_layer) return 0;
+    const QwHparams *h = &m->hp;
+    const QwLayer *L = &m->layers[il];
+    const int E = h->n_embd, F = h->n_ff;
+    const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
+    const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
+    size_t b = 0;
+    b += qt_gpu_bytes(&L->w_ffn_gate) + qt_gpu_bytes(&L->w_ffn_up) +
+         qt_gpu_bytes(&L->w_ffn_down);
+    b += (size_t)E * 4 * 2;                    // attn_norm + post_norm
+    if (L->is_recr) {
+        b += qt_gpu_bytes(&L->wqkv) + qt_gpu_bytes(&L->wgate) +
+             qt_gpu_bytes(&L->w_ssm_out);
+        b += (size_t)VH * KD * KD * 4;         // delta-net state
+        b += (size_t)(h->ssm_conv_kernel - 1) * CD * 4;
+        b += (size_t)KD * 4;                   // ssm_norm
+        b += (size_t)h->ssm_conv_kernel * CD * 4;
+        b += (size_t)VH * 4 * 2;               // ssm_dt, ssm_a
+        b += (size_t)L->w_ba.M * L->w_ba.K * 4; // alpha + beta, split
+    } else {
+        b += qt_gpu_bytes(&L->wq) + qt_gpu_bytes(&L->wk) +
+             qt_gpu_bytes(&L->wv) + qt_gpu_bytes(&L->wo);
+        b += (size_t)h->head_dim * 4 * 2;      // q_norm, k_norm
+        int kk, vv; gpu_kv_types(h, &kk, &vv);
+        size_t row = (size_t)max_t * h->n_head_kv * h->head_dim;
+        size_t kb = kk == 0 ? row * 2 : row;
+        size_t vb = vv == 0 ? row * 2 : vv == 1 ? row : (row + 1) / 2;
+        size_t sbytes = (size_t)max_t * h->n_head_kv * 4;
+        size_t vsbytes = sbytes * (vv == 2 ? (size_t)(h->head_dim / 32) : 1);
+        int nch = (max_t + 127) / 128;
+        size_t pbytes = (size_t)nch * h->n_head * h->head_dim * 4;
+        size_t mbytes = (size_t)nch * h->n_head * 2 * 4;
+        b += kb + vb;
+        if (kk) b += sbytes + pbytes + mbytes;
+        if (vv) b += vsbytes;
+    }
+    return b;
+}
+
+size_t qw_gpu_shared_bytes(const QwModel *m, int max_t) {
+    if (!m) return 0;
+    const QwHparams *h = &m->hp;
+    const int E = h->n_embd, F = h->n_ff;
+    const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
+    const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
+    const int VEC = E > h->ssm_d_inner ? E : h->ssm_d_inner;
+    size_t b = 0;
+    b += qt_gpu_bytes(&m->tok_embd);
+    if (m->has_output) b += qt_gpu_bytes(&m->output);
+    b += (size_t)E * 4;                        // output_norm
+    b += (size_t)max_t * h->n_rot * 4;         // rope
+    b += 4;                                    // pos
+    b += (size_t)h->n_head * max_t * 4;        // scores
+    b += (size_t)(E + E + E + CD + CD + h->ssm_d_inner + VEC + F + F + VH + VH +
+                  2 * h->n_head_kv * h->head_dim + h->n_vocab) * 4; // per-token scratch
+    b += 8;                                    // argmax pair
+    // gpu_alloc_xy(max_k, max_m): largest K and Mlog among resident tensors.
+    size_t mk = (size_t)(F > E ? F : E), mm = (size_t)h->n_vocab;
+    b += (mk + mm) * 4;
+    return b;
+}
 
 QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0) {
     QwGpu *g = calloc(1, sizeof *g);
@@ -91,16 +192,7 @@ QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0) {
     g->max_t = max_t;
     g->max_m = g->max_k = 0;
     // KV formats come from the config through the environment (0=f16, 1=q8, 2=q4).
-    const char *ev;
-    int kk = (ev = getenv("KLLM_KV_K")) ? atoi(ev) : 1;
-    int vv = (ev = getenv("KLLM_KV_V")) ? atoi(ev) : 1;
-    if (kk != 0) kk = 1;                 // K is never quantized below q8
-    if (vv < 0 || vv > 2) vv = 1;
-    if (kk == 0) vv = 0;                 // f16 K only pairs with f16 V
-    else if (vv == 0) vv = 1;
-    // The q4 V kernel maps one warp to one 32-value block; only hd=256 is
-    // supported, anything else silently uses q8 V.
-    if (vv == 2 && (h->head_dim != 256 || h->head_dim % 32)) vv = 1;
+    int kk, vv; gpu_kv_types(h, &kk, &vv);
     if (vv == 2)
         fprintf(stderr, "[kv] warning: kv_v=q4_0 is real 4-bit (SNR ~19.7 dB on "
                         "this model's V); quality degrades, especially on small "
@@ -196,7 +288,8 @@ QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0) {
                 upf(&G->d_conv1d, L->conv1d, (size_t)h->ssm_conv_kernel * CD, "conv1d") ||
                 upf(&G->d_dt, L->ssm_dt, VH, "ssm_dt") ||
                 upf(&G->d_ssm_a, L->ssm_a, VH, "ssm_a") ||
-                upf_ba_split(&G->d_w_alpha, &G->d_w_beta, &L->w_ba, "w_ba")) goto fail;
+                upf_ba_split(&G->d_w_alpha, &G->d_w_beta, &L->w_ba,
+                             h->ssm_n_group, "w_ba")) goto fail;
         } else {
             // For dense (F32) exports wq.f32_il holds the interleaved GGUF
             // order, which is what the attention kernels expect.
@@ -231,7 +324,13 @@ QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0) {
     struct { unsigned long long *p; size_t n; const char *name; } bufs[] = {
         { &g->d_x, E, "x" }, { &g->d_xn, E, "xn" }, { &g->d_attn, E, "attn" },
         { &g->d_qkv_raw, CD, "qkv_raw" }, { &g->d_qkv, CD, "qkv" },
-        { &g->d_z, h->ssm_d_inner, "z" }, { &g->d_out, KEYD, "out" },
+        { &g->d_z, h->ssm_d_inner, "z" },
+        // The GDN path writes one vector per value head (ssm_dt_rank * d_state
+        // = ssm_d_inner), the attention path one per query head (n_embd). On
+        // 4B these differ (4096 vs 2560); KEYD only covers the grouped q/k.
+        { &g->d_out, h->n_embd > h->ssm_d_inner ? h->n_embd : h->ssm_d_inner, "out" },
+        { &g->d_k, (size_t)h->n_head_kv * h->head_dim, "k" },
+        { &g->d_v, (size_t)h->n_head_kv * h->head_dim, "v" },
         { &g->d_fg, F, "fg" }, { &g->d_fu, F, "fu" },
         { &g->d_decay, VH, "decay" }, { &g->d_bt, VH, "bt" },
         { &g->d_logits, (size_t)h->n_vocab, "logits" },
@@ -305,6 +404,7 @@ void qw_gpu_free(QwGpu *g) {
         gpu_ops_free(G->d_conv_state);
         gpu_ops_state_free(g->gdn_state[il]);
     }
+    gpu_ops_free(g->d_k); gpu_ops_free(g->d_v);
     gpu_ops_free(g->d_output_norm); gpu_ops_free(g->d_rope); gpu_ops_free(g->d_scores);
     gpu_ops_free(g->d_pos);
     gpu_ops_free(g->d_x); gpu_ops_free(g->d_xn); gpu_ops_free(g->d_attn);

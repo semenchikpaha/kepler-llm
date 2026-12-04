@@ -22,7 +22,7 @@ int gpu_ops_gdn_prep(unsigned long long wa, unsigned long long wb, unsigned long
 int gpu_ops_l2norm(unsigned long long x, int kdim, int nheads, float eps);
 int gpu_ops_gdn_dev(unsigned long long state, unsigned long long q, unsigned long long k,
                     unsigned long long v, unsigned long long decay, unsigned long long bt,
-                    int kdim, int nheads, unsigned long long out);
+                    int kdim, int nheads, int nkgroup, unsigned long long out);
 int gpu_ops_gated_rmsnorm(unsigned long long out, unsigned long long z, unsigned long long w,
                           int nheads, int hd, float eps);
 int gpu_ops_silu_mul(unsigned long long fg, unsigned long long fu, int n);
@@ -73,7 +73,7 @@ int gpu_ops_attn_decode_split_q8(unsigned long long q, unsigned long long kc, un
 
 // legacy host-facing GDN (used by the CPU-validation path)
 int  gpu_ops_gdn_host(void *state, const float *qkv, const float *decay,
-                      const float *beta, int kdim, int nheads, float *out);
+                      const float *beta, int kdim, int nheads, int nkgroup, float *out);
 void *gpu_ops_state_alloc(size_t bytes);
 void  gpu_ops_state_free(void *p);
 

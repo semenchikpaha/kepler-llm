@@ -256,11 +256,19 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, 
             float alpha[64], beta[64], ba[128];
             qf_gemv_cpu(&L->w_ba, xn, ba);
 
-            // ssm_beta_alpha rows are stored as (beta, alpha) pairs.
-            for (int hh = 0; hh < VH; hh++) { beta[hh] = ba[2 * hh]; alpha[hh] = ba[2 * hh + 1]; }
+            // w_ba holds one [beta, alpha] row pair per *value* head:
+            // row 2v = beta[v], row 2v+1 = alpha[v]. This is true both for
+            // separate ssm_beta/ssm_alpha tensors (interleaved at load time)
+            // and for the fused ssm_beta_alpha layout. Do NOT group by key
+            // head here: with rep = n_v_heads / n_k_heads = 2 on 4B that
+            // would feed alpha rows into beta and vice versa.
+            for (int v = 0; v < VH; v++) {
+                beta[v]  = ba[2 * v];
+                alpha[v] = ba[2 * v + 1];
+            }
 
             float *Sall = st->gdn[il];
-            float *gout = malloc(KEYD * 4);
+            float *gout = malloc((size_t)VH * KD * 4);
             float decay[64], bt[64];
             for (int hh = 0; hh < VH; hh++) {
                 float a = alpha[hh] + L->ssm_dt[hh];
@@ -270,20 +278,31 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, 
             }
             if (g) {
                 double _tgd = now_ms();
-                if (gpu_ops_gdn_host(g->gdn_state[il], cout, decay, bt, KD, VH, gout)) {
+                if (gpu_ops_gdn_host(g->gdn_state[il], cout, decay, bt, KD, VH,
+                                     h->ssm_n_group, gout)) {
                     fprintf(stderr, "gpu gdn: %s\n", gpu_last_error());
                 }
                 prof_gdngpu += kllm_dt_ms(_tgd);
             } else {
+                // q/k are grouped (ssm_n_group key heads), v/state are per
+                // value head (ssm_dt_rank). Normalise once per key head and
+                // let `rep` value heads share it; 0.8B has rep=1, 4B rep=2.
+                for (int hh = 0; hh < h->ssm_n_group; hh++) {
+                    l2norm(q + hh * KD, KD, h->eps);
+                    l2norm(k + hh * KD, KD, h->eps);
+                }
+                int rep = (h->ssm_n_group > 0) ? VH / h->ssm_n_group : 1;
+                if (rep < 1) rep = 1;
                 for (int hh = 0; hh < VH; hh++) {
-                    float *qh = q + hh * KD, *kh = k + hh * KD, *vh = v + hh * KD;
-                    l2norm(qh, KD, h->eps);
-                    l2norm(kh, KD, h->eps);
+                    // ggml maps v-head h to k-head (h % n_k_heads), i.e.
+                    // 0,1,..,15,0,1,..,15 for rep=2 — not h/rep (0,0,1,1,..).
+                    int kg = hh % h->ssm_n_group;
+                    float *qh = q + kg * KD, *kh = k + kg * KD, *vh = v + hh * KD;
                     float *s = Sall + (size_t)hh * KD * KD;
                     gdn_head(s, qh, kh, vh, decay[hh], bt[hh], KD, gout + hh * KD, 1);
                 }
             }
-            memcpy(q, gout, KEYD * 4);
+            memcpy(q, gout, (size_t)VH * KD * 4);
             free(gout);
             // gated RMSNorm per head with z
             for (int hh = 0; hh < VH; hh++) {

@@ -45,24 +45,31 @@ static int pick_il0(Runtime *rt, const char *path, int ctx, int *out) {
     if (kc_plan(path, &kc, &pl) || !pl.budget_bytes || pl.n_layer <= 0) return -1;
     unsigned long long cap = pl.free_bytes ? pl.free_bytes : pl.budget_bytes;
     // Keep a small safety margin only. The full-model planner budgets 256 MB
-    // "reserve" for the driver; for a partial suffix the actual non-weight
-    // overhead (KV, state, scratch, argmax) is already in compute_bytes, and
-    // over-reserving here costs whole layers (measured on a 2.2 GB f32 model:
-    // 256 MB -> 16 GPU layers at 5.4 tok/s, 48 MB -> 20 layers at 6.9 tok/s).
+    // "reserve" for the driver; for a partial suffix the exact per-layer and
+    // scratch bytes are accounted below, and over-reserving costs whole layers
+    // (measured on a 2.2 GB f32 model: 256 MB -> 16 GPU layers at 5.4 tok/s,
+    // 48 MB -> 20 layers at 6.9 tok/s).
     unsigned long long reserve = pl.reserve_bytes;
     if (reserve > (48ULL << 20)) reserve = 48ULL << 20;
-    unsigned long long fixed = pl.emb_bytes + pl.head_bytes + pl.compute_bytes + reserve;
-    unsigned long long per = pl.layer_bytes / (unsigned long long)pl.n_layer;
-    unsigned long long kvf = pl.n_layer_full ? pl.kv_bytes / (unsigned long long)pl.n_layer_full : 0;
-    unsigned long long str = pl.n_layer_recr ? pl.state_bytes / (unsigned long long)pl.n_layer_recr : 0;
     int n = rt->m.hp.n_layer;
+    // Plan from the bytes the upload really allocates, layer by layer. The
+    // GGUF average is ~20% low here: Q6_K is expanded to one byte per weight
+    // and Q4_K/Q5_K get a packed scale+min word, so the average predicted
+    // 20/32 layers where only 15 fit and the auto split then fell back to CPU.
+    unsigned long long fixed = qw_gpu_shared_bytes(&rt->m, ctx) + reserve;
+    unsigned long long layer[QW_MAX_LAYER];
+    unsigned long long suffix = 0;
+    for (int il = 0; il < n; il++) {
+        layer[il] = qw_gpu_layer_bytes(&rt->m, il, ctx);
+        suffix += layer[il];
+    }
     for (int il0 = 0; il0 < n; il0++) {
-        int full = 0, recr = 0;
-        for (int il = il0; il < n; il++)
-            if (rt->m.layers[il].is_recr) recr++; else full++;
-        unsigned long long need = fixed + per * (unsigned long long)(n - il0)
-                                + kvf * (unsigned long long)full + str * (unsigned long long)recr;
+        unsigned long long need = fixed + suffix;
+        if (getenv("KLLM_DBG_PLAN"))
+            fprintf(stderr, "[plan] il0=%d need=%llu MB cap=%llu MB layers=%d\n",
+                    il0, need >> 20, cap >> 20, n - il0);
         if (need <= cap) { *out = il0; return 0; }
+        suffix -= layer[il0];
     }
     return -1;
 }

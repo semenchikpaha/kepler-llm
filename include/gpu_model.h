@@ -41,6 +41,7 @@ typedef struct {
 
     // per-token scratch (persistent, reused every layer)
     unsigned long long d_x, d_xn, d_attn, d_qkv_raw, d_qkv, d_z, d_out;
+    unsigned long long d_k, d_v;              // attention K/V projections (n_head_kv*head_dim)
     unsigned long long d_fg, d_fu, d_decay, d_bt, d_logits;
     unsigned long long d_arg_val, d_arg_idx;   // LM-head argmax on device
 
@@ -56,6 +57,11 @@ QwGpu *qw_gpu_new(QwModel *m, int max_t);
 // LM head and the token embedding still live on the device, so the suffix can
 // finish a token without another host round trip.
 QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0);
+// Exact device bytes for the resident shared buffers and for one layer, using
+// the same layout gpu_upload() allocates. The loader plans the CPU/GPU split
+// from these instead of averaging GGUF file bytes (see gpu_model.c).
+size_t qw_gpu_shared_bytes(const QwModel *m, int max_t);
+size_t qw_gpu_layer_bytes(const QwModel *m, int il, int max_t);
 void   qw_gpu_free(QwGpu *g);
 
 // Zero the recurrent state (conv ring + delta-net state) for a new sequence.

@@ -73,6 +73,7 @@ e("    .param .u64 beta_ptr,")
 e("    .param .u64 out_ptr,")
 e("    .param .u32 kdim,")
 e("    .param .u32 nheads,")
+e("    .param .u32 nkgroup,")
 e("    .param .u32 wpb,")
 e("    .param .u32 bph,")
 e("    .param .f32 oscale")
@@ -95,6 +96,9 @@ e("    rem.u32 %r9, %r5, %r3;")
 e("    mul.lo.u32 %r10, %r9, %r2;")
 e("    add.u32 %r11, %r10, %r6;")
 e("    shl.b32 %r12, %r7, 2;")
+e("    ld.param.u32 %r19, [nkgroup];")
+e("    div.u32 %r20, %r1, %r19;")   # v-heads per key-head
+e("    rem.u32 %r21, %r8, %r19;")   # key-head = v-head % nkgroup (ggml order)
 e("    mul.lo.u32 %r13, %r8, %r0;")
 e("    add.u32 %r14, %r13, %r11;")
 e("    mul.lo.u32 %r15, %r14, %r0;")
@@ -102,7 +106,7 @@ e("    add.u32 %r16, %r15, %r12;")
 e("    mul.wide.u32 %rd1, %r16, 4;")
 e("    ld.param.u64 %rd0, [s_ptr];")
 e("    add.s64 %rd2, %rd0, %rd1;")
-e("    mul.lo.u32 %r17, %r8, %r0;")
+e("    mul.lo.u32 %r17, %r21, %r0;")
 e("    add.u32 %r18, %r17, %r12;")
 e("    mul.wide.u32 %rd3, %r18, 4;")
 e("    ld.param.u64 %rd4, [k_ptr];")
@@ -855,7 +859,7 @@ e("    add.u32 %r12, %r12, %r12;")
 e("    mul.wide.u32 %rd1, %r12, 4;")
 e("    add.s64 %rd2, %rd0, %rd1;")
 e("    ld.param.u32 %r14, [smax];")
-e("    mul.lo.u32 %r15, %r8, %r14;")
+e("    mul.lo.u32 %r15, %r10, %r14;")   # per-head score row (r8 repeats across blocks)
 e("    mul.lo.u32 %r15, %r15, 4;")
 e("    ld.param.u64 %rd22, [sc_ptr];")
 e("    add.s64 %rd23, %rd22, 0;")
@@ -1568,7 +1572,7 @@ DQ8_H:
     mul.wide.u32 %rd1, %r12, 4;
     add.s64 %rd2, %rd0, %rd1;
     ld.param.u32 %r14, [smax];
-    mul.lo.u32 %r15, %r8, %r14;
+    mul.lo.u32 %r15, %r10, %r14;   // per-head score row
     mul.lo.u32 %r15, %r15, 4;
     ld.param.u64 %rd22, [sc_ptr];
     mul.wide.u32 %rd24, %r15, 1;
