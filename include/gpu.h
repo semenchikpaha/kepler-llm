@@ -25,6 +25,10 @@ int  gpu_gemv_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev
 // Batched GEMV: one weight pass for B tokens. x is B*K floats, y is B*M floats,
 // both contiguous (token-major). Falls back to the single-token kernel at B=1.
 int  gpu_gemv_b_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev, int B);
+// Tiled prefill path: BN=64 columns at once, both operands staged in shared.
+// Requires x to hold 64 rows and y to hold 64*M floats.
+int  gpu_gemv_tile_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev);
+int  gpu_tile_available(qfmt_t f);
 double gpu_bench_b(GpuTensor *g, int B, int iters);
 double gpu_bench(GpuTensor *g, int iters);
 double gpu_bench_async(GpuTensor *g, int iters);

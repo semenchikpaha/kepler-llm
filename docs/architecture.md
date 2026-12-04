@@ -106,4 +106,9 @@ Capture работает на CC 3.0 с драйвером 11040 (CUDA 11.4), п
 | `src/forward_cpu.c` | CPU-эталон (якорь корректности) |
 | `src/gpu_model.c` | загрузка всех тензоров на GPU, KV-кэш, rope-таблица |
 | `src/gpu_ops.c` | обёртки elementwise/GDN/attention-ядер |
-| `src/forward_gpu.c` | единый device-резидентный decode-шаг |
+| `src/forward_gpu.c` | публичные GPU-входы и профиль |
+| `src/gpu_decode.c` | однотокенный decode-граф и CUDA-graph |
+| `src/gpu_prefill.c` | чанки prefill, scratch-буферы, GEMV-dispatch |
+| `src/gpu_gdn.c` | рекуррентная (GDN) ветка слоя, decode и батч |
+| `src/gpu_attn.c` | полновниманиевая ветка слоя, decode и батч |
+| `src/forward_gpu_internal.h` | общий профиль и интерфейс стадий |

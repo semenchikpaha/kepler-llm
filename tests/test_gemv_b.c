@@ -65,13 +65,14 @@ int main(int argc, char **argv) {
         }
         qf_gemv_cpu_ref(&q, x, ref);                     // token 0 only
 
-        for (int wi = 0; wi < 3 * 3; wi++) {
+        if (B == 64 && !gpu_tile_available(q.fmt)) { skipped++; qf_free(&q); gguf_close(&g); free(x); free(y); free(yr); free(ref); continue; }
+        for (int wi = 0; wi < (B == 64 ? 1 : 3 * 3); wi++) {
             int R = Rs[wi / 3], W = Ws[wi % 3];
             char ptx[512];
             snprintf(ptx, sizeof ptx, "kernels/gemv_b%d_%s_R%dW%d.ptx", B, CASES[ci].file + 5, R, W);
-            if (access(ptx, R_OK)) { skipped++; continue; }
+            if (B != 64 && access(ptx, R_OK)) { skipped++; continue; }
 
-            gpu_set_launch(R, W);
+            if (B != 64) gpu_set_launch(R, W);
             GpuTensor gt = {0};
             if (gpu_upload(&gt, &q)) {
                 printf("  FAIL %-5s B=%d R=%d W=%d upload: %s\n", qf_name(q.fmt), B, R, W, gpu_last_error());

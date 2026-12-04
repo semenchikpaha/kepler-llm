@@ -22,14 +22,16 @@ LDLIBS  += -ldl -lm -pthread
 PY      ?= python3
 GEN     := kernels/gen_gemv.py
 GENF    := kernels/gen_gemv_f32.py
-SM      ?= $(if $(KLLM_SM),$(KLLM_SM),30)
+# Target the local GPU when possible. KLLM_SM=... always wins, then the
+# ctypes probe, then sm_30 so the build still works on a machine without CUDA.
+SM      ?= $(if $(KLLM_SM),$(KLLM_SM),$(shell $(PY) tools/detect_sm.py 2>/dev/null || echo 30))
 
 # launch config: R rows per warp (ILP), W warps per block
 R ?= 4
 W ?= 4
 
 SRC_CORE := src/gguf.c src/qfmt.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c
-SRC_MODEL := src/model.c src/runtime.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_model.c src/gpu_ops.c
+SRC_MODEL := src/model.c src/runtime.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
 
@@ -42,6 +44,8 @@ BCONFIGS ?= 1:2 1:4 2:2 2:4 4:2 4:4 4:8 8:4
 B4CONFIGS ?= 1:2 1:4 2:2 2:4 4:2 4:4 4:8
 GENB    := kernels/gen_gemv_b.py
 GENSMEM := kernels/gen_gemm_smem.py
+GENTILE := kernels/gen_gemm_tile.py
+TILEFMTS ?= q4k q5k q6k
 BS      ?= 2
 # Shared-memory batched kernels for B=3..8. Only the formats the generator
 # supports are emitted; gpu.c falls back to per-row launches otherwise.
@@ -89,7 +93,10 @@ kernels: $(GEN) $(GENF) $(GENB) $(OPS_PTX)
 	        done; \
 	    done; \
 	done
-	@echo "kernels: $(CONFIGS) + batched $(BCONFIGS)/b4 + smem $(SMB) + ops"
+	@for f in $(TILEFMTS); do \
+	    $(PY) $(GENTILE) $$f kernels/gemm_tile_$$f.ptx $(SM) >/dev/null; \
+	done
+	@echo "kernels: $(CONFIGS) + batched $(BCONFIGS)/b4 + smem $(SMB) + tile $(TILEFMTS) + ops"
 
 $(OPS_PTX): kernels/gen_ops.py
 	$(PY) $< $@ $(SM)

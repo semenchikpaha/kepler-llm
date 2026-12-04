@@ -2,6 +2,8 @@
 *.o
 *.ptx
 *.d
+__pycache__/
+*.pyc
 
 # Binaries
 tools/engine

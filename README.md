@@ -49,15 +49,16 @@ The reference machine is a 2012 laptop: Intel Core i3-3217U (Ivy Bridge,
 2 GB). It runs Ubuntu 26.04.1 LTS on the mainline `7.2.6-070206-generic` kernel
 with a custom DKMS build of the NVIDIA `470.256.02` driver (the stock 470
 package predates that kernel), and GCC 15.2. The default build targets that
-baseline — SSE4.1+AVX on the host and PTX `sm_30` on the GPU. AVX2 and `sm_35`
-are not required; newer cards can be targeted with `KLLM_SM`.
+baseline — SSE4.1+AVX on the host and autodetected PTX on the GPU. AVX2 and
+`sm_35` are not required; the Makefile probes the local card and `KLLM_SM`
+still overrides the target.
 
 Verified on that machine with Qwen3.5-0.8B Q4_K_M:
 
 | metric | kepler-llm | llama.cpp Vulkan, default | llama.cpp Vulkan, `-b 128 -ub 64` | llama.cpp CPU (4 threads) |
 |---|---:|---:|---:|---:|
 | decode (ctx≈0, graph) | **21.4 tok/s** (46.8 ms/tok) | 9.5 tok/s | 9.4–9.6 tok/s | 8.12 tok/s |
-| prefill, ~1k tokens | 40.5 tok/s | ~7 tok/s | 61.4 tok/s | — |
+| prefill, ~1k tokens | **55.3 tok/s** (57.0 at 529) | ~7 tok/s | 61.4 tok/s | — |
 
 21.4 tok/s is the decode-only ceiling at near-zero context with the CUDA graph
 enabled. A real chat at context 2048 measures 19.3–19.7 tok/s; see the table
@@ -104,8 +105,9 @@ Requirements: Linux x86-64, NVIDIA driver with `libcuda` (Kepler or newer),
 
 The default host build uses SSE4.1 + AVX (Ivy Bridge class). SSE4.1 is the
 minimum; on a CPU with SSE4.1 but no AVX, build with
-`make ARCHFLAGS="-msse4.1"`. PTX targets `sm_30` by default; build with
-`make SM=61` (or `KLLM_SM=61 make`) for a newer card.
+`make ARCHFLAGS="-msse4.1"`. PTX targets the local GPU by default: the
+Makefile asks `libcuda` for its compute capability and falls back to `sm_30`.
+Override with `make SM=61` (or `KLLM_SM=61 make`) for a newer card.
 
 ### One command (builds from source)
 
@@ -236,8 +238,9 @@ Validated against llama.cpp tensor dumps on the same GGUF and prompt:
 ## Hardware compatibility
 
 The reference target is a GT 740M (GK107, `sm_30`, driver 470). The engine is
-not tied to that chip: `KLLM_SM` selects the PTX target at build time, without
-changing the C code. Use `35` for Tesla K80, `50` for GTX 750 Ti, `52` for
+not tied to that chip: the build probes the local GPU through `libcuda` and
+targets its compute capability, without changing the C code. `KLLM_SM`
+overrides the probe. Use `35` for Tesla K80, `50` for GTX 750 Ti, `52` for
 GTX 960, `61` for GTX 1060 / 1080 Ti / P102-100 / P106, and `75`/`86` for
 newer cards (with a matching newer driver). Only `sm_30` is validated on real
 hardware here; reports from other cards are very welcome.
@@ -252,10 +255,10 @@ hardware here; reports from other cards are very welcome.
 | `KLLM_QMOD=lu` | weight load cache modifier (`.lu`/`cg`/`cs`) |
 | `KLLM_NOGRAPH=1` | disable the CUDA graph |
 | `KLLM_PROF=1` / `2` | token time / per-stage profile |
-| `KLLM_SM=30` | PTX target at build time (`35`/`50`/`52`/`61`/`75`/`86`) |
+| `KLLM_SM=30` | override the probed PTX target (`35`/`50`/`52`/`61`/`75`/`86`) |
 | `KLLM_GPU_LAYERS=N` | layers kept on the GPU (`0` = CPU only) |
 | `KLLM_PREFILL_B=N` | CPU prefill chunk size (1..4) |
-| `KLLM_GBATCH_B=N` | GPU prefill batch width, default 6 (2..6) |
+| `KLLM_GBATCH_B=N` | GPU prefill batch width, default 64 (1..64) |
 | `KLLM_GBATCH=1/0` | force GPU batched prefill on/off |
 | `KLLM_CPU_ACCURATE=1` | use the exact int16 CPU GEMV path |
 
