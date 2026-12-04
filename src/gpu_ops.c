@@ -45,40 +45,73 @@ int gpu_ops_rmsnorm(unsigned long long x, unsigned long long w, unsigned long lo
     return gpu_kernel_launch(fn_rms, 1, 1, 1, 256, 1, 1, 0, args);
 }
 
-int gpu_ops_conv_silu(unsigned long long out, unsigned long long xin,
-                      unsigned long long w, unsigned long long hist, int cd) {
+int gpu_ops_conv_silu_n(unsigned long long out, unsigned long long xin,
+                        unsigned long long w, unsigned long long hist, int cd,
+                        int ntok, unsigned long long xstride,
+                        unsigned long long ostride) {
     unsigned grid = (unsigned)((cd + 255) / 256);
-    void *args[] = { &out, &xin, &w, &hist, &cd };
+    void *args[] = { &out, &xin, &w, &hist, &cd, &ntok, &xstride, &ostride };
     return gpu_kernel_launch(fn_conv, grid, 1, 1, 256, 1, 1, 0, args);
 }
+int gpu_ops_conv_silu(unsigned long long out, unsigned long long xin,
+                      unsigned long long w, unsigned long long hist, int cd) {
+    return gpu_ops_conv_silu_n(out, xin, w, hist, cd, 1, 0, 0);
+}
 
+int gpu_ops_gdn_prep_n(unsigned long long wa, unsigned long long wb, unsigned long long x,
+                       unsigned long long dt, unsigned long long sa,
+                       unsigned long long decay, unsigned long long bt, int m, int k,
+                       int ntok, unsigned long long xstride,
+                       unsigned long long dstride) {
+    void *args[] = { &wa, &wb, &x, &dt, &sa, &decay, &bt, &m, &k,
+                     &xstride, &dstride };
+    return gpu_kernel_launch(fn_prep, (unsigned)m, (unsigned)ntok, 1, 32, 1, 1, 0, args);
+}
 int gpu_ops_gdn_prep(unsigned long long wa, unsigned long long wb, unsigned long long x,
                      unsigned long long dt, unsigned long long sa,
                      unsigned long long decay, unsigned long long bt, int m, int k) {
-    void *args[] = { &wa, &wb, &x, &dt, &sa, &decay, &bt, &m, &k };
-    return gpu_kernel_launch(fn_prep, (unsigned)m, 1, 1, 32, 1, 1, 0, args);
+    return gpu_ops_gdn_prep_n(wa, wb, x, dt, sa, decay, bt, m, k, 1, 0, 0);
 }
 
+int gpu_ops_l2norm_n(unsigned long long x, int kdim, int nheads, float eps,
+                     int ntok, unsigned long long stride) {
+    void *args[] = { &x, &kdim, &nheads, &eps, &stride };
+    return gpu_kernel_launch(fn_l2, (unsigned)nheads, (unsigned)ntok, 1, 32, 1, 1, 0, args);
+}
 int gpu_ops_l2norm(unsigned long long x, int kdim, int nheads, float eps) {
-    void *args[] = { &x, &kdim, &nheads, &eps };
-    return gpu_kernel_launch(fn_l2, (unsigned)nheads, 1, 1, 32, 1, 1, 0, args);
+    return gpu_ops_l2norm_n(x, kdim, nheads, eps, 1, 0);
 }
 
-int gpu_ops_gdn_dev(unsigned long long state, unsigned long long q, unsigned long long k,
-                    unsigned long long v, unsigned long long decay, unsigned long long bt,
-                    int kdim, int nheads, int nkgroup, unsigned long long out) {
+int gpu_ops_gdn_dev_n(unsigned long long state, unsigned long long q, unsigned long long k,
+                      unsigned long long v, unsigned long long decay, unsigned long long bt,
+                      int kdim, int nheads, int nkgroup, unsigned long long out,
+                      int ntok, unsigned long long qstride,
+                      unsigned long long dstride, unsigned long long ostride) {
     int wpb = 4, bph = kdim / wpb;
     float oscale = 1.0f / sqrtf((float)kdim);
     void *args[] = { &state, &q, &k, &v, &decay, &bt, &out,
-                     &kdim, &nheads, &nkgroup, &wpb, &bph, &oscale };
+                     &kdim, &nheads, &nkgroup, &wpb, &bph, &oscale,
+                     &ntok, &qstride, &dstride, &ostride };
     return gpu_kernel_launch(fn_gdn, (unsigned)(nheads * bph), 1, 1,
                              (unsigned)(wpb * 32), 1, 1, 0, args);
 }
+int gpu_ops_gdn_dev(unsigned long long state, unsigned long long q, unsigned long long k,
+                    unsigned long long v, unsigned long long decay, unsigned long long bt,
+                    int kdim, int nheads, int nkgroup, unsigned long long out) {
+    return gpu_ops_gdn_dev_n(state, q, k, v, decay, bt, kdim, nheads, nkgroup,
+                             out, 1, 0, 0, 0);
+}
 
+int gpu_ops_gated_rmsnorm_n(unsigned long long out, unsigned long long z,
+                            unsigned long long w, int nheads, int hd, float eps,
+                            int ntok, unsigned long long ostride,
+                            unsigned long long zstride) {
+    void *args[] = { &out, &z, &w, &hd, &eps, &ostride, &zstride };
+    return gpu_kernel_launch(fn_grms, (unsigned)nheads, (unsigned)ntok, 1, 32, 1, 1, 0, args);
+}
 int gpu_ops_gated_rmsnorm(unsigned long long out, unsigned long long z, unsigned long long w,
                           int nheads, int hd, float eps) {
-    void *args[] = { &out, &z, &w, &hd, &eps };
-    return gpu_kernel_launch(fn_grms, (unsigned)nheads, 1, 1, 32, 1, 1, 0, args);
+    return gpu_ops_gated_rmsnorm_n(out, z, w, nheads, hd, eps, 1, 0, 0);
 }
 
 int gpu_ops_silu_mul(unsigned long long fg, unsigned long long fu, int n) {

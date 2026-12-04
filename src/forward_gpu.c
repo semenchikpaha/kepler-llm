@@ -395,25 +395,31 @@ static void prefill_batch_rows(QwModel *m, QwGpu *G, int il_start, int nb, int p
             gpu_gemv_b_dev(&GL->wqkv, BB.xn, BB.qkv_raw, nb);
             gpu_gemv_b_dev(&GL->wgate, BB.xn, BB.z, nb);
             PMARK(P_GGEMV);
-            for (int j = 0; j < nb; j++) {
-                unsigned long long qkvr = BB.qkv_raw + (size_t)j * BB.dqr * 4;
-                unsigned long long qkv  = BB.qkv + (size_t)j * BB.dq * 4;
-                unsigned long long zj   = BB.z + (size_t)j * BB.dz * 4;
-                unsigned long long oj   = BB.out + (size_t)j * BB.dout * 4;
-                gpu_ops_conv_silu(qkv, qkvr, GL->d_conv1d, GL->d_conv_state, CD);
-                gpu_ops_gdn_prep(GL->d_w_alpha, GL->d_w_beta,
-                                 BB.xn + (size_t)j * BB.dxn * 4, GL->d_dt, GL->d_ssm_a,
-                                 BB.decay + (size_t)j * BB.ddec * 4,
-                                 BB.bt + (size_t)j * BB.dbt * 4, VH, E);
-                gpu_ops_l2norm(qkv, KD, h->ssm_n_group, eps);
-                gpu_ops_l2norm(qkv + (unsigned long long)KEYD * 4, KD, h->ssm_n_group, eps);
-                gpu_ops_gdn_dev(DPTR(G->gdn_state[il]),
-                                qkv, qkv + (unsigned long long)KEYD * 4,
-                                qkv + (unsigned long long)2 * KEYD * 4,
-                                BB.decay + (size_t)j * BB.ddec * 4,
-                                BB.bt + (size_t)j * BB.dbt * 4, KD, VH, h->ssm_n_group, oj);
-                gpu_ops_gated_rmsnorm(oj, zj, GL->d_ssm_norm, VH, KD, eps);
-            }
+            // One launch per op for the whole chunk. Conv and GDN walk the
+            // tokens inside the kernel, so their state stays sequential and
+            // exact; prep/l2norm/gated-norm are per-token and use grid.y.
+            gpu_ops_conv_silu_n(BB.qkv, BB.qkv_raw, GL->d_conv1d, GL->d_conv_state,
+                                CD, nb, (unsigned long long)BB.dqr * 4,
+                                (unsigned long long)BB.dq * 4);
+            gpu_ops_gdn_prep_n(GL->d_w_alpha, GL->d_w_beta, BB.xn, GL->d_dt,
+                               GL->d_ssm_a, BB.decay, BB.bt, VH, E, nb,
+                               (unsigned long long)BB.dxn * 4,
+                               (unsigned long long)BB.ddec * 4);
+            gpu_ops_l2norm_n(BB.qkv, KD, h->ssm_n_group, eps, nb,
+                             (unsigned long long)BB.dq * 4);
+            gpu_ops_l2norm_n(BB.qkv + (unsigned long long)KEYD * 4, KD,
+                             h->ssm_n_group, eps, nb,
+                             (unsigned long long)BB.dq * 4);
+            gpu_ops_gdn_dev_n(DPTR(G->gdn_state[il]), BB.qkv,
+                              BB.qkv + (unsigned long long)KEYD * 4,
+                              BB.qkv + (unsigned long long)2 * KEYD * 4,
+                              BB.decay, BB.bt, KD, VH, h->ssm_n_group, BB.out,
+                              nb, (unsigned long long)BB.dq * 4,
+                              (unsigned long long)BB.ddec * 4,
+                              (unsigned long long)BB.dout * 4);
+            gpu_ops_gated_rmsnorm_n(BB.out, BB.z, GL->d_ssm_norm, VH, KD, eps, nb,
+                                    (unsigned long long)BB.dout * 4,
+                                    (unsigned long long)BB.dz * 4);
             PMARK(P_GOPS);
             gpu_gemv_b_dev(&GL->w_ssm_out, BB.out, BB.attn, nb);
             PMARK(P_GGEMV);

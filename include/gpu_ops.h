@@ -25,6 +25,29 @@ int gpu_ops_gdn_dev(unsigned long long state, unsigned long long q, unsigned lon
                     int kdim, int nheads, int nkgroup, unsigned long long out);
 int gpu_ops_gated_rmsnorm(unsigned long long out, unsigned long long z, unsigned long long w,
                           int nheads, int hd, float eps);
+// Batched (prefill) variants: one launch covers ntok tokens, token t's buffers
+// start at base + t*stride bytes. State stays sequential and in order inside
+// the kernel for conv/GDN.
+int gpu_ops_conv_silu_n(unsigned long long out, unsigned long long xin,
+                        unsigned long long w, unsigned long long hist, int cd,
+                        int ntok, unsigned long long xstride,
+                        unsigned long long ostride);
+int gpu_ops_gdn_prep_n(unsigned long long wa, unsigned long long wb, unsigned long long x,
+                       unsigned long long dt, unsigned long long sa,
+                       unsigned long long decay, unsigned long long bt, int m, int k,
+                       int ntok, unsigned long long xstride,
+                       unsigned long long dstride);
+int gpu_ops_l2norm_n(unsigned long long x, int kdim, int nheads, float eps,
+                     int ntok, unsigned long long stride);
+int gpu_ops_gdn_dev_n(unsigned long long state, unsigned long long q, unsigned long long k,
+                      unsigned long long v, unsigned long long decay, unsigned long long bt,
+                      int kdim, int nheads, int nkgroup, unsigned long long out,
+                      int ntok, unsigned long long qstride,
+                      unsigned long long dstride, unsigned long long ostride);
+int gpu_ops_gated_rmsnorm_n(unsigned long long out, unsigned long long z,
+                            unsigned long long w, int nheads, int hd, float eps,
+                            int ntok, unsigned long long ostride,
+                            unsigned long long zstride);
 int gpu_ops_silu_mul(unsigned long long fg, unsigned long long fu, int n);
 int gpu_ops_add(unsigned long long dst, unsigned long long a, unsigned long long b, int n);
 
