@@ -15,7 +15,8 @@ typedef struct {
     unsigned long long d_ssm_norm, d_conv1d, d_w_alpha, d_w_beta, d_dt, d_ssm_a;
     unsigned long long d_q_norm, d_k_norm;
     unsigned long long d_conv_state;   // ring of (kernel-1) tokens
-    int ready;
+    int ready;                          // attention/GDN part is resident
+    int ffn_ready;                      // FFN matrices are resident too
 } QwGpuLayer;
 
 typedef struct {
@@ -47,6 +48,9 @@ typedef struct {
 
     int n_layer;
     int il0;                           // first layer resident on the GPU (0 = all)
+    int core_mode;                     // attention/GDN of every layer resident,
+                                       // FFN only where ffn_ready is set
+    int ffn_all;                       // every layer's FFN resident (graphs usable)
     int max_m, max_k;
     int full_ready;                    // set when the whole chain is resident
 } QwGpu;
@@ -57,11 +61,19 @@ QwGpu *qw_gpu_new(QwModel *m, int max_t);
 // LM head and the token embedding still live on the device, so the suffix can
 // finish a token without another host round trip.
 QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0);
+// Priority offload: keep the attention/GDN/norm part of every layer resident
+// and put each layer's FFN on the device only when ffn_gpu[il] is non-zero.
+// The forward runs the FFN of the remaining layers on the CPU, so the model
+// can use VRAM for the parts that need to stay together instead of losing a
+// whole suffix of layers to one oversized FFN.
+QwGpu *qw_gpu_new_core(QwModel *m, int max_t, const unsigned char *ffn_gpu);
 // Exact device bytes for the resident shared buffers and for one layer, using
 // the same layout gpu_upload() allocates. The loader plans the CPU/GPU split
 // from these instead of averaging GGUF file bytes (see gpu_model.c).
 size_t qw_gpu_shared_bytes(const QwModel *m, int max_t);
 size_t qw_gpu_layer_bytes(const QwModel *m, int il, int max_t);
+size_t qw_gpu_layer_core_bytes(const QwModel *m, int il, int max_t);
+size_t qw_gpu_layer_ffn_bytes(const QwModel *m, int il, int max_t);
 void   qw_gpu_free(QwGpu *g);
 
 // Zero the recurrent state (conv ring + delta-net state) for a new sequence.

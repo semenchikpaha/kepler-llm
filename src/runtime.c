@@ -74,6 +74,59 @@ static int pick_il0(Runtime *rt, const char *path, int ctx, int *out) {
     return -1;
 }
 
+// Priority split: the attention/GDN part of every layer is what has to stay
+// together (KV/state, the scan, the norms), while the FFN is an independent
+// matmul that can run on the host. If all cores fit, spend the rest of VRAM on
+// as many FFNs as possible instead of dropping whole layers. Returns 1 and
+// fills ffn_gpu[] when a plan exists, 0 when even the cores do not fit.
+static int pick_core_plan(Runtime *rt, const char *path, int ctx, unsigned char *ffn_gpu,
+                          unsigned long long *cpu_bytes) {
+    KeplerConfig kc;
+    kc_defaults(&kc);
+    kc.ctx = ctx;
+    plan_cfg_kv(&kc);
+    KcPlan pl;
+    if (kc_plan(path, &kc, &pl) || !pl.budget_bytes || pl.n_layer <= 0) return 0;
+    unsigned long long cap = pl.free_bytes ? pl.free_bytes : pl.budget_bytes;
+    unsigned long long reserve = pl.reserve_bytes;
+    // The last few MB matter here (the 4B model is within ~10 MB of fitting
+    // all cores), and the exact per-layer accounting below already covers the
+    // scratch, so keep only a driver-sized margin.
+    if (reserve > (24ULL << 20)) reserve = 24ULL << 20;
+    int n = rt->m.hp.n_layer;
+    unsigned long long fixed = qw_gpu_shared_bytes(&rt->m, ctx) + reserve;
+    unsigned long long *core = malloc((size_t)n * sizeof *core);
+    unsigned long long *fb = malloc((size_t)n * sizeof *fb);
+    if (!core || !fb) { free(core); free(fb); return 0; }
+    unsigned long long cores = 0;
+    for (int il = 0; il < n; il++) {
+        core[il] = qw_gpu_layer_core_bytes(&rt->m, il, ctx);
+        fb[il] = qw_gpu_layer_ffn_bytes(&rt->m, il, ctx);
+        cores += core[il];
+    }
+    if (getenv("KLLM_DBG_PLAN"))
+        fprintf(stderr, "[plan] core: fixed=%llu MB cores=%llu MB cap=%llu MB\n",
+                fixed >> 20, cores >> 20, cap >> 20);
+    if (fixed + cores > cap) { free(core); free(fb); return 0; }
+
+    unsigned long long left = cap - fixed - cores;
+    memset(ffn_gpu, 0, (size_t)n);
+    for (;;) {
+        int best = -1;
+        for (int il = 0; il < n; il++)
+            if (!ffn_gpu[il] && fb[il] <= left && (best < 0 || fb[il] < fb[best])) best = il;
+        if (best < 0) break;
+        ffn_gpu[best] = 1;
+        left -= fb[best];
+    }
+    // Host work left over: the FFN of every layer that did not fit.
+    unsigned long long cpu = 0;
+    for (int il = 0; il < n; il++) if (!ffn_gpu[il]) cpu += fb[il];
+    if (cpu_bytes) *cpu_bytes = cpu;
+    free(core); free(fb);
+    return 1;
+}
+
 Runtime *rt_new(const char *path, int n_ctx) {
     if (!path) return NULL;
     if (n_ctx <= 1) {
@@ -124,6 +177,38 @@ Runtime *rt_new(const char *path, int n_ctx) {
             int il0 = n_layer - gl;
             rt->g = qw_gpu_new_layers(&rt->m, rt->n_ctx, il0);
             if (rt->g) rt->il0 = il0;
+        }
+        if (gin && !rt->g && want < 0 && !getenv("KLLM_GPU_CORE_OFF")) {
+            // Full layers do not fit. Compare two plans before allocating:
+            //  - contiguous suffix of whole layers (the proven path);
+            //  - priority plan: attention/GDN of every layer on the device,
+            //    FFNs while VRAM lasts, the rest of the FFNs on the CPU.
+            // The second one wins only when it leaves less weight bytes on the
+            // host; on the 4B model the 682 MB embedding leaves too little for
+            // the cores, so the suffix stays the better trade there.
+            unsigned char *ffn_gpu = calloc((size_t)n_layer, 1);
+            unsigned long long core_cpu = 0, suffix_cpu = 0;
+            int core_ok = ffn_gpu && pick_core_plan(rt, path, rt->n_ctx, ffn_gpu, &core_cpu);
+            int il0s = -1;
+            int suffix_ok = pick_il0(rt, path, rt->n_ctx, &il0s) == 0;
+            if (suffix_ok)
+                for (int il = 0; il < il0s; il++)
+                    suffix_cpu += qw_gpu_layer_bytes(&rt->m, il, rt->n_ctx);
+            if (getenv("KLLM_DBG_PLAN"))
+                fprintf(stderr, "[plan] core cpu=%llu MB (ok=%d) suffix cpu=%llu MB (ok=%d, il0=%d)\n",
+                        core_cpu >> 20, core_ok, suffix_cpu >> 20, suffix_ok, il0s);
+            if (core_ok && (!suffix_ok || core_cpu * 100 < suffix_cpu * 90)) {
+                rt->g = qw_gpu_new_core(&rt->m, rt->n_ctx, ffn_gpu);
+                if (rt->g) {
+                    int k = 0;
+                    for (int il = 0; il < n_layer; il++) k += ffn_gpu[il] != 0;
+                    rt->il0 = 0;
+                    fprintf(stderr, "runtime: priority offload: all %d layers' attention on GPU, "
+                                    "%d/%d FFN on GPU, %d FFN on CPU (ctx %d)\n",
+                            n_layer, k, n_layer, n_layer - k, rt->n_ctx);
+                }
+            }
+            free(ffn_gpu);
         }
         if (gin && !rt->g && (want < 0 || want >= n_layer)) {
             // The requested ctx may simply be too large for the card. Rather

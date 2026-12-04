@@ -27,6 +27,38 @@ static double _pt;
 #define PMARK(c) do { if (prof_on) { gpu_stream_sync(); double _t1 = now_ms(); \
     prof_ms[c] += _t1 > _pt ? _t1 - _pt : 0; _pt = _t1; } } while (0)
 
+// FFN of one layer on the CPU. Used by the priority loader when the layer's
+// attention/GDN fits on the device but its FFN did not. The hidden state is
+// already in d_x (attention residual applied); we round-trip E floats, run the
+// three host GEMVs and upload the result.
+static void ffn_cpu(QwModel *m, QwGpu *G, int il) {
+    const QwHparams *h = &m->hp;
+    const int E = h->n_embd, F = h->n_ff;
+    QwLayer *L = &m->layers[il];
+    static float *x, *xn, *fg, *fu, *y;
+    static int capE, capF;
+    if (capE < E) { free(x); free(xn); free(y); x = malloc((size_t)E * 4);
+                    xn = malloc((size_t)E * 4); y = malloc((size_t)E * 4);
+                    capE = (x && xn && y) ? E : 0; }
+    if (capF < F) { free(fg); free(fu); fg = malloc((size_t)F * 4);
+                    fu = malloc((size_t)F * 4); capF = (fg && fu) ? F : 0; }
+    if (!x || !xn || !y || !fg || !fu) return;
+    gpu_stream_sync();
+    if (gpu_mem_d2h(x, G->d_x, (size_t)E * 4)) return;
+
+    double ss = 0;
+    for (int i = 0; i < E; i++) ss += (double)x[i] * x[i];
+    float inv = 1.0f / sqrtf((float)(ss / E) + h->eps);
+    for (int i = 0; i < E; i++) xn[i] = x[i] * inv * (L->post_attention_norm ? L->post_attention_norm[i] : 1.0f);
+
+    qf_gemv_cpu(&L->w_ffn_gate, xn, fg);
+    qf_gemv_cpu(&L->w_ffn_up, xn, fu);
+    for (int i = 0; i < F; i++) fg[i] = (fg[i] / (1.0f + expf(-fg[i]))) * fu[i];
+    qf_gemv_cpu(&L->w_ffn_down, fg, y);
+    for (int i = 0; i < E; i++) x[i] += y[i];
+    gpu_mem_h2d(G->d_x, x, (size_t)E * 4);
+}
+
 // Launch one decode step. No host reads, no sync: safe to capture in a graph.
 static void emit_token(QwModel *m, QwGpu *G, int with_head) {
     const QwHparams *h = &m->hp;
@@ -105,13 +137,17 @@ static void emit_token(QwModel *m, QwGpu *G, int with_head) {
         PMARK(P_ATTN);
 
         gpu_ops_rmsnorm(G->d_x, GL->d_post_norm, G->d_xn, E, eps);
-        gpu_gemv_dev(&GL->w_ffn_gate, G->d_xn, G->d_fg);
-        gpu_gemv_dev(&GL->w_ffn_up, G->d_xn, G->d_fu);
-        PMARK(P_GGEMV);
-        gpu_ops_silu_mul(G->d_fg, G->d_fu, F);
-        PMARK(P_GOPS);
-        gpu_gemv_dev(&GL->w_ffn_down, G->d_fg, G->d_attn);
-        gpu_ops_add(G->d_x, G->d_x, G->d_attn, E);
+        if (GL->ffn_ready) {
+            gpu_gemv_dev(&GL->w_ffn_gate, G->d_xn, G->d_fg);
+            gpu_gemv_dev(&GL->w_ffn_up, G->d_xn, G->d_fu);
+            PMARK(P_GGEMV);
+            gpu_ops_silu_mul(G->d_fg, G->d_fu, F);
+            PMARK(P_GOPS);
+            gpu_gemv_dev(&GL->w_ffn_down, G->d_fg, G->d_attn);
+            gpu_ops_add(G->d_x, G->d_x, G->d_attn, E);
+        } else {
+            ffn_cpu(m, G, il);
+        }
         PMARK(P_FFN);
     }
 
@@ -141,6 +177,9 @@ static int run_step_x(QwModel *m, QwGpu *G, int token, const float *xsrc, int po
         const char *pv = getenv("KLLM_PROF");
         if (pv && atoi(pv) >= 2) { prof_on = 1; no_graph = 1; }
     }
+    // A CPU FFN inside the chain does host round-trips, which cannot be
+    // captured into a CUDA graph, so that mode always runs eagerly.
+    if (!G->ffn_all) no_graph = 1;
 
     if (xsrc) {
         gpu_mem_h2d_async(G->d_x, xsrc, (size_t)E * 4);
@@ -456,7 +495,8 @@ void qw_forward_gpu_prefill_batch(QwModel *m, QwState *st, QwGpu *G,
     const QwHparams *h = &m->hp;
     const int E = h->n_embd;
     if (n <= 0) return;
-    if (getenv("KLLM_PREFILL_NOBATCH") || !gpu_batch_profitable(m)) {      // A/B and last-resort fallback
+    if (getenv("KLLM_PREFILL_NOBATCH") || !gpu_batch_profitable(m) ||
+        (G && !G->ffn_all)) {      // A/B and last-resort fallback
         for (int i = 0; i < n; i++) qw_forward_gpu_prefill(m, st, G, tokens[i], pos0 + i);
         return;
     }
@@ -498,7 +538,7 @@ void qw_forward_gpu_suffix_prefill_batch(QwModel *m, QwGpu *G,
                                          const float *hx, int pos0, int n) {
     const int E = m->hp.n_embd;
     if (!G || !G->full_ready || n <= 0) return;
-    if (getenv("KLLM_PREFILL_NOBATCH") || bb_ensure(&m->hp)) {
+    if (getenv("KLLM_PREFILL_NOBATCH") || !G->ffn_all || bb_ensure(&m->hp)) {
         for (int i = 0; i < n; i++)
             qw_forward_gpu_suffix_prefill(m, G, hx + (size_t)i * E, pos0 + i);
         return;
@@ -546,14 +586,32 @@ static void gpu_hidden_chunks(QwModel *m, QwGpu *G, int il_start,
 
 int qw_forward_gpu_hidden_batch(QwModel *m, QwGpu *G, const int *tokens,
                                 int n, int pos0, float *hout) {
-    if (!G || !G->full_ready || n <= 0 || bb_ensure(&m->hp)) return -1;
+    if (!G || !G->full_ready || n <= 0) return -1;
+    if (!G->ffn_all) {
+        const int E = m->hp.n_embd;
+        for (int i = 0; i < n; i++) {
+            run_step_x(m, G, tokens[i], NULL, pos0 + i, NULL, NULL, 0);
+            if (gpu_mem_d2h(hout + (size_t)i * E, G->d_x, (size_t)E * 4)) return -1;
+        }
+        return 0;
+    }
+    if (bb_ensure(&m->hp)) return -1;
     gpu_hidden_chunks(m, G, 0, tokens, NULL, pos0, n, hout);
     return 0;
 }
 
 int qw_forward_gpu_suffix_hidden_batch(QwModel *m, QwGpu *G, const float *hx,
                                        int pos0, int n, float *hout) {
-    if (!G || !G->full_ready || n <= 0 || bb_ensure(&m->hp)) return -1;
+    if (!G || !G->full_ready || n <= 0) return -1;
+    if (!G->ffn_all) {
+        const int E = m->hp.n_embd;
+        for (int i = 0; i < n; i++) {
+            run_step_x(m, G, 0, hx + (size_t)i * E, pos0 + i, NULL, NULL, 0);
+            if (gpu_mem_d2h(hout + (size_t)i * E, G->d_x, (size_t)E * 4)) return -1;
+        }
+        return 0;
+    }
+    if (bb_ensure(&m->hp)) return -1;
     gpu_hidden_chunks(m, G, G->il0, NULL, hx, pos0, n, hout);
     return 0;
 }

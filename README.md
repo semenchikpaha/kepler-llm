@@ -39,9 +39,10 @@ kernel was checked against a reference, not against a feeling that it looked
 right.
 
 It also runs models that are larger than VRAM. If the whole model does not
-fit, the engine keeps the largest suffix of layers that does on the GPU and
-runs the rest on the CPU. The GPU still owns the LM head, so a token crosses
-PCIe only once.
+fit, the engine picks between the largest layer suffix that does fit and a
+priority split that keeps every layer's attention/GDN on the GPU while placing
+FFNs in the remaining VRAM (the rest of the FFNs run on the CPU). The GPU still
+owns the LM head, so a token crosses PCIe only a few times.
 
 The reference machine is a 2012 laptop: Intel Core i3-3217U (Ivy Bridge,
 2C/4T, SSE4.1 + AVX, **no AVX2/FMA**), 8 GB RAM, and GeForce GT 740M (GK107,
@@ -183,8 +184,10 @@ kepler chat model.gguf --ctx auto
 ## Bigger models than VRAM
 
 When the model fits, the whole forward pass stays on the GPU. When it does
-not, kepler-llm automatically keeps the largest layer suffix that fits and
-runs the prefix on the CPU — no flags needed:
+not, kepler-llm switches automatically between the largest layer suffix that
+fits and a priority split: attention/GDN of every layer stays on the GPU, FFNs
+are placed in the remaining VRAM, and any FFN that does not fit runs on the
+CPU — no flags needed:
 
 ```sh
 kepler run model.gguf
@@ -193,9 +196,10 @@ kepler run model.gguf
 kepler run model.gguf --n-gpu-layers 20
 ```
 
-The GPU still holds the LM head, so only the hidden state crosses PCIe once
-per token. On the 2 GB GT 740M a 2.2 GB f32 model runs with 20/24 layers on
-the GPU at 6.9 tok/s (Ollama: 5.5 tok/s on the same machine).
+The GPU still holds the LM head, so only the hidden state (plus the FFNs that
+stayed on the host) crosses PCIe per token. On the 2 GB GT 740M a 2.2 GB f32
+model runs with 20/24 layers on the GPU at 6.9 tok/s (Ollama: 5.5 tok/s on the
+same machine).
 
 ## Features
 

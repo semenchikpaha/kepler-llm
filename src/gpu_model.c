@@ -81,6 +81,9 @@ static void install_launch_plan(void) {
 
 QwGpu *qw_gpu_new(QwModel *m, int max_t) { return qw_gpu_new_layers(m, max_t, 0); }
 
+static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
+                              const unsigned char *ffn_gpu);
+
 // ---- exact VRAM accounting ------------------------------------------------
 //
 // The config planner works from GGUF file bytes, but the GPU does not hold the
@@ -114,16 +117,26 @@ static size_t qt_gpu_bytes(const QTensor *t) {
     return sc + qb;
 }
 
+size_t qw_gpu_layer_ffn_bytes(const QwModel *m, int il, int max_t) {
+    if (!m || il < 0 || il >= m->hp.n_layer) return 0;
+    const QwLayer *L = &m->layers[il];
+    return qt_gpu_bytes(&L->w_ffn_gate) + qt_gpu_bytes(&L->w_ffn_up) +
+           qt_gpu_bytes(&L->w_ffn_down);
+}
+
+size_t qw_gpu_layer_core_bytes(const QwModel *m, int il, int max_t) {
+    return qw_gpu_layer_bytes(m, il, max_t) - qw_gpu_layer_ffn_bytes(m, il, max_t);
+}
+
 size_t qw_gpu_layer_bytes(const QwModel *m, int il, int max_t) {
     if (!m || il < 0 || il >= m->hp.n_layer) return 0;
     const QwHparams *h = &m->hp;
     const QwLayer *L = &m->layers[il];
-    const int E = h->n_embd, F = h->n_ff;
+    const int E = h->n_embd;
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
     const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
     size_t b = 0;
-    b += qt_gpu_bytes(&L->w_ffn_gate) + qt_gpu_bytes(&L->w_ffn_up) +
-         qt_gpu_bytes(&L->w_ffn_down);
+    b += qw_gpu_layer_ffn_bytes(m, il, max_t);
     b += (size_t)E * 4 * 2;                    // attn_norm + post_norm
     if (L->is_recr) {
         b += qt_gpu_bytes(&L->wqkv) + qt_gpu_bytes(&L->wgate) +
@@ -178,6 +191,15 @@ size_t qw_gpu_shared_bytes(const QwModel *m, int max_t) {
 }
 
 QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0) {
+    return qw_gpu_new_impl(m, max_t, il0, 0, NULL);
+}
+
+QwGpu *qw_gpu_new_core(QwModel *m, int max_t, const unsigned char *ffn_gpu) {
+    return qw_gpu_new_impl(m, max_t, 0, 1, ffn_gpu);
+}
+
+static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
+                              const unsigned char *ffn_gpu) {
     QwGpu *g = calloc(1, sizeof *g);
     if (!g) return NULL;
     const QwHparams *h = &m->hp;
@@ -189,6 +211,8 @@ QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0) {
     if (il0 < 0) il0 = 0;
     if (il0 > h->n_layer) il0 = h->n_layer;
     g->il0 = il0;
+    g->core_mode = core_mode;
+    g->ffn_all = 1;
     g->max_t = max_t;
     g->max_m = g->max_k = 0;
     // KV formats come from the config through the environment (0=f16, 1=q8, 2=q4).
@@ -249,15 +273,21 @@ QwGpu *qw_gpu_new_layers(QwModel *m, int max_t, int il0) {
         fprintf(stderr, "score scratch: %s\n", gpu_last_error()); goto fail;
     }
 
-    for (int il = il0; il < h->n_layer; il++) {
+    for (int il = core_mode ? 0 : il0; il < h->n_layer; il++) {
         QwLayer *L = &m->layers[il];
         QwGpuLayer *G = &g->layers[il];
-        GpuTensor *mats[] = { &G->w_ffn_gate, &G->w_ffn_up, &G->w_ffn_down };
-        QTensor *src[] = { &L->w_ffn_gate, &L->w_ffn_up, &L->w_ffn_down };
-        for (int i = 0; i < 3; i++) {
-            if (up(mats[i], src[i], "ffn")) goto fail;
-            if (mats[i]->Mlog > g->max_m) g->max_m = mats[i]->Mlog;
-            if (mats[i]->K > g->max_k) g->max_k = mats[i]->K;
+        int want_ffn = core_mode ? (ffn_gpu && ffn_gpu[il]) : 1;
+        if (want_ffn) {
+            GpuTensor *mats[] = { &G->w_ffn_gate, &G->w_ffn_up, &G->w_ffn_down };
+            QTensor *src[] = { &L->w_ffn_gate, &L->w_ffn_up, &L->w_ffn_down };
+            for (int i = 0; i < 3; i++) {
+                if (up(mats[i], src[i], "ffn")) goto fail;
+                if (mats[i]->Mlog > g->max_m) g->max_m = mats[i]->Mlog;
+                if (mats[i]->K > g->max_k) g->max_k = mats[i]->K;
+            }
+            G->ffn_ready = 1;
+        } else {
+            g->ffn_all = 0;
         }
         if (upf(&G->d_attn_norm, L->attn_norm, E, "attn_norm") ||
             upf(&G->d_post_norm, L->post_attention_norm, E, "post_norm")) goto fail;
