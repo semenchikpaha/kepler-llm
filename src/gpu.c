@@ -367,9 +367,10 @@ static CUfunction get_fnb(qfmt_t f, int B) {
     if (cuModuleGetFunction(&fnb[f][bi], mod, "gemv")) { snprintf(errbuf, sizeof errbuf, "no gemv in %s", path); return NULL; }
     g_Rb[f][bi] = rr; g_Wb[f][bi] = ww;
     if (cuFuncGetAttribute) {
-        int nregs = 0, smem = 0;
+        int nregs = 0, smem = 0, lmem = 0;
         cuFuncGetAttribute(&smem, 1, fnb[f][bi]); cuFuncGetAttribute(&nregs, 4, fnb[f][bi]);
-        fprintf(stderr, "[gpu] %-6s B=%d regs=%d smem=%d (R=%d W=%d)\n", qf_name(f), B, nregs, smem, rr, ww);
+        cuFuncGetAttribute(&lmem, 3, fnb[f][bi]);
+        fprintf(stderr, "[gpu] %-6s B=%d regs=%d smem=%d lmem=%d (R=%d W=%d)\n", qf_name(f), B, nregs, smem, lmem, rr, ww);
     }
     fnb_ok[f][bi] = 1;
     return fnb[f][bi];

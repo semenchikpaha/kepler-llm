@@ -34,7 +34,7 @@ assert B >= 2, "single-token kernels live in gen_gemv.py"
 CFG = {
     #        has_min signed nib   unroll
     "q4":  dict(has_min=False, signed=False, nib=True,  unroll=2),
-    "q4k": dict(has_min=True,  signed=False, nib=True,  unroll=2),
+    "q4k": dict(has_min=True,  signed=False, nib=True,  unroll=1),
     "q5k": dict(has_min=True,  signed=False, nib=False, unroll=3),
     "q6k": dict(has_min=False, signed=True,  nib=False, unroll=4),
     "q8":  dict(has_min=False, signed=True,  nib=False, unroll=4),
@@ -98,7 +98,11 @@ def to_float(ireg, freg, bias=0):
 # Acccumulators are 4 per (row, token) while B*R <= 8. Bigger tiles (B=4, R=4)
 # would need 260 registers, so they fold the four ILP chains into two pairs;
 # that costs a little ILP but keeps the whole map under 256 floats.
-NACC = 4 if B * R <= 8 else 2
+# q4k needs only two accumulator chains: four cost a spill at B=2,R=4.
+# q5k is the opposite: four chains keep its 8-value body fed.
+NACC = int(os.environ.get("KLLM_NACC",
+                          "2" if (FMT == "q4k" and B * R <= 8) else
+                          ("4" if B * R <= 8 else "2")))
 _XB  = 128
 _XSB = _XB + 8 * B
 _ACB = _XSB + B
