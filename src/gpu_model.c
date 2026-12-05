@@ -136,11 +136,46 @@ static size_t qt_q4_bytes(const QTensor *t) {
     return Mp * nb * (2 + 16);
 }
 
+// Experimental per-tensor byte diet. KLLM_DIET_Q4 is a comma-separated list
+// of tensor classes to requantise into Q4_0 on the GPU only (the CPU copy and
+// CPU fallback keep their original format): ffn_gate, ffn_up, ffn_down,
+// attn_qkv, attn_gate, ssm_out. Used to measure the speed/quality trade-off of
+// individual matrices; the default is empty.
+static int diet_q4(const char *name) {
+    const char *e = getenv("KLLM_DIET_Q4");
+    if (!e || !*e) return 0;
+    size_t n = strlen(name);
+    for (const char *p = e; *p; ) {
+        const char *q = strchr(p, ',');
+        size_t len = q ? (size_t)(q - p) : strlen(p);
+        if (len == n && !strncmp(p, name, n)) return 1;
+        if (!q) break;
+        p = q + 1;
+    }
+    return 0;
+}
+
+static size_t qt_plan_bytes(const QTensor *t, const char *name) {
+    if (t && t->fmt != QF_F32 && diet_q4(name)) return qt_q4_bytes(t);
+    return qt_gpu_bytes(t);
+}
+
+static int up_maybe_q4(GpuTensor *dst, QTensor *src, const char *name) {
+    if (!diet_q4(name) || src->fmt == QF_F32) return up(dst, src, name);
+    QTensor q4;
+    if (qf_requant_q4(&q4, src)) return 1;
+    int rc = up(dst, &q4, name);
+    if (!rc) fprintf(stderr, "[diet] %s %s -> Q4_0\n", name, qf_name(src->fmt));
+    qf_free(&q4);
+    return rc;
+}
+
 size_t qw_gpu_layer_ffn_bytes(const QwModel *m, int il, int max_t) {
     if (!m || il < 0 || il >= m->hp.n_layer) return 0;
     const QwLayer *L = &m->layers[il];
-    return qt_gpu_bytes(&L->w_ffn_gate) + qt_gpu_bytes(&L->w_ffn_up) +
-           qt_gpu_bytes(&L->w_ffn_down);
+    return qt_plan_bytes(&L->w_ffn_gate, "ffn_gate") +
+           qt_plan_bytes(&L->w_ffn_up, "ffn_up") +
+           qt_plan_bytes(&L->w_ffn_down, "ffn_down");
 }
 
 size_t qw_gpu_layer_core_bytes(const QwModel *m, int il, int max_t) {
@@ -158,8 +193,9 @@ size_t qw_gpu_layer_bytes(const QwModel *m, int il, int max_t) {
     b += qw_gpu_layer_ffn_bytes(m, il, max_t);
     b += (size_t)E * 4 * 2;                    // attn_norm + post_norm
     if (L->is_recr) {
-        b += qt_gpu_bytes(&L->wqkv) + qt_gpu_bytes(&L->wgate) +
-             qt_gpu_bytes(&L->w_ssm_out);
+        b += qt_plan_bytes(&L->wqkv, "attn_qkv") +
+             qt_plan_bytes(&L->wgate, "attn_gate") +
+             qt_plan_bytes(&L->w_ssm_out, "ssm_out");
         b += (size_t)VH * KD * KD * 4;         // delta-net state
         b += (size_t)(h->ssm_conv_kernel - 1) * CD * 4;
         b += (size_t)KD * 4;                   // ssm_norm
@@ -328,8 +364,9 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
         if (want_ffn) {
             GpuTensor *mats[] = { &G->w_ffn_gate, &G->w_ffn_up, &G->w_ffn_down };
             QTensor *src[] = { &L->w_ffn_gate, &L->w_ffn_up, &L->w_ffn_down };
+            const char *names[] = { "ffn_gate", "ffn_up", "ffn_down" };
             for (int i = 0; i < 3; i++) {
-                if (up(mats[i], src[i], "ffn")) goto fail;
+                if (up_maybe_q4(mats[i], src[i], names[i])) goto fail;
                 if (mats[i]->Mlog > g->max_m) g->max_m = mats[i]->Mlog;
                 if (mats[i]->K > g->max_k) g->max_k = mats[i]->K;
             }
@@ -341,8 +378,9 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
             upf(&G->d_post_norm, L->post_attention_norm, E, "post_norm")) goto fail;
 
         if (L->is_recr) {
-            if (up(&G->wqkv, &L->wqkv, "attn_qkv") || up(&G->wgate, &L->wgate, "attn_gate") ||
-                up(&G->w_ssm_out, &L->w_ssm_out, "ssm_out")) goto fail;
+            if (up_maybe_q4(&G->wqkv, &L->wqkv, "attn_qkv") ||
+                up_maybe_q4(&G->wgate, &L->wgate, "attn_gate") ||
+                up_maybe_q4(&G->w_ssm_out, &L->w_ssm_out, "ssm_out")) goto fail;
             GpuTensor *mm[] = { &G->wqkv, &G->wgate, &G->w_ssm_out };
             for (int i = 0; i < 3; i++) {
                 if (mm[i]->Mlog > g->max_m) g->max_m = mm[i]->Mlog;

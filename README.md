@@ -273,6 +273,8 @@ hardware here; reports from other cards are very welcome.
 | `KLLM_GBATCH_B=N` | GPU prefill batch width, default 64 (1..64) |
 | `KLLM_GBATCH=1/0` | force GPU batched prefill on/off |
 | `KLLM_CPU_ACCURATE=1` | use the exact int16 CPU GEMV path |
+| `KLLM_HEAD_Q4=1` | Q4_0 copy of the tied LM head (opt-in, −137 MB VRAM) |
+| `KLLM_DIET_Q4=ffn_down,...` | Q4_0 for the listed tensors on the GPU only (off by default) |
 
 ## Documentation
 

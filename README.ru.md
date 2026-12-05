@@ -270,6 +270,8 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 | `KLLM_GBATCH_B=N` | ширина GPU-батча prefill, по умолчанию 64 (1..64) |
 | `KLLM_GBATCH=1/0` | форс GPU-батча prefill |
 | `KLLM_CPU_ACCURATE=1` | точный int16-путь CPU GEMV |
+| `KLLM_HEAD_Q4=1` | Q4_0-копия tied LM-головы (opt-in, −137 МБ VRAM) |
+| `KLLM_DIET_Q4=ffn_down,...` | Q4_0 для перечисленных тензоров только на GPU (по умолчанию выкл.) |
 
 ## Документация
 
