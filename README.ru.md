@@ -174,7 +174,7 @@ chat -m models/Qwen3.5-0.8B-Q4_K_M.gguf --raw --greedy \
      -p "The capital of France is" -n 32
 
 # HTTP-сервер, совместимый с Ollama/OpenAI
-kepler serve -m models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
+serve -m models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
 ```
 
 Проверить хост и выбранный backend:
@@ -193,6 +193,40 @@ kepler info   -m models/Qwen3.5-0.8B-Q4_K_M.gguf
 ```sh
 kepler chat model.gguf --ctx auto
 ```
+
+### systemd user service
+
+Необязательный юнит
+[`contrib/kepler-serve.service`](contrib/kepler-serve.service) запускает
+установленный бинарь `serve` при входе и перезапускает его после сбоя.
+Скопируйте юнит в каталог пользовательских юнитов, замените `CHANGE_ME.gguf`
+на путь к модели и при необходимости поменяйте `--port` (и `--ctx`) в
+`ExecStart`:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp contrib/kepler-serve.service ~/.config/systemd/user/
+${EDITOR:-vi} ~/.config/systemd/user/kepler-serve.service
+systemctl --user daemon-reload
+systemctl --user enable --now kepler-serve
+```
+
+Чтобы сервис поднимался после перезагрузки, даже когда вы не вошли в систему,
+один раз включите lingering:
+
+```sh
+loginctl enable-linger "$USER"
+```
+
+В примере используется `--port 11434`, поэтому API доступен по
+`http://127.0.0.1:11434`. Если на этой машине уже слушает Ollama, выберите
+другой порт (например, `11435` — дефолт kepler) или сначала остановите
+Ollama. Статус и логи:
+`systemctl --user status kepler-serve`,
+`journalctl --user -u kepler-serve -f`.
+
+`serve` слушает все интерфейсы (`INADDR_ANY`), а не только loopback. Если
+машина не в доверенной сети, ограничьте порт файрволом.
 
 ## Модели больше VRAM
 
