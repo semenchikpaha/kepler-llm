@@ -152,7 +152,7 @@ Use `kepler config show`, `kepler config set <key> <value>` and
 Set `ctx = auto` (or pass `--ctx auto`) to size the context from free VRAM at
 startup. The planner already reserves `reserve_mb` for the driver; auto mode
 subtracts another 5% for allocator fragmentation. The default is a fixed
-8192-token context with `q8_0` K/V and flash attention enabled.
+8192-token context with `q8_0` K/V and tiled prefill attention enabled.
 
 ## Updating
 

@@ -117,13 +117,14 @@ cd ~/kepler-llm
 - Декод на 40k: split-K attention (чанки по 128 ключей) даёт ~19.7 мс на
   attention-слой, ~118 мс на 6 слоёв, вместо ~1.6 с последовательного
   сканирования (~5x). Полный токен на 40959 ≈ 0.17 с.
-- Prefill идёт чанками по 2 токена: квантованные проекции считаются один раз
-  на две строки (`gemv_b2_*`), а последовательные части (conv-ring, GDN-scan,
-  KV-append, attention) по-прежнему применяются по токенам в порядке позиций,
-  поэтому результат совпадает с пошаговым путём (cos ≥ 0.999999).
-  0.8B, 600 токенов: 21.9 с поштучно → 19.7 с чанками (30.5 tok/s, +11%).
-  Для 40k это всё ещё часы: нужен параллельный scan для GDN и attention по
-  блокам. `KLLM_PREFILL_NOBATCH=1` возвращает пошаговый путь.
+- Prefill идёт чанками до 64 токенов: плотные проекции считаются батчем
+  (`gemv_b2/b4/b6`), а последовательные части (conv-ring, GDN-scan, KV-append)
+  по-прежнему применяются по токенам в порядке позиций, поэтому результат
+  совпадает с пошаговым путём (cos ≥ 0.999999). Attention на prefill —
+  плиточное ядро.
+  0.8B Q4_K_M, q8 KV: 529 токенов — 93.6 tok/s, 925 — 95.3, 1509 — 89.7,
+  5686 — 77.1 (ctx 16384). Для 40k это всё ещё долго: нужен параллельный
+  scan для GDN. `KLLM_PREFILL_NOBATCH=1` возвращает пошаговый путь.
 - `ctx` включает промпт и ответ, поэтому для промпта 40960 нужно ctx больше
   40960.
 - Точность KV-внимания (`tests/test_attn_q8`, длины 1…40960): q8/f16 ≥ 0.9998,
@@ -172,10 +173,10 @@ dir = ~/models          # где искать *.gguf
 file =                  # модель по умолчанию (пусто = спрашивать/искать)
 ctx = 8192              # контекст, токенов (или `auto` — под свободную VRAM)
 backend = auto          # auto | gpu | cpu
-n_gpu_layers = -1       # -1 все, 0 cpu, N первых слоёв (см. Roadmap)
+n_gpu_layers = -1       # -1 все, 0 cpu, N последних слоёв на GPU
 kv_k = q8_0            # f16 | q8_0
 kv_v = q8_0            # f16 | q8_0 | q4_0
-flash = 1               # flash attention (см. Roadmap)
+flash = 1               # принят для совместимости; плитка prefill включена всегда
 
 [runtime]
 threads = 0             # 0 = решает CPU-путь
@@ -183,11 +184,11 @@ reserve_mb = 256        # VRAM, оставляемая драйверу
 seed = 1234
 
 [sampling]
-temperature = 0.80
-top_k = 40
-top_p = 0.95
-min_p = 0.05
-repeat_penalty = 1.10
+temperature = 0.70
+top_k = 20
+top_p = 0.80
+min_p = 0.0
+repeat_penalty = 1.05
 repeat_last = 64
 n_predict = 1024
 
@@ -226,10 +227,10 @@ port = 11435            # 11434 обычно занят Ollama
 arch:    qwen35
 layout:  24 layers (6 attn + 18 recurrent), hidden 1024, vocab 248320
 weights: 513.8 MB
-ctx:     8192 tokens, kv 96.0 MB (2 B/value), state 19.3 MB
+ctx:     8192 tokens, kv K=q8_0 V=q8_0 (48.8 MB total), state 19.3 MB
 scratch: 33.3 MB compute + 256.0 MB reserve
-gpu:     918.4 MB needed (24/24 layers on gpu)
-device:  NVIDIA GeForce GT 740M total, 2.0 GB free 1.2 GB
+gpu:     871.1 MB needed (24/24 layers on gpu)
+device:  NVIDIA GeForce GT 740M total, 2.0 GB free 1.9 GB
 verdict: fits in VRAM
 ```
 
@@ -263,7 +264,8 @@ verdict: fits in VRAM
 Roadmap (ключи уже принимаются, движок пока их не исполняет — при
 использовании будет предупреждение, а не тихий no-op):
 
-- `flash = 1` — flash-attention для prefill и длинного контекста;
+- отдельный flash-decode (ключ `flash` принимается для совместимости, но
+  плиточный prefill работает всегда, а decode идёт через split-K attention);
 - MTP-спекулятивный decode — измерено, что на этой карте не окупается
   (батчинг даёт ~1.1x, а draft требует ещё один проход с LM head);
 - параллельный scan для GDN, чтобы prefill длинного промпта не шёл по
@@ -294,5 +296,5 @@ Roadmap (ключи уже принимаются, движок пока их н
 
 Итого ≈ 500–700 строк в 5 файлах + отдельная приёмка greedy против CPU.
 Поэтому `kepler run/info` и загрузчик честно сообщают «architecture 'qwen3'
-is not supported», а поддержка вынесена в отдельный этап после офлоада и
-flash attention.
+is not supported», а поддержка вынесена в отдельный этап после офлоада и параллельного скана
+GDN.

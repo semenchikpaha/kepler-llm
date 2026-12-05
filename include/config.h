@@ -16,7 +16,7 @@ typedef struct {
     char kv_type[16];          // f16 | q8_0 | q4_0 (sets both K and V)
     char kv_k[16];             // K cache: f16 | q8_0 (q4_0 is clamped to q8_0)
     char kv_v[16];             // V cache: f16 | q8_0 | q4_0
-    int  flash;                // 1 = flash attention (accepts on/off/true/false)
+    int  flash;                // accepted for compatibility; tiled prefill is always on
     int  threads;              // 0 = let the CPU path decide
 
     // [runtime]

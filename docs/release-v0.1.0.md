@@ -40,7 +40,7 @@ make install
 
 Requirements: Linux x86-64, a working NVIDIA driver (470 on Kepler), `gcc`,
 `make`, `python3`, and a Qwen3.5 GGUF model. A 0.8B Q4_K_M file fits in 2 GB of
-VRAM with an 8192-token context (`q8_0` K/V, flash attention).
+VRAM with an 8192-token context (`q8_0` K/V, tiled prefill attention).
 
 ## Verified performance
 

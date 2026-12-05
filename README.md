@@ -60,9 +60,10 @@ Verified on that machine with Qwen3.5-0.8B Q4_K_M:
 | decode (ctx≈0, graph) | **21.4 tok/s** (46.8 ms/tok) | 9.5 tok/s | 9.4–9.6 tok/s | 8.12 tok/s |
 | prefill, ~1k tokens | **95.3 tok/s** (93.6 at 529) | ~7 tok/s | 61.4 tok/s | — |
 
-21.4 tok/s is the decode-only ceiling at near-zero context with the CUDA graph
-enabled. A real chat at context 2048 measures 19.3–19.7 tok/s; see the table
-below.
+21.4 tok/s is the forward-only decode ceiling at near-zero context with the
+CUDA graph enabled (`tests/test_logits`, no sampler or CLI overhead). A real
+chat at context 2048 measures 19.3–20.1 tok/s depending on run and clocks; see
+the table below.
 
 Prefill by prompt length (same Q4_K_M model, q8 KV). 529 and 925 tokens run at
 ctx 2048, 1509 and 5686 at ctx 16384: a longer cache does not change the rate,
@@ -99,10 +100,10 @@ Chat and HTTP API, greedy, short prompts, context 2048:
 
 | path | model | prefill | decode |
 |---|---|---:|---:|
-| `kepler chat` | 0.8B Q4_K_M | 39.0 tok/s | 19.3 tok/s |
-| `/api/chat` | 0.8B Q4_K_M | 32.1 tok/s | 19.5 tok/s |
-| `/api/generate` (raw) | 0.8B Q4_K_M | 30.2 tok/s | 19.7 tok/s |
-| `kepler chat` | 2B Q4_0 | 15.1 tok/s | 10.2 tok/s |
+| `kepler chat` | 0.8B Q4_K_M | 61.6 tok/s | 20.0 tok/s |
+| `/api/chat` | 0.8B Q4_K_M | 59.6 tok/s | 19.9 tok/s |
+| `/api/generate` (raw) | 0.8B Q4_K_M | 43.9 tok/s | 20.1 tok/s |
+| `kepler chat` | 2B Q4_0 | 16.0 tok/s | 10.5 tok/s |
 | `/api/generate` (raw) | 2B Q4_0 | 14.4 tok/s | 10.4 tok/s |
 | `kepler chat` (CPU) | 0.8B Q4_K_M | 5.1 tok/s | 6.7 tok/s |
 
@@ -186,8 +187,8 @@ kepler doctor -m models/Qwen3.5-0.8B-Q4_K_M.gguf
 kepler info   -m models/Qwen3.5-0.8B-Q4_K_M.gguf
 ```
 
-Context defaults to **8192 tokens**, with `q8_0` K/V cache and flash attention
-enabled. On a 2 GB card that leaves plenty of headroom. If you prefer to use
+Context defaults to **8192 tokens**, with `q8_0` K/V cache and tiled prefill
+attention enabled. On a 2 GB card that leaves plenty of headroom. If you prefer to use
 the free VRAM instead, `--ctx auto` (or `ctx = auto` in the config) picks the
 largest context that fits after weights, state and the `reserve_mb` reserve,
 then keeps an extra 5% margin for allocation fragmentation:
@@ -276,7 +277,7 @@ Validated against llama.cpp tensor dumps on the same GGUF and prompt:
 | Qwen3.5-0.8B Q4_K_M | 0.99944 (int16: 0.99972) | 0.99970 | ` Paris.` |
 | Qwen3.5-2B Q4_0 | 0.99867 | 0.99962 | ` Paris. The capital…` |
 
-`test_matrix` 32/32, `test_fmt` all tensors OK. See
+`test_matrix` 40/40, `test_fmt` all tensors OK. See
 [docs/state.md](docs/state.md) and [docs/open-issues.md](docs/open-issues.md).
 
 ## Hardware compatibility
