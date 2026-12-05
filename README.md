@@ -190,9 +190,14 @@ loginctl enable-linger "$USER"
 ```
 
 With the example `--port 11434`, the API is available at
-`http://127.0.0.1:11434`. Check its status and logs with
+`http://127.0.0.1:11434`. If Ollama already listens on 11434, change `--port`
+to something else (for example 11435, the kepler default) or stop Ollama
+first. Check its status and logs with
 `systemctl --user status kepler-serve` and
 `journalctl --user -u kepler-serve -f`.
+
+`serve` currently binds all interfaces (`INADDR_ANY`), not only loopback. On a
+machine that is not on a trusted network, restrict the port with a firewall.
 
 ## Bigger models than VRAM
 
