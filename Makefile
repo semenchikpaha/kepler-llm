@@ -53,7 +53,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tools/bench_bw tools/sweep_model tools/budget
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill
 
 OPS_PTX := kernels/ops.ptx
 
@@ -139,6 +139,9 @@ tests/test_prefill_b: tests/test_prefill_b.c $(OBJ_MODEL) $(OBJ_CORE)
 tests/test_prefill_hyb: tests/test_prefill_hyb.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+tests/bench_prefill: tests/bench_prefill.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 tests/test_decode_cpu: tests/test_decode_cpu.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -210,6 +213,7 @@ test: all
 	./tests/test_snapshot "$(MODEL)"
 	./tests/test_prefill_b "$(MODEL)"
 	./tests/test_prefill_hyb "$(MODEL)"
+	KLLM_TEST_CTX=16384 ./tests/bench_prefill "$(MODEL)" 1509
 	./tests/test_decode_cpu "$(MODEL)"
 	./tests/test_offload "$(MODEL)"
 

@@ -64,6 +64,18 @@ Verified on that machine with Qwen3.5-0.8B Q4_K_M:
 enabled. A real chat at context 2048 measures 19.3–19.7 tok/s; see the table
 below.
 
+Prefill by prompt length (same Q4_K_M model, q8 KV). 529 and 925 tokens run at
+ctx 2048, 1509 and 5686 at ctx 16384: a longer cache does not change the rate,
+prompt length does.
+
+| tokens | tok/s | |
+|---:|---:|---|
+| 529 | 93.6 | |
+| 925 | 95.2 | peak at medium chunks |
+| 1509 | 89.7 | |
+| 5686 | 77.1 | long context |
+
+
 The two Vulkan columns are two different scenarios. "Default" means the stock
 `ubatch 512`, which collapses on Kepler: prefill drops to ~7 tok/s at 1k (and
 to 3.8 at pp256) — that is what most users see when they just run Ollama or

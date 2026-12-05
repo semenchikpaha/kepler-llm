@@ -34,6 +34,7 @@ tests/test_gemv_b
 tests/test_snapshot
 tests/test_prefill_b
 tests/test_prefill_hyb
+tests/bench_prefill
 tests/test_offload
 
 # Distribution

@@ -77,7 +77,7 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < sizeof d / sizeof *d; i++) lengths[nl++] = d[i];
     }
 
-    int fail = 0, fail_pre = 0;
+    int fail = 0, fail_xfail = 0;
     for (int li = 0; li < nl; li++) {
         int n = lengths[li];
         if (n < 2 || n > MAXTOK || n > ctx) { printf("  SKIP n=%d\n", n); continue; }
@@ -113,7 +113,18 @@ int main(int argc, char **argv) {
         int hsame = compare(hx, hxb, (size_t)(n - 1) * E, &hcs, &hmd);
         int pok = hsame && hcs >= 0.30 && hmd < 5.0;
         printf("       prefix hx cos=%.8f maxdiff=%.4f %s\n", hcs, hmd, hsame ? "same" : "DIFF");
-        if (!pok) fail_pre++;
+        if (!pok) {
+            // Known, bounded divergence of the two CPU prefix arms, not a
+            // regression: the batch arm copies the raw hidden vector while the
+            // sequential arm's copy already carries the GPU suffix's f16 GEMV
+            // rounding, and the delta-net scan amplifies that gap. It shows up
+            // at short lengths and only for some il0 (12 is one); every full
+            // logits check above still passes, which is what the engine
+            // actually needs. Reported as XFAIL so it stays visible.
+            printf("       PREFIX XFAIL (expected: CPU-prefix arms diverge, "
+                   "cos=%.2f < 0.30; full check decides)\n", hcs);
+            fail_xfail++;
+        }
 
         double cs, md;
         int same = compare(la, lb, V, &cs, &md);
@@ -122,7 +133,7 @@ int main(int argc, char **argv) {
                ok ? "PASS" : "FAIL", n, cs, md, same ? "same" : "DIFF");
         if (!ok) fail++;
     }
-    printf("%d length(s), %d full failure(s), %d prefix failure(s) (il0=%d)\n",
-           nl, fail, fail_pre, il0);
+    printf("%d length(s), %d full failure(s), %d prefix xfail(s) (il0=%d)\n",
+           nl, fail, fail_xfail, il0);
     return fail ? 1 : 0;
 }

@@ -26,7 +26,7 @@ static void on_sigint(int s) { (void)s; g_intr = 1; }
 typedef struct {
     Runtime *rt;
     SampleParams sp;
-    int greedy, think, raw, stats_on, npred, ctx;
+    int greedy, raw_greedy, think, raw, stats_on, show_all, npred, ctx;
     char *sys, *model;
     int started;                 // KV already holds the base + at least one turn
 
@@ -47,7 +47,9 @@ static void usage(const char *a0) {
         "  -p, --prompt TEXT    one-shot prompt\n"
         "      --sys TEXT       system message\n"
         "      --think          enable thinking prefix\n"
-        "      --greedy         argmax decoding\n"
+        "      --greedy         greedy decoding with sampling penalties (see --raw-greedy)\n"
+        "      --raw-greedy     bare argmax on the logits, no repetition penalty\n"
+        "      --show-all       print everything to stdout, thinking included\n"
         "      --temp F         temperature (default 0.7, <=0 => greedy)\n"
         "      --top-k N        default 20\n"
         "      --top-p F        default 0.8\n"
@@ -77,7 +79,7 @@ static void help(void) {
       "  /repeat-n <int>  penalty window\n"
       "  /seed <int>      RNG seed\n"
       "  /think on|off    thinking prefix for the next turn\n"
-      "  /greedy on|off   force argmax\n"
+      "  /greedy on|off   greedy decoding with sampling penalties\n"
       "  /raw on|off      send the line without the chat template\n"
       "  /sys <text>      set system prompt (resets context)\n"
       "  /model <path>    reload another GGUF\n"
@@ -116,9 +118,11 @@ static void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, dou
         gtok, gms, gms > 0 ? 1000.0 * gtok / gms : 0.0,
         pos, ctx, ctx ? 100.0 * pos / ctx : 0.0, per * (size_t)pos / 1048576.0,
         (pms + gms) / 1000.0);
-    if (ttfb >= 0)
+    if (ttfb >= 0) {
+        fflush(stdout);   // do not let the stats line overtake pending text
         fprintf(stderr, "        first token: %.0f ms; backend: %s\n",
                 ttfb, rt_gpu_active(c->rt) ? "gpu" : "cpu");
+    }
 
     c->tot_read += ptok;
     c->tot_gen += gtok;
@@ -155,7 +159,10 @@ static int generate(Chat *c, const char *pre, int close_msg, char **asst,
     int in_think = c->think;  // при think=true открывающий тег уже в промпте
     while (c->npred <= 0 || gen < c->npred) {   // <=0: until EOS/context
         if (g_intr) break;
-        tok = (c->greedy || c->sp.temp <= 0.0f) ? rt_greedy(c->rt) : rt_sample(c->rt, &c->sp);
+        // --greedy only lowers the temperature to 0, so the repetition penalty
+        // (the model's 1.05) still applies. A raw argmax on the logits and a
+        // --repeat-penalty 1.0 remain available for pure-greedy experiments.
+        tok = c->raw_greedy ? rt_greedy(c->rt) : rt_sample(c->rt, &c->sp);
         if (tok < 0) break;
         char piece[512];
         if (rt_is_eog(c->rt, tok)) break;
@@ -166,7 +173,7 @@ static int generate(Chat *c, const char *pre, int close_msg, char **asst,
                 in_think = 1;
             } else if (think_is_close(piece, pn)) {
                 in_think = 0;
-            } else if (in_think) {
+            } else if (in_think && !c->show_all) {
                 if (c->think) { fwrite(piece, 1, (size_t)pn, stderr); fflush(stderr); }
             } else {
                 fwrite(piece, 1, (size_t)pn, stdout); fflush(stdout);
@@ -239,6 +246,8 @@ static void reexec_self(Chat *c, const char *model, int ctx) {
     if (c->think) av[n++] = "--think";
     if (c->greedy) av[n++] = "--greedy";
     if (c->raw) av[n++] = "--raw";
+    if (c->show_all) av[n++] = "--show-all";
+    if (c->raw_greedy) av[n++] = "--raw-greedy";
     if (!c->stats_on) av[n++] = "--no-stats";
     snprintf(nb, sizeof nb, "%d", c->npred);        av[n++] = "--n-predict"; av[n++] = nb;
     snprintf(tb, sizeof tb, "%.4f", c->sp.temp);    av[n++] = "--temp"; av[n++] = tb;
@@ -353,6 +362,7 @@ static int handle_cmd(Chat *c, char *line) {
         }
     } else if (!strcmp(cmd, "greedy")) {
         c->greedy = !strcmp(arg, "on") || !strcmp(arg, "1");
+        if (c->greedy) c->sp.temp = 0.0f;
         printf("[greedy=%s]\n", c->greedy ? "on" : "off");
     } else if (!strcmp(cmd, "raw")) {
         c->raw = !strcmp(arg, "on") || !strcmp(arg, "1");
@@ -481,7 +491,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--sys"))                           { sys = v; i++; }
         else if (!strcmp(a, "--raw"))                           { c.raw = 1; }
         else if (!strcmp(a, "--think"))                         { c.think = 1; }
-        else if (!strcmp(a, "--greedy"))                        { c.greedy = 1; }
+        else if (!strcmp(a, "--greedy"))                        { c.greedy = 1; c.sp.temp = 0.0f; }
+        else if (!strcmp(a, "--raw-greedy"))                    { c.raw_greedy = 1; }
+        else if (!strcmp(a, "--show-all"))                      { c.show_all = 1; }
         else if (!strcmp(a, "--temp"))                          { c.sp.temp = (float)atof(v); i++; }
         else if (!strcmp(a, "--top-k"))                         { c.sp.top_k = atoi(v); i++; }
         else if (!strcmp(a, "--top-p"))                         { c.sp.top_p = (float)atof(v); i++; }
