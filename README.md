@@ -85,14 +85,16 @@ much faster — 61 tok/s at 1k. Generation is independent of `ubatch` and stays
 around 9.5 tok/s either way.
 
 So the honest picture is: **kepler-llm is roughly 2× faster at generation in
-any configuration**, beats stock Vulkan at reading, and loses to hand-tuned
-llama.cpp at reading by about 1.5×. The reason is architectural: batched
-prefill here is B=6 versus ubatch 64 in llama.cpp; the GDN scan inside a chunk
-is now one launch but still walks the tokens in order, and the KV append runs
-one token at a time. Wider tiles are the next step, not a hidden defect.
+any configuration**, beats stock Vulkan at reading by more than 10×, and at
+~1k tokens is also about 1.5× faster at reading than hand-tuned llama.cpp
+(`-ub 64`). The reason is architectural: dense prefill projections run in
+64-token tiles, while llama.cpp's Vulkan path is weak on this Kepler card; the
+GDN scan inside a chunk is one launch but still walks tokens in order, and the
+KV append runs one token at a time. These are the parts that still limit
+prefill, not the absence of a working batched path.
 
 A Qwen3.5-2B Q4_0 model also fits entirely in the same 2 GB and decodes at
-**10.3 tok/s**. The LM head (248320×1024) runs at 22.1 GB/s, ~90% of the
+**10.4–10.5 tok/s**. The LM head (248320×1024) runs at 22.1 GB/s, ~90% of the
 measured 24.6 GB/s memory ceiling. Full profile:
 [docs/architecture.md](docs/architecture.md).
 
