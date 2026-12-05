@@ -91,9 +91,13 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
                                 G->d_scores, G->d_pos, D, KVH, H / KVH, H,
                                 G->max_t, scale);
         }
-    } else if (nb < G->kv_nchunk) {
-        // Few queries: split-K gives far more blocks than a batched launch, so
-        // keep the per-token split path for short chunks and single tokens.
+    } else if (nb < (G->kv_nchunk < 16 ? G->kv_nchunk : 16)) {
+        // A handful of queries: split-K has far more blocks than a batched
+        // launch, so keep the per-token split path for those (and single
+        // tokens). The cap matters for long contexts: kv_nchunk grows with
+        // max_t, and comparing nb against it used to route every ordinary
+        // prefill chunk through the per-token split path once the cache was
+        // large enough. 16 is the chunk count where the batch wins.
         for (int j = 0; j < nb; j++) {
             int p = pos0 + j;
             gpu_mem_h2d_async(G->d_pos, &p, 4);
