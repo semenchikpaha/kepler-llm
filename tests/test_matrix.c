@@ -117,6 +117,58 @@ int main(int argc, char **argv) {
         free(x); free(y); free(ref); qf_free(&q); gguf_close(&g);
     }
 
+    // Q4_0 on realistic data without shipping a Q4_0 model: requantise a real
+    // Q4_K tensor. This closes the old "no Q4_0 tensor in the model" gap and is
+    // also the end-to-end check for qf_requant_q4 (pack -> upload -> GEMV).
+    {
+        GgufFile g;
+        if (!gguf_open(&g, path)) {
+            GgufTensor *t = gguf_find(&g, "blk.0.ffn_gate.weight");
+            if (t) {
+                int K = (int)t->dims[0], M = t->nd > 1 ? (int)t->dims[1] : 1;
+                QTensor src, q;
+                if (!qf_repack(&src, t->type, gguf_tensor_data(&g, t), M, K)) {
+                    if (!qf_requant_q4(&q, &src)) {
+                        float *x = malloc((size_t)K * 4);
+                        float *y = malloc((size_t)q.Mp * 4), *ref = malloc((size_t)q.Mp * 4);
+                        for (int i = 0; i < K; i++) x[i] = (float)((i * 37) % 200 - 100) * 0.001f;
+                        qf_gemv_cpu_ref(&q, x, ref);
+                        for (int wi = 0; wi < nWant; wi++) {
+                            int R = wantR[wi], W = wantW[wi];
+                            char ptx[512];
+                            snprintf(ptx, sizeof ptx, "kernels/gemv_q4_R%dW%d.ptx", R, W);
+                            if (access(ptx, R_OK)) {
+                                printf("  FAIL %-6s R=%d W=%d  missing kernel %s\n", qf_name(q.fmt), R, W, ptx);
+                                bad++; total++; continue;
+                            }
+                            gpu_set_launch(R, W);
+                            GpuTensor gt = {0};
+                            if (gpu_upload(&gt, &q)) { bad++; total++; continue; }
+                            gpu_gemv_sync(&gt, x, y);
+                            double maxrel = 0;
+                            for (int i = 0; i < q.Mp; i++) {
+                                double d = fabs((double)y[i] - ref[i]), s = fabs((double)ref[i]) + 1.0;
+                                if (d / s > maxrel) maxrel = d / s;
+                            }
+                            double ms = gpu_bench(&gt, 20);
+                            double bytes = q.M * q.nb * 20.0 + K * 4.0 + q.M * 4.0;
+                            int ok = maxrel < 3e-3;
+                            printf("  %s %-6s R=%d W=%d  %8.3f ms  %6.2f GB/s  relerr=%.2e%s\n",
+                                   ok ? "PASS" : "FAIL", qf_name(q.fmt), R, W, ms,
+                                   ms > 0 ? bytes * 1e-9 / (ms * 1e-3) : 0.0, maxrel,
+                                   ok ? "" : "   <-- WRONG NUMBERS");
+                            bad += !ok; total++;
+                            gpu_free_tensor(&gt);
+                        }
+                        free(x); free(y); free(ref); qf_free(&q);
+                    }
+                    qf_free(&src);
+                }
+            }
+            gguf_close(&g);
+        }
+    }
+
     // Q4_0 uses a different model (kept separate so the matrix stays honest)
     if (extra) {
         GgufFile g;
