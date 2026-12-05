@@ -1731,12 +1731,12 @@ DQ8_KD:
     add.u32 %r18, %r18, 1;
     bra DQ8_L;
 DQ8_D:
+    // Softmax is spread over the warp: each lane owns t = lane, lane+32, ...
+    // The old code ran the exp and normalisation loops on lane 0 only while
+    // 31 lanes idled, which is O(len) of the critical path.
     shfl.sync.idx.b32 %f4, %f1, 0, 0x1f, 0xffffffff;
-    setp.eq.u32 %p4, %r9, 0;
-    mov.f32 %f7, 0f00000000;
-    @!%p4 bra DQ8_EXPD;
     mov.f32 %f5, 0f00000000;
-    mov.u32 %r22, 0;
+    mov.u32 %r22, %r9;
 DQ8_EXP:
     setp.gt.u32 %p5, %r22, %r4;
     @%p5 bra DQ8_EXPD;
@@ -1748,12 +1748,31 @@ DQ8_EXP:
     ex2.approx.f32 %f6, %f6;
     st.global.f32 [%rd29], %f6;
     add.f32 %f5, %f5, %f6;
-    add.u32 %r22, %r22, 1;
+    add.u32 %r22, %r22, 32;
     bra DQ8_EXP;
 DQ8_EXPD:
+    mov.b32 %r22, %f5;
+    shfl.sync.bfly.b32 %r23, %r22, 16, 0x1f, 0xffffffff;
+    mov.b32 %f6, %r23;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r22, %f5;
+    shfl.sync.bfly.b32 %r23, %r22, 8, 0x1f, 0xffffffff;
+    mov.b32 %f6, %r23;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r22, %f5;
+    shfl.sync.bfly.b32 %r23, %r22, 4, 0x1f, 0xffffffff;
+    mov.b32 %f6, %r23;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r22, %f5;
+    shfl.sync.bfly.b32 %r23, %r22, 2, 0x1f, 0xffffffff;
+    mov.b32 %f6, %r23;
+    add.f32 %f5, %f5, %f6;
+    mov.b32 %r22, %f5;
+    shfl.sync.bfly.b32 %r23, %r22, 1, 0x1f, 0xffffffff;
+    mov.b32 %f6, %r23;
+    add.f32 %f5, %f5, %f6;
     div.rn.f32 %f7, 0f3F800000, %f5;
-    @!%p4 bra DQ8_NORMD;
-    mov.u32 %r25, 0;
+    mov.u32 %r25, %r9;
 DQ8_NORM:
     setp.gt.u32 %p5, %r25, %r4;
     @%p5 bra DQ8_NORMD;
@@ -1770,7 +1789,7 @@ DQ8_NORM:
     mul.f32 %f11, %f11, %f12;
 DQ8_NORMW:
     st.global.f32 [%rd19], %f11;
-    add.u32 %r25, %r25, 1;
+    add.u32 %r25, %r25, 32;
     bra DQ8_NORM;
 DQ8_NORMD:
     bar.sync 0;

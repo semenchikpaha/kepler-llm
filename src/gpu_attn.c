@@ -60,6 +60,8 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
     const int H = h->n_head, KVH = h->n_head_kv, D = h->head_dim;
     QwGpuLayer *GL = &G->layers[il];
     const float scale = 1.0f / sqrtf((float)D);
+    static int skipd = -1;
+    if (skipd < 0) skipd = getenv("KLLM_SKIP_ATTN_DEC") != NULL;
 
     for (int j = 0; j < nb; j++) {
         int p = pos0 + j;
@@ -78,6 +80,8 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
                                  G->d_pos, D, h->n_rot, H, KVH, G->kv_vtype, h->eps);
         }
     }
+
+    if (skipd) { PMARK(P_GOPS); return; }
 
     if (G->kv_ktype == 0) {
         for (int j = 0; j < nb; j++) {
