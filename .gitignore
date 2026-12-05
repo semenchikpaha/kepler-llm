@@ -49,3 +49,6 @@ models/*
 *.swp
 *~
 .DS_Store
+tests/test_longrun
+tools/ref_dump
+tests/test_llama_drift

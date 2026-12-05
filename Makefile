@@ -53,11 +53,11 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels clean test lint install uninstall
+.PHONY: all kernels clean test lint install uninstall drift ref
 
 all: kernels $(BINS)
 
@@ -142,6 +142,19 @@ tests/test_prefill_hyb: tests/test_prefill_hyb.c $(OBJ_MODEL) $(OBJ_CORE)
 tests/bench_prefill: tests/bench_prefill.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+tests/test_longrun: tests/test_longrun.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_llama_drift: tests/test_llama_drift.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+# Reference trace for the llama.cpp drift check; only built when libllama is
+# present, so the normal build stays independent of llama.cpp.
+tools/ref_dump: tools/ref_dump.c
+	$(CC) $(CFLAGS) -I$(GGML_DIR)/../../include -I$(GGML_DIR)/../../ggml/include \
+	    -o $@ $< -L$(GGML_DIR) -lllama -lggml -lggml-base \
+	    -Wl,-rpath,$(GGML_DIR) $(LDLIBS)
+
 tests/test_decode_cpu: tests/test_decode_cpu.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -214,8 +227,22 @@ test: all
 	./tests/test_prefill_b "$(MODEL)"
 	./tests/test_prefill_hyb "$(MODEL)"
 	KLLM_TEST_CTX=16384 ./tests/bench_prefill "$(MODEL)" 1509
+	./tests/test_longrun "$(MODEL)" 240
+
 	./tests/test_decode_cpu "$(MODEL)"
 	./tests/test_offload "$(MODEL)"
+
+# 240-token comparison against llama.cpp itself. Needs a libllama build
+# (GGML_DIR); kept out of `make test` so the normal build has no dependency on
+# llama.cpp. The reference trace is generated once and reused.
+REF_TRACE ?= /tmp/kllm_ref240.txt
+REF_PROMPT ?= Расскажи коротко, как инженер проверяет старую видеокарту.
+
+ref: tools/ref_dump
+	REF_LCHK_EVERY=60 ./tools/ref_dump "$(MODEL)" "$(REF_PROMPT)" "$(REF_TRACE)" 0 240
+
+drift: ref tests/test_llama_drift
+	./tests/test_llama_drift "$(MODEL)" "$(REF_TRACE)"
 
 PREFIX ?= $(HOME)/.local
 LIBDIR ?= $(PREFIX)/lib/kepler-llm

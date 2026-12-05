@@ -60,8 +60,24 @@ int main(int argc, char **argv) {
 
     int n_gen = argc > 5 ? atoi(argv[5]) : 0;
     int *gen = n_gen > 0 ? malloc(sizeof(int) * n_gen) : NULL;
+    // Optional long-run trace: every REF_LCHK_EVERY generated steps, keep the
+    // full reference logit vector. A test can then teacher-force the same token
+    // sequence through the engine and check that its distribution stays close
+    // step after step, which catches recurrent-state drift that a final-logits
+    // dump cannot see.
+    int lchk_every = 0;
+    { const char *e = getenv("REF_LCHK_EVERY"); if (e) lchk_every = atoi(e); }
+    int lchk_max = lchk_every > 0 ? n_gen / lchk_every + 2 : 0;
+    int *lchk_t = lchk_max ? malloc(sizeof(int) * lchk_max) : NULL;
+    float *lchk_v = lchk_max ? malloc(sizeof(float) * (size_t)nv * lchk_max) : NULL;
+    int n_lchk = 0;
     int cur_pos = n;
     for (int g = 0; g < n_gen; g++) {
+        if (lchk_every > 0 && lchk_v && (g % lchk_every == 0)) {
+            lchk_t[n_lchk] = g;
+            memcpy(lchk_v + (size_t)n_lchk * nv, logits, sizeof(float) * nv);
+            n_lchk++;
+        }
         int bi = 0; float bv = -INFINITY;
         for (int i = 0; i < nv; i++) if (logits[i] > bv) { bv = logits[i]; bi = i; }
         gen[g] = bi;
@@ -104,7 +120,17 @@ int main(int argc, char **argv) {
         fprintf(f, "\n");
         free(gen);
     }
+    if (n_lchk > 0) {
+        // Text header followed by raw little-endian f32 vectors so a 248k-vocab
+        // checkpoint stays ~1 MB instead of ~2.5 MB of %.9g.
+        fprintf(f, "LCHK %d %d %d\n", n_lchk, nv, lchk_every);
+        for (int c = 0; c < n_lchk; c++) fprintf(f, "%d ", lchk_t[c]);
+        fprintf(f, "\n");
+        fwrite(lchk_v, sizeof(float), (size_t)nv * n_lchk, f);
+        fputc('\n', f);
+    }
     fclose(f);
+    free(lchk_v); free(lchk_t);
     free(plogits);
     fprintf(stderr, "tokens=%d out=%s\n", n, outp);
     llama_batch_free(batch);
