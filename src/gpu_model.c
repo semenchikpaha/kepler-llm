@@ -195,9 +195,13 @@ size_t qw_gpu_shared_bytes(const QwModel *m, int max_t) {
     const int VEC = E > h->ssm_d_inner ? E : h->ssm_d_inner;
     size_t b = 0;
     const char *hq4 = getenv("KLLM_HEAD_Q4");
-    b += (hq4 && atoi(hq4) && !m->has_output) ? qt_q4_bytes(&m->tok_embd)
-                                              : qt_gpu_bytes(&m->tok_embd);
+    // Only the matrix that acts as the LM head is uploaded. For a tied model
+    // that is token_embd; for an untied one it is output.weight, and the
+    // embedding row still comes from the host, so token_embd is never needed
+    // on the GPU.
     if (m->has_output) b += qt_gpu_bytes(&m->output);
+    else b += (hq4 && atoi(hq4)) ? qt_q4_bytes(&m->tok_embd)
+                                 : qt_gpu_bytes(&m->tok_embd);
     b += (size_t)E * 4;                        // output_norm
     b += (size_t)max_t * h->n_rot * 4;         // rope
     b += 4;                                    // pos
@@ -258,24 +262,29 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
     // from the host (`qw_embed_row`), so this GPU tensor is only ever streamed
     // as the head: a Q4_0 copy halves its bytes and frees ~143 MB of VRAM at
     // the cost of a small logit error (measured in docs/state.md).
+    //
+    // An untied model uses output.weight as the head and still reads embedding
+    // rows from the host, so its token_embd is never uploaded at all.
     const char *hq4 = getenv("KLLM_HEAD_Q4");
-    if (!m->has_output && hq4 && atoi(hq4)) {
-        QTensor q4;
-        if (qf_requant_q4(&q4, &m->tok_embd)) {
-            fprintf(stderr, "requant LM head: out of memory\n");
-            goto fail;
+    if (!m->has_output) {
+        if (hq4 && atoi(hq4)) {
+            QTensor q4;
+            if (qf_requant_q4(&q4, &m->tok_embd)) {
+                fprintf(stderr, "requant LM head: out of memory\n");
+                goto fail;
+            }
+            int rc = up(&g->tok_embd, &q4, "LM head->Q4");
+            qf_free(&q4);
+            if (rc) goto fail;
+            fprintf(stderr, "[diet] tied LM head requantised %s -> Q4_0\n",
+                    qf_name(m->tok_embd.fmt));
+        } else if (up(&g->tok_embd, &m->tok_embd, "token_embd")) goto fail;
+        if (g->tok_embd.Mlog > g->max_m) g->max_m = g->tok_embd.Mlog;
+        if (g->tok_embd.K > g->max_k) g->max_k = g->tok_embd.K;
+        if (getenv("KLLM_DBG_MEM")) {
+            unsigned long long fr = 0, tot = 0; gpu_mem_info(&fr, &tot);
+            fprintf(stderr, "[mem] after tok_embd: free %llu MB\n", fr >> 20);
         }
-        int rc = up(&g->tok_embd, &q4, "LM head->Q4");
-        qf_free(&q4);
-        if (rc) goto fail;
-        fprintf(stderr, "[diet] tied LM head requantised %s -> Q4_0\n",
-                qf_name(m->tok_embd.fmt));
-    } else if (up(&g->tok_embd, &m->tok_embd, "token_embd")) goto fail;
-    if (g->tok_embd.Mlog > g->max_m) g->max_m = g->tok_embd.Mlog;
-    if (g->tok_embd.K > g->max_k) g->max_k = g->tok_embd.K;
-    if (getenv("KLLM_DBG_MEM")) {
-        unsigned long long fr = 0, tot = 0; gpu_mem_info(&fr, &tot);
-        fprintf(stderr, "[mem] after tok_embd: free %llu MB\n", fr >> 20);
     }
     if (m->has_output) {
         if (up(&g->out_head, &m->output, "output")) goto fail;

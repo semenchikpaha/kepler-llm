@@ -10,6 +10,8 @@
 // Everything is CPU-only and needs no model file. Run: ./tests/test_untied
 #include "model.h"
 #include "qfmt.h"
+#include "gpu.h"
+#include "gpu_model.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,7 +69,7 @@ int main(void) {
     T t[32]; int n = 0;
 #define ADD_T(name_, nd_, d0, d1, type_, M_, K_) do { \
         T *x = &t[n++]; x->name = name_; x->nd = nd_; x->dims[0] = d0; \
-        if (nd_ > 1) x->dims[1] = d1; x->type = type_; \
+        if (nd_ > 1) { x->dims[1] = d1; } x->type = type_; \
         x->bytes = type_ == 8 ? (size_t)(M_) * ((K_) / 32) * 34 : (size_t)(M_) * (K_) * 4; \
     } while (0)
     ADD_T("token_embd.weight",           2, E,  V, 8, V, E);
@@ -158,6 +160,24 @@ int main(void) {
     }
     printf("  %s dequant values (tok=1.0, out=2.0)\n", ok ? "PASS" : "FAIL");
     if (!ok) fails++;
+
+    // The GPU only needs the matrix that acts as the head. For an untied model
+    // that is output.weight; token_embd is read row-by-row on the host. Verify
+    // the upload path skips it (and budgets for it) instead of burning VRAM.
+    if (gpu_init() == 0) {
+        QwGpu *g = qw_gpu_new(&m, 64);
+        if (!g) {
+            printf("  SKIP gpu upload: %s\n", gpu_last_error());
+        } else {
+            int gok = g->has_output && g->out_head.Mlog > 0 && g->tok_embd.Mlog == 0;
+            printf("  %s gpu head=output.weight, token_embd not resident\n",
+                   gok ? "PASS" : "FAIL");
+            fails += !gok;
+            qw_gpu_free(g);
+        }
+    } else {
+        printf("  SKIP gpu upload: no device\n");
+    }
 
     qw_free(&m);
     unlink(path);
