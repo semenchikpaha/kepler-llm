@@ -319,6 +319,11 @@ hardware here; reports from other cards are very welcome.
 | [docs/ptx-kepler.md](docs/ptx-kepler.md) | sm_30 / PTX / driver 470 pitfalls |
 | [docs/open-issues.md](docs/open-issues.md) | known defects and roadmap |
 
+## Contributors
+
+Fixes, tests, benchmarks and hardware reports come from the community; the
+list is in [CONTRIBUTORS.md](CONTRIBUTORS.md).
+
 ## Contributing
 
 Contributions are welcome — especially support for other legacy GPUs, new

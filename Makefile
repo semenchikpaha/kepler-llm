@@ -264,7 +264,7 @@ dist: all
 	mkdir -p $(DIST)/bin $(DIST)/kernels
 	cp tools/kepler tools/chat tools/serve tools/engine tools/tokenize $(DIST)/bin/
 	cp kernels/*.ptx $(DIST)/kernels/
-	cp README.md $(DIST)/
+	cp README.md CONTRIBUTORS.md $(DIST)/
 	cp -r docs $(DIST)/docs
 	tar czf $(DIST).tar.gz $(DIST)
 	rm -rf $(DIST)
@@ -274,7 +274,7 @@ install: all
 	mkdir -p $(PREFIX)/bin $(LIBDIR)/bin $(LIBDIR)/kernels
 	cp tools/kepler tools/chat tools/serve tools/engine tools/tokenize $(LIBDIR)/bin/
 	cp kernels/*.ptx $(LIBDIR)/kernels/
-	cp README.md README.ru.md INSTALL.md CONTRIBUTING.md LICENSE $(LIBDIR)/
+	cp README.md README.ru.md INSTALL.md CONTRIBUTING.md CONTRIBUTORS.md LICENSE $(LIBDIR)/
 	cp -r docs $(LIBDIR)/
 	for t in kepler chat serve engine tokenize; do ln -sf $(LIBDIR)/bin/$$t $(PREFIX)/bin/$$t; done
 	@echo "installed into $(LIBDIR); binaries linked from $(PREFIX)/bin"

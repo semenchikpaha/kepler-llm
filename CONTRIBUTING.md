@@ -84,6 +84,11 @@ two paths must agree within the documented tolerance.
 - Document non-obvious numeric choices (rounding, scale, layout) in a comment.
 - Public behaviour changes belong in `docs/` and the README.
 
+## Contributors
+
+Names are kept in [CONTRIBUTORS.md](CONTRIBUTORS.md). Add yourself there in
+the same pull request as your first contribution.
+
 ## Commits and PRs
 
 - One logical change per commit. Explain the symptom, the root cause and how
