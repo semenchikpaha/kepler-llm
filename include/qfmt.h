@@ -39,6 +39,10 @@ const char *qf_name(qfmt_t f);
 
 // Repack raw ggml row-major data [M][K] into internal layout.
 int  qf_repack(QTensor *t, int ggml_type, const uint8_t *src, int M, int K);
+// Requantise any internal tensor into QF_Q4 (Q4_0-style, one fp16 scale per 32
+// values). Used by the opt-in byte diet for the tied embedding/LM head; it is
+// lossy on top of the source format, so callers must check quality.
+int  qf_requant_q4(QTensor *dst, const QTensor *src);
 void qf_free(QTensor *t);
 
 // CPU helpers (reference / validation)

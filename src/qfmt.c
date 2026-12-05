@@ -1047,3 +1047,52 @@ void qf_gemv_cpu(const QTensor *t, const float *x, float *y) {
 void qf_gemv_cpu_ref(const QTensor *t, const float *x, float *y) {
     gemv_run(t, x, y, 0);
 }
+
+// Requantise an internal tensor into QF_Q4. The source can be any format with a
+// row decoder (qf_row_f32); the destination uses the same layout as a repacked
+// Q4_0: one fp16 scale per 32 values and 16 packed bytes per block (byte j holds
+// value j in the low nibble and value j+16 in the high nibble, both biased by 8).
+int qf_requant_q4(QTensor *dst, const QTensor *src) {
+    if (!dst || !src || src->K % 32) return -1;
+    memset(dst, 0, sizeof *dst);
+    dst->fmt = QF_Q4;
+    dst->M = src->M; dst->K = src->K;
+    dst->Mp = (src->M + QF_PAD - 1) / QF_PAD * QF_PAD;
+    dst->nb = src->K / 32;
+    size_t scb = (size_t)dst->Mp * dst->nb * 2;
+    size_t qb  = (size_t)dst->Mp * dst->nb * 16;
+    // One allocation per tensor, the same convention as qf_repack, so qf_free
+    // releases everything through `raw`.
+    uint8_t *blk = calloc(scb + qb, 1);
+    float *row = malloc((size_t)src->K * 4);
+    if (!blk || !row) { free(blk); free(row); return -1; }
+    dst->raw = blk;
+    dst->sc = (uint16_t *)blk;
+    dst->q  = blk + scb;
+    for (int r = 0; r < src->M; r++) {
+        qf_row_f32(src, r, row);
+        for (int b = 0; b < dst->nb; b++) {
+            const float *x = row + (size_t)b * 32;
+            // Q4_0's own scheme: d = (element with the largest magnitude) / -8,
+            // then q = round(x/d) clipped to [-8, 7]. Using the signed d keeps
+            // all 16 levels instead of a symmetric +-7 range.
+            float amax = 0; int imax = 0;
+            for (int i = 0; i < 32; i++) {
+                float a = fabsf(x[i]);
+                if (a > amax) { amax = a; imax = i; }
+            }
+            float sd = amax > 0 ? -x[imax] / 8.0f : 0.0f;
+            dst->sc[(size_t)r * dst->nb + b] = qf_float2half(sd);
+            uint8_t *byte = dst->q + ((size_t)r * dst->nb + b) * 16;
+            for (int i = 0; i < 16; i++) {
+                int lo = sd != 0 ? (int)lrintf(x[i] / sd) : 0;
+                int hi = sd != 0 ? (int)lrintf(x[i + 16] / sd) : 0;
+                if (lo < -8) lo = -8; else if (lo > 7) lo = 7;
+                if (hi < -8) hi = -8; else if (hi > 7) hi = 7;
+                byte[i] = (uint8_t)((lo + 8) | ((hi + 8) << 4));
+            }
+        }
+    }
+    free(row);
+    return 0;
+}

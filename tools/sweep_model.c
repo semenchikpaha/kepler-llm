@@ -43,7 +43,15 @@ int main(int argc, char **argv) {
     if (gpu_alloc_xy(kmax, mmax)) { fprintf(stderr, "alloc: %s\n", gpu_last_error()); return 1; }
     printf("tensor-shape sweep (%d distinct shapes, kmax=%d mmax=%d)\n", ns, kmax, mmax);
 
+    // KLLM_ONLY="Q4_K:3584:1024" times one shape, which makes it practical to
+    // A/B a single kernel change without waiting for the whole model sweep.
+    const char *only = getenv("KLLM_ONLY");
+    char only_n[16]; int only_m = 0, only_k = 0;
+    if (only && sscanf(only, "%15[^:]:%d:%d", only_n, &only_m, &only_k) != 3) only = NULL;
+
     for (int i = 0; i < ns; i++) {
+        if (only && (strcmp(only_n, qf_name(sh[i].f)) || sh[i].M != only_m || sh[i].K != only_k))
+            continue;
         GpuTensor g;
         if (gpu_upload(&g, ts[i])) { fprintf(stderr, "upload: %s\n", gpu_last_error()); return 1; }
         double bytes = (double)sh[i].M * sh[i].K * 4;   // logical f32 bytes read-ish (use internal)

@@ -1,6 +1,7 @@
 // test_ops.c — validate the device helper kernels against scalar references.
 #include "gpu.h"
 #include "gpu_ops.h"
+#include "qfmt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -168,6 +169,32 @@ int main(void) {
         printf("%-16s idx=%u (want 7) %s\n", "argmax tie", gi, ok ? "OK" : "FAIL");
         if (!ok) fails++;
         free(x);
+    }
+
+    // ---- qf_requant_q4: the opt-in LM-head diet must pack/unpack within a
+    // 4-bit block step. This is a CPU-side format check, no GPU needed.
+    {
+        enum { M = 5, K = 128 };
+        QTensor src; memset(&src, 0, sizeof src);
+        src.fmt = QF_F32; src.M = M; src.K = K;
+        src.Mp = (M + QF_PAD - 1) / QF_PAD * QF_PAD;
+        src.nb = K / 32;
+        src.f32 = calloc((size_t)src.Mp * K, 4);
+        for (int r = 0; r < src.M; r++)
+            for (int i = 0; i < K; i++) src.f32[(size_t)r * K + i] = frand() * 3.0f;
+        QTensor q4; memset(&q4, 0, sizeof q4);
+        int ok = qf_requant_q4(&q4, &src) == 0;
+        double e = 0;
+        float a[K], b[K];
+        for (int r = 0; r < M && ok; r++) {
+            qf_row_f32(&src, r, a);
+            qf_row_f32(&q4, r, b);
+            for (int i = 0; i < K; i++) { double d = fabs((double)a[i] - b[i]); if (d > e) e = d; }
+        }
+        // Inputs are in [-6, 6], so one 4-bit step is at most 6/8 = 0.75.
+        printf("%-16s max|err|=%.4f %s\n", "requant q4", e, (ok && e < 1.0) ? "OK" : "FAIL");
+        if (!ok || e >= 1.0) fails++;
+        qf_free(&q4); free(src.f32);
     }
 
     printf("%s\n", fails ? "FAILURES" : "all ops OK");

@@ -128,6 +128,14 @@ static size_t qt_gpu_bytes(const QTensor *t) {
     return sc + qb;
 }
 
+// Bytes after KLLM_HEAD_Q4: QF_Q4 has one fp16 scale and 16 packed bytes per 32.
+static size_t qt_q4_bytes(const QTensor *t) {
+    if (!t || t->M <= 0 || t->K <= 0) return 0;
+    size_t Mp = (size_t)((t->M + QF_PAD - 1) / QF_PAD * QF_PAD);
+    size_t nb = (size_t)(t->K / 32);
+    return Mp * nb * (2 + 16);
+}
+
 size_t qw_gpu_layer_ffn_bytes(const QwModel *m, int il, int max_t) {
     if (!m || il < 0 || il >= m->hp.n_layer) return 0;
     const QwLayer *L = &m->layers[il];
@@ -186,7 +194,9 @@ size_t qw_gpu_shared_bytes(const QwModel *m, int max_t) {
     const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
     const int VEC = E > h->ssm_d_inner ? E : h->ssm_d_inner;
     size_t b = 0;
-    b += qt_gpu_bytes(&m->tok_embd);
+    const char *hq4 = getenv("KLLM_HEAD_Q4");
+    b += (hq4 && atoi(hq4) && !m->has_output) ? qt_q4_bytes(&m->tok_embd)
+                                              : qt_gpu_bytes(&m->tok_embd);
     if (m->has_output) b += qt_gpu_bytes(&m->output);
     b += (size_t)E * 4;                        // output_norm
     b += (size_t)max_t * h->n_rot * 4;         // rope
@@ -244,7 +254,23 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
         fprintf(stderr, "[mem] after ops init: free %llu MB\n", fr >> 20);
     }
 
-    if (up(&g->tok_embd, &m->tok_embd, "token_embd")) goto fail;
+    // Opt-in byte diet for the tied LM head. The embedding row itself is read
+    // from the host (`qw_embed_row`), so this GPU tensor is only ever streamed
+    // as the head: a Q4_0 copy halves its bytes and frees ~143 MB of VRAM at
+    // the cost of a small logit error (measured in docs/state.md).
+    const char *hq4 = getenv("KLLM_HEAD_Q4");
+    if (!m->has_output && hq4 && atoi(hq4)) {
+        QTensor q4;
+        if (qf_requant_q4(&q4, &m->tok_embd)) {
+            fprintf(stderr, "requant LM head: out of memory\n");
+            goto fail;
+        }
+        int rc = up(&g->tok_embd, &q4, "LM head->Q4");
+        qf_free(&q4);
+        if (rc) goto fail;
+        fprintf(stderr, "[diet] tied LM head requantised %s -> Q4_0\n",
+                qf_name(m->tok_embd.fmt));
+    } else if (up(&g->tok_embd, &m->tok_embd, "token_embd")) goto fail;
     if (g->tok_embd.Mlog > g->max_m) g->max_m = g->tok_embd.Mlog;
     if (g->tok_embd.K > g->max_k) g->max_k = g->tok_embd.K;
     if (getenv("KLLM_DBG_MEM")) {
