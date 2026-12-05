@@ -53,7 +53,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied
 
 OPS_PTX := kernels/ops.ptx
 
@@ -128,6 +128,9 @@ tests/test_jsongram: tests/test_jsongram.c src/jsongram.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_embed: tests/test_embed.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_untied: tests/test_untied.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_think: tests/test_think.c src/think.o
@@ -217,6 +220,7 @@ test: all
 	./tests/test_gemv_b "$(MODEL)"
 	./tests/test_gemv_cpu_b "$(MODEL)"
 	./tests/test_ops
+	./tests/test_untied
 	./tests/test_attn
 	./tests/test_attn_q8
 	./tests/test_jsongram

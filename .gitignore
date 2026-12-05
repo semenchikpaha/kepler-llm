@@ -52,3 +52,4 @@ models/*
 tests/test_longrun
 tools/ref_dump
 tests/test_llama_drift
+tests/test_untied

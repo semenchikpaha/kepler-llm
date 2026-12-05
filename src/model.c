@@ -235,7 +235,11 @@ int qw_load(QwModel *m, const char *path) {
         int OM = 0, OK = 0;
         QTensor *ot = need_mat(m, "output.weight", &OM, &OK);
         if (ot && OM == h->n_vocab && OK == h->n_embd) {
+            // Take ownership out of need_mat()'s static slot. Without this the
+            // next need_mat() call would free the block now owned by m->output
+            // (double free, and the head could alias a later layer tensor).
             m->output = *ot;
+            memset(ot, 0, sizeof *ot);
             m->has_output = 1;
         } else if (ot) {
             fprintf(stderr, "output.weight: expected [%d,%d], got [%d,%d] — using tied head\n",
