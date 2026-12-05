@@ -99,11 +99,11 @@ int main(int argc, char **argv) {
             double bytes = 0;
             size_t nb = q.nb;
             switch (q.fmt) {
-                case QF_Q4:  bytes = q.M * nb * 20.0 + K * 4.0 + q.M * 4.0; break;
-                case QF_Q4K: bytes = q.M * nb * 24.0 + K * 4.0 + q.M * 4.0; break;
-                case QF_Q5K: bytes = q.M * nb * 8.0 + (double)q.M * K + K * 4.0 + q.M * 4.0; break;
-                case QF_Q6K: bytes = q.M * nb * 4.0 + (double)q.M * K + K * 4.0 + q.M * 4.0; break;
-                case QF_Q8:  bytes = q.M * nb * 4.0 + (double)q.M * K + K * 4.0 + q.M * 4.0; break;
+                case QF_Q4:  bytes = q.M * nb * 18.0 + K * 4.0 + q.M * 4.0; break;
+                case QF_Q4K: bytes = q.M * nb * 20.0 + K * 4.0 + q.M * 4.0; break;
+                case QF_Q5K: bytes = q.M * nb * 4.0 + (double)q.M * K + K * 4.0 + q.M * 4.0; break;
+                case QF_Q6K: bytes = q.M * nb * 2.0 + (double)q.M * K + K * 4.0 + q.M * 4.0; break;
+                case QF_Q8:  bytes = q.M * nb * 2.0 + (double)q.M * K + K * 4.0 + q.M * 4.0; break;
                 default: break;
             }
             int ok = maxrel < 3e-3;
@@ -151,7 +151,7 @@ int main(int argc, char **argv) {
                                 if (d / s > maxrel) maxrel = d / s;
                             }
                             double ms = gpu_bench(&gt, 20);
-                            double bytes = q.M * q.nb * 20.0 + K * 4.0 + q.M * 4.0;
+                            double bytes = q.M * q.nb * 18.0 + K * 4.0 + q.M * 4.0;
                             int ok = maxrel < 3e-3;
                             printf("  %s %-6s R=%d W=%d  %8.3f ms  %6.2f GB/s  relerr=%.2e%s\n",
                                    ok ? "PASS" : "FAIL", qf_name(q.fmt), R, W, ms,
@@ -200,7 +200,7 @@ int main(int argc, char **argv) {
                             if (d/s > maxrel) maxrel = d/s;
                         }
                         double ms = gpu_bench(&gt, 20);
-                        double bytes = q.M*q.nb*20.0 + K*4.0 + q.M*4.0;
+                        double bytes = q.M*q.nb*18.0 + K*4.0 + q.M*4.0;
                         int ok = maxrel < 3e-3;
                         printf("  %s %-6s R=%d W=%d  %8.3f ms  %6.2f GB/s  relerr=%.2e%s\n",
                                ok?"PASS":"FAIL", qf_name(q.fmt), R, W, ms, bytes*1e-9/(ms*1e-3), maxrel,

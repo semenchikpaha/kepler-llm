@@ -14,12 +14,15 @@ static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, 
 // bytes actually read from memory by one GEMV of this tensor
 static double tensor_bytes(const QTensor *t) {
     double nb = t->nb;
+    // Scales are fp16 (2 bytes each), and Q4_K/Q5_K keep a second fp16
+    // min/scale plane. Counting 4 bytes per plane inflated every bandwidth
+    // figure by 7-20% and made the printed GB/s disagree with the budget.
     switch (t->fmt) {
-        case QF_Q4:  return t->M * nb * 4 + t->M * nb * 16 + t->K * 4.0 + t->M * 4.0;
-        case QF_Q4K: return t->M * nb * 8 + t->M * nb * 16 + t->K * 4.0 + t->M * 4.0;
-        case QF_Q5K: return t->M * nb * 8 + (double)t->M * t->K + t->K * 4.0 + t->M * 4.0;
-        case QF_Q6K: return t->M * nb * 4 + (double)t->M * t->K + t->K * 4.0 + t->M * 4.0;
-        case QF_Q8:  return t->M * nb * 4 + (double)t->M * t->K + t->K * 4.0 + t->M * 4.0;
+        case QF_Q4:  return t->M * nb * 2 + t->M * nb * 16 + t->K * 4.0 + t->M * 4.0;
+        case QF_Q4K: return t->M * nb * 4 + t->M * nb * 16 + t->K * 4.0 + t->M * 4.0;
+        case QF_Q5K: return t->M * nb * 4 + (double)t->M * t->K + t->K * 4.0 + t->M * 4.0;
+        case QF_Q6K: return t->M * nb * 2 + (double)t->M * t->K + t->K * 4.0 + t->M * 4.0;
+        case QF_Q8:  return t->M * nb * 2 + (double)t->M * t->K + t->K * 4.0 + t->M * 4.0;
         default: return 0;
     }
 }
@@ -54,8 +57,9 @@ static int run_one(const char *path, const char *tname, int iters, int R, int W)
     }
     double ms = gpu_bench(&gt, iters);
     double bytes = tensor_bytes(&q);
-    printf("%-26s %-5s M=%-6d K=%-5d  gpu=%8.3f ms  %6.2f GB/s  relerr=%.2e  repack=%.0fms  %s\n",
-           tname, qf_name(q.fmt), M, K, ms, bytes * 1e-9 / (ms * 1e-3), maxrel, repack_ms,
+    printf("%-26s %-5s M=%-6d K=%-5d  gpu=%8.3f ms  %6.2f GB/s  %5.1f G weights/s  relerr=%.2e  repack=%.0fms  %s\n",
+           tname, qf_name(q.fmt), M, K, ms, bytes * 1e-9 / (ms * 1e-3),
+           (double)M * K / (ms * 1e6), maxrel, repack_ms,
            maxrel < 3e-3 ? "OK" : "MISMATCH");
     if (maxrel >= 3e-3) printf("    worst row %d: gpu=%g ref=%g\n", worst, y[worst], ref[worst]);
 
