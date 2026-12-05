@@ -1793,6 +1793,96 @@ DQ8_NORMW:
     bra DQ8_NORM;
 DQ8_NORMD:
     bar.sync 0;
+    // Fast path: q8 V and head_dim % 4 == 0. One u32 load yields four int8
+    // weights and four output columns share a single score read. q4 and
+    // non-multiple-of-4 head dims keep the scalar loop below.
+    and.b32 %r7, %r0, 3;
+    setp.eq.u32 %p13, %r7, 0;
+    @%p14 bra DQ8_VSC;
+    @!%p13 bra DQ8_VSC;
+    shl.b32 %r24, %r9, 2;
+DQ8_VV1:
+    setp.ge.u32 %p6, %r24, %r0;
+    @%p6 bra DQ8_V1D;
+    mov.f32 %f10, 0f00000000;
+    mov.f32 %f15, 0f00000000;
+    mov.f32 %f17, 0f00000000;
+    mov.f32 %f18, 0f00000000;
+    mov.u32 %r25, 0;
+DQ8_VV2:
+    setp.gt.u32 %p7, %r25, %r4;
+    @%p7 bra DQ8_VV2D;
+    mul.wide.u32 %rd18, %r25, 4;
+    add.s64 %rd19, %rd25, %rd18;
+    ld.global.f32 %f11, [%rd19];
+    mul.wide.u32 %rd22, %r25, %r33;
+    add.s64 %rd23, %rd8, %rd22;
+    mul.wide.u32 %rd53, %r24, 1;
+    add.s64 %rd54, %rd23, %rd53;
+    ld.global.u32 %r59, [%rd54];
+    and.b32 %r60, %r59, 0xff;
+    shl.b32 %r60, %r60, 24;
+    shr.s32 %s1, %r60, 24;
+    cvt.rn.f32.s32 %f3, %s1;
+    shr.u32 %r61, %r59, 8;
+    and.b32 %r61, %r61, 0xff;
+    shl.b32 %r61, %r61, 24;
+    shr.s32 %s2, %r61, 24;
+    cvt.rn.f32.s32 %f6, %s2;
+    shr.u32 %r62, %r59, 16;
+    and.b32 %r62, %r62, 0xff;
+    shl.b32 %r62, %r62, 24;
+    shr.s32 %s3, %r62, 24;
+    cvt.rn.f32.s32 %f19, %s3;
+    shr.u32 %r63, %r59, 24;
+    shl.b32 %r63, %r63, 24;
+    shr.s32 %s4, %r63, 24;
+    cvt.rn.f32.s32 %f20, %s4;
+    fma.rn.f32 %f10, %f11, %f3, %f10;
+    fma.rn.f32 %f15, %f11, %f6, %f15;
+    fma.rn.f32 %f17, %f11, %f19, %f17;
+    fma.rn.f32 %f18, %f11, %f20, %f18;
+    add.u32 %r25, %r25, 1;
+    bra DQ8_VV2;
+DQ8_VV2D:
+    add.u32 %r27, %r24, %r0;
+    mul.wide.u32 %rd42, %r27, 4;
+    add.s64 %rd43, %rd2, %rd42;
+    ld.global.v4.f32 {%f3, %f6, %f19, %f20}, [%rd43];
+    neg.f32 %f3, %f3;
+    mul.f32 %f3, %f3, 0f3FB8AA3B;
+    ex2.approx.f32 %f3, %f3;
+    add.f32 %f3, %f3, 0f3F800000;
+    div.rn.f32 %f3, 0f3F800000, %f3;
+    neg.f32 %f6, %f6;
+    mul.f32 %f6, %f6, 0f3FB8AA3B;
+    ex2.approx.f32 %f6, %f6;
+    add.f32 %f6, %f6, 0f3F800000;
+    div.rn.f32 %f6, 0f3F800000, %f6;
+    neg.f32 %f19, %f19;
+    mul.f32 %f19, %f19, 0f3FB8AA3B;
+    ex2.approx.f32 %f19, %f19;
+    add.f32 %f19, %f19, 0f3F800000;
+    div.rn.f32 %f19, 0f3F800000, %f19;
+    neg.f32 %f20, %f20;
+    mul.f32 %f20, %f20, 0f3FB8AA3B;
+    ex2.approx.f32 %f20, %f20;
+    add.f32 %f20, %f20, 0f3F800000;
+    div.rn.f32 %f20, 0f3F800000, %f20;
+    mul.f32 %f10, %f10, %f3;
+    mul.f32 %f15, %f15, %f6;
+    mul.f32 %f17, %f17, %f19;
+    mul.f32 %f18, %f18, %f20;
+    ld.param.u64 %rd44, [out_ptr];
+    add.s64 %rd44, %rd44, %rd52;
+    mul.lo.u32 %r28, %r10, %r0;
+    add.u32 %r28, %r28, %r24;
+    mul.wide.u32 %rd45, %r28, 4;
+    add.s64 %rd46, %rd44, %rd45;
+    st.global.v4.f32 [%rd46], {%f10, %f15, %f17, %f18};
+    add.u32 %r24, %r24, 128;
+    bra DQ8_VV1;
+DQ8_VSC:
     mov.u32 %r24, %r9;
 DQ8_V1:
     setp.ge.u32 %p6, %r24, %r0;
