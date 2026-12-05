@@ -47,13 +47,19 @@ void gpu_attn_decode_row(QwModel *m, QwGpu *G, int il) {
     PMARK(P_GOPS);
 }
 
-// `nb` rows already projected into BB.q / BB.k / BB.v. Attention is inherently
-// per-token (KV append + read-out), so this stays a short ordered loop; only the
-// projections were batched.
+// `nb` rows already projected into BB.q / BB.k / BB.v.
+//
+// The causal KV append must happen for the whole chunk before any read-out, so
+// the loop first writes every row into the cache, then decodes the queries in
+// one batched launch per group of `G->attn_ng` rows. Each row scans its own
+// causal prefix (pos0 + row), and the score stage of the batched kernel is
+// strided by token, which is why the q8 path no longer launches per token.
+// The f16 KV path keeps the per-token loop; it is opt-in.
 void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
     const QwHparams *h = &m->hp;
     const int H = h->n_head, KVH = h->n_head_kv, D = h->head_dim;
     QwGpuLayer *GL = &G->layers[il];
+    const float scale = 1.0f / sqrtf((float)D);
 
     for (int j = 0; j < nb; j++) {
         int p = pos0 + j;
@@ -61,25 +67,55 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
         unsigned long long qj = gpu_bb.q + (size_t)j * gpu_bb.dqq * 4;
         unsigned long long kj = gpu_bb.k + (size_t)j * gpu_bb.dkk * 4;
         unsigned long long vj = gpu_bb.v + (size_t)j * gpu_bb.dvv * 4;
-        unsigned long long oj = gpu_bb.out + (size_t)j * gpu_bb.dout * 4;
         if (G->kv_ktype == 0) {
             gpu_ops_attn_prep(qj, kj, vj, G->d_kcache[il], G->d_vcache[il],
                               GL->d_q_norm, GL->d_k_norm, G->d_rope,
                               G->d_pos, D, h->n_rot, H, KVH, h->eps);
-            gpu_ops_attn_decode(qj, G->d_kcache[il], G->d_vcache[il], oj,
-                                G->d_scores, G->d_pos, D, KVH, H / KVH, H,
-                                G->max_t, 1.0f / sqrtf((float)D));
         } else {
             gpu_ops_attn_prep_q8(qj, kj, vj, G->d_kcache[il], G->d_kscale[il],
                                  G->d_vcache[il], G->d_vscale[il],
                                  GL->d_q_norm, GL->d_k_norm, G->d_rope,
                                  G->d_pos, D, h->n_rot, H, KVH, G->kv_vtype, h->eps);
+        }
+    }
+
+    if (G->kv_ktype == 0) {
+        for (int j = 0; j < nb; j++) {
+            unsigned long long qj = gpu_bb.q + (size_t)j * gpu_bb.dqq * 4;
+            unsigned long long oj = gpu_bb.out + (size_t)j * gpu_bb.dout * 4;
+            gpu_ops_attn_decode(qj, G->d_kcache[il], G->d_vcache[il], oj,
+                                G->d_scores, G->d_pos, D, KVH, H / KVH, H,
+                                G->max_t, scale);
+        }
+    } else if (nb < G->kv_nchunk) {
+        // Few queries: split-K gives far more blocks than a batched launch, so
+        // keep the per-token split path for short chunks and single tokens.
+        for (int j = 0; j < nb; j++) {
+            int p = pos0 + j;
+            gpu_mem_h2d_async(G->d_pos, &p, 4);
+            unsigned long long qj = gpu_bb.q + (size_t)j * gpu_bb.dqq * 4;
+            unsigned long long oj = gpu_bb.out + (size_t)j * gpu_bb.dout * 4;
             gpu_ops_attn_decode_split_q8(qj, G->d_kcache[il], G->d_kscale[il],
                                          G->d_vcache[il], G->d_vscale[il],
                                          G->d_apart[il], G->d_aml[il], oj,
                                          G->d_pos, D, KVH, H / KVH, H, G->max_t,
-                                         G->kv_vtype, 1.0f / sqrtf((float)D),
-                                         G->kv_chunk);
+                                         G->kv_vtype, scale, G->kv_chunk);
+        }
+    } else {
+        const int ng = G->attn_ng > 0 ? G->attn_ng : 1;
+        const unsigned long long qstride = (unsigned long long)gpu_bb.dqq * 4;
+        const unsigned long long ostride = (unsigned long long)gpu_bb.dout * 4;
+        const unsigned long long scstride =
+            (unsigned long long)H * (unsigned long long)G->max_t * 4;
+        for (int j0 = 0; j0 < nb; j0 += ng) {
+            int g = nb - j0 < ng ? nb - j0 : ng;
+            gpu_ops_attn_decode_q8_b(
+                gpu_bb.q + (size_t)j0 * gpu_bb.dqq * 4,
+                G->d_kcache[il], G->d_kscale[il],
+                G->d_vcache[il], G->d_vscale[il],
+                gpu_bb.out + (size_t)j0 * gpu_bb.dout * 4, G->d_scores,
+                pos0 + j0, D, KVH, H / KVH, H, G->max_t,
+                G->kv_vtype, scale, g, qstride, scstride, ostride);
         }
     }
     PMARK(P_GOPS);

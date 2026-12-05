@@ -21,8 +21,10 @@ BK = 32          # K values per stage (one 32-value quant chunk)
 TM = 4           # rows per thread
 TN = 4           # columns per thread
 THREADS = 256
-WPAD = BK + 1    # odd stride avoids a fixed bank pattern
-XPAD = BN + 1
+# Strides are padded by 2 (not 1) so that two adjacent floats are 8-byte
+# aligned: the compute loop then loads two K values with one ld.shared.v2.
+WPAD = BK + 2    # even stride, also avoids a fixed bank pattern
+XPAD = BN + 2
 
 SMEM_W = BM * WPAD * 4
 SMEM_X = BK * XPAD * 4
@@ -36,7 +38,7 @@ def emit(fmt, out_path, sm):
     e("")
     e(f"// kepler-llm gemm_tile  fmt={fmt.NAME}  {BM}x{BN}x{BK}")
     e(f"// gen_sha={hashlib.sha256(open(__file__, 'rb').read()).hexdigest()[:16]}")
-    e(f".shared .align 4 .b8 xs[{SMEM_W + SMEM_X}];")
+    e(f".shared .align 16 .b8 xs[{SMEM_W + SMEM_X}];")
     e(".visible .entry gemv(")
     e("    .param .u64 s_ptr,")
     e("    .param .u64 mn_ptr,")
@@ -136,15 +138,32 @@ def _emit_x_load(e):
 
 
 def _emit_compute(e):
-    """TM x TN micro-tile: 8 shared loads feed 16 FMAs."""
-    for kk in range(BK):
+    """TM x TN micro-tile, two K steps at a time.
+
+    A v2 shared load fetches two adjacent K values for one weight row, and a
+    second v2 fetches two adjacent columns for one K value.  Eight loads feed
+    32 FMAs, half the shared instructions of the scalar version.  Strides are
+    even (WPAD/XPAD = BK/BN + 2) so every v2 address is 8-byte aligned.
+    """
+    for kb in range(0, BK, 2):
+        # weights: %f16..%f23 = w[row i][k = kb + kk]
         for i in range(TM):
-            e(f"    ld.shared.f32 %f{16 + i}, [%r40+{i * WPAD * 4 + kk * 4}];")
-        for j in range(TN):
-            e(f"    ld.shared.f32 %f{20 + j}, [%r41+{kk * XPAD * 4 + j * 4}];")
-        for i in range(TM):
-            for j in range(TN):
-                e(f"    fma.rn.f32 %f{i * TN + j}, %f{16 + i}, %f{20 + j}, %f{i * TN + j};")
+            e(f"    ld.shared.v2.f32 {{%f{16 + i * 2}, %f{17 + i * 2}}}, "
+              f"[%r40+{i * WPAD * 4 + kb * 4}];")
+        # activations: %f24..%f31 = x[k = kb + kk][col j]
+        for p in range(TN // 2):
+            j = p * 2
+            e(f"    ld.shared.v2.f32 {{%f{24 + p * 2}, %f{25 + p * 2}}}, "
+              f"[%r41+{kb * XPAD * 4 + j * 4}];")
+            e(f"    ld.shared.v2.f32 {{%f{28 + p * 2}, %f{29 + p * 2}}}, "
+              f"[%r41+{(kb + 1) * XPAD * 4 + j * 4}];")
+        for kk in range(2):
+            for i in range(TM):
+                for j in range(TN):
+                    p, c = j // 2, j % 2
+                    acc = i * TN + j
+                    e(f"    fma.rn.f32 %f{acc}, %f{16 + i * 2 + kk}, "
+                      f"%f{24 + kk * 4 + p * 2 + c}, %f{acc};")
 
 
 def _emit_store(e):

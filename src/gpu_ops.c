@@ -183,9 +183,34 @@ int gpu_ops_attn_decode_q8(unsigned long long q, unsigned long long kc, unsigned
                            unsigned long long scores, unsigned long long pos_ptr, int hd, int nkv,
                            int rep, int nhead, int smax, int vtype, float scale) {
     unsigned grid = (unsigned)((nhead + 7) / 8);
+    unsigned pos0 = 0xffffffffu, zero = 0;
     void *args[] = { &q, &kc, &ks, &vc, &vs, &out, &scores, &pos_ptr,
+                     &pos0, &zero, &zero, &zero,
                      &hd, &nkv, &rep, &nhead, &smax, &vtype, &scale };
     return gpu_kernel_launch(fn_adec8, grid, 1, 1, 256, 1, 1, 0, args);
+}
+
+// Batched variant for prompt prefill: one launch decodes ntok queries against
+// their own causal prefixes. pos = pos0 + ctaid.y; q/out/scores are strided by
+// token because the prefill buffers hold the whole chunk. The KV cache is
+// already written by the caller, so no per-token launch or host round-trip.
+int gpu_ops_attn_decode_q8_b(unsigned long long q, unsigned long long kc,
+                             unsigned long long ks, unsigned long long vc,
+                             unsigned long long vs, unsigned long long out,
+                             unsigned long long scores, int pos0,
+                             int hd, int nkv, int rep, int nhead, int smax,
+                             int vtype, float scale, int ntok,
+                             unsigned long long qstride,
+                             unsigned long long scstride,
+                             unsigned long long ostride) {
+    unsigned grid = (unsigned)((nhead + 7) / 8);
+    unsigned p0 = (unsigned)pos0, qs = (unsigned)qstride;
+    unsigned ss = (unsigned)scstride, os = (unsigned)ostride;
+    unsigned long long dummy_pos = 0;   // unused: pos0 != -1 selects the batch path
+    void *args[] = { &q, &kc, &ks, &vc, &vs, &out, &scores, &dummy_pos,
+                     &p0, &qs, &ss, &os,
+                     &hd, &nkv, &rep, &nhead, &smax, &vtype, &scale };
+    return gpu_kernel_launch(fn_adec8, grid, (unsigned)ntok, 1, 256, 1, 1, 0, args);
 }
 
 // ---------------------------------------------------------------- legacy -----

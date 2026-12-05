@@ -131,10 +131,7 @@ e("    mov.u64 %rd25, 0;")
 # The warp keeps this output row's state in f0..f3 for the whole chunk: the
 # tokens are already processed in order inside one thread, so there is no
 # reason to round-trip 512 B of state through global memory per token.
-e("    ld.global.f32 %f0, [%rd2+0];")
-e("    ld.global.f32 %f1, [%rd2+4];")
-e("    ld.global.f32 %f2, [%rd2+8];")
-e("    ld.global.f32 %f3, [%rd2+12];")
+e("    ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd2];")
 e("GDNT:")
 e("    mul.wide.u32 %rd13, %r8, 4;")
 e("    ld.param.u64 %rd14, [decay_ptr];")
@@ -146,25 +143,16 @@ e("    add.s64 %rd15, %rd15, %rd13;")
 e("    add.s64 %rd15, %rd15, %rd25;")
 e("    ld.global.f32 %f13, [%rd15];")
 e("    ld.global.f32 %f14, [%rd10];")
-e("    ld.global.f32 %f4, [%rd5+0];")
-e("    ld.global.f32 %f5, [%rd5+4];")
-e("    ld.global.f32 %f6, [%rd5+8];")
-e("    ld.global.f32 %f7, [%rd5+12];")
-e("    ld.global.f32 %f8, [%rd7+0];")
-e("    ld.global.f32 %f9, [%rd7+4];")
-e("    ld.global.f32 %f10, [%rd7+8];")
-e("    ld.global.f32 %f11, [%rd7+12];")
+e("    ld.global.v4.f32 {%f4, %f5, %f6, %f7}, [%rd5];")
+e("    ld.global.v4.f32 {%f8, %f9, %f10, %f11}, [%rd7];")
 e("    mul.f32 %f0, %f0, %f12;")
 e("    mul.f32 %f1, %f1, %f12;")
 e("    mul.f32 %f2, %f2, %f12;")
 e("    mul.f32 %f3, %f3, %f12;")
 e("    mul.f32 %f16, %f0, %f4;")
-e("    mul.f32 %f18, %f1, %f5;")
-e("    add.f32 %f16, %f16, %f18;")
-e("    mul.f32 %f18, %f2, %f6;")
-e("    add.f32 %f16, %f16, %f18;")
-e("    mul.f32 %f18, %f3, %f7;")
-e("    add.f32 %f16, %f16, %f18;")
+e("    fma.rn.f32 %f16, %f1, %f5, %f16;")
+e("    fma.rn.f32 %f16, %f2, %f6, %f16;")
+e("    fma.rn.f32 %f16, %f3, %f7, %f16;")
 e("    mov.f32 %f17, %f16;")
 bfly(17, 18, 24, 25)
 e("    sub.f32 %f15, %f14, %f17;")
@@ -174,12 +162,9 @@ e("    fma.rn.f32 %f1, %f5, %f15, %f1;")
 e("    fma.rn.f32 %f2, %f6, %f15, %f2;")
 e("    fma.rn.f32 %f3, %f7, %f15, %f3;")
 e("    mul.f32 %f16, %f0, %f8;")
-e("    mul.f32 %f18, %f1, %f9;")
-e("    add.f32 %f16, %f16, %f18;")
-e("    mul.f32 %f18, %f2, %f10;")
-e("    add.f32 %f16, %f16, %f18;")
-e("    mul.f32 %f18, %f3, %f11;")
-e("    add.f32 %f16, %f16, %f18;")
+e("    fma.rn.f32 %f16, %f1, %f9, %f16;")
+e("    fma.rn.f32 %f16, %f2, %f10, %f16;")
+e("    fma.rn.f32 %f16, %f3, %f11, %f16;")
 e("    mov.f32 %f17, %f16;")
 bfly(17, 18, 24, 25)
 e("    ld.param.f32 %f19, [oscale];")
@@ -194,10 +179,7 @@ e("    add.s64 %rd25, %rd25, %rd21;")
 e("    add.u32 %r30, %r30, 1;")
 e("    setp.lt.u32 %p5, %r30, %r31;")
 e("    @%p5 bra GDNT;")
-e("    st.global.f32 [%rd2+0], %f0;")
-e("    st.global.f32 [%rd2+4], %f1;")
-e("    st.global.f32 [%rd2+8], %f2;")
-e("    st.global.f32 [%rd2+12], %f3;")
+e("    st.global.v4.f32 [%rd2], {%f0, %f1, %f2, %f3};")
 e("    ret;")
 e("}")
 e("")
@@ -1603,6 +1585,10 @@ PQ8_END:
     .param .u64 out_ptr,
     .param .u64 sc_ptr,
     .param .u64 pos_ptr,
+    .param .u32 pos0,
+    .param .u32 qstride,
+    .param .u32 scstride,
+    .param .u32 ostride,
     .param .u32 hd,
     .param .u32 nkv,
     .param .u32 rep,
@@ -1622,8 +1608,17 @@ PQ8_END:
     ld.param.u32 %r2, [rep];
     ld.param.u32 %r3, [nhead];
     ld.param.u32 %r30, [vtype];
+    // pos0 == -1 means "read the scalar position from pos_ptr" (graph decode);
+    // otherwise it is the base position of a batched prefill launch and the
+    // token index comes from ctaid.y.
+    ld.param.u32 %r4, [pos0];
+    mov.u32 %r55, %ctaid.y;
+    setp.eq.u32 %p20, %r4, 0xffffffff;
+    @!%p20 bra DQ8_POS;
     ld.param.u64 %rd32, [pos_ptr];
     ld.global.u32 %r4, [%rd32];
+DQ8_POS:
+    add.u32 %r4, %r4, %r55;
     mov.u32 %r5, %tid.x;
     mov.u32 %r6, %ctaid.x;
     shr.u32 %r8, %r5, 5;
@@ -1637,6 +1632,9 @@ DQ8_H:
     div.u32 %r11, %r10, %r2;
     setp.ge.u32 %p14, %r30, 2;
     ld.param.u64 %rd0, [q_ptr];
+    ld.param.u32 %r56, [qstride];
+    mul.wide.u32 %rd50, %r55, %r56;
+    add.s64 %rd0, %rd0, %rd50;
     mul.lo.u32 %r12, %r10, %r0;
     add.u32 %r12, %r12, %r12;
     mul.wide.u32 %rd1, %r12, 4;
@@ -1645,6 +1643,11 @@ DQ8_H:
     mul.lo.u32 %r15, %r10, %r14;   // per-head score row
     mul.lo.u32 %r15, %r15, 4;
     ld.param.u64 %rd22, [sc_ptr];
+    ld.param.u32 %r57, [scstride];
+    mul.wide.u32 %rd51, %r55, %r57;
+    add.s64 %rd22, %rd22, %rd51;
+    ld.param.u32 %r58, [ostride];
+    mul.wide.u32 %rd52, %r55, %r58;
     mul.wide.u32 %rd24, %r15, 1;
     add.s64 %rd25, %rd22, %rd24;
     mul.lo.u32 %r16, %r1, %r0;
@@ -1826,6 +1829,7 @@ DQ8_V2D:
     div.rn.f32 %f15, 0f3F800000, %f14;
     mul.f32 %f10, %f10, %f15;
     ld.param.u64 %rd44, [out_ptr];
+    add.s64 %rd44, %rd44, %rd52;
     mul.lo.u32 %r28, %r10, %r0;
     add.u32 %r28, %r28, %r24;
     mul.wide.u32 %rd45, %r28, 4;

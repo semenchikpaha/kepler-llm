@@ -75,6 +75,17 @@ int gpu_ops_attn_decode_q8(unsigned long long q, unsigned long long kc, unsigned
                            unsigned long long vc, unsigned long long vs, unsigned long long out,
                            unsigned long long scores, unsigned long long pos_ptr, int hd, int nkv,
                            int rep, int nhead, int smax, int vtype, float scale);
+// Batched q8 decode for prefill: grid.y is the query row, pos = pos0 + row, and
+// q/out/scores are strided per token. One launch reads out a whole chunk.
+int gpu_ops_attn_decode_q8_b(unsigned long long q, unsigned long long kc,
+                             unsigned long long ks, unsigned long long vc,
+                             unsigned long long vs, unsigned long long out,
+                             unsigned long long scores, int pos0,
+                             int hd, int nkv, int rep, int nhead, int smax,
+                             int vtype, float scale, int ntok,
+                             unsigned long long qstride,
+                             unsigned long long scstride,
+                             unsigned long long ostride);
 // Split-K decode: nchunks blocks per head group write partial softmaxes, then a
 // merge kernel combines them. Turns the old single-block serial scan of the KV
 // cache into a bandwidth-bound pass.

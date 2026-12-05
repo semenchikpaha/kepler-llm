@@ -94,6 +94,17 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
 // asks cuMemAlloc for. These two helpers mirror gpu_upload()/qw_gpu_new_layers()
 // and must be kept in sync with them.
 
+// Batched prefill runs one attention block per query row, so the score stage
+// needs a row per row. Cap the whole scratch at 8 MB and remember how many rows
+// fit; longer prompts are decoded in groups of this size.
+static int attn_ng(int nhead, int max_t) {
+    size_t spb = (size_t)nhead * (size_t)(max_t > 0 ? max_t : 1) * 4;
+    int ng = (int)((8u << 20) / (spb ? spb : 1));
+    if (ng < 1) ng = 1;
+    if (ng > 64) ng = 64;
+    return ng;
+}
+
 static void gpu_kv_types(const QwHparams *h, int *kk, int *vv) {
     const char *ev;
     int k = (ev = getenv("KLLM_KV_K")) ? atoi(ev) : 1;
@@ -180,7 +191,7 @@ size_t qw_gpu_shared_bytes(const QwModel *m, int max_t) {
     b += (size_t)E * 4;                        // output_norm
     b += (size_t)max_t * h->n_rot * 4;         // rope
     b += 4;                                    // pos
-    b += (size_t)h->n_head * max_t * 4;        // scores
+    b += (size_t)attn_ng(h->n_head, max_t) * h->n_head * max_t * 4; // scores
     b += (size_t)(E + E + E + CD + CD + h->ssm_d_inner + VEC + F + F + VH + VH +
                   2 * h->n_head_kv * h->head_dim + h->n_vocab) * 4; // per-token scratch
     b += 8;                                    // argmax pair
@@ -268,8 +279,10 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
         fprintf(stderr, "pos scalar: %s\n", gpu_last_error()); goto fail;
     }
     // f16 decode still materialises one score row per query head; the q8
-    // decode keeps its running stats in registers and ignores this buffer.
-    if (gpu_ops_alloc((size_t)h->n_head * (size_t)max_t * 4, &g->d_scores)) {
+    // decode keeps its running stats in registers. Batched prefill needs one
+    // row per query token, so size for attn_ng of them.
+    g->attn_ng = attn_ng(h->n_head, max_t);
+    if (gpu_ops_alloc((size_t)g->attn_ng * (size_t)h->n_head * (size_t)max_t * 4, &g->d_scores)) {
         fprintf(stderr, "score scratch: %s\n", gpu_last_error()); goto fail;
     }
 

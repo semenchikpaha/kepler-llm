@@ -32,6 +32,14 @@ void gpu_gdn_decode_row(QwModel *m, QwGpu *G, int il) {
 
 // `nb` rows staged in gpu_bb. One launch per op; grid.y carries the token for
 // the per-token steps, the scan itself iterates the rows inside the kernel.
+// Optional per-op timing (KLLM_GDN_PROF=1); syncs the stream after each stage,
+// so it is for one-off profiling, not the normal path.
+static double gdn_t[6];
+static int gdn_p = -1;
+static double gdn_t0;
+#define GP(i) do { if (gdn_p) { gpu_stream_sync(); double _t = kllm_now_ms(); \
+    gdn_t[i] += _t - gdn_t0; gdn_t0 = _t; } } while (0)
+
 void gpu_gdn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb) {
     const QwHparams *h = &m->hp;
     QwGpuLayer *GL = &G->layers[il];
@@ -39,19 +47,25 @@ void gpu_gdn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb) {
     const int KEYD = KD * h->ssm_n_group;
     const int CD = KEYD * 2 + h->ssm_d_inner;
     BatchBuf *B = &gpu_bb;
+    if (gdn_p < 0) gdn_p = getenv("KLLM_GDN_PROF") != NULL;
+    if (gdn_p) { gpu_stream_sync(); gdn_t0 = kllm_now_ms(); }
 
     gpu_ops_conv_silu_n(B->qkv, B->qkv_raw, GL->d_conv1d, GL->d_conv_state,
                         CD, nb, (unsigned long long)B->dqr * 4,
                         (unsigned long long)B->dq * 4);
+    GP(0);
     gpu_ops_gdn_prep_n(GL->d_w_alpha, GL->d_w_beta, B->xn, GL->d_dt,
                        GL->d_ssm_a, B->decay, B->bt, VH, h->n_embd, nb,
                        (unsigned long long)B->dxn * 4,
                        (unsigned long long)B->ddec * 4);
+    GP(1);
     gpu_ops_l2norm_n(B->qkv, KD, h->ssm_n_group, h->eps, nb,
                      (unsigned long long)B->dq * 4);
+    GP(2);
     gpu_ops_l2norm_n(B->qkv + (unsigned long long)KEYD * 4, KD,
                      h->ssm_n_group, h->eps, nb,
                      (unsigned long long)B->dq * 4);
+    GP(3);
     gpu_ops_gdn_dev_n(DPTR(G->gdn_state[il]), B->qkv,
                       B->qkv + (unsigned long long)KEYD * 4,
                       B->qkv + (unsigned long long)2 * KEYD * 4,
@@ -59,10 +73,17 @@ void gpu_gdn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb) {
                       nb, (unsigned long long)B->dq * 4,
                       (unsigned long long)B->ddec * 4,
                       (unsigned long long)B->dout * 4);
+    GP(4);
     gpu_ops_gated_rmsnorm_n(B->out, B->z, GL->d_ssm_norm, VH, KD, h->eps, nb,
                             (unsigned long long)B->dout * 4,
                             (unsigned long long)B->dz * 4);
+    GP(5);
     PMARK(P_GOPS);
     gpu_prefill_gemv(&GL->w_ssm_out, B->out, B->attn, nb);
     PMARK(P_GGEMV);
+    if (gdn_p && (il == h->n_layer - 1 || !m->layers[il + 1].is_recr)) {
+        fprintf(stderr, "[gdn] conv=%.1f prep=%.1f l2a=%.1f l2b=%.1f scan=%.1f gated=%.1f\n",
+                gdn_t[0], gdn_t[1], gdn_t[2], gdn_t[3], gdn_t[4], gdn_t[5]);
+        for (int i = 0; i < 6; i++) gdn_t[i] = 0;
+    }
 }

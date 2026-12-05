@@ -36,9 +36,10 @@ typedef struct {
     int kv_ktype, kv_vtype;                      // 0=f16, 1=q8, 2=q4 (K never 2)
     int kv_chunk;                                // keys per split-K block
     int kv_nchunk;                               // chunks per head at max_t
-    unsigned long long d_scores;                // f16-decode score stage (n_head*max_t)
+    unsigned long long d_scores;                // batched decode score stage (attn_ng*n_head*max_t)
     unsigned long long d_pos;                   // current position (device scalar)
     int max_t;
+    int attn_ng;                                 // query rows the score scratch can hold
 
     // per-token scratch (persistent, reused every layer)
     unsigned long long d_x, d_xn, d_attn, d_qkv_raw, d_qkv, d_z, d_out;
