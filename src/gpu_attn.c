@@ -105,6 +105,16 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
                                          G->d_pos, D, KVH, H / KVH, H, G->max_t,
                                          G->kv_vtype, scale, G->kv_chunk);
         }
+    } else if (G->kv_vtype == 1 && D == 256 && H == 8 && KVH == 2 &&
+               getenv("KLLM_ATTN_NOTILE") == NULL) {
+        // The tiled read-out stages K/V for both KV heads once per block and
+        // lets all eight head warps share it, so the chunk is one launch with
+        // grid.y rows. KLLM_ATTN_NOTILE=1 keeps the strided row kernel for A/B.
+        gpu_ops_attn_prefill_tile(gpu_bb.q, G->d_kcache[il], G->d_kscale[il],
+                                  G->d_vcache[il], G->d_vscale[il], gpu_bb.out,
+                                  pos0, nb,
+                                  (unsigned long long)gpu_bb.dqq * 4,
+                                  (unsigned long long)gpu_bb.dout * 4, scale);
     } else {
         const int ng = G->attn_ng > 0 ? G->attn_ng : 1;
         const unsigned long long qstride = (unsigned long long)gpu_bb.dqq * 4;

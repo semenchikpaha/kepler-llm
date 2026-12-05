@@ -20,6 +20,7 @@ Layouts follow ggml / the CPU reference in src/forward_cpu.c.
 import hashlib
 import os
 import sys
+from arch import ptx_version
 
 OUT = sys.argv[1]
 SM = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("KLLM_SM", "30")
@@ -27,7 +28,7 @@ SM = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("KLLM_SM", "30")
 L = []
 e = L.append
 
-e(".version 6.0")
+e(f".version {ptx_version(SM)}")
 e(f".target sm_{SM}")
 e(".address_size 64")
 e("")
@@ -2390,6 +2391,13 @@ e("AREND:")
 e("    ret;")
 e("}")
 e("")
+
+# FlashAttention-style prefill read-out: stages a K/V tile for both KV heads in
+# shared and keeps the softmax running in registers.  Specialised for the q8
+# cache this model uses; the row kernel stays the general fallback.
+from attn_tile import emit as _emit_attn_tile
+
+L.extend(_emit_attn_tile())
 
 with open(OUT, "w") as f:
     f.write("\n".join(L) + "\n")

@@ -22,6 +22,7 @@ Usage: gen_gemv_b.py <fmt> <R> <W> <out.ptx> <sm> <B>
 import hashlib
 import os
 import sys
+from arch import ptx_version
 
 FMT = sys.argv[1]
 R   = int(sys.argv[2])
@@ -118,7 +119,7 @@ RM = lambda r, b: f"%f{_RMB + r * B + b}"
 XP = lambda b: f"%rd{40 + b}"
 YP = lambda b: f"%rd{100 + b}"
 
-e(".version 6.0")
+e(f".version {ptx_version(SM)}")
 e(f".target sm_{SM}")
 e(".address_size 64")
 e("")

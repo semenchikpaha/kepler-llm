@@ -17,6 +17,7 @@ K must be a multiple of 128 (all Qwen3.5 hidden/ffn sizes are).
 import hashlib
 import os
 import sys
+from arch import ptx_version
 
 if len(sys.argv) < 4:
     sys.exit("usage: gen_gemv_f32.py <R> <W> <out.ptx> [sm]")
@@ -30,7 +31,7 @@ UNROLL = int(os.environ.get("KLLM_UNROLL", "2"))
 L = []
 e = L.append
 
-e(".version 6.0")
+e(f".version {ptx_version(SM)}")
 e(f".target sm_{SM}")
 e(".address_size 64")
 e("")

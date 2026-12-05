@@ -13,6 +13,7 @@
 
 static void *fn_gdn, *fn_l2, *fn_rms, *fn_conv, *fn_prep, *fn_grms, *fn_smul, *fn_add;
 static void *fn_aprep, *fn_adec, *fn_argmax, *fn_aprep8, *fn_adec8, *fn_apart8, *fn_amerge8;
+static void *fn_atile;
 static int inited;
 
 int gpu_ops_init(void) {
@@ -21,12 +22,12 @@ int gpu_ops_init(void) {
         "gdn", "l2norm_heads", "rmsnorm_w", "conv_silu", "gdn_prep",
         "gated_rmsnorm", "silu_mul", "vadd", "attn_prep", "attn_decode",
         "attn_prep_q8", "attn_decode_q8", "argmax_f32",
-        "attn_decode_part_q8", "attn_merge_q8",
+        "attn_decode_part_q8", "attn_merge_q8", "attn_prefill_cache_q8",
     };
     static void *fns[] = {
         &fn_gdn, &fn_l2, &fn_rms, &fn_conv, &fn_prep, &fn_grms, &fn_smul,
         &fn_add, &fn_aprep, &fn_adec, &fn_aprep8, &fn_adec8, &fn_argmax,
-        &fn_apart8, &fn_amerge8,
+        &fn_apart8, &fn_amerge8, &fn_atile,
     };
     char path[512];
     snprintf(path, sizeof path, "%s/ops.ptx", kllm_kernels_dir());
@@ -211,6 +212,21 @@ int gpu_ops_attn_decode_q8_b(unsigned long long q, unsigned long long kc,
                      &p0, &qs, &ss, &os,
                      &hd, &nkv, &rep, &nhead, &smax, &vtype, &scale };
     return gpu_kernel_launch(fn_adec8, grid, (unsigned)ntok, 1, 256, 1, 1, 0, args);
+}
+
+// FlashAttention-style read-out for prefill: one block per query token, all
+// eight head warps share a K/V tile staged for both KV heads. Trades a little
+// shared traffic for 4x fewer global KV reads. Fixed geometry (q8 KV, hd=256,
+// 8 heads / 2 KV heads) is checked by the caller.
+int gpu_ops_attn_prefill_tile(unsigned long long q, unsigned long long kc,
+                              unsigned long long ks, unsigned long long vc,
+                              unsigned long long vs, unsigned long long out,
+                              int pos0, int ntok, unsigned long long qstride,
+                              unsigned long long ostride, float scale) {
+    unsigned p0 = (unsigned)pos0, qs = (unsigned)qstride, os = (unsigned)ostride;
+    float sc = scale;
+    void *args[] = { &q, &kc, &ks, &vc, &vs, &out, &p0, &qs, &os, &sc };
+    return gpu_kernel_launch(fn_atile, 1, (unsigned)ntok, 1, 256, 1, 1, 0, args);
 }
 
 // ---------------------------------------------------------------- legacy -----

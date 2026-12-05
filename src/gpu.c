@@ -789,7 +789,10 @@ int gpu_kernel_launch(void *fn, unsigned gx, unsigned gy, unsigned gz,
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel(%d)", r); return -1; }
     return 0;
 }
-void gpu_ctx_sync(void) { cuCtxSynchronize(); }
+void gpu_ctx_sync(void) {
+    CUresult r = cuCtxSynchronize();
+    if (r) snprintf(errbuf, sizeof errbuf, "sync(%d)", (int)r);
+}
 
 int gpu_mem_copy(unsigned long long dst, unsigned long long src, size_t n) {
     CUresult r = cuMemcpyDtoD(dst, src, n);

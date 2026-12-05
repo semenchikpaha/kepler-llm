@@ -12,8 +12,18 @@ stage that turns its packed rows into 8 floats in shared memory.
 """
 
 import hashlib
+import os
+import sys
 
 from .ptx import Emitter
+
+# `arch.py` lives one directory up; gen_gemm_tile.py puts it on sys.path, but
+# keep the import working when the package is imported from elsewhere.
+try:
+    from arch import ptx_version
+except ImportError:  # pragma: no cover
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from arch import ptx_version
 
 BM = 64          # weight rows per block
 BN = 64          # tokens per block
@@ -32,7 +42,7 @@ SMEM_X = BK * XPAD * 4
 
 def emit(fmt, out_path, sm):
     e = Emitter()
-    e(".version 6.0")
+    e(f".version {ptx_version(sm)}")
     e(f".target sm_{sm}")
     e(".address_size 64")
     e("")

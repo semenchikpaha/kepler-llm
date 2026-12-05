@@ -98,7 +98,7 @@ kernels: $(GEN) $(GENF) $(GENB) $(OPS_PTX)
 	done
 	@echo "kernels: $(CONFIGS) + batched $(BCONFIGS)/b4 + smem $(SMB) + tile $(TILEFMTS) + ops"
 
-$(OPS_PTX): kernels/gen_ops.py
+$(OPS_PTX): kernels/gen_ops.py kernels/attn_tile.py kernels/arch.py
 	$(PY) $< $@ $(SM)
 
 tests/test_fmt: tests/test_fmt.c $(OBJ_CORE)

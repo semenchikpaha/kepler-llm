@@ -34,6 +34,7 @@ import hashlib
 import os
 import re
 import sys
+from arch import ptx_version
 
 FMT  = sys.argv[1]
 R    = int(sys.argv[2])
@@ -127,7 +128,7 @@ def load_half(addr, fdst):
     decode_half("%r53", fdst)
 
 
-e(".version 6.0")
+e(f".version {ptx_version(SM)}")
 e(f".target sm_{SM}")
 e(".address_size 64")
 e("")
