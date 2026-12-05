@@ -1,0 +1,15 @@
+[Unit]
+Description=kepler-llm OpenAI/Ollama-compatible server
+After=network-online.target
+
+[Service]
+Type=simple
+# Replace CHANGE_ME.gguf with the GGUF model to serve. If PREFIX was changed
+# during installation, update the serve path below as well.
+ExecStart=%h/.local/bin/serve -m %h/models/CHANGE_ME.gguf --port 11434
+# Optional context size: add --ctx 4096 to ExecStart.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

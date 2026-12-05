@@ -142,7 +142,7 @@ chat -m models/Qwen3.5-0.8B-Q4_K_M.gguf --raw --greedy \
      -p "The capital of France is" -n 32
 
 # HTTP-сервер, совместимый с Ollama/OpenAI
-kepler serve -m models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
+serve -m models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
 ```
 
 Проверить хост и выбранный backend:

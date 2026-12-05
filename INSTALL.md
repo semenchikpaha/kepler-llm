@@ -112,7 +112,7 @@ kepler run  ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 kepler doctor                 # driver, VRAM, CPU threads, context fit
 kepler list                   # models in the configured directory
 kepler chat <model.gguf>      # interactive chat
-kepler serve <model.gguf>     # OpenAI/Ollama-compatible API on :11435
+serve -m <model.gguf>         # OpenAI/Ollama-compatible API on :11435
 ```
 
 `kepler` without arguments opens a small command overview. The standalone
