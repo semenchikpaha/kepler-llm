@@ -77,8 +77,7 @@ underpin Qwen4». 125B всего / 6B активных + 51B n-gram + 4B MTP.
 | фича | статус | работа |
 |---|---|---|
 | `output.weight` (untied head) | **сделано** | грузится отдельным тензором, head-GEMV идёт из него |
-| GDN V-heads ≠ K-heads (48/16) | `gdn` считает, что head общий | маппинг v-head → k-head (`head / (n_v / n_k)`) в ядре и в `qw_load` |
-| GDN V-heads ≠ K-heads (48/16) | `gdn` считает, что head общий | маппинг v-head → k-head (`head / (n_v / n_k)`) в ядре и в `qw_load` |
+| GDN V-heads ≠ K-heads (48/16) | **сделано** | `k_head = v_head % n_k_heads`, state/decay/beta по v-head; `tests/test_gdn` (relerr < 5e-8) |
 | `output_gate_type: swish` vs `sigmoid` | зашит sigmoid | параметр активации гейта (проверить по эталону llama.cpp) |
 | MoE (512 экспертов) | нет | отдельные ядра, роутер, expert-ffn; для 1B-плотной не нужно |
 | QSA + indexer | нет | новая attention-ветка; для плотной 1B может остаться обычный full attention |
