@@ -123,7 +123,8 @@ Requirements: Linux x86-64, NVIDIA driver with `libcuda` (Kepler or newer),
 
 The default host build uses SSE4.1 + AVX (Ivy Bridge class). SSE4.1 is the
 minimum; on a CPU with SSE4.1 but no AVX, build with
-`make ARCHFLAGS="-msse4.1"`. PTX targets the local GPU by default: the
+`make ARCHFLAGS="-msse4.1"` (or `make baseline`, which does the same). PTX
+targets the local GPU by default: the
 Makefile asks `libcuda` for its compute capability (device `KLLM_DEVICE`,
 default 0) and falls back to `sm_30`.
 Override with `make SM=61` (or `KLLM_SM=61 make`) for a newer card.

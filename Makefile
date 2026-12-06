@@ -71,7 +71,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke install uninstall drift ref
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke install uninstall drift ref baseline
 
 all: kernels $(BINS)
 
@@ -284,6 +284,11 @@ lib: $(LIB_SO) $(LIB_A) $(KEPLER_PC)
 # symbols are exported. With KLLM_MODEL set it also loads a model.
 smoke: lib kernels
 	$(PY) tools/smoke_lib.py $(LIB_SO)
+
+# Portable host build: no AVX. The engine still needs SSE4.1 for the int8
+# dot products, so this is the oldest CPU a distributed binary can target.
+baseline:
+	$(MAKE) ARCHFLAGS="-msse4.1" all
 
 lint: kernels $(BINS)
 	@./tools/lint_ptx kernels
