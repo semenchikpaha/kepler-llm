@@ -21,7 +21,8 @@ extern "C" {
 #endif
 
 // Encoded as MAJOR*10000 + MINOR*100 + PATCH. Bumped on any ABI change.
-#define KEPLER_API_VERSION 1
+// API 2 adds struct_size as the first field of both option structs.
+#define KEPLER_API_VERSION 2
 
 const char *kepler_version(void);
 int         kepler_api_version(void);
@@ -46,6 +47,7 @@ typedef struct kl_model   kl_model;
 typedef struct kl_session kl_session;
 
 typedef struct {
+    size_t struct_size; // sizeof(kl_model_opts); 0 also means "this version"
     int use_gpu;        // 1 (default) = try the GPU, 0 = CPU only
     int n_gpu_layers;   // -1 = auto split, 0 = CPU, >0 = keep that many on GPU
     int n_ctx;          // shared max context for the model's sessions; 0 = auto
@@ -70,6 +72,7 @@ kl_status kl_device_query(int index, kl_device_info *out, kl_error *err);
 int       kl_device_count(void);
 
 typedef struct {
+    size_t struct_size; // sizeof(kl_session_opts); 0 also means "this version"
     int n_ctx;          // 0 = model context; a smaller value gives the session
                         // its own KV/score buffers, larger returns KL_ECTX
     int n_threads;      // reserved

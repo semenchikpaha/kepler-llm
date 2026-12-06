@@ -75,6 +75,7 @@ class DeviceInfo:
 
 class _KlModelOpts(ctypes.Structure):
     _fields_ = [
+        ("struct_size", ctypes.c_size_t),
         ("use_gpu", ctypes.c_int),
         ("n_gpu_layers", ctypes.c_int),
         ("n_ctx", ctypes.c_int),
@@ -83,6 +84,7 @@ class _KlModelOpts(ctypes.Structure):
 
 class _KlSessionOpts(ctypes.Structure):
     _fields_ = [
+        ("struct_size", ctypes.c_size_t),
         ("n_ctx", ctypes.c_int),
         ("n_threads", ctypes.c_int),
         ("kv_k", ctypes.c_int),

@@ -39,6 +39,7 @@ void kl_error_init(kl_error *err) {
 
 void kl_model_opts_default(kl_model_opts *o) {
     if (!o) return;
+    o->struct_size = sizeof *o;
     o->use_gpu = 1;
     o->n_gpu_layers = -1;
     o->n_ctx = 0;
@@ -46,10 +47,35 @@ void kl_model_opts_default(kl_model_opts *o) {
 
 void kl_session_opts_default(kl_session_opts *o) {
     if (!o) return;
+    o->struct_size = sizeof *o;
     o->n_ctx = 0;
     o->n_threads = 0;
     o->kv_k = 0;
     o->kv_v = 0;
+}
+
+// Copy a caller's option struct into a default-filled one, honouring
+// struct_size so a future/growing struct (or an API 1 caller that only has
+// the three ints) is read for the bytes it actually has. A zero size means
+// the documented zero-initialised struct, i.e. the API 1 layout.
+static void model_opts_copy(kl_model_opts *dst, const kl_model_opts *src) {
+    kl_model_opts_default(dst);
+    if (!src) return;
+    size_t n = src->struct_size;
+    if (n == 0) n = 3 * sizeof(int);          // API 1: use_gpu, layers, ctx
+    if (n > sizeof *dst) n = sizeof *dst;
+    memcpy(dst, src, n);
+    dst->struct_size = sizeof *dst;
+}
+
+static void session_opts_copy(kl_session_opts *dst, const kl_session_opts *src) {
+    kl_session_opts_default(dst);
+    if (!src) return;
+    size_t n = src->struct_size;
+    if (n == 0) n = 4 * sizeof(int);          // API 1: n_ctx, threads, kv_k/v
+    if (n > sizeof *dst) n = sizeof *dst;
+    memcpy(dst, src, n);
+    dst->struct_size = sizeof *dst;
 }
 
 static kl_status fail(kl_error *err, kl_status code, const char *fmt, ...) {
@@ -116,7 +142,8 @@ kl_status kl_model_load(const char *path, const kl_model_opts *opt,
     if (!path || !out) return fail(err, KL_EINVAL, "path and out are required");
     *out = NULL;
     kl_model_opts def;
-    if (!opt) { kl_model_opts_default(&def); opt = &def; }
+    model_opts_copy(&def, opt);
+    opt = &def;
 
     SavedEnv se;
     env_save(&se);
@@ -174,7 +201,10 @@ kl_status kl_session_new(kl_model *m, const kl_session_opts *opt,
                          kl_session **out, kl_error *err) {
     if (!m || !out) return fail(err, KL_EINVAL, "model and out are required");
     *out = NULL;
-    int want_ctx = opt ? opt->n_ctx : 0;
+    kl_session_opts def;
+    session_opts_copy(&def, opt);
+    opt = &def;
+    int want_ctx = opt->n_ctx;
     int model_ctx = rt_model_n_ctx(m->r);
     if (want_ctx > model_ctx)
         return fail(err, KL_ECTX,

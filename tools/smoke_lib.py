@@ -15,13 +15,15 @@ import sys
 
 
 class KlModelOpts(ctypes.Structure):
-    _fields_ = [("use_gpu", ctypes.c_int),
+    _fields_ = [("struct_size", ctypes.c_size_t),
+                ("use_gpu", ctypes.c_int),
                 ("n_gpu_layers", ctypes.c_int),
                 ("n_ctx", ctypes.c_int)]
 
 
 class KlSessionOpts(ctypes.Structure):
-    _fields_ = [("n_ctx", ctypes.c_int),
+    _fields_ = [("struct_size", ctypes.c_size_t),
+                ("n_ctx", ctypes.c_int),
                 ("n_threads", ctypes.c_int),
                 ("kv_k", ctypes.c_int),
                 ("kv_v", ctypes.c_int)]
@@ -50,7 +52,7 @@ def main() -> int:
     version = lib.kepler_version().decode()
     api = lib.kepler_api_version()
     print(f"libkepler {version} (API {api}) at {so}")
-    if api != 1:
+    if api != 2:
         sys.exit(f"smoke: unexpected API version {api}")
 
     need = [
@@ -89,6 +91,7 @@ def main() -> int:
         lib.kl_session_pos.restype = ctypes.c_int
 
         opt = KlModelOpts(use_gpu=1, n_gpu_layers=-1, n_ctx=512)
+        opt.struct_size = ctypes.sizeof(KlModelOpts)
         err = KlError()
 
         lib.kl_device_query.argtypes = [ctypes.c_int, ctypes.POINTER(KlDeviceInfo),

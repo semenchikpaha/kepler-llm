@@ -161,8 +161,10 @@ int       kl_device_count(void);
 // несуществующий индекс — KL_ENOENT. Один процесс по-прежнему ведёт одну
 // карту, но может сообщить о всех.
 
-typedef struct { int use_gpu, n_gpu_layers, n_ctx; } kl_model_opts;
-typedef struct { int n_ctx, n_threads, kv_k, kv_v; } kl_session_opts;
+typedef struct { size_t struct_size; int use_gpu, n_gpu_layers, n_ctx; } kl_model_opts;
+typedef struct { size_t struct_size; int n_ctx, n_threads, kv_k, kv_v; } kl_session_opts;
+// struct_size = sizeof(...); 0 — zero-initialised struct API 1. Заполняйте
+// через *_opts_default(), тогда новые поля в будущем не сломают вызов.
 
 void kl_model_opts_default(kl_model_opts *o);    // GPU on, auto split, auto ctx
 void kl_session_opts_default(kl_session_opts *o);
@@ -326,7 +328,8 @@ make kernel-packs SM_PACKS="30 50 61 75 86"
 - метрики: tok/s, prompt eval, cached_tokens, VRAM;
 - `tools/serve.c` — тонкий слой над библиотекой;
 - биндинги: Python через `ctypes`, опционально C++ RAII;
-- ABI: `KEPLER_API_VERSION`, opaque-структуры, `struct_size` в opts;
+- ABI: `KEPLER_API_VERSION` (сейчас 2), opaque-структуры, `struct_size`
+  в opts — сделано;
   стабильность — только после этапа 1.
 
 ## Чего не делаем
