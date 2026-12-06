@@ -340,7 +340,10 @@ with Model("model.gguf", n_ctx=4096) as m:
 ```
 
 `KEPLER_LIB` указывает на установленную `libkepler.so`; в дереве сборки
-она находится сама. `make python-test` гоняет CPU-only проверки.
+она находится сама. После `make install` добавьте
+`$(PREFIX)/lib/kepler-llm/python` в `PYTHONPATH` (и
+`$(PREFIX)/lib/kepler-llm/lib` в `LD_LIBRARY_PATH`, если префикс не
+системный). `make python-test` гоняет CPU-only проверки.
 
 ## Документация
 

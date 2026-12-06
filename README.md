@@ -342,7 +342,9 @@ with Model("model.gguf", n_ctx=4096) as m:
 ```
 
 Set `KEPLER_LIB` to an installed `libkepler.so`; in a build tree it is found
-automatically. `make python-test` runs the CPU-only checks.
+automatically. After `make install`, add `$(PREFIX)/lib/kepler-llm/python` to
+`PYTHONPATH` (and `$(PREFIX)/lib/kepler-llm/lib` to `LD_LIBRARY_PATH` if the
+prefix is not a system one). `make python-test` runs the CPU-only checks.
 
 ## Documentation
 
