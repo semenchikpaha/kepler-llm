@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """ctypes smoke test for libkepler.
 
-Loads the shared library, checks the exported identity and Runtime symbols,
-and (when KLLM_MODEL is set) builds and frees a Runtime through the public C
-API. This is the "can another process actually use the library" check that a
-plain `make` cannot cover.
+Loads the shared library, checks the exported identity and public symbols, and
+(when KLLM_MODEL is set) loads one model, opens two sessions on it through the
+typed kl_* API, and frees everything. This is the "can another process
+actually use the library" check that a plain `make` cannot cover.
 
 Run: make smoke
      KLLM_MODEL=$HOME/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf make smoke
@@ -12,6 +12,31 @@ Run: make smoke
 import ctypes
 import os
 import sys
+
+
+class KlModelOpts(ctypes.Structure):
+    _fields_ = [("use_gpu", ctypes.c_int),
+                ("n_gpu_layers", ctypes.c_int),
+                ("n_ctx", ctypes.c_int)]
+
+
+class KlSessionOpts(ctypes.Structure):
+    _fields_ = [("n_ctx", ctypes.c_int),
+                ("n_threads", ctypes.c_int),
+                ("kv_k", ctypes.c_int),
+                ("kv_v", ctypes.c_int)]
+
+
+class KlError(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_int), ("msg", ctypes.c_char * 256)]
+
+
+class KlDeviceInfo(ctypes.Structure):
+    _fields_ = [("index", ctypes.c_int), ("sm", ctypes.c_int),
+                ("n_sm", ctypes.c_int), ("has_graphs", ctypes.c_int),
+                ("name", ctypes.c_char * 128),
+                ("vram_total", ctypes.c_ulonglong),
+                ("vram_free", ctypes.c_ulonglong)]
 
 
 def main() -> int:
@@ -25,10 +50,14 @@ def main() -> int:
     version = lib.kepler_version().decode()
     api = lib.kepler_api_version()
     print(f"libkepler {version} (API {api}) at {so}")
-    if api != 0:
+    if api != 1:
         sys.exit(f"smoke: unexpected API version {api}")
 
     need = [
+        "kl_model_load", "kl_model_unref", "kl_model_n_vocab",
+        "kl_device_query",
+        "kl_session_new", "kl_session_free", "kl_session_reset",
+        "kl_prefill", "kl_feed", "kl_sample", "kl_logits", "kl_generate",
         "rt_new", "rt_free", "rt_model_load", "rt_model_free",
         "rt_session_new", "rt_session_free",
         "rt_encode", "rt_prefill", "rt_sample",
@@ -42,17 +71,55 @@ def main() -> int:
 
     model = os.environ.get("KLLM_MODEL")
     if model:
-        lib.rt_new.restype = ctypes.c_void_p
-        lib.rt_new.argtypes = [ctypes.c_char_p, ctypes.c_int]
-        lib.rt_free.argtypes = [ctypes.c_void_p]
-        lib.rt_n_vocab.restype = ctypes.c_int
-        lib.rt_n_vocab.argtypes = [ctypes.c_void_p]
+        lib.kl_model_load.argtypes = [ctypes.c_char_p, ctypes.POINTER(KlModelOpts),
+                                      ctypes.POINTER(ctypes.c_void_p),
+                                      ctypes.POINTER(KlError)]
+        lib.kl_model_load.restype = ctypes.c_int
+        lib.kl_model_n_vocab.argtypes = [ctypes.c_void_p]
+        lib.kl_model_n_vocab.restype = ctypes.c_int
+        lib.kl_model_unref.argtypes = [ctypes.c_void_p]
+        lib.kl_model_on_gpu.argtypes = [ctypes.c_void_p]
+        lib.kl_model_on_gpu.restype = ctypes.c_int
+        lib.kl_session_new.argtypes = [ctypes.c_void_p, ctypes.POINTER(KlSessionOpts),
+                                       ctypes.POINTER(ctypes.c_void_p),
+                                       ctypes.POINTER(KlError)]
+        lib.kl_session_new.restype = ctypes.c_int
+        lib.kl_session_free.argtypes = [ctypes.c_void_p]
+        lib.kl_session_pos.argtypes = [ctypes.c_void_p]
+        lib.kl_session_pos.restype = ctypes.c_int
 
-        rt = lib.rt_new(model.encode(), 512)
-        if not rt:
-            sys.exit(f"smoke: rt_new({model}) returned NULL")
-        print(f"smoke: loaded {model}: vocab={lib.rt_n_vocab(rt)}")
-        lib.rt_free(rt)
+        opt = KlModelOpts(use_gpu=1, n_gpu_layers=-1, n_ctx=512)
+        err = KlError()
+
+        lib.kl_device_query.argtypes = [ctypes.c_int, ctypes.POINTER(KlDeviceInfo),
+                                        ctypes.POINTER(KlError)]
+        lib.kl_device_query.restype = ctypes.c_int
+        di = KlDeviceInfo()
+        if lib.kl_device_query(0, ctypes.byref(di), ctypes.byref(err)) == 0:
+            print(f"smoke: device {di.name.decode()}: sm={di.sm} sms={di.n_sm} "
+                  f"graphs={di.has_graphs} vram={di.vram_total >> 20}MB")
+
+        mdl = ctypes.c_void_p()
+        rc = lib.kl_model_load(model.encode(), ctypes.byref(opt),
+                               ctypes.byref(mdl), ctypes.byref(err))
+        if rc != 0:
+            sys.exit(f"smoke: kl_model_load failed: {rc} {err.msg.decode()}")
+        vocab = lib.kl_model_n_vocab(mdl)
+        print(f"smoke: loaded {model}: vocab={vocab} gpu={lib.kl_model_on_gpu(mdl)}")
+
+        sopt = KlSessionOpts()
+        a = ctypes.c_void_p()
+        b = ctypes.c_void_p()
+        if lib.kl_session_new(mdl, ctypes.byref(sopt), ctypes.byref(a), ctypes.byref(err)):
+            sys.exit(f"smoke: session A failed: {err.msg.decode()}")
+        if lib.kl_session_new(mdl, ctypes.byref(sopt), ctypes.byref(b), ctypes.byref(err)):
+            sys.exit(f"smoke: session B failed: {err.msg.decode()}")
+        if lib.kl_session_pos(a) != 0 or lib.kl_session_pos(b) != 0:
+            sys.exit("smoke: fresh session has non-zero position")
+        lib.kl_session_free(a)
+        lib.kl_session_free(b)
+        lib.kl_model_unref(mdl)
+        print("smoke: model + two sessions OK")
     else:
         print("smoke: KLLM_MODEL unset, skipped model load")
 

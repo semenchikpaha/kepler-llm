@@ -9,8 +9,12 @@
 
 - [x] **libkepler, этап 0.** `libkepler.so`/`.a`, `kepler.h`, `make lib`,
   переносимый `kepler.pc`, `make smoke` (ctypes), установка в `PREFIX`.
-  Внутри — текущий `Runtime`: одна модель и одна сессия на процесс.
   Детали — `libkepler.md`.
+- [x] **Публичный `kl_*` API.** `kl_model_load`/`kl_session_new`/
+  `kl_generate`, `kl_status`+`kl_error`, refcount модели, дефолты опций.
+  `kepler.h` теперь самодостаточен; `API_VERSION` = 1. Тесты
+  `tools/smoke_lib.py` (две сессии через ctypes) и `tests/test_kl_api`
+  (encode/prefill/sample/generate/reset).
 - [ ] **Qwen3.8: swish-гейт.** В `attn_decode` гейт зашит как sigmoid; у
   27B в конфиге `swish`. Вынести активацию в параметр ядра и сверить с
   llama.cpp. ~20 строк.
@@ -32,9 +36,14 @@
   состояния в одной `QwGpu`, вынести состояние в отдельную структуру и
   передавать её в forward; тогда графы станут per-session, а не
   процесными. Зависит от этапа 2 (`kl_device`).
-- [ ] **`kl_backend` + `kl_caps`.** CUDA-вызовы из `gpu.c` за vtable;
-  CPU-бэкенд за тем же интерфейсом; `kl_caps` из
-  `cuDeviceGetAttribute`/`cuMemGetInfo`, без констант про 2 ГБ. 2–3 дня.
+- [ ] **Свой контекст у сессии.** Сейчас все сессии делят `max_t` модели;
+  `kl_session_opts.n_ctx` принимает только 0 или ctx модели. Нужно
+  пересчитывать `max_t`/`attn_ng`/KV при клонировании состояния.
+- [~] **`kl_backend` + `kl_caps`.** `kl_device_query`/`gpu_device_caps`/
+  `gpu_graph_supported` уже отдают SM, число SM, VRAM и наличие графов.
+  Осталось: CUDA-вызовы из `gpu.c` за vtable; CPU-бэкенд за тем же
+  интерфейсом; `pick_il0`/`pick_core_plan` на `kl_device_query`, без
+  констант про 2 ГБ.
 - [ ] **Kernel packs.** `SM_PACKS ?= 30 50 61 75 86`, генерация в
   `kernels/sm_<N>/`, выбор по `kl_caps.sm`, иначе ближайший меньший.
   2–4 дня.

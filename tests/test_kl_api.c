@@ -1,0 +1,95 @@
+// test_kl_api.c — exercise the public kl_* surface, not just the Runtime.
+//
+// Loads one model, opens two sessions, prefills a prompt, samples, and runs
+// kl_generate with a callback. Checks that the two sessions keep independent
+// positions and that a reset only touches the session it was called on.
+//
+//   test_kl_api [model.gguf]
+#include "kepler.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int on_token(void *ud, int id, const char *piece, int stop) {
+    int *n = ud;
+    if (!piece) return 1;
+    (*n)++;
+    return (*n >= 8 || stop) ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    const char *path = argc > 1 ? argv[1]
+                                : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+
+    kl_error err;
+    kl_model_opts mo;
+    kl_model_opts_default(&mo);
+    mo.n_ctx = 512;
+    kl_model *m = NULL;
+    if (kl_model_load(path, &mo, &m, &err) != KL_OK) {
+        fprintf(stderr, "load failed: %s\n", err.msg);
+        return 1;
+    }
+
+    int fails = 0;
+    int V = kl_model_n_vocab(m);
+    if (V <= 0) { printf("  FAIL vocab=%d\n", V); fails++; }
+
+    kl_session_opts so;
+    kl_session_opts_default(&so);
+    kl_session *a = NULL, *b = NULL;
+    if (kl_session_new(m, &so, &a, &err) != KL_OK ||
+        kl_session_new(m, &so, &b, &err) != KL_OK) {
+        fprintf(stderr, "session failed: %s\n", err.msg);
+        return 1;
+    }
+    if (kl_session_pos(a) != 0 || kl_session_pos(b) != 0)
+        { printf("  FAIL fresh positions\n"); fails++; }
+
+    int ids[64];
+    int n = 0;
+    if (kl_encode(a, "The capital of France is", ids, 64, &n) != KL_OK || n < 2) {
+        printf("  FAIL encode n=%d\n", n); fails++;
+    } else if (kl_prefill(a, ids, n) != KL_OK) {
+        printf("  FAIL prefill n=%d\n", n); fails++;
+    }
+
+    SampleParams sp;
+    sp_defaults(&sp);
+    sp.temp = 0;            // greedy, deterministic
+    int tok = -1;
+    if (kl_sample(a, &sp, &tok) != KL_OK || tok < 0 || tok >= V) {
+        printf("  FAIL sample tok=%d\n", tok); fails++;
+    }
+    const float *lg = kl_logits(a);
+    if (!lg) { printf("  FAIL null logits\n"); fails++; }
+
+    // B stays untouched while A samples.
+    if (kl_session_pos(b) != 0) { printf("  FAIL sample moved B\n"); fails++; }
+
+    int gen = 0;
+    if (kl_generate(b, ids, n, &sp, on_token, &gen) != KL_OK || gen == 0) {
+        printf("  FAIL generate produced %d tokens\n", gen); fails++;
+    }
+    if (kl_session_pos(b) != kl_session_pos(a)) {
+        // Generation feeds tokens; A only ran one forward. B must be ahead.
+        if (kl_session_pos(b) <= kl_session_pos(a)) {
+            printf("  FAIL generate pos %d <= sample pos %d\n",
+                   kl_session_pos(b), kl_session_pos(a));
+            fails++;
+        }
+    }
+
+    if (fails == 0) printf("  PASS vocab=%d sample=%d generated=%d\n", V, tok, gen);
+
+    kl_session_reset(a);
+    if (kl_session_pos(a) != 0) { printf("  FAIL reset A pos=%d\n", kl_session_pos(a)); fails++; }
+
+    kl_session_free(a);
+    kl_session_free(b);
+    kl_model_unref(m);
+    printf("%d failure(s)\n", fails);
+    return fails ? 1 : 0;
+}

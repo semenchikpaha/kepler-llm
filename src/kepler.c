@@ -1,7 +1,17 @@
-// kepler.c — library identity. The real work lives in runtime.c and the
-// model/GPU sources; this file only exists so a loader can verify which
-// libkepler it opened without creating a model first.
+// kepler.c — public API of libkepler.
+//
+// Thin, typed wrapper over runtime.c: it adds status codes, an error buffer,
+// a reference-counted model and a session handle. The engine itself
+// (model loader, tokenizer, GPU forward) lives in the other sources; keeping
+// this file small makes the ABI easy to review.
 #include "kepler.h"
+#include "runtime.h"
+#include "gpu.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #ifndef KEPLER_VERSION
 #define KEPLER_VERSION "0.1.0"
@@ -10,3 +20,238 @@
 const char *kepler_version(void) { return KEPLER_VERSION; }
 
 int kepler_api_version(void) { return KEPLER_API_VERSION; }
+
+struct kl_model {
+    RtModel *r;
+    int      refs;
+};
+
+struct kl_session {
+    Runtime  *rt;
+    kl_model *m;      // holds one reference for the session's lifetime
+};
+
+void kl_error_init(kl_error *err) {
+    if (!err) return;
+    err->code = KL_OK;
+    err->msg[0] = '\0';
+}
+
+void kl_model_opts_default(kl_model_opts *o) {
+    if (!o) return;
+    o->use_gpu = 1;
+    o->n_gpu_layers = -1;
+    o->n_ctx = 0;
+}
+
+void kl_session_opts_default(kl_session_opts *o) {
+    if (!o) return;
+    o->n_ctx = 0;
+    o->n_threads = 0;
+    o->kv_k = 0;
+    o->kv_v = 0;
+}
+
+static kl_status fail(kl_error *err, kl_status code, const char *fmt, ...) {
+    if (err) {
+        err->code = code;
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(err->msg, sizeof err->msg, fmt, ap);
+        va_end(ap);
+    }
+    return code;
+}
+
+static kl_status ok(kl_error *err) {
+    if (err) { err->code = KL_OK; err->msg[0] = '\0'; }
+    return KL_OK;
+}
+
+// The engine reads its split policy from the environment. Set it for the
+// duration of the load, then restore, so several options can coexist in one
+// process (a sequential operation; do not load models concurrently).
+typedef struct { char *cpu, *layers; } SavedEnv;
+
+static void env_save(SavedEnv *s) {
+    const char *a = getenv("KLLM_CPU"), *b = getenv("KLLM_GPU_LAYERS");
+    s->cpu = a ? strdup(a) : NULL;
+    s->layers = b ? strdup(b) : NULL;
+}
+static void env_restore(SavedEnv *s) {
+    if (s->cpu) setenv("KLLM_CPU", s->cpu, 1); else unsetenv("KLLM_CPU");
+    if (s->layers) setenv("KLLM_GPU_LAYERS", s->layers, 1); else unsetenv("KLLM_GPU_LAYERS");
+    free(s->cpu); free(s->layers);
+}
+
+// ---- device ---------------------------------------------------------------
+
+kl_status kl_device_query(int index, kl_device_info *out, kl_error *err) {
+    if (!out) return fail(err, KL_EINVAL, "out is required");
+    memset(out, 0, sizeof *out);
+    out->index = index;
+    if (index != 0)
+        return fail(err, KL_EUNSUPPORTED, "only device 0 is supported yet");
+    if (gpu_device_name(out->name, (int)sizeof out->name) != 0)
+        return fail(err, KL_EGPU, "no CUDA device: %s", gpu_last_error());
+    gpu_device_caps(&out->sm, &out->n_sm);
+    gpu_mem_info(&out->vram_free, &out->vram_total);
+    out->has_graphs = gpu_graph_supported();
+    return ok(err);
+}
+
+// ---- model ----------------------------------------------------------------
+
+kl_status kl_model_load(const char *path, const kl_model_opts *opt,
+                        kl_model **out, kl_error *err) {
+    if (!path || !out) return fail(err, KL_EINVAL, "path and out are required");
+    *out = NULL;
+    kl_model_opts def;
+    if (!opt) { kl_model_opts_default(&def); opt = &def; }
+
+    SavedEnv se;
+    env_save(&se);
+    if (opt->use_gpu == 0) setenv("KLLM_CPU", "1", 1);
+    else unsetenv("KLLM_CPU");
+    if (opt->n_gpu_layers >= 0) {
+        char buf[24];
+        snprintf(buf, sizeof buf, "%d", opt->n_gpu_layers);
+        setenv("KLLM_GPU_LAYERS", buf, 1);
+    } else {
+        unsetenv("KLLM_GPU_LAYERS");
+    }
+
+    RtModel *r = rt_model_load(path, opt->n_ctx);
+    env_restore(&se);
+
+    if (!r)
+        return fail(err, KL_EIO, "cannot load model: %s", path);
+    kl_model *m = calloc(1, sizeof *m);
+    if (!m) { rt_model_free(r); return fail(err, KL_ENOMEM, "out of memory"); }
+    m->r = r;
+    m->refs = 1;
+    *out = m;
+    return ok(err);
+}
+
+void kl_model_ref(kl_model *m) {
+    if (m) m->refs++;
+}
+
+static void model_release(kl_model *m) {
+    if (!m || m->refs <= 0) return;
+    if (--m->refs > 0) return;
+    rt_model_free(m->r);
+    free(m);
+}
+
+void kl_model_unref(kl_model *m) { model_release(m); }
+
+int kl_model_n_layer(const kl_model *m) { return m ? rt_model_n_layer(m->r) : 0; }
+int kl_model_n_ctx(const kl_model *m)   { return m ? rt_model_n_ctx(m->r) : 0; }
+int kl_model_n_vocab(const kl_model *m) { return m ? rt_model_n_vocab(m->r) : 0; }
+int kl_model_on_gpu(const kl_model *m)  { return m ? rt_model_gpu_active(m->r) : 0; }
+
+// ---- session --------------------------------------------------------------
+
+kl_status kl_session_new(kl_model *m, const kl_session_opts *opt,
+                         kl_session **out, kl_error *err) {
+    if (!m || !out) return fail(err, KL_EINVAL, "model and out are required");
+    *out = NULL;
+    int want_ctx = opt ? opt->n_ctx : 0;
+    int model_ctx = rt_model_n_ctx(m->r);
+    if (want_ctx > 0 && want_ctx != model_ctx)
+        return fail(err, KL_EUNSUPPORTED,
+                    "per-session ctx is not supported yet: model is %d, session asked %d",
+                    model_ctx, want_ctx);
+
+    Runtime *rt = rt_session_new(m->r);
+    if (!rt) return fail(err, KL_ENOMEM, "cannot allocate session state");
+
+    kl_session *s = calloc(1, sizeof *s);
+    if (!s) { rt_session_free(rt); return fail(err, KL_ENOMEM, "out of memory"); }
+    s->rt = rt;
+    s->m = m;
+    m->refs++;              // keep the model alive behind the session
+    *out = s;
+    return ok(err);
+}
+
+void kl_session_free(kl_session *s) {
+    if (!s) return;
+    kl_model *m = s->m;
+    rt_session_free(s->rt);
+    free(s);
+    model_release(m);
+}
+
+kl_status kl_session_reset(kl_session *s) {
+    if (!s) return KL_EINVAL;
+    rt_reset(s->rt);
+    return KL_OK;
+}
+
+int kl_session_n_ctx(const kl_session *s) { return s ? rt_n_ctx(s->rt) : 0; }
+int kl_session_pos(const kl_session *s)   { return s ? rt_pos(s->rt) : 0; }
+int kl_session_eos(const kl_session *s)   { return s ? rt_eos(s->rt) : -1; }
+int kl_session_is_eog(const kl_session *s, int id) {
+    return s ? rt_is_eog(s->rt, id) : 0;
+}
+
+kl_status kl_encode(kl_session *s, const char *text, int *ids, int cap, int *n) {
+    if (!s || !text || !ids || cap <= 0) return KL_EINVAL;
+    int got = rt_encode(s->rt, text, ids, cap);
+    if (got < 0) return KL_EINVAL;
+    if (n) *n = got;
+    return KL_OK;
+}
+
+kl_status kl_prefill(kl_session *s, const int *ids, int n) {
+    if (!s || !ids || n <= 0) return KL_EINVAL;
+    return rt_prefill(s->rt, ids, n) == 0 ? KL_OK : KL_EINVAL;
+}
+
+kl_status kl_feed(kl_session *s, int token) {
+    if (!s) return KL_EINVAL;
+    return rt_feed(s->rt, token) == 0 ? KL_OK : KL_EINVAL;
+}
+
+kl_status kl_sample(kl_session *s, const SampleParams *p, int *token) {
+    if (!s || !token) return KL_EINVAL;
+    SampleParams def;
+    if (!p) { sp_defaults(&def); p = &def; }
+    int t = rt_sample(s->rt, p);
+    if (t < 0) return KL_EINVAL;
+    *token = t;
+    return KL_OK;
+}
+
+const float *kl_logits(kl_session *s) { return s ? rt_logits(s->rt) : NULL; }
+
+kl_status kl_generate(kl_session *s, const int *prompt, int n,
+                      const SampleParams *p, kl_token_fn fn, void *ud) {
+    if (!s || !prompt || n <= 0) return KL_EINVAL;
+    if (rt_prefill(s->rt, prompt, n) != 0) return KL_EINVAL;
+
+    SampleParams def;
+    if (!p) { sp_defaults(&def); p = &def; }
+
+    for (;;) {
+        int id = rt_sample(s->rt, p);
+        if (id < 0) return KL_EIO;
+        const unsigned char *bytes = NULL;
+        int len = rt_token_bytes(s->rt, id, &bytes);
+        char *piece = NULL;
+        if (len > 0 && bytes) {
+            piece = malloc((size_t)len + 1);
+            if (!piece) return KL_ENOMEM;
+            memcpy(piece, bytes, (size_t)len);
+            piece[len] = '\0';
+        }
+        int stop = rt_is_eog(s->rt, id);
+        int rc = fn ? fn(ud, id, piece ? piece : "", stop) : 0;
+        free(piece);
+        if (rc || stop) return KL_OK;
+        if (rt_feed(s->rt, id) != 0) return KL_ECTX;
+    }
+}

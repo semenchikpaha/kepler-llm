@@ -366,6 +366,10 @@ void rt_free(Runtime *rt) { rt_session_free(rt); }
 
 int rt_n_ctx(Runtime *rt)     { return rt ? rt->n_ctx : 0; }
 int rt_n_vocab(Runtime *rt)   { return rt ? rt->mdl->m.hp.n_vocab : 0; }
+int rt_model_n_layer(RtModel *m) { return m ? m->m.hp.n_layer : 0; }
+int rt_model_n_ctx(RtModel *m)   { return m ? m->n_ctx : 0; }
+int rt_model_n_vocab(RtModel *m) { return m ? m->m.hp.n_vocab : 0; }
+int rt_model_gpu_active(RtModel *m) { return m && m->g; }
 int rt_pos(Runtime *rt)       { return rt ? rt->pos : 0; }
 
 // K+V bytes occupied by one token in all full-attention layers.

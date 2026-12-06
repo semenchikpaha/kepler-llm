@@ -185,6 +185,9 @@ tests/test_snapshot: tests/test_snapshot.c $(OBJ_MODEL) $(OBJ_CORE)
 tests/test_sessions: tests/test_sessions.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+tests/test_kl_api: tests/test_kl_api.c src/kepler.o $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 tests/test_attn_q8: tests/test_attn_q8.c src/gpu_ops.o $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -278,6 +281,7 @@ test: all
 	./tests/test_embed "$(MODEL)"
 	./tests/test_snapshot "$(MODEL)"
 	./tests/test_sessions "$(MODEL)"
+	./tests/test_kl_api "$(MODEL)"
 	./tests/test_prefill_b "$(MODEL)"
 	./tests/test_prefill_hyb "$(MODEL)"
 	KLLM_TEST_CTX=16384 ./tests/bench_prefill "$(MODEL)" 1509

@@ -128,7 +128,7 @@ CPU-часть для распространения тоже надо разв�
 `-msse4.1 -mavx`; для чужих машин нужен baseline SSE2 + runtime dispatch
 (`target_clones` или отдельные объекты).
 
-## API (набросок)
+## API (реализовано в `kepler.h`)
 
 ```c
 typedef enum {
@@ -136,21 +136,34 @@ typedef enum {
     KL_EGPU, KL_EIO, KL_ECTX, KL_EUNSUPPORTED
 } kl_status;
 
-typedef struct { int use_gpu, n_gpu_layers; } kl_model_opts;
+typedef struct {
+    int index, sm, n_sm, has_graphs;
+    char name[128];
+    unsigned long long vram_total, vram_free;
+} kl_device_info;
+kl_status kl_device_query(int index, kl_device_info *out, kl_error *err);
+
+typedef struct { int use_gpu, n_gpu_layers, n_ctx; } kl_model_opts;
 typedef struct { int n_ctx, n_threads, kv_k, kv_v; } kl_session_opts;
+
+void kl_model_opts_default(kl_model_opts *o);    // GPU on, auto split, auto ctx
+void kl_session_opts_default(kl_session_opts *o);
 
 kl_status kl_model_load(const char *path, const kl_model_opts *opt,
                         kl_model **out, kl_error *err);
 void      kl_model_ref(kl_model *m);
 void      kl_model_unref(kl_model *m);
-size_t    kl_model_state_bytes(const kl_model *m, const kl_session_opts *o);
+int       kl_model_n_layer(const kl_model *m);
+int       kl_model_n_ctx(const kl_model *m);
+int       kl_model_n_vocab(const kl_model *m);
+int       kl_model_on_gpu(const kl_model *m);
 
 kl_status kl_session_new(kl_model *m, const kl_session_opts *o,
                          kl_session **out, kl_error *err);
 void      kl_session_free(kl_session *s);
 kl_status kl_session_reset(kl_session *s);
 
-kl_status kl_encode(kl_model *m, const char *text, int *ids, int cap, int *n);
+kl_status kl_encode(kl_session *s, const char *text, int *ids, int cap, int *n);
 kl_status kl_prefill(kl_session *s, const int *ids, int n);
 kl_status kl_feed(kl_session *s, int token);
 kl_status kl_sample(kl_session *s, const SampleParams *p, int *token);
@@ -166,31 +179,43 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
 
 - ошибка — код + `kl_error { int code; char msg[256]; }`, без глобального
   `gpu_last_error()`; `msg` можно не заполнять (`NULL`);
-- `kl_model` потокобезопасен после загрузки (только refcount);
+- `kl_model` потокобезопасен после загрузки (только refcount); сессии
+  держат ссылку на модель, поэтому `unref` не освобождает её под ними;
 - `kl_session` — нет: один поток на сессию, снаружи mutex;
 - `kl_device` сериализует запуски: на 2 SM параллельные сессии всё равно
   ждут GPU, но могут чередоваться между токенами;
 - никаких `exit()`/`abort()` из библиотеки;
 - `fork()` после `kl_model_load` не поддерживается (CUDA-контекст).
 
+Ограничения текущей реализации: `kl_session_opts.n_ctx` пока должен быть 0
+или равен контексту модели (`KL_EUNSUPPORTED` иначе); `n_threads`, `kv_k`,
+`kv_v` зарезервированы; `kl_model_state_bytes` ещё не реализован.
+
 ## Этапы
 
 ### 0. Ядро как библиотека — сделано
 
-`libkepler.so`/`.a`, один публичный `kepler.h` (включает `runtime.h` и
-`sampler.h`), `make lib`, `kepler.pc`, установка в `PREFIX`. Внутри —
-сегодняшний `Runtime`, с честным комментарием «одна модель и одна сессия
-на процесс».
+`libkepler.so`/`.a`, `kepler.h` (типизированный API поверх движка) плюс
+`runtime.h`/`sampler.h` для низкоуровневого доступа, `make lib`,
+`kepler.pc`, установка в `PREFIX`.
 
 ```sh
 make lib                       # lib/libkepler.{so,a}, lib/pkgconfig/kepler.pc
 make smoke                     # ctypes: смоук без модели
-KLLM_MODEL=model.gguf make smoke   # ctypes: загрузить и освободить модель
+KLLM_MODEL=model.gguf make smoke   # ctypes: загрузить модель + две сессии
 ```
 
 ```c
 #include <kepler.h>
-Runtime *rt = rt_new("model.gguf", 4096);
+
+kl_model_opts mo; kl_model_opts_default(&mo);
+kl_model *m; kl_error err;
+kl_model_load("model.gguf", &mo, &m, &err);
+
+kl_session_opts so; kl_session_opts_default(&so);
+kl_session *s; kl_session_new(m, &so, &s, &err);
+kl_prefill(s, ids, n);
+int tok; kl_sample(s, NULL, &tok);   // NULL => sp_defaults()
 ```
 
 ```sh

@@ -23,6 +23,10 @@ void     rt_free(Runtime *rt);
 
 int      rt_n_ctx(Runtime *rt);
 int      rt_n_vocab(Runtime *rt);
+int      rt_model_n_layer(RtModel *m);
+int      rt_model_n_ctx(RtModel *m);
+int      rt_model_n_vocab(RtModel *m);
+int      rt_model_gpu_active(RtModel *m);
 int      rt_pos(Runtime *rt);
 size_t   rt_kv_bytes_per_token(Runtime *rt);
 int      rt_gpu_active(Runtime *rt);

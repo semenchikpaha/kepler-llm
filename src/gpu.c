@@ -33,6 +33,7 @@ static CUresult (*cuMemcpyDtoD)(CUdeviceptr, CUdeviceptr, size_t);
 static CUresult (*cuLaunchKernel)(CUfunction, unsigned,unsigned,unsigned, unsigned,unsigned,unsigned, unsigned, void*, void**, void**);
 static CUresult (*cuCtxSynchronize)(void);
 static int (*cuFuncGetAttribute)(int*, int, CUfunction);
+static CUresult (*cuDeviceGetAttribute)(int*, int, CUdevice);
 static CUresult (*cuMemGetInfo)(size_t*, size_t*);
 static CUresult (*cuDeviceGetName)(char*, int, CUdevice);
 static CUdevice g_dev;
@@ -305,6 +306,8 @@ int gpu_init(void) {
     cuMemGetInfo = csym("cuMemGetInfo_v2");
     cuDeviceGetName = csym("cuDeviceGetName");
     #undef G
+    // Optional: capability discovery. Older drivers may not expose it.
+    cuDeviceGetAttribute = dlsym(culib, "cuDeviceGetAttribute");
     cuStreamCreate = dlsym(culib, "cuStreamCreate_v2");
     if (!cuStreamCreate) cuStreamCreate = dlsym(culib, "cuStreamCreate");
     cuStreamDestroy = dlsym(culib, "cuStreamDestroy_v2");
@@ -353,6 +356,33 @@ int gpu_device_name(char *out, int cap) {
     if (gpu_init()) return -1;
     if (!cuDeviceGetName || !out || cap <= 0) return -1;
     return cuDeviceGetName(out, cap, g_dev) ? -1 : 0;
+}
+
+int gpu_device_caps(int *sm, int *n_sm) {
+    if (gpu_init()) return -1;
+    int major = 0, minor = 0, nm = 0;
+    if (cuDeviceGetAttribute) {
+        // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR/MINOR and
+        // MULTIPROCESSOR_COUNT; the numeric ids are stable in the driver ABI.
+        cuDeviceGetAttribute(&major, 75, g_dev);
+        cuDeviceGetAttribute(&minor, 76, g_dev);
+        cuDeviceGetAttribute(&nm, 16, g_dev);
+    }
+    // Without attributes, keep the build-time SM as a best guess.
+    if (major == 0) {
+        const char *e = getenv("KLLM_SM");
+        int v = e ? atoi(e) : 30;
+        major = v / 10;
+        minor = v % 10;
+    }
+    if (sm)   *sm = major * 10 + minor;
+    if (n_sm) *n_sm = nm;
+    return 0;
+}
+
+int gpu_graph_supported(void) {
+    return cuStreamBeginCapture && cuStreamEndCapture && cuGraphLaunch &&
+           (cuGraphInstantiateWithFlags || cuGraphInstantiate);
 }
 
 static CUfunction get_fn(qfmt_t f) {

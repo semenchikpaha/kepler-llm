@@ -16,6 +16,11 @@ int  gpu_init(void);
 const char *kllm_kernels_dir(void);
 int  gpu_mem_info(unsigned long long *free_b, unsigned long long *total_b);
 int  gpu_device_name(char *out, int cap);
+// Compute capability as major*10+minor (e.g. 30, 86) and SM count. Falls back
+// to the build-time KLLM_SM when the driver does not expose attributes.
+int  gpu_device_caps(int *sm, int *n_sm);
+// 1 when the driver exports the stream-capture / graph entry points.
+int  gpu_graph_supported(void);
 int  gpu_upload(GpuTensor *g, const QTensor *t);
 void gpu_free_tensor(GpuTensor *g);
 int  gpu_alloc_xy(int kmax, int mmax);
