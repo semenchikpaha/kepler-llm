@@ -45,6 +45,14 @@ static int qf_host_simd(void) {
 }
 #endif
 
+int qf_simd_active(void) {
+#if QF_HAVE_SIMD
+    return qf_host_simd();
+#else
+    return 0;
+#endif
+}
+
 float qf_half2float(uint16_t h) {
     uint32_t sign = (h & 0x8000u) << 16, exp = (h >> 10) & 0x1f, mant = h & 0x3ff, f;
     if (exp == 0) {

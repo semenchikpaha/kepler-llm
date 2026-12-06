@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 #include "config.h"
 #include "gpu.h"
+#include "qfmt.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -407,8 +408,9 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
     const char *te = getenv("KLLM_THREADS");
     if (te && *te) nthreads = atoi(te);
     if (nthreads <= 0) nthreads = (int)ncpu;
-    printf("  host:     %ld logical cores; CPU path uses up to %d thread%s\n",
-           ncpu, nthreads, nthreads == 1 ? "" : "s");
+    printf("  host:     %ld logical cores; CPU path uses up to %d thread%s, %s dots\n",
+           ncpu, nthreads, nthreads == 1 ? "" : "s",
+           qf_simd_active() ? "SSE4.1/SSSE3" : "scalar");
     if (ram_total) printf("  ram:      %.1f GB total, %.1f GB available\n",
                           (double)ram_total / 1073741824.0, (double)ram_avail / 1073741824.0);
     if (!have) {

@@ -58,6 +58,9 @@ void qf_gemv_cpu_ref(const QTensor *t, const float *x, float *y);
 // online CPU count, capped at 8; KLLM_THREADS overrides.
 void qf_set_threads(int n);
 int  qf_threads(void);
+// 1 when the SSE4.1/SSSE3 dot path is in use, 0 on a CPU (or build) where
+// qf_gemv_cpu falls back to scalar code. KLLM_CPU_NO_SIMD=1 forces 0.
+int  qf_simd_active(void);
 
 float qf_half2float(uint16_t h);
 uint16_t qf_float2half(float f);
