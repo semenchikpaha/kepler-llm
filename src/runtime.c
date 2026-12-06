@@ -163,7 +163,10 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
 
     // Tokenizer first: load it, then release the file copy before weights land.
     GgufFile gf;
-    if (gguf_open(&gf, path)) { free(r); return NULL; }
+    if (gguf_open(&gf, path)) {
+        fprintf(stderr, "runtime: %s: %s\n", path, gguf_error(&gf));
+        free(r); return NULL;
+    }
     r->tok = tok_load(&gf);
     gguf_close(&gf);
     if (!r->tok) { fprintf(stderr, "runtime: tokenizer failed\n"); free(r); return NULL; }

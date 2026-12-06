@@ -174,7 +174,10 @@ static QTensor *opt_mat(QwModel *m, const char *name, const char *alt, int *M, i
 
 int qw_load(QwModel *m, const char *path) {
     memset(m, 0, sizeof *m);
-    if (gguf_open(&m->gguf, path)) return -1;
+    if (gguf_open(&m->gguf, path)) {
+        fprintf(stderr, "%s: %s\n", path, gguf_error(&m->gguf));
+        return -1;
+    }
 
     QwHparams *h = &m->hp;
     const char *a = gguf_str(&m->gguf, "general.architecture");

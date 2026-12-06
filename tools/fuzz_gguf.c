@@ -143,6 +143,9 @@ int main(void) {
             accepted++;
             if (validate(&g)) bad = 1;
             gguf_close(&g);
+        } else if (!gguf_error(&g)[0]) {
+            // Every rejection must say why; an empty message is a bug.
+            bad = 1;
         }
     }
 
@@ -168,6 +171,8 @@ int main(void) {
             accepted++;
             if (validate(&g)) bad = 1;
             gguf_close(&g);
+        } else if (!gguf_error(&g)[0]) {
+            bad = 1;
         }
     }
 

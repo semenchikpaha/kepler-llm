@@ -33,9 +33,13 @@ typedef struct {
     uint64_t    align;
     int         n_kv;
     GgufKV     *kv;
+    char        err[192];     // why gguf_open() failed, NUL-terminated
 } GgufFile;
 
 int   gguf_open(GgufFile *g, const char *path);
+// Human-readable reason for the last failed gguf_open() ("" if it did not
+// fail). The message survives the gguf_close() inside the failure path.
+const char *gguf_error(const GgufFile *g);
 void  gguf_close(GgufFile *g);
 GgufTensor *gguf_find(GgufFile *g, const char *name);
 const uint8_t *gguf_tensor_data(GgufFile *g, const GgufTensor *t);

@@ -1,7 +1,9 @@
 // gguf.c — minimal GGUF v3 reader.
 #include "gguf.h"
 #include "qfmt.h"
+#include <errno.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +35,13 @@ static char *rdstr(void) {
     if (!s) { dbad = 1; return NULL; }
     rd(s, (size_t)n); s[n] = 0;
     return s;
+}
+
+static void set_err(GgufFile *g, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g->err, sizeof g->err, fmt, ap);
+    va_end(ap);
 }
 
 static size_t scalar_size(uint32_t t) {
@@ -90,30 +99,47 @@ int gguf_open(GgufFile *g, const char *path) {
     }
     if (!g->data) {
         FILE *f = fopen(path, "rb");
-        if (!f) { perror(path); return -1; }
+        if (!f) {
+            int e = errno;
+            perror(path);
+            set_err(g, "cannot open file (%s)", strerror(e));
+            return -1;
+        }
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-        if (sz <= 0) { fclose(f); return -1; }
+        if (sz <= 0) { fclose(f); set_err(g, "file is empty"); return -1; }
         g->size = (size_t)sz;
         g->data = malloc(g->size);
-        if (!g->data || fread(g->data, 1, g->size, f) != g->size) { fclose(f); return -1; }
+        if (!g->data || fread(g->data, 1, g->size, f) != g->size) {
+            fclose(f); set_err(g, "cannot read %ld bytes into memory", sz); return -1;
+        }
         fclose(f);
     }
     fb = g->data; fp = 0; fsz = g->size; dbad = 0;
     char magic[4]; rd(magic, 4);
-    if (dbad || memcmp(magic, "GGUF", 4)) { fprintf(stderr, "not a gguf\n"); goto fail; }
+    if (dbad || memcmp(magic, "GGUF", 4)) {
+        set_err(g, "not a GGUF file (magic is not \"GGUF\")"); goto fail;
+    }
     uint32_t ver = rdu32();
-    if (dbad || ver < 2 || ver > 3) { fprintf(stderr, "gguf v%u unsupported\n", ver); goto fail; }
+    if (dbad || ver < 2 || ver > 3) {
+        set_err(g, "unsupported GGUF version %u (this reader needs v2 or v3)", ver);
+        goto fail;
+    }
     uint64_t nt = rdu64(), nk = rdu64();
-    if (dbad || nk > (1u << 20) || nt > (1u << 20) || nk > fsz / 8) goto fail;
+    if (dbad) { set_err(g, "file ends inside the GGUF header"); goto fail; }
+    if (nk > (1u << 20) || nt > (1u << 20) || nk > fsz / 8) {
+        set_err(g, "implausible header: %llu metadata items, %llu tensors, %zu-byte file",
+                (unsigned long long)nk, (unsigned long long)nt, fsz);
+        goto fail;
+    }
     g->kv = calloc(nk ? (size_t)nk : 1, sizeof(GgufKV));
-    if (!g->kv) goto fail;
+    if (!g->kv) { set_err(g, "out of memory for %llu metadata items", (unsigned long long)nk); goto fail; }
     g->n_kv = (int)nk;
     g->align = 32;
 
     for (uint64_t i = 0; i < nk; i++) {
         GgufKV *e = &g->kv[i];
         char *k = rdstr();
-        if (!k) goto fail;
+        if (!k) { set_err(g, "file ends inside metadata item %llu key", (unsigned long long)i); goto fail; }
         snprintf(e->key, sizeof e->key, "%s", k);
         free(k);
         e->type = rdu32();
@@ -135,9 +161,16 @@ int gguf_open(GgufFile *g, const char *path) {
                 }
             } else {
                 size_t ss = scalar_size(e->arr_type);
-                if (!ss || !arr_sane(e->arr_n, ss)) { fprintf(stderr, "bad array elem type %u\n", e->arr_type); goto fail; }
+                if (!ss || !arr_sane(e->arr_n, ss)) {
+                    set_err(g, "metadata '%s': bad array element type %u or count %llu",
+                            e->key, e->arr_type, (unsigned long long)e->arr_n);
+                    goto fail;
+                }
                 size_t bytes = ss * (size_t)e->arr_n;
-                if (bytes > fsz - fp) goto fail;
+                if (bytes > fsz - fp) {
+                    set_err(g, "metadata '%s': array of %zu bytes runs past EOF", e->key, bytes);
+                    goto fail;
+                }
                 uint8_t *raw = fb + fp; fp += bytes;
                 if (e->arr_type == 4 || e->arr_type == 5 || e->arr_type == 0 || e->arr_type == 7) {
                     e->arr_u32 = malloc((e->arr_n ? (size_t)e->arr_n : 1) * 4);
@@ -155,7 +188,10 @@ int gguf_open(GgufFile *g, const char *path) {
             }
         } else {
             size_t ss = scalar_size(e->type);
-            if (!ss || ss > fsz - fp) { fprintf(stderr, "bad kv type %u for %s\n", e->type, e->key); goto fail; }
+            if (!ss || ss > fsz - fp) {
+                set_err(g, "metadata '%s': bad type %u or truncated value", e->key, e->type);
+                goto fail;
+            }
             uint8_t *raw = fb + fp; fp += ss;
             switch (e->type) {
                 case 0: case 7: e->v.u = raw[0]; break;
@@ -175,22 +211,28 @@ int gguf_open(GgufFile *g, const char *path) {
 
     g->n_tensors = (int)nt;
     g->tensors = calloc(nt ? (size_t)nt : 1, sizeof(GgufTensor));
-    if (!g->tensors) goto fail;
+    if (!g->tensors) { set_err(g, "out of memory for %llu tensors", (unsigned long long)nt); goto fail; }
     for (uint64_t i = 0; i < nt; i++) {
         GgufTensor *t = &g->tensors[i];
         char *n = rdstr();
-        if (!n) goto fail;
+        if (!n) { set_err(g, "file ends inside tensor %llu name", (unsigned long long)i); goto fail; }
         snprintf(t->name, sizeof t->name, "%s", n);
         free(n);
         t->nd = rdu32();
-        if (dbad || t->nd > 4) goto fail;
+        if (dbad || t->nd > 4) {
+            set_err(g, "tensor '%s': bad rank %u", t->name, t->nd); goto fail;
+        }
         for (uint32_t d = 0; d < t->nd; d++) {
             t->dims[d] = rdu64();
-            if (t->dims[d] == 0 || t->dims[d] > INT_MAX) goto fail;
+            if (t->dims[d] == 0 || t->dims[d] > INT_MAX) {
+                set_err(g, "tensor '%s': bad dimension %u = %llu", t->name, d,
+                        (unsigned long long)t->dims[d]);
+                goto fail;
+            }
         }
         t->type = rdu32();
         t->off = rdu64();
-        if (dbad) goto fail;
+        if (dbad) { set_err(g, "file ends inside tensor '%s' header", t->name); goto fail; }
     }
 
     // general.alignment may override the default; it must be a sane power of
@@ -199,9 +241,13 @@ int gguf_open(GgufFile *g, const char *path) {
         if (!strcmp(g->kv[i].key, "general.alignment") && g->kv[i].type == 4)
             g->align = g->kv[i].v.u;
     }
-    if (g->align == 0 || g->align > (1u << 24) || (g->align & (g->align - 1))) goto fail;
+    if (g->align == 0 || g->align > (1u << 24) || (g->align & (g->align - 1))) {
+        set_err(g, "general.alignment %llu is not a small power of two",
+                (unsigned long long)g->align);
+        goto fail;
+    }
     size_t pad = (g->align - fp % g->align) % g->align;
-    if (pad > fsz - fp) goto fail;
+    if (pad > fsz - fp) { set_err(g, "tensor data alignment padding runs past EOF"); goto fail; }
     g->data_start = fp + pad;
 
     // Every tensor must fit inside the mapped data section. For a known type
@@ -211,16 +257,38 @@ int gguf_open(GgufFile *g, const char *path) {
     uint64_t data_size = fsz - g->data_start;
     for (uint64_t i = 0; i < nt; i++) {
         GgufTensor *t = &g->tensors[i];
-        if (t->off > data_size) goto fail;
+        if (t->off > data_size) {
+            set_err(g, "tensor '%s': offset %llu is past the %llu-byte data section",
+                    t->name, (unsigned long long)t->off,
+                    (unsigned long long)data_size);
+            goto fail;
+        }
         uint64_t bytes;
-        if (!tensor_bytes(t, &bytes) && bytes > data_size - t->off) goto fail;
+        if (!tensor_bytes(t, &bytes) && bytes > data_size - t->off) {
+            set_err(g, "tensor '%s': %llu bytes at offset %llu exceed the %llu-byte data section",
+                    t->name, (unsigned long long)bytes,
+                    (unsigned long long)t->off, (unsigned long long)data_size);
+            goto fail;
+        }
     }
     return 0;
 
 fail:
-    gguf_close(g);
+    {
+        char msg[sizeof g->err];
+        if (g->err[0])
+            snprintf(msg, sizeof msg, "%s", g->err);
+        else
+            snprintf(msg, sizeof msg,
+                     "invalid GGUF: truncated or malformed metadata near byte %zu of %zu",
+                     fp, fsz);
+        gguf_close(g);          // wipes the struct, including err
+        snprintf(g->err, sizeof g->err, "%s", msg);
+    }
     return -1;
 }
+
+const char *gguf_error(const GgufFile *g) { return g ? g->err : ""; }
 
 void gguf_close(GgufFile *g) {
     for (int i = 0; i < g->n_kv; i++) {
