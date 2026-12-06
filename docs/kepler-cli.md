@@ -184,7 +184,7 @@ flash = 1               # принят для совместимости; пли
 
 [runtime]
 threads = 0             # 0 = решает CPU-путь
-reserve_mb = 256        # VRAM, оставляемая драйверу
+reserve_mb = 0          # 0 = auto: clamp(5% VRAM, 64..512 MB) драйверу
 seed = 1234
 
 [sampling]

@@ -67,9 +67,10 @@
 - [ ] **Launch plan под карту.** Per-arch таблица `(fmt, M, K) -> (R,W)` +
   autotune мелких shape с кэшем
   `~/.cache/kepler/autotune-<gpu>-<driver>-<sm>.json`. 3–5 дней.
-- [ ] **Планировщик VRAM.** `reserve_mb = clamp(5% VRAM, 64 MB, 512 MB)`;
-  `pick_il0`/`pick_core_plan` берут `kl_caps`, а не глобальный
-  `gpu_mem_info()`.
+- [x] **Планировщик VRAM.** `reserve_mb = 0` (auto) = `clamp(5% VRAM,
+  64 MB, 512 MB)`; `kc_plan_budget` принимает снимок устройства,
+  `pick_il0`/`pick_core_plan` получают его один раз на загрузку вместо
+  повторных `gpu_mem_info()`.
 - [ ] **CPU runtime dispatch.** Baseline SSE2 + `target_clones` (или
   отдельные объекты) вместо обязательного `-mavx`; иначе бинарник падает
   на старых CPU.

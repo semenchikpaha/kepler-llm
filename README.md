@@ -195,8 +195,9 @@ kepler info   -m models/Qwen3.5-0.8B-Q4_K_M.gguf
 Context defaults to **8192 tokens**, with `q8_0` K/V cache and tiled prefill
 attention enabled. On a 2 GB card that leaves plenty of headroom. If you prefer to use
 the free VRAM instead, `--ctx auto` (or `ctx = auto` in the config) picks the
-largest context that fits after weights, state and the `reserve_mb` reserve,
-then keeps an extra 5% margin for allocation fragmentation:
+largest context that fits after weights, state and the reserve (by default
+5% of VRAM, clamped to 64..512 MB), then keeps an extra 5% margin for
+allocation fragmentation:
 
 ```sh
 kepler chat model.gguf --ctx auto

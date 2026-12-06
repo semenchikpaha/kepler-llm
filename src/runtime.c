@@ -49,13 +49,15 @@ static void plan_cfg_kv(KeplerConfig *kc) {
 // Pick the smallest GPU-resident suffix (largest il0) that fits free VRAM.
 // Layer weights are taken as layer_bytes/n_layer and KV/state per layer from
 // the planner, so the estimate stays within a few MB of the real allocation.
-static int pick_il0(RtModel *r, const char *path, int ctx, int *out) {
+static int pick_il0(RtModel *r, const char *path, int ctx, int *out,
+                    unsigned long long free_b, unsigned long long total_b) {
     KeplerConfig kc;
     kc_defaults(&kc);
     kc.ctx = ctx;
     plan_cfg_kv(&kc);
     KcPlan pl;
-    if (kc_plan(path, &kc, &pl) || !pl.budget_bytes || pl.n_layer <= 0) return -1;
+    if (kc_plan_budget(path, &kc, &pl, free_b, total_b) ||
+        !pl.budget_bytes || pl.n_layer <= 0) return -1;
     unsigned long long cap = pl.free_bytes ? pl.free_bytes : pl.budget_bytes;
     // Keep a small safety margin only. The full-model planner budgets 256 MB
     // "reserve" for the driver; for a partial suffix the exact per-layer and
@@ -93,13 +95,15 @@ static int pick_il0(RtModel *r, const char *path, int ctx, int *out) {
 // as many FFNs as possible instead of dropping whole layers. Returns 1 and
 // fills ffn_gpu[] when a plan exists, 0 when even the cores do not fit.
 static int pick_core_plan(RtModel *r, const char *path, int ctx, unsigned char *ffn_gpu,
-                          unsigned long long *cpu_bytes) {
+                          unsigned long long *cpu_bytes,
+                          unsigned long long free_b, unsigned long long total_b) {
     KeplerConfig kc;
     kc_defaults(&kc);
     kc.ctx = ctx;
     plan_cfg_kv(&kc);
     KcPlan pl;
-    if (kc_plan(path, &kc, &pl) || !pl.budget_bytes || pl.n_layer <= 0) return 0;
+    if (kc_plan_budget(path, &kc, &pl, free_b, total_b) ||
+        !pl.budget_bytes || pl.n_layer <= 0) return 0;
     unsigned long long cap = pl.free_bytes ? pl.free_bytes : pl.budget_bytes;
     unsigned long long reserve = pl.reserve_bytes;
     // The last few MB matter here (the 4B model is within ~10 MB of fitting
@@ -189,6 +193,8 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
     if (!getenv("KLLM_CPU") && want != 0) {
         int gin = gpu_init() == 0;
         if (!gin) fprintf(stderr, "runtime: gpu_init failed: %s\n", gpu_last_error());
+        unsigned long long dev_free = 0, dev_total = 0;
+        if (gin && gpu_mem_info(&dev_free, &dev_total)) dev_free = dev_total = 0;
         if (gin) {
             int gl = want < 0 ? n_layer : want;      // layers wanted on the GPU
             il0 = n_layer - gl;
@@ -205,9 +211,10 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
             // the cores, so the suffix stays the better trade there.
             unsigned char *ffn_gpu = calloc((size_t)n_layer, 1);
             unsigned long long core_cpu = 0, suffix_cpu = 0;
-            int core_ok = ffn_gpu && pick_core_plan(r, path, r->n_ctx, ffn_gpu, &core_cpu);
+            int core_ok = ffn_gpu && pick_core_plan(r, path, r->n_ctx, ffn_gpu, &core_cpu,
+                                                dev_free, dev_total);
             int il0s = -1;
-            int suffix_ok = pick_il0(r, path, r->n_ctx, &il0s) == 0;
+            int suffix_ok = pick_il0(r, path, r->n_ctx, &il0s, dev_free, dev_total) == 0;
             if (suffix_ok)
                 for (int il = 0; il < il0s; il++)
                     suffix_cpu += qw_gpu_layer_bytes(&r->m, il, r->n_ctx);
@@ -259,7 +266,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
         if (gin && !r->g && (want < 0)) {
             // Still no room: keep a suffix of layers on the GPU instead of
             // giving the whole model to the CPU.
-            if (pick_il0(r, path, r->n_ctx, &il0) == 0) {
+            if (pick_il0(r, path, r->n_ctx, &il0, dev_free, dev_total) == 0) {
                 for (int attempt = 0; attempt < 6 && il0 < n_layer; attempt++) {
                     r->g = qw_gpu_new_layers(&r->m, r->n_ctx, il0);
                     if (r->g) {

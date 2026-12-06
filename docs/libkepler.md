@@ -20,7 +20,8 @@
 3. PTX генерируется на build-машине под один SM (`$(SM)`,
    `tools/detect_sm.py`), поэтому готовый бинарник привязан к этой карте.
 4. `include/launch_plan.h` измерен на Kepler и не масштабируется на другие
-   карты; планировщик VRAM знает про 2 ГБ и `reserve_mb = 256`.
+   карты; планировщик VRAM знает про 2 ГБ (теперь это исправлено: резерв
+   считается от объёма карты).
 5. `src/gpu.c` хранит глобальные контекст, stream, слоты графов и scratch.
 
 ## Что уже готово
@@ -130,9 +131,10 @@ sm_89/90, 8.6 для sm_100/101, 8.7 для sm_120, 8.8 для sm_103/sm_121. `$
 - опциональный autotune только для мелких shape (большая LM-голова на
   2 ГБ не влезает в модули, это уже описано в `launch_plan.h`);
 - кэш `~/.cache/kepler/autotune-<gpu>-<driver>-<sm>.json`;
-- `reserve_mb` не константа 256: `clamp(5% VRAM, 64 MB, 512 MB)`;
-- `pick_il0`/`pick_core_plan` уже считают точные байты — им нужен
-  `kl_caps`, а не `gpu_mem_info()` из глобала.
+- `reserve_mb` теперь 0 = auto: `clamp(5% VRAM, 64 MB, 512 MB)`;
+- `pick_il0`/`pick_core_plan` уже считают точные байты и получают один
+  снимок свободной/полной VRAM на загрузку (`kc_plan_budget`), а не
+  опрашивают драйвер на каждый вариант сплита.
 
 CPU-часть для распространения тоже надо развязать: сейчас сборка идёт с
 `-msse4.1 -mavx`; для чужих машин нужен baseline SSE2 + runtime dispatch
@@ -309,8 +311,8 @@ make kernel-packs SM_PACKS="30 50 61 75 86"
 - per-arch таблица `(fmt, M, K) -> (R,W)` + дефолт;
 - autotune мелких shape с кэшем
   `~/.cache/kepler/autotune-<gpu>-<driver>-<sm>.json`;
-- `reserve_mb` = `clamp(5% VRAM, 64 MB, 512 MB)`;
-- планировщик берёт `kl_caps`, а не глобальный `gpu_mem_info()`;
+- `reserve_mb` = `clamp(5% VRAM, 64 MB, 512 MB)` — реализовано;
+- планировщик получает снимок устройства один раз (`kc_plan_budget`);
 - CPU: baseline SSE2 + runtime dispatch, а не `-mavx` для всех.
 
 ### 5. Дальше

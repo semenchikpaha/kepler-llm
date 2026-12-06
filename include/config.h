@@ -68,6 +68,10 @@ typedef struct {
 
 // Read only the GGUF header/tensor table — no weights are loaded.
 int  kc_plan(const char *path, const KeplerConfig *c, KcPlan *p);
+// Same, but with a device budget already queried by the caller (pass 0, 0 to
+// probe). Used by the runtime so one load uses one snapshot of free VRAM.
+int  kc_plan_budget(const char *path, const KeplerConfig *c, KcPlan *p,
+                    unsigned long long free_b, unsigned long long total_b);
 // Header-only variant: no CUDA device query (budget/free stay 0).
 int  kc_plan_meta(const char *path, const KeplerConfig *c, KcPlan *p);
 void kc_plan_print(FILE *f, const KcPlan *p, const KeplerConfig *c);

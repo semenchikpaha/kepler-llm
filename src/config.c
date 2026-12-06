@@ -30,7 +30,7 @@ void kc_defaults(KeplerConfig *c) {
     copy_str(c->kv_v, sizeof c->kv_v, "q8_0");
     c->flash = 1;
     c->threads = 0;
-    c->reserve_mb = 256;
+    c->reserve_mb = 0;         // 0 = auto: clamp(5% VRAM, 64, 512) MB
     c->seed = 1234;
     c->temp = 0.7f;
     c->top_k = 20;
@@ -398,7 +398,8 @@ static void handle_meta(Probe *p, const char *key, uint32_t type, Rd *r) {
     }
 }
 
-static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int probe) {
+static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int probe,
+                     unsigned long long free_b, unsigned long long total_b) {
     memset(pl, 0, sizeof *pl);
     copy_str(pl->path, sizeof pl->path, path);
     FILE *f = fopen(path, "rb");
@@ -514,7 +515,34 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
                         (unsigned long long)c->ctx * p.n_head * 4 +     // scores
                         (unsigned long long)p.n_embd * 4 * 24 +         // vectors
                         (32ULL << 20);                                  // graph + slack
-    pl->reserve_bytes = (unsigned long long)(c->reserve_mb > 0 ? c->reserve_mb : 0) << 20;
+    // One device snapshot per plan: the caller may have passed its own
+    // (kl_device_query), otherwise probe the driver here. The reserve below
+    // needs the total, so query before it is computed.
+    if (!total_b && probe && !gpu_mem_info(&free_b, &total_b)) {
+        /* no device: keep budget/free at 0 and the fixed default reserve */
+    }
+    if (total_b) {
+        pl->budget_bytes = total_b;
+        pl->free_bytes = free_b;
+        gpu_device_name(pl->gpu_name, sizeof pl->gpu_name);
+    }
+
+    // reserve_mb = 0 means auto: keep 5% of the card for the driver, clamped
+    // to [64 MB, 512 MB]. A fixed 256 MB is a sixth of a 2 GB Kepler card and
+    // costs whole layers there, while it is nothing on a 24 GB card.
+    unsigned long long reserve_mb = c->reserve_mb > 0 ? (unsigned long long)c->reserve_mb : 0;
+    if (!reserve_mb) {
+        unsigned long long total = total_b;
+        if (!total && !probe) total = 0;
+        if (total) {
+            reserve_mb = total / 20 >> 20;
+            if (reserve_mb < 64) reserve_mb = 64;
+            if (reserve_mb > 512) reserve_mb = 512;
+        } else {
+            reserve_mb = 256;               // no device yet: keep the old default
+        }
+    }
+    pl->reserve_bytes = reserve_mb << 20;
 
     // Weights that must stay resident on the GPU for the chosen split.
     int gl = c->n_gpu_layers;
@@ -525,12 +553,6 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
     pl->gpu_bytes = gpu_w + pl->kv_bytes + pl->state_bytes + pl->compute_bytes + pl->reserve_bytes;
     pl->ctx_train = p.ctx_train;
 
-    unsigned long long free_b = 0, total_b = 0;
-    if (probe && !gpu_mem_info(&free_b, &total_b)) {
-        pl->budget_bytes = total_b;
-        pl->free_bytes = free_b;
-        gpu_device_name(pl->gpu_name, sizeof pl->gpu_name);
-    }
     pl->fits = pl->budget_bytes == 0 || pl->gpu_bytes <= pl->budget_bytes;
 
     // Largest ctx that still fits: kv_bytes and the score row both grow
@@ -557,13 +579,21 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
 }
 
 int kc_plan(const char *path, const KeplerConfig *c, KcPlan *p) {
-    return plan_core(path, c, p, 1);
+    return plan_core(path, c, p, 1, 0, 0);
+}
+
+// Same, with a device budget already queried by the caller (kl_device_query).
+// Lets a process plan several loads against one snapshot of free VRAM instead
+// of probing the driver again for every candidate split.
+int kc_plan_budget(const char *path, const KeplerConfig *c, KcPlan *p,
+                   unsigned long long free_b, unsigned long long total_b) {
+    return plan_core(path, c, p, 0, free_b, total_b);
 }
 
 // Same numbers without touching the GPU (safe inside a process that will fork
 // model servers later, and cheap enough for /api/show).
 int kc_plan_meta(const char *path, const KeplerConfig *c, KcPlan *p) {
-    return plan_core(path, c, p, 0);
+    return plan_core(path, c, p, 0, 0, 0);
 }
 
 // Opt-in auto context: use the largest context that fits the current GPU
