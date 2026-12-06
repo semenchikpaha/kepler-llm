@@ -81,6 +81,35 @@ def get(port, path):
     return exchange(port, f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
 
 
+def dribble(port, prefix, chunk, seconds, interval=0.3):
+    """Send one byte at a time; return seconds until the server closes."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    start = time.time()
+    closed = None
+    try:
+        s.sendall(prefix)
+        s.settimeout(0.25)
+        while time.time() - start < seconds:
+            try:
+                s.sendall(chunk)
+            except OSError:
+                closed = time.time() - start
+                break
+            try:
+                if s.recv(4096) == b"":
+                    closed = time.time() - start
+                    break
+            except socket.timeout:
+                pass
+            except OSError:
+                closed = time.time() - start
+                break
+            time.sleep(interval)
+    finally:
+        s.close()
+    return closed
+
+
 def wait_ready(port, proc, timeout=120.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -101,10 +130,11 @@ def main():
         return 0
 
     port = free_port()
+    env = dict(os.environ, KLLM_HEADER_TIMEOUT="1", KLLM_BODY_TIMEOUT="2")
     proc = subprocess.Popen(
         [os.path.join(ROOT, "tools", "serve"), "-m", model,
          "--port", str(port), "--ctx", "256"],
-        cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         if not wait_ready(port, proc):
             err = b""
@@ -146,6 +176,17 @@ def main():
             check("response" in obj, "generation body has a response field")
         except (ValueError, UnicodeDecodeError):
             check(False, "generation body is JSON")
+
+        # Slowloris: a header or body dribbled byte by byte must still hit the
+        # total deadline (1 s header, 2 s body), not pin the accept loop.
+        took = dribble(port, b"GET /api/version HTTP/1.1\r\nX-Pad: ", b"a", 4.0)
+        check(took is not None and took < 3.0,
+              f"slow header is dropped (took {took})")
+
+        took = dribble(port, b"POST /api/version HTTP/1.1\r\nContent-Length: 200\r\n\r\n",
+                       b"{", 6.0)
+        check(took is not None and took < 5.0,
+              f"slow body is dropped (took {took})")
 
         status, _ = get(port, "/api/version")
         check(status == 200, "server still answers after bad requests")

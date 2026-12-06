@@ -510,9 +510,19 @@ static char *j_arr_str_next(J *arr) {
 }
 
 // ---- HTTP ----
+// Total header/body budgets, not per-read: a client that dribbles a byte every
+// few seconds still has to finish within the deadline. The env overrides exist
+// so the stress test does not wait 30/120 s.
+static int env_seconds(const char *name, int def) {
+    const char *v = getenv(name);
+    if (!v || !*v) return def;
+    int n = atoi(v);
+    return n > 0 ? n : def;
+}
+
 static int read_header(int fd, char *buf, size_t cap) {
     size_t n = 0;
-    time_t deadline = time(NULL) + 30;   // total, not per-read: no slowloris
+    time_t deadline = time(NULL) + env_seconds("KLLM_HEADER_TIMEOUT", 30);
     while (n + 3 < cap) {
         if (time(NULL) > deadline) return -1;
         char c;
@@ -550,7 +560,7 @@ static int read_body(int fd, char **buf, size_t *len, size_t cl) {
     char *b = malloc(cl + 1);          // always NUL-terminated for the JSON parsers
     if (!b) return -1;
     size_t got = 0;
-    time_t deadline = time(NULL) + 120;
+    time_t deadline = time(NULL) + env_seconds("KLLM_BODY_TIMEOUT", 120);
     while (got < cl) {
         if (time(NULL) > deadline) { free(b); return -1; }
         ssize_t r = read(fd, b + got, cl - got);
