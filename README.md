@@ -326,6 +326,24 @@ its own port and model.
 | `KLLM_HEAD_Q4=1` | Q4_0 copy of the tied LM head (opt-in, −137 MB VRAM) |
 | `KLLM_DIET_Q4=ffn_down,...` | Q4_0 for the listed tensors on the GPU only (off by default) |
 
+## Python
+
+`python/kepler` is a ctypes wrapper over the same `libkepler.so` (no
+extension module, no build step):
+
+```python
+import sys; sys.path.insert(0, "python")
+from kepler import Model, device_info
+
+print(device_info())                # every card: name, SM, VRAM
+with Model("model.gguf", n_ctx=4096) as m:
+    with m.session(n_ctx=2048) as s:
+        print(s.generate("The capital of France is", max_tokens=16))
+```
+
+Set `KEPLER_LIB` to an installed `libkepler.so`; in a build tree it is found
+automatically. `make python-test` runs the CPU-only checks.
+
 ## Documentation
 
 | file | contents |

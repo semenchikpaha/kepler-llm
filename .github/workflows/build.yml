@@ -14,6 +14,8 @@ jobs:
         run: make -j"$(nproc)"
       - name: Library
         run: make lib && make smoke
+      - name: Python binding
+        run: make python-test
       - name: CPU unit tests
         run: |
           ./tests/test_sampler

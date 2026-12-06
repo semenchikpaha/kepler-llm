@@ -71,7 +71,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke install uninstall drift ref baseline
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke python-test install uninstall drift ref baseline
 
 all: kernels $(BINS)
 
@@ -285,6 +285,10 @@ lib: $(LIB_SO) $(LIB_A) $(KEPLER_PC)
 smoke: lib kernels
 	$(PY) tools/smoke_lib.py $(LIB_SO)
 
+# ctypes binding (python/kepler). CPU-only unless KLLM_MODEL is set.
+python-test: lib
+	KEPLER_LIB=$(abspath $(LIB_SO)) $(PY) python/test_kepler.py
+
 # Portable host build: no AVX. The engine still needs SSE4.1 for the int8
 # dot products, so this is the oldest CPU a distributed binary can target.
 # Object files do not record their flags, so run it in a clean tree (or after
@@ -371,6 +375,7 @@ dist: all
 	done
 	cp README.md CONTRIBUTORS.md $(DIST)/
 	cp -r docs $(DIST)/docs
+	cp -r python $(DIST)/python
 	tar czf $(DIST).tar.gz $(DIST)
 	rm -rf $(DIST)
 	@ls -lh $(DIST).tar.gz
@@ -389,6 +394,7 @@ install: all lib
 	cp $(KEPLER_PC) $(LIBDIR)/lib/pkgconfig/
 	cp README.md README.ru.md INSTALL.md CONTRIBUTING.md CONTRIBUTORS.md LICENSE $(LIBDIR)/
 	cp -r docs $(LIBDIR)/
+	cp -r python $(LIBDIR)/python
 	for t in kepler chat serve engine tokenize; do ln -sf $(LIBDIR)/bin/$$t $(PREFIX)/bin/$$t; done
 	@echo "installed into $(LIBDIR); binaries linked from $(PREFIX)/bin"
 	@echo "libkepler: pkg-config --define-prefix --cflags --libs $(LIBDIR)/lib/pkgconfig/kepler.pc"

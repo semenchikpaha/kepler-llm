@@ -324,6 +324,24 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 | `KLLM_HEAD_Q4=1` | Q4_0-копия tied LM-головы (opt-in, −137 МБ VRAM) |
 | `KLLM_DIET_Q4=ffn_down,...` | Q4_0 для перечисленных тензоров только на GPU (по умолчанию выкл.) |
 
+## Python
+
+`python/kepler` — обёртка на ctypes над той же `libkepler.so` (без
+extension-модуля и отдельной сборки):
+
+```python
+import sys; sys.path.insert(0, "python")
+from kepler import Model, device_info
+
+print(device_info())                # все карты: имя, SM, VRAM
+with Model("model.gguf", n_ctx=4096) as m:
+    with m.session(n_ctx=2048) as s:
+        print(s.generate("The capital of France is", max_tokens=16))
+```
+
+`KEPLER_LIB` указывает на установленную `libkepler.so`; в дереве сборки
+она находится сама. `make python-test` гоняет CPU-only проверки.
+
 ## Документация
 
 | файл | о чём |
