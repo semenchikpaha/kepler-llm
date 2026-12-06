@@ -46,7 +46,7 @@ def main() -> int:
             fails += check(m.n_layer > 0 and m.n_ctx == 256, "model metadata")
             with m.session(n_ctx=128) as s:
                 text = s.generate("The capital of France is", max_tokens=4,
-                                  params=kepler.Session.default_params(temp=0.0))
+                                  params=kepler.sample_params(temp=0.0))
                 print(f"generated: {text!r}")
                 fails += check(len(text) > 0, "generation returns text")
                 fails += check(s.n_ctx == 128 and s.pos > 0, "session ctx/pos")

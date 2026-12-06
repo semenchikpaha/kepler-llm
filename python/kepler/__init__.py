@@ -18,8 +18,9 @@ import os
 from typing import List, Optional, Sequence
 
 __all__ = [
-    "KeplerError", "Model", "Session", "DeviceInfo",
+    "KeplError", "Error", "Model", "Session", "DeviceInfo", "SampleParams",
     "device_count", "device_info", "version", "api_version", "load_library",
+    "sample_params",
 ]
 
 KL_OK = 0
@@ -107,7 +108,21 @@ class _SampleParams(ctypes.Structure):
     ]
 
 
+Error = KeplError            # common spelling for callers
+SampleParams = _SampleParams
+
 _lib: Optional[ctypes.CDLL] = None
+
+
+def sample_params(**overrides) -> _SampleParams:
+    """Default sampler parameters with keyword overrides (temp, top_k, ...)."""
+    p = _SampleParams()
+    load_library().sp_defaults(ctypes.byref(p))
+    for key, value in overrides.items():
+        if not hasattr(p, key):
+            raise KeplError(f"unknown sampler parameter {key!r}")
+        setattr(p, key, value)
+    return p
 
 
 def load_library(path: Optional[str] = None) -> ctypes.CDLL:
@@ -344,13 +359,7 @@ class Session:
 
     @staticmethod
     def default_params(**overrides) -> _SampleParams:
-        p = _SampleParams()
-        load_library().sp_defaults(ctypes.byref(p))
-        for key, value in overrides.items():
-            if not hasattr(p, key):
-                raise KeplError(f"unknown sampler parameter {key!r}")
-            setattr(p, key, value)
-        return p
+        return sample_params(**overrides)
 
     def generate(self, prompt: str, max_tokens: int = 128,
                  params: Optional[_SampleParams] = None) -> str:
