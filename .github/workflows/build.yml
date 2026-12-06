@@ -31,3 +31,20 @@ jobs:
           ./tools/serve --help >/dev/null
           ./tools/bench --help >/dev/null
           make serve-test          # skips without KLLM_MODEL
+
+  # The default build uses -mavx. This one proves the no-AVX fallback still
+  # compiles and the CPU-only tests pass on it.
+  baseline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build without AVX
+        run: make baseline -j"$(nproc)"
+      - name: Library
+        run: make lib && make smoke
+      - name: CPU unit tests
+        run: |
+          ./tests/test_sampler
+          ./tests/test_jsongram
+          ./tests/test_think
+          ./tests/test_kl_err
