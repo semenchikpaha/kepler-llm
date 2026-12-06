@@ -68,12 +68,11 @@
 
 ## P2 — инфраструктура и продукт
 
-- [ ] **CI: больше проверок.** `build.yml` уже собирает проект и дёргает
-  `--help`, но не гоняет тесты. Добавить CPU-only тесты без модели
-  (`test_jsongram`, `test_think`, `test_sampler`, `test_config`, если есть),
-  `make dist`, и попытку `make lint` (если в раннере есть libcuda; иначе
-  пропускать с явным сообщением). Модельные тесты в CI — только с
-  маленьким GGUF, отдельной джобой.
+- [x] **CI: больше проверок.** `build.yml` собирает проект, `make lib &&
+  make smoke`, гоняет CPU-only тесты (`test_sampler`, `test_jsongram`,
+  `test_think`) и `make dist`. `make lint` в CI не добавлен: раннер без
+  libcuda, а JIT-проверка без карты невозможна. Модельные тесты остаются
+  локальными. Дальше — джоба с маленьким GGUF.
 - [ ] **`kepler benchmark`.** Подкоманда: гоняет модель на промптах
   128/512/2048/4096 и печатает таблицу prefill/decode, совпадающую с
   README. Сейчас это только `tests/bench_prefill` и `tools/sweep_model`
