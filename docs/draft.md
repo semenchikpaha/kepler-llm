@@ -81,8 +81,10 @@
   на старых CPU.
 - [ ] **Очередь запросов.** Отмена, таймауты, честная очередь на одно
   устройство; snapshot/prefix cache на уровне модели. 3–5 дней.
-- [ ] **Биндинги.** Python через `ctypes`, опционально C++ RAII;
-  `KEPLER_API_VERSION`, `struct_size` в opts. После разреза.
+- [~] **Биндинги.** `python/kepler` — ctypes-обёртка (Model/Session,
+  device_info, generate), `make python-test`, входит в install/dist.
+  Осталось: `struct_size` в opts для forward-compatible ABI и, по
+  желанию, C++ RAII. `KEPLER_API_VERSION` уже есть.
 
 ## P2 — инфраструктура и продукт
 
