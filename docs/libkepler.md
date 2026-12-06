@@ -295,12 +295,14 @@ per-token scratch; `free_weights()`/`free_state()` освобождают их
 
 ### 2. Бэкенд и `kl_caps` (2–3 дня)
 
-- вынести CUDA-вызовы из `gpu.c` в `kl_backend`;
-- CPU-бэкенд за тем же интерфейсом (сейчас `forward_cpu.c` вызывается
-  напрямую);
-- `kl_caps` заполняется из `cuDeviceGetAttribute`/`cuMemGetInfo`, без
-  констант про 2 ГБ;
-- тест: фейковый бэкенд, на котором модель и сессия создаются без GPU.
+Сделано: `kl_device_count`/`kl_device_query` перечисляют все карты из
+`cuDeviceGetAttribute`/`cuDeviceGetTotalMem` без создания контекста;
+свободная VRAM и графы — для активной; планировщик и выбор сплита
+получают снимок устройства и не знают про «2 ГБ».
+
+Осталось: вынести CUDA-вызовы из `gpu.c` в `kl_backend` (vtable);
+CPU-бэкенд за тем же интерфейсом (сейчас `forward_cpu.c` вызывается
+напрямую); тест с фейковым бэкендом, где модель и сессия создаются без GPU.
 
 ### 3. Наборы ядер под несколько SM — сделано
 
@@ -308,18 +310,23 @@ per-token scratch; `free_weights()`/`free_state()` освобождают их
 make kernel-packs SM_PACKS="30 50 61 75 86"
 ```
 
-`kernels/sm_<N>/`, выбор по SM карты (ближайший меньший), `KLLM_SM_PACK`
-для форсирования. Осталось: `make lint` по каждому пакету и решение, когда
-пакетов нет вовсе (сейчас — плоский `kernels/`).
+`kernels/sm_<N>/`, выбор по SM карты (ближайший **существующий** меньший),
+`KLLM_SM_PACK` для форсирования; `make install`/`make dist` копируют все
+пакеты. `make lint-packs SM_PACKS="..."` JIT-ит каждый, но нужна карта,
+которая умеет соответствующий SM. Если пакетов нет — плоский `kernels/`.
 
-### 4. Launch plan и планировщик под карту (3–5 дней)
+### 4. Launch plan и планировщик под карту
 
-- per-arch таблица `(fmt, M, K) -> (R,W)` + дефолт;
-- autotune мелких shape с кэшем
-  `~/.cache/kepler/autotune-<gpu>-<driver>-<sm>.json`;
-- `reserve_mb` = `clamp(5% VRAM, 64 MB, 512 MB)` — реализовано;
-- планировщик получает снимок устройства один раз (`kc_plan_budget`);
-- CPU: baseline SSE2 + runtime dispatch, а не `-mavx` для всех.
+Сделано: `reserve_mb = 0` (auto) = `clamp(5% VRAM, 64 MB, 512 MB)`;
+планировщик получает снимок устройства один раз (`kc_plan_budget`), а не
+опрашивает драйвер на каждый вариант сплита; Kepler-таблица
+`include/launch_plan.h` применяется только на `sm_30` (на других картах —
+per-format дефолты, `KLLM_LAUNCH_PLAN=on` форсирует); `make baseline`
+собирает хост без AVX (минимум SSE4.1).
+
+Осталось: per-arch таблица `(fmt, M, K) -> (R,W)`; autotune мелких shape с
+кэшем `~/.cache/kepler/autotune-<gpu>-<driver>-<sm>.json`; полноценный
+CPU runtime dispatch (сейчас без AVX собирается отдельной сборкой).
 
 ### 5. Дальше
 
