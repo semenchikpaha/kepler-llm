@@ -50,11 +50,12 @@
   дают сессии свой `max_t`: `qw_gpu_clone_state` пересчитывает `attn_ng` и
   `kv_nchunk` и аллоцирует KV/score под меньший контекст; RoPE общий.
   Сессия с ctx 256 на модели 512 проверена в `test_kl_api`.
-- [~] **`kl_backend` + `kl_caps`.** `kl_device_query`/`gpu_device_caps`/
-  `gpu_graph_supported` уже отдают SM, число SM, VRAM и наличие графов.
-  Осталось: CUDA-вызовы из `gpu.c` за vtable; CPU-бэкенд за тем же
-  интерфейсом; `pick_il0`/`pick_core_plan` на `kl_device_query`, без
-  констант про 2 ГБ.
+- [~] **`kl_backend` + `kl_caps`.** `kl_device_count`/`kl_device_query`
+  перечисляют все карты (SM, число SM, VRAM) без создания контекста;
+  графы и свободная VRAM — для активной. Планировщик получает один снимок
+  устройства (`kc_plan_budget`), резерв считается от объёма VRAM, без
+  констант про 2 ГБ. Осталось: CUDA-вызовы из `gpu.c` за vtable;
+  CPU-бэкенд за тем же интерфейсом; несколько `kl_device` в одном процессе.
 - [x] **Kernel packs.** `make kernel-packs SM_PACKS="30 50 61 75 86"`
   пишет `kernels/sm_<N>/`; `kllm_kernels_dir()` выбирает ближайший меньший
   пакет по SM карты, `KLLM_SM_PACK` форсирует. `make lint-packs
