@@ -9,11 +9,32 @@ permissions:
   contents: write
 
 jobs:
+  build:
+    # Build on the oldest supported Ubuntu so the binary needs an old glibc.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build prebuilt archive
+        run: |
+          make -j"$(nproc)" release-tarball
+          sha256sum kepler-llm-linux-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt
+          path: |
+            kepler-llm-linux-*.tar.gz
+            SHA256SUMS
+          if-no-files-found: error
+
   publish:
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
+      - uses: actions/download-artifact@v4
+        with:
+          name: prebuilt
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -28,4 +49,5 @@ jobs:
             --title "$TAG — experimental preview" \
             --notes-file "$notes" \
             --prerelease \
-            --verify-tag
+            --verify-tag \
+            kepler-llm-linux-*.tar.gz SHA256SUMS

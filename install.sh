@@ -1,62 +1,151 @@
 #!/bin/sh
-# Build and install kepler-llm from source.
+# Install kepler-llm: a prebuilt archive when one is published, otherwise a
+# build from source.
 #
 #   curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
 #   PREFIX=/usr/local sh install.sh
+#   KEPLER_PREBUILT=0 sh install.sh       # force a source build
+#   KEPLER_TARBALL=./kepler-llm-linux-x86_64.tar.gz sh install.sh
 #
-# Requirements: Linux x86-64, gcc/clang, make, python3.  The CUDA toolkit is
-# not needed: only the installed NVIDIA driver (libcuda) is used at runtime.
+# The prebuilt path needs only curl, tar and a Linux x86-64 system. The source
+# path also needs gcc/clang, make and python3. The CUDA toolkit is never
+# needed: only the installed NVIDIA driver (libcuda) is used at runtime.
 set -eu
 
 REPO=${KEPLER_REPO:-semenchikpaha/kepler-llm}
 REF=${KEPLER_REF:-main}
 PREFIX=${PREFIX:-"$HOME/.local"}
 JOBS=${JOBS:-}
+PREBUILT=${KEPLER_PREBUILT:-1}
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 
-command -v make >/dev/null 2>&1 || die "make is required"
-command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 || die "a C compiler is required"
-command -v python3 >/dev/null 2>&1 || die "python3 is required (it generates the PTX kernels)"
-
-if [ -z "$JOBS" ]; then
-    if command -v nproc >/dev/null 2>&1; then JOBS=$(nproc); else JOBS=2; fi
-fi
-
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t kepler-llm)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
-# If the script is run from a checkout, build that checkout instead of
-# downloading a second copy.
+os=$(uname -s 2>/dev/null || echo unknown)
+arch=$(uname -m 2>/dev/null || echo unknown)
+
+latest_tag() {
+    command -v curl >/dev/null 2>&1 || return 1
+    curl -fsSL "https://github.com/$REPO/releases.atom" 2>/dev/null \
+        | sed -n 's|.*/releases/tag/\([^"<]*\)".*|\1|p' | head -n 1
+}
+
+# Returns 0 after installing a published prebuilt archive into $PREFIX.
+try_prebuilt() {
+    [ "$PREBUILT" = 1 ] || return 1
+    [ "$os" = Linux ] || return 1
+    case "$arch" in
+        x86_64|amd64) arch=x86_64 ;;
+        *) say "No prebuilt archive for $arch; building from source."; return 1 ;;
+    esac
+
+    tag=${KEPLER_VERSION:-}
+    if [ -z "$tag" ] && [ "$REF" != main ]; then tag=$REF; fi
+    if [ -z "$tag" ]; then tag=$(latest_tag || true); fi
+    if [ -z "$tag" ]; then
+        say "No release found; building from source."
+        return 1
+    fi
+
+    asset="kepler-llm-linux-$arch.tar.gz"
+    base="https://github.com/$REPO/releases/download/$tag"
+    pkg="$tmp/$asset"
+
+    if [ -n "${KEPLER_TARBALL:-}" ]; then
+        cp "$KEPLER_TARBALL" "$pkg" || return 1
+        say "Installing prebuilt archive $KEPLER_TARBALL"
+    else
+        command -v curl >/dev/null 2>&1 || return 1
+        command -v tar >/dev/null 2>&1 || return 1
+        say "Downloading prebuilt release $tag ($arch)"
+        if ! curl -fL --retry 2 --connect-timeout 20 -o "$pkg" "$base/$asset"; then
+            say "Prebuilt archive is not available for $tag; building from source."
+            return 1
+        fi
+        if curl -fsL --connect-timeout 20 -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" 2>/dev/null; then
+            line=$(grep " $asset\$" "$tmp/SHA256SUMS" || true)
+            [ -n "$line" ] || die "SHA256SUMS has no entry for $asset; refusing to install"
+            if command -v sha256sum >/dev/null 2>&1; then
+                ( cd "$tmp" && printf '%s\n' "$line" | sha256sum -c - >/dev/null ) \
+                    || die "checksum mismatch for $asset; refusing to install"
+            fi
+        fi
+    fi
+
+    mkdir -p "$tmp/pre"
+    tar xzf "$pkg" -C "$tmp/pre" || return 1
+    pre="$tmp/pre/kepler-llm-linux-$arch"
+    [ -x "$pre/bin/kepler" ] || { say "Unexpected archive layout; building from source."; return 1; }
+
+    # Catch a wrong glibc/arch before touching $PREFIX. --help does not open
+    # the GPU, so this works on machines without a driver too.
+    if ! "$pre/bin/kepler" --help >/dev/null 2>&1; then
+        say "The prebuilt binary does not run on this system; building from source."
+        return 1
+    fi
+
+    mkdir -p "$PREFIX"
+    cp -a "$pre"/. "$PREFIX"/ || die "cannot copy the archive into $PREFIX"
+    return 0
+}
+
+need_build_tools() {
+    command -v make >/dev/null 2>&1 || die "make is required (or set KEPLER_TARBALL to a prebuilt archive)"
+    command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 \
+        || die "a C compiler is required (or set KEPLER_TARBALL to a prebuilt archive)"
+    command -v python3 >/dev/null 2>&1 \
+        || die "python3 is required to generate the PTX kernels"
+    if [ -z "$JOBS" ]; then
+        if command -v nproc >/dev/null 2>&1; then JOBS=$(nproc); else JOBS=2; fi
+    fi
+}
+
+install_source() {
+    need_build_tools
+    if command -v git >/dev/null 2>&1; then
+        say "Cloning https://github.com/$REPO.git ($REF)"
+        git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" "$tmp/src" \
+            || die "git clone failed; check the repository name and your network"
+        src=$tmp/src
+    else
+        command -v curl >/dev/null 2>&1 || die "git or curl is required"
+        if [ "$REF" = main ]; then
+            url="https://github.com/$REPO/archive/refs/heads/main.tar.gz"
+        else
+            url="https://github.com/$REPO/archive/refs/tags/$REF.tar.gz"
+        fi
+        say "Downloading $url"
+        curl -fsSL "$url" | tar xz -C "$tmp" \
+            || die "download failed; check the repository name and your network"
+        set -- "$tmp"/kepler-llm-*
+        [ -d "$1" ] || die "unexpected archive layout"
+        src=$1
+    fi
+    say "Building with -j$JOBS"
+    make -C "$src" -j"$JOBS"
+    say "Installing into $PREFIX"
+    make -C "$src" install PREFIX="$PREFIX"
+}
+
+# If the script runs from a checkout, build that checkout (developer path).
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)
 if [ -n "$script_dir" ] && [ -f "$script_dir/Makefile" ] && [ -f "$script_dir/src/qfmt.c" ]; then
-    src=$script_dir
-    say "Building kepler-llm from $src"
-elif command -v git >/dev/null 2>&1; then
-    say "Cloning https://github.com/$REPO.git ($REF)"
-    git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" "$tmp/src" \
-        || die "git clone failed; check the repository name and your network"
-    src=$tmp/src
+    say "Building kepler-llm from $script_dir"
+    need_build_tools
+    make -C "$script_dir" -j"$JOBS"
+    say "Installing into $PREFIX"
+    make -C "$script_dir" install PREFIX="$PREFIX"
+elif try_prebuilt; then
+    :
 else
-    command -v curl >/dev/null 2>&1 || die "git or curl is required"
-    say "Downloading https://github.com/$REPO/archive/refs/heads/$REF.tar.gz"
-    curl -fsSL "https://github.com/$REPO/archive/refs/heads/$REF.tar.gz" \
-        | tar xz -C "$tmp" \
-        || die "download failed; check the repository name and your network"
-    set -- "$tmp"/kepler-llm-*
-    [ -d "$1" ] || die "unexpected archive layout"
-    src=$1
+    install_source
 fi
-
-say "Building with -j$JOBS"
-make -C "$src" -j"$JOBS"
-
-say "Installing into $PREFIX"
-make -C "$src" install PREFIX="$PREFIX"
 
 say ""
 say "Done. Make sure $PREFIX/bin is on your PATH, then try:"
-say "  kepler list"
+say "  kepler pull qwen3.5-0.8b"
+say "  kepler chat ~/models/Qwen3.5-0.8B-Q4_K_M.gguf"
 say "  kepler doctor"
-say "  kepler chat <model.gguf>"

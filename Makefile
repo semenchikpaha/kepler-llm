@@ -49,7 +49,7 @@ OBJ_MODEL := $(SRC_MODEL:.c=.o)
 LIB_OBJ := $(SRC_MODEL:.c=.pic.o) $(SRC_CORE:.c=.pic.o) src/kepler.pic.o
 LIB_SO  := lib/libkepler.so
 LIB_A   := lib/libkepler.a
-LIB_VERSION := 0.1.0
+LIB_VERSION := 0.1.1
 KEPLER_PC   := lib/pkgconfig/kepler.pc
 
 FMTS    := q4 q4k q5k q6k q8
@@ -74,7 +74,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke python-test serve-test install uninstall drift ref baseline avx
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke python-test pull-test serve-test install uninstall drift ref baseline avx
 
 all: kernels $(BINS)
 
@@ -296,6 +296,10 @@ smoke: lib kernels
 python-test: lib
 	KEPLER_LIB=$(abspath $(LIB_SO)) $(PY) python/test_kepler.py
 
+# Model downloader: local file:// copy, no re-download, bad-magic rejection.
+pull-test: tools/kepler
+	sh tests/test_pull.sh ./tools/kepler
+
 # HTTP robustness of tools/serve. Needs KLLM_MODEL, so it is a local check;
 # without the variable it prints a skip and exits 0 (safe for CI).
 serve-test: all
@@ -395,6 +399,7 @@ dist: all
 	done
 	cp README.md CONTRIBUTORS.md $(DIST)/
 	cp -r docs $(DIST)/docs
+	cp -r contrib $(DIST)/contrib
 	cp -r python $(DIST)/python
 	find $(DIST)/python -name __pycache__ -type d -exec rm -rf {} +
 	tar czf $(DIST).tar.gz $(DIST)
@@ -415,18 +420,36 @@ install: all lib
 	cp $(KEPLER_PC) $(LIBDIR)/lib/pkgconfig/
 	cp README.md README.ru.md INSTALL.md CONTRIBUTING.md CONTRIBUTORS.md LICENSE $(LIBDIR)/
 	cp -r docs $(LIBDIR)/
+	cp -r contrib $(LIBDIR)/
 	cp -r python $(LIBDIR)/python
 	find $(LIBDIR)/python -name __pycache__ -type d -exec rm -rf {} +
-	for t in kepler chat serve engine tokenize; do ln -sf $(LIBDIR)/bin/$$t $(PREFIX)/bin/$$t; done
+	@mkdir -p $(PREFIX)/bin
+	@for t in kepler chat serve engine tokenize; do \
+	    ln -sfn "$$(realpath -m --relative-to=$(PREFIX)/bin $(LIBDIR)/bin/$$t)" "$(PREFIX)/bin/$$t"; \
+	done
 	@echo "installed into $(LIBDIR); binaries linked from $(PREFIX)/bin"
 	@echo "libkepler: pkg-config --define-prefix --cflags --libs $(LIBDIR)/lib/pkgconfig/kepler.pc"
+
+# Relocatable prebuilt archive for the release workflow and install.sh.
+# Same layout as `make install`, with relative symlinks, so unpacking under
+# any prefix works without a compiler.
+RELNAME ?= kepler-llm-linux-$(shell uname -m)
+RELDIR  ?= build/$(RELNAME)
+
+release-tarball: all lib
+	rm -rf $(RELDIR) $(RELNAME).tar.gz
+	mkdir -p $(RELDIR)
+	$(MAKE) install PREFIX=$(CURDIR)/$(RELDIR)
+	printf '%s\n' '$(LIB_VERSION)' > $(RELDIR)/VERSION
+	tar czf $(RELNAME).tar.gz -C build $(RELNAME)
+	@ls -lh $(RELNAME).tar.gz
 
 uninstall:
 	rm -f $(PREFIX)/bin/kepler $(PREFIX)/bin/chat $(PREFIX)/bin/serve \
 	      $(PREFIX)/bin/engine $(PREFIX)/bin/tokenize
 	rm -rf $(LIBDIR)
 
-.PHONY: dist
+.PHONY: dist release-tarball
 
 clean:
 	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(BINS) tests/test_kepler_cpp kernels/*.ptx

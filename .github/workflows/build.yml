@@ -24,8 +24,14 @@ jobs:
           make tests/test_kepler_cpp
           ./tests/test_kl_err
           ./tests/test_kepler_cpp
+          make pull-test
       - name: Distribution tarball
         run: make dist
+      - name: Prebuilt archive
+        run: |
+          make release-tarball
+          test -x "build/kepler-llm-linux-$(uname -m)/bin/kepler"
+          tar tzf kepler-llm-linux-*.tar.gz | grep -q 'lib/kepler-llm/kernels/gemv'
       - name: CLI smoke test
         run: |
           ./tools/kepler --help >/dev/null
@@ -40,7 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build without AVX
+      - name: Build for SSE2
         run: make baseline -j"$(nproc)"
       - name: Library
         run: make lib && make smoke
@@ -52,3 +58,4 @@ jobs:
           make tests/test_kepler_cpp
           ./tests/test_kl_err
           ./tests/test_kepler_cpp
+          make pull-test

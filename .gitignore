@@ -42,6 +42,7 @@ tests/test_offload
 
 # Distribution
 dist/
+build/
 *.tar.gz
 lib/
 
