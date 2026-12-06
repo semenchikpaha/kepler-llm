@@ -25,6 +25,10 @@ GENF    := kernels/gen_gemv_f32.py
 # Target the local GPU when possible. KLLM_SM=... always wins, then the
 # ctypes probe, then sm_30 so the build still works on a machine without CUDA.
 SM      ?= $(if $(KLLM_SM),$(KLLM_SM),$(shell $(PY) tools/detect_sm.py 2>/dev/null || echo 30))
+# Optional multi-arch packs: `make kernel-packs SM_PACKS="30 50 61 75 86"`
+# writes kernels/sm_<N>/ and the runtime picks the newest pack <= the card.
+SM_PACKS ?=
+KDIR    ?= kernels
 
 # launch config: R rows per warp (ILP), W warps per block
 R ?= 4
@@ -66,46 +70,59 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels clean test lint fuzz lib smoke install uninstall drift ref
+.PHONY: all kernels _kernels kernel-packs clean test lint fuzz lib smoke install uninstall drift ref
 
 all: kernels $(BINS)
 
 kernels: $(GEN) $(GENF) $(GENB) $(OPS_PTX)
-	@mkdir -p kernels
+	@$(MAKE) --no-print-directory _kernels KDIR=$(KDIR) SM=$(SM)
+
+# One SM's worth of kernels into $(KDIR). Shared by `kernels` and `kernel-packs`.
+_kernels:
+	@mkdir -p $(KDIR)
 	@for c in $(CONFIGS); do \
 	    r=$${c%%:*}; w=$${c##*:}; \
 	    for f in $(FMTS); do \
-	        $(PY) $(GEN) $$f $$r $$w kernels/gemv_$${f}_R$${r}W$${w}.ptx $(SM) >/dev/null; \
+	        $(PY) $(GEN) $$f $$r $$w $(KDIR)/gemv_$${f}_R$${r}W$${w}.ptx $(SM) >/dev/null; \
 	    done; \
 	done
 	@for c in $(CONFIGS); do \
 	    r=$${c%%:*}; w=$${c##*:}; \
-	    $(PY) $(GENF) $$r $$w kernels/gemv_f32_R$${r}W$${w}.ptx $(SM) >/dev/null; \
+	    $(PY) $(GENF) $$r $$w $(KDIR)/gemv_f32_R$${r}W$${w}.ptx $(SM) >/dev/null; \
 	done
 	@for c in $(BCONFIGS); do \
 	    r=$${c%%:*}; w=$${c##*:}; \
 	    for f in $(FMTS); do \
-	        $(PY) $(GENB) $$f $$r $$w kernels/gemv_b$(BS)_$${f}_R$${r}W$${w}.ptx $(SM) $(BS) >/dev/null; \
+	        $(PY) $(GENB) $$f $$r $$w $(KDIR)/gemv_b$(BS)_$${f}_R$${r}W$${w}.ptx $(SM) $(BS) >/dev/null; \
 	    done; \
 	done
 	@for c in $(B4CONFIGS); do \
 	    r=$${c%%:*}; w=$${c##*:}; \
 	    for f in $(FMTS); do \
-	        $(PY) $(GENB) $$f $$r $$w kernels/gemv_b4_$${f}_R$${r}W$${w}.ptx $(SM) 4 >/dev/null; \
+	        $(PY) $(GENB) $$f $$r $$w $(KDIR)/gemv_b4_$${f}_R$${r}W$${w}.ptx $(SM) 4 >/dev/null; \
 	    done; \
 	done
 	@for b in $(SMB); do \
 	    for c in $(SMRW); do \
 	        r=$${c%%:*}; w=$${c##*:}; \
 	        for f in $(SMFMTS); do \
-	            $(PY) $(GENSMEM) $$f $$r $$w kernels/gemv_b$${b}_$${f}_R$${r}W$${w}.ptx $(SM) $$b >/dev/null; \
+	            $(PY) $(GENSMEM) $$f $$r $$w $(KDIR)/gemv_b$${b}_$${f}_R$${r}W$${w}.ptx $(SM) $$b >/dev/null; \
 	        done; \
 	    done; \
 	done
 	@for f in $(TILEFMTS); do \
-	    $(PY) $(GENTILE) $$f kernels/gemm_tile_$$f.ptx $(SM) >/dev/null; \
+	    $(PY) $(GENTILE) $$f $(KDIR)/gemm_tile_$$f.ptx $(SM) >/dev/null; \
 	done
-	@echo "kernels: $(CONFIGS) + batched $(BCONFIGS)/b4 + smem $(SMB) + tile $(TILEFMTS) + ops"
+	@$(PY) kernels/gen_ops.py $(KDIR)/ops.ptx $(SM) >/dev/null
+	@echo "kernels[$(SM)] -> $(KDIR): $(CONFIGS) + batched $(BCONFIGS)/b4 + smem $(SMB) + tile $(TILEFMTS) + ops"
+
+# Emit one pack per requested SM. The flat kernels/ directory stays the
+# local build; the runtime prefers kernels/sm_<best> when present.
+kernel-packs:
+	@test -n "$(SM_PACKS)" || { echo "set SM_PACKS, e.g. SM_PACKS=\"30 50 61 75 86\""; exit 1; }
+	@for sm in $(SM_PACKS); do \
+	    $(MAKE) --no-print-directory _kernels KDIR=kernels/sm_$$sm SM=$$sm || exit 1; \
+	done
 
 $(OPS_PTX): kernels/gen_ops.py kernels/attn_tile.py kernels/arch.py
 	$(PY) $< $@ $(SM)

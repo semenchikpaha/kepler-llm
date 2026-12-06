@@ -193,6 +193,38 @@ const char *gpu_shape_cfg(qfmt_t f, int M, int K, int *R, int *W) {
 
 static int dir_readable(const char *d) { return d && *d && access(d, R_OK) == 0; }
 
+// Optional per-architecture kernel packs: a build can emit several sm_<N>
+// directories (make kernel-packs SM_PACKS="30 50 61 75 86"). Pick the newest
+// pack whose PTX target is not newer than the card; PTX is forward compatible
+// but a pack for a newer SM will not assemble on an older one. When no pack
+// matches, keep the flat kernels/ directory built for the local GPU.
+static const char *apply_sm_pack(const char *base) {
+    static char pack[4096];
+    static const char *chosen;
+    if (chosen) return chosen;
+
+    const char *force = getenv("KLLM_SM_PACK");
+    int sm = 0;
+    if (force && *force) sm = atoi(force);
+    else gpu_device_caps(&sm, NULL);   // 0 when there is no device
+    if (sm <= 0) { chosen = base; return chosen; }
+
+    static const int known[] = {
+        30, 32, 35, 37, 50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 89, 90, 100, 120
+    };
+    int best = 0;
+    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++)
+        if (known[i] <= sm && known[i] > best) best = known[i];
+    if (!best) { chosen = base; return chosen; }
+
+    snprintf(pack, sizeof pack, "%s/sm_%d", base, best);
+    chosen = dir_readable(pack) ? pack : base;
+    if (getenv("KLLM_KERNELS_DEBUG"))
+        fprintf(stderr, "[kernels] device sm_%d, base=%s, using %s\n", sm, base, chosen);
+    return chosen;
+}
+
+
 // Check `base + rel` for a kernels directory; returns 1 and writes `out` on a
 // hit. `rels` are tried in order.
 static int probe_rels(const char *base, char *out, size_t cap) {
@@ -229,7 +261,7 @@ const char *kllm_kernels_dir(void) {
         char *slash = strrchr(exe, '/');
         if (slash) {
             *slash = 0;
-            if (probe_rels(exe, buf, sizeof buf)) return buf;
+            if (probe_rels(exe, buf, sizeof buf)) return apply_sm_pack(buf);
         }
     }
 
@@ -243,10 +275,10 @@ const char *kllm_kernels_dir(void) {
         char *slash = strrchr(so, '/');
         if (slash) {
             *slash = 0;
-            if (probe_rels(so, buf, sizeof buf)) return buf;
+            if (probe_rels(so, buf, sizeof buf)) return apply_sm_pack(buf);
         }
     }
-    return buf;
+    return apply_sm_pack(buf);
 }
 
 static CUfunction fn[QF_NFMT];

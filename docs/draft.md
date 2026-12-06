@@ -44,9 +44,10 @@
   Осталось: CUDA-вызовы из `gpu.c` за vtable; CPU-бэкенд за тем же
   интерфейсом; `pick_il0`/`pick_core_plan` на `kl_device_query`, без
   констант про 2 ГБ.
-- [ ] **Kernel packs.** `SM_PACKS ?= 30 50 61 75 86`, генерация в
-  `kernels/sm_<N>/`, выбор по `kl_caps.sm`, иначе ближайший меньший.
-  2–4 дня.
+- [x] **Kernel packs.** `make kernel-packs SM_PACKS="30 50 61 75 86"`
+  пишет `kernels/sm_<N>/`; `kllm_kernels_dir()` выбирает ближайший меньший
+  пакет по SM карты, `KLLM_SM_PACK` форсирует. Осталось: `make lint` по
+  каждому пакету.
 - [ ] **Launch plan под карту.** Per-arch таблица `(fmt, M, K) -> (R,W)` +
   autotune мелких shape с кэшем
   `~/.cache/kepler/autotune-<gpu>-<driver>-<sm>.json`. 3–5 дней.
