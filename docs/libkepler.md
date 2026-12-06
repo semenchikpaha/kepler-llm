@@ -1,4 +1,4 @@
-# libkepler — черновик библиотеки
+# libkepler — проект библиотеки
 
 Статус: обсуждение. Ниже — границы, API и порядок работ; код ещё не менялся.
 
@@ -6,13 +6,22 @@
 
 Сейчас `kepler-llm` — приложение: `tools/chat`, `tools/serve` и тесты сами
 собирают `Runtime` из `runtime.h`. Этот API уже почти библиотечный
-(`rt_new`, `rt_encode`, `rt_prefill`, `rt_sample`, `rt_snapshot`), но у него
-две проблемы для встраивания:
+(`rt_new`, `rt_encode`, `rt_prefill`, `rt_sample`, `rt_snapshot`), но задача
+шире, чем «встроить в другой процесс»: **движок должен расти и запускаться
+на разных картах**, а не только на GT 740M. Для этого нужна библиотека с
+внутренней границей между ядром, бэкендом и клиентами.
+
+Что мешает сейчас:
 
 1. Нет стабильной границы: заголовки `model.h`, `gpu_model.h`, `gpu.h`
    лежат рядом и тянут внутренние структуры.
 2. `Runtime` — это одновременно модель и сессия. Второй чат в том же
    процессе не может переиспользовать веса.
+3. PTX генерируется на build-машине под один SM (`$(SM)`,
+   `tools/detect_sm.py`), поэтому готовый бинарник привязан к этой карте.
+4. `include/launch_plan.h` измерен на Kepler и не масштабируется на другие
+   карты; планировщик VRAM знает про 2 ГБ и `reserve_mb = 256`.
+5. `src/gpu.c` хранит глобальные контекст, stream, слоты графов и scratch.
 
 ## Что уже готово
 
@@ -45,6 +54,79 @@
 
 Это не косметика: без разреза `QwGpu` нельзя открыть вторую сессию, не
 скопировав все веса в VRAM (на 2 ГБ это сразу отказ).
+
+## Рост под другие карты
+
+Половина уже есть: `tools/detect_sm.py` спрашивает
+`cuDeviceGetAttribute`, `kernels/arch.py` выбирает версию PTX, Makefile
+генерирует ядра под `$(SM)`. Но это **build-time** выбор: один бинарник
+собран под одну карту. Чтобы одна сборка работала на разных картах, нужны
+три слоя.
+
+### 1. `kl_backend` и `kl_caps`
+
+`kl_device` не должен знать про CUDA напрямую. У него есть бэкенд:
+
+```c
+typedef struct kl_backend {
+    const char *name;
+    int  (*init)(kl_device *d, const kl_device_opts *o, kl_error *e);
+    void (*shutdown)(kl_device *d);
+    int  (*mem_alloc)(kl_device *d, size_t n, kl_ptr *out);
+    void (*mem_free)(kl_device *d, kl_ptr p);
+    int  (*mem_h2d)(kl_device *d, const void *src, kl_ptr dst, size_t n);
+    int  (*mem_d2h)(kl_device *d, void *dst, kl_ptr src, size_t n);
+    int  (*mem_d2d)(kl_device *d, kl_ptr dst, kl_ptr src, size_t n);
+    int  (*module_load)(kl_device *d, const void *ptx, size_t n, kl_module *out);
+    int  (*launch)(kl_device *d, kl_module *m, const kl_launch *l);
+    int  (*sync)(kl_device *d);
+    int  (*graph_begin)(kl_device *d);
+    int  (*graph_end)(kl_device *d, kl_graph *out);
+    int  (*graph_launch)(kl_device *d, kl_graph *g);
+    int  (*info)(kl_device *d, kl_caps *out);
+} kl_backend;
+```
+
+`kl_caps` — то, что нельзя зашивать в код: `sm`, `name`, `vram_total`,
+`vram_free`, `bandwidth`, `max_threads`, `shared_mem`, `has_graph`,
+`has_fp16`, `has_dp4a`, `unified_addr`, `driver_version`.
+
+CUDA-бэкенд — первый; CPU-бэкенд — второй (он уже есть в `forward_cpu.c`,
+но вызывается напрямую). Будущие Vulkan/OpenCL/ROCm подключаются сюда же,
+без правок модели и сэмплера.
+
+### 2. Наборы ядер под несколько SM
+
+Сейчас `make` вызывает генераторы с одним `$(SM)` и кладёт результат в
+`kernels/`. Для библиотеки:
+
+- `SM_PACKS ?= 30 50 61 75 86`;
+- генерация в `kernels/sm_<N>/`;
+- при `kl_device` init выбрать точный пакет по `kl_caps.sm`, иначе
+  ближайший меньший (PTX forward-compatible), иначе CPU;
+- `kllm_kernels_dir()` получает SM и возвращает нужный каталог;
+- `.target` в PTX должен соответствовать пакету, иначе драйвер JIT-ит
+  чужой target.
+
+Это даёт один бинарник на несколько карт. Ограничение — драйвер: новые
+драйверы уже не поддерживают sm_30, так что «все карты» = все, что
+поддерживает установленный драйвер.
+
+### 3. Launch plan и планировщик под карту
+
+`launch_plan.h` — замеры на Kepler. Для других карт:
+
+- таблица `(fmt, M, K) -> (R,W)` на каждый arch family, с дефолтом;
+- опциональный autotune только для мелких shape (большая LM-голова на
+  2 ГБ не влезает в модули, это уже описано в `launch_plan.h`);
+- кэш `~/.cache/kepler/autotune-<gpu>-<driver>-<sm>.json`;
+- `reserve_mb` не константа 256: `clamp(5% VRAM, 64 MB, 512 MB)`;
+- `pick_il0`/`pick_core_plan` уже считают точные байты — им нужен
+  `kl_caps`, а не `gpu_mem_info()` из глобала.
+
+CPU-часть для распространения тоже надо развязать: сейчас сборка идёт с
+`-msse4.1 -mavx`; для чужих машин нужен baseline SSE2 + runtime dispatch
+(`target_clones` или отдельные объекты).
 
 ## API (набросок)
 
@@ -93,14 +175,14 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
 
 ## Этапы
 
-### 0. Упаковка текущего `Runtime` (1–2 дня)
+### 0. Ядро как библиотека (1–2 дня)
 
 Без разреза структур: `libkepler.so`/`.a`, один публичный `kepler.h`,
 `make lib`, `kepler.pc`, установка в `PREFIX`. Внутри — сегодняшний
 `Runtime`, с честным комментарием «одна модель и одна сессия на процесс».
-Сразу даёт встраивание в один процесс и ctypes-смоук-тест.
+Сразу даёт встраивание и ctypes-смоук-тест.
 
-### 1. Разрез `QwGpu` на веса и состояние (основная работа)
+### 1. Разрез `QwGpu`: модель / сессия / устройство (3–5 дней)
 
 - вынести KV, GDN/conv state, scratch, graph в `QwGpuState`;
 - `QwGpu` оставить владельцем весов и общих буферов;
@@ -110,38 +192,60 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
 - тест: две сессии на одной модели, разные промпты, `reset` одной не
   меняет другую; `kl_model_state_bytes` сходится с фактическим VRAM.
 
-Оценка: 3–5 дней аккуратной работы, потому что `QwGpu` пронизывает
+Риск — случайно оставить общий scratch: `QwGpu` пронизывает
 `forward_gpu.c`, `gpu_prefill.c`, `gpu_decode.c`, `gpu_gdn.c`,
-`gpu_attn.c`. Риск — случайно оставить общий scratch.
+`gpu_attn.c`.
 
-### 2. Планировщик и префикс-кэш
+### 2. Бэкенд и `kl_caps` (2–3 дня)
 
-- очередь запросов на устройство, отмена, таймауты;
-- snapshot/prefix cache уже есть (`rt_snapshot`), перенести на уровень
-  модели: один горячий системный префикс на все сессии;
+- вынести CUDA-вызовы из `gpu.c` в `kl_backend`;
+- CPU-бэкенд за тем же интерфейсом (сейчас `forward_cpu.c` вызывается
+  напрямую);
+- `kl_caps` заполняется из `cuDeviceGetAttribute`/`cuMemGetInfo`, без
+  констант про 2 ГБ;
+- тест: фейковый бэкенд, на котором модель и сессия создаются без GPU.
+
+### 3. Наборы ядер под несколько SM (2–4 дня)
+
+- `SM_PACKS ?= 30 50 61 75 86`, генерация в `kernels/sm_<N>/`;
+- выбор пакета по `kl_caps.sm`, иначе ближайший меньший, иначе CPU;
+- `kllm_kernels_dir(sm)` вместо глобального пути;
+- `make lint` прогоняет каждый пакет.
+
+### 4. Launch plan и планировщик под карту (3–5 дней)
+
+- per-arch таблица `(fmt, M, K) -> (R,W)` + дефолт;
+- autotune мелких shape с кэшем
+  `~/.cache/kepler/autotune-<gpu>-<driver>-<sm>.json`;
+- `reserve_mb` = `clamp(5% VRAM, 64 MB, 512 MB)`;
+- планировщик берёт `kl_caps`, а не глобальный `gpu_mem_info()`;
+- CPU: baseline SSE2 + runtime dispatch, а не `-mavx` для всех.
+
+### 5. Дальше
+
+- очередь запросов, отмена, таймауты; snapshot/prefix cache на уровне
+  модели (один горячий системный префикс);
 - метрики: tok/s, prompt eval, cached_tokens, VRAM;
-- `tools/serve.c` становится тонким слоем над библиотекой.
-
-### 3. Биндинги
-
-- Python через `ctypes` (без сборки колёс) — первый потребитель;
-- опционально C++ RAII-обёртка;
+- `tools/serve.c` — тонкий слой над библиотекой;
+- биндинги: Python через `ctypes`, опционально C++ RAII;
 - ABI: `KEPLER_API_VERSION`, opaque-структуры, `struct_size` в opts;
-  обещать стабильность только после этапа 1.
+  стабильность — только после этапа 1.
 
 ## Чего не делаем
 
 - обучение, файнтюн, мульти-GPU, тензорный параллелизм;
 - другие архитектуры кроме qwen35/GDN (Qwen3.8/swish — отдельно);
 - стабильный ABI 1.0 до разреза модели/сессии;
-- C++/Rust API как основной: C ABI достаточно для Python и Go.
+- C++/Rust API как основной: C ABI достаточно для Python и Go;
+- не обещаем sm_30 на новых драйверах, где NVIDIA его уже убрала.
 
 ## Что решить до кода
 
-1. Кто первый потребитель: Loople (Python, нужен один процесс с моделью)
-   или самостоятельный C/C++ проект?
-2. Нужны ли N сессий на модель сразу, или на первом этапе хватит одной?
-3. Формат поставки: `.so` + `pkg-config` или сразу Python-пакет с
-   встроенным `.so`?
+1. Какие карты целевые: Kepler + одна современная (sm_75/86) для проверки
+   или широкий набор 30/50/61/75/86?
+2. Одна сборка на все карты (fat packs) или сборка под локальную (проще,
+   но не годится для поставки)?
+3. Autotune: только мелкие shape или ничего, пока нет второй карты?
+4. Нужны ли N сессий сразу, или на первом этапе хватит одной?
 
 Лицензия позволяет: MIT, код можно линковать в закрытый проект.
