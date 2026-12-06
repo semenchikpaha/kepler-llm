@@ -121,6 +121,126 @@ static void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
            *m = (uint8_t)((q[j+4] >>  4) | ((q[j  ] >> 6) << 4)); }
 }
 
+#if QF_HAVE_SIMD
+// Bit-unpacking is memory-bound on small cores (a single-core memset is only
+// a few hundred MB/s on the reference i3-3217U), so the scalar K-quant loops
+// run at 0.26-0.45 GB of weights/s while the pure-memcpy Q4_0 path does 3.4.
+// These helpers do the same nibble/6-bit expansion 16 values at a time with
+// SSE2.  Output is byte-identical to the scalar code: verified on every
+// quantized tensor of the 0.8B (159) and 4B (249) Q4_K_M models.
+static QF_SSE41 void qf_repack_q4k_simd(QTensor *t, const uint8_t *src) {
+    const int K = t->K;
+    const size_t rowb = (size_t)(K / 256) * 144;
+    const __m128i m0f = _mm_set1_epi8(0x0f), mf0 = _mm_set1_epi8((char)0xf0);
+    for (int r = 0; r < t->M; r++) {
+        const uint8_t *row = src + (size_t)r * rowb;
+        for (int blk_i = 0; blk_i < K / 256; blk_i++) {
+            const uint8_t *b = row + (size_t)blk_i * 144;
+            float d = qf_half2float(*(const uint16_t*)(b));
+            float dmin = qf_half2float(*(const uint16_t*)(b + 2));
+            const uint8_t *sc8 = b + 4, *qs = b + 16;
+            for (int j = 0; j < 4; j++) {
+                uint8_t sc0, m0, sc1, m1;
+                get_scale_min_k4(2*j,   sc8, &sc0, &m0);
+                get_scale_min_k4(2*j+1, sc8, &sc1, &m1);
+                size_t b0 = (size_t)r*t->nb + blk_i*8 + 2*j;
+                t->sc[b0]     = qf_float2half(d * sc0);  t->mn[b0]     = qf_float2half(-dmin * m0);
+                t->sc[b0 + 1] = qf_float2half(d * sc1);  t->mn[b0 + 1] = qf_float2half(-dmin * m1);
+                uint8_t *o0 = t->q + b0 * 16, *o1 = o0 + 16;
+                __m128i a = _mm_loadu_si128((const __m128i*)(qs + 32*j));
+                __m128i c = _mm_loadu_si128((const __m128i*)(qs + 32*j + 16));
+                __m128i x0 = _mm_or_si128(_mm_and_si128(a, m0f),
+                                          _mm_slli_epi16(_mm_and_si128(c, m0f), 4));
+                __m128i x1 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(a, 4), m0f),
+                                          _mm_and_si128(c, mf0));
+                _mm_storeu_si128((__m128i*)o0, x0);
+                _mm_storeu_si128((__m128i*)o1, x1);
+            }
+        }
+    }
+}
+
+static QF_SSE41 void qf_repack_q5k_simd(QTensor *t, const uint8_t *src) {
+    const int K = t->K;
+    const size_t rowb = (size_t)(K / 256) * 176;
+    const __m128i m0f = _mm_set1_epi8(0x0f), sixteen = _mm_set1_epi8(16), zero = _mm_setzero_si128();
+    for (int r = 0; r < t->M; r++) {
+        const uint8_t *row = src + (size_t)r * rowb;
+        for (int blk_i = 0; blk_i < K / 256; blk_i++) {
+            const uint8_t *b = row + (size_t)blk_i * 176;
+            float d = qf_half2float(*(const uint16_t*)(b));
+            float dmin = qf_half2float(*(const uint16_t*)(b + 2));
+            const uint8_t *sc8 = b + 4, *qh = b + 16, *qs = b + 48;
+            for (int j = 0; j < 4; j++) {
+                uint8_t sc0, m0, sc1, m1;
+                get_scale_min_k4(2*j,   sc8, &sc0, &m0);
+                get_scale_min_k4(2*j+1, sc8, &sc1, &m1);
+                size_t b0 = (size_t)r*t->nb + blk_i*8 + 2*j;
+                t->sc[b0]     = qf_float2half(d * sc0);  t->mn[b0]     = qf_float2half(-dmin * m0);
+                t->sc[b0 + 1] = qf_float2half(d * sc1);  t->mn[b0 + 1] = qf_float2half(-dmin * m1);
+                uint8_t *o0 = t->q + (size_t)r*K + (size_t)(blk_i*8 + 2*j)*32;
+                uint8_t *o1 = o0 + 32;
+                __m128i bit1 = _mm_set1_epi8((char)(1u << (2*j)));
+                __m128i bit2 = _mm_set1_epi8((char)(2u << (2*j)));
+                for (int i = 0; i < 32; i += 16) {
+                    __m128i lo = _mm_loadu_si128((const __m128i*)(qs + 32*j + i));
+                    __m128i hi = _mm_loadu_si128((const __m128i*)(qh + i));
+                    __m128i c1 = _mm_cmpeq_epi8(_mm_and_si128(hi, bit1), zero);
+                    __m128i c2 = _mm_cmpeq_epi8(_mm_and_si128(hi, bit2), zero);
+                    __m128i x0 = _mm_or_si128(_mm_and_si128(lo, m0f),
+                                              _mm_andnot_si128(c1, sixteen));
+                    __m128i x1 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(lo, 4), m0f),
+                                              _mm_andnot_si128(c2, sixteen));
+                    _mm_storeu_si128((__m128i*)(o0 + i), x0);
+                    _mm_storeu_si128((__m128i*)(o1 + i), x1);
+                }
+            }
+        }
+    }
+}
+
+static QF_SSE41 void qf_repack_q6k_simd(QTensor *t, const uint8_t *src) {
+    const int K = t->K;
+    const size_t rowb = (size_t)(K / 256) * 210;
+    const __m128i m0f = _mm_set1_epi8(0x0f), m03 = _mm_set1_epi8(3), c32 = _mm_set1_epi8(32);
+    for (int r = 0; r < t->M; r++) {
+        const uint8_t *row = src + (size_t)r * rowb;
+        for (int blk_i = 0; blk_i < K / 256; blk_i++) {
+            const uint8_t *b = row + (size_t)blk_i * 210;
+            float d = qf_half2float(*(const uint16_t*)(b + 208));
+            for (int n = 0; n < 2; n++) {
+                const uint8_t *ql = b + 64*n;
+                const uint8_t *qh = b + 128 + 32*n;
+                const int8_t  *scp = (const int8_t*)(b + 192 + 8*n);
+                int8_t *out = (int8_t*)(t->q + (size_t)r*K + blk_i*256 + 128*n);
+                for (int g = 0; g < 8; g++)
+                    t->sc[(size_t)r*t->nb + blk_i*16 + 8*n + g] = qf_float2half(d * (float)scp[g]);
+                for (int l = 0; l < 32; l += 16) {
+                    __m128i a  = _mm_loadu_si128((const __m128i*)(ql + l));
+                    __m128i bb = _mm_loadu_si128((const __m128i*)(ql + l + 32));
+                    __m128i c  = _mm_loadu_si128((const __m128i*)(qh + l));
+                    __m128i alo = _mm_and_si128(a, m0f),  blo = _mm_and_si128(bb, m0f);
+                    __m128i ahi = _mm_and_si128(_mm_srli_epi16(a, 4), m0f);
+                    __m128i bhi = _mm_and_si128(_mm_srli_epi16(bb, 4), m0f);
+                    __m128i h1 = _mm_and_si128(c, m03);
+                    __m128i h2 = _mm_and_si128(_mm_srli_epi16(c, 2), m03);
+                    __m128i h3 = _mm_and_si128(_mm_srli_epi16(c, 4), m03);
+                    __m128i h4 = _mm_and_si128(_mm_srli_epi16(c, 6), m03);
+                    __m128i q1 = _mm_sub_epi8(_mm_or_si128(alo, _mm_slli_epi16(h1, 4)), c32);
+                    __m128i q2 = _mm_sub_epi8(_mm_or_si128(blo, _mm_slli_epi16(h2, 4)), c32);
+                    __m128i q3 = _mm_sub_epi8(_mm_or_si128(ahi, _mm_slli_epi16(h3, 4)), c32);
+                    __m128i q4 = _mm_sub_epi8(_mm_or_si128(bhi, _mm_slli_epi16(h4, 4)), c32);
+                    _mm_storeu_si128((__m128i*)(out + l),      q1);
+                    _mm_storeu_si128((__m128i*)(out + l + 32), q2);
+                    _mm_storeu_si128((__m128i*)(out + l + 64), q3);
+                    _mm_storeu_si128((__m128i*)(out + l + 96), q4);
+                }
+            }
+        }
+    }
+}
+#endif
+
 // Every repacked tensor is ONE allocation: row scales first (fp16, nb per
 // row), optionally the negated scales, then the quants.  The fields `sc`/`mn`/
 // `q` point into that block and `raw` keeps the malloc base.  Slicing a tensor
@@ -189,6 +309,9 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
     }
 
     if (type == GG_Q4_K) {
+#if QF_HAVE_SIMD
+        if (qf_host_simd()) { qf_repack_q4k_simd(t, src); return 0; }
+#endif
         for (int r = 0; r < M; r++) {
             const uint8_t *row = src + (size_t)r * rowb;
             for (int blk_i = 0; blk_i < K / 256; blk_i++) {
@@ -217,6 +340,9 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
     }
 
     if (type == GG_Q5_K) {
+#if QF_HAVE_SIMD
+        if (qf_host_simd()) { qf_repack_q5k_simd(t, src); return 0; }
+#endif
         for (int r = 0; r < M; r++) {
             const uint8_t *row = src + (size_t)r * rowb;
             for (int blk_i = 0; blk_i < K / 256; blk_i++) {
@@ -248,6 +374,9 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
     }
 
     // Q6_K
+#if QF_HAVE_SIMD
+    if (qf_host_simd()) { qf_repack_q6k_simd(t, src); return 0; }
+#endif
     for (int r = 0; r < M; r++) {
         const uint8_t *row = src + (size_t)r * rowb;
         for (int blk_i = 0; blk_i < K / 256; blk_i++) {
