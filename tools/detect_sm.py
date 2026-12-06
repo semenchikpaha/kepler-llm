@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Print the CUDA compute capability of device 0 as an sm_ number.
+"""Print the CUDA compute capability of one device as an sm_ number.
 
 Used by the Makefile so the PTX generators target the local GPU instead of a
 hard-coded sm_30.  No CUDA toolkit is needed: we talk to libcuda through
-ctypes, exactly like the runtime does.  Any failure (no driver, no device,
-unexpected ABI) falls back to 30, the oldest supported Kepler target.
+ctypes, exactly like the runtime does.  KLLM_DEVICE selects the index, so on
+a multi-GPU host the build can target the card the engine will drive.  Any
+failure (no driver, no such device, unexpected ABI) falls back to 30, the
+oldest supported Kepler target.
 
     tools/detect_sm.py            -> e.g. 30, 35, 52, 61, 75, 86
+    KLLM_DEVICE=1 tools/detect_sm.py
     KLLM_SM=52 make kernels       # explicit override still wins
 """
 import ctypes
@@ -28,8 +31,14 @@ def detect():
     try:
         if cu.cuInit(0) != 0:
             return FALLBACK
+        try:
+            index = int(os.environ.get("KLLM_DEVICE", "0"))
+        except ValueError:
+            index = 0
+        if index < 0:
+            index = 0
         dev = ctypes.c_int(0)
-        if cu.cuDeviceGet(ctypes.byref(dev), 0) != 0:
+        if cu.cuDeviceGet(ctypes.byref(dev), index) != 0:
             return FALLBACK
         major = ctypes.c_int(0)
         minor = ctypes.c_int(0)

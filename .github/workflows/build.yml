@@ -19,6 +19,7 @@ jobs:
           ./tests/test_sampler
           ./tests/test_jsongram
           ./tests/test_think
+          ./tests/test_kl_err
       - name: Distribution tarball
         run: make dist
       - name: CLI smoke test
