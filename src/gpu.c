@@ -200,15 +200,18 @@ static const char *apply_sm_pack(const char *base) {
     if (sm <= 0) { chosen = base; return chosen; }
 
     static const int known[] = {
-        30, 32, 35, 37, 50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 89, 90, 100, 120
+        30, 32, 35, 37, 50, 52, 53, 60, 61, 62, 70, 72, 75,
+        80, 86, 87, 89, 90, 100, 103, 120, 121
     };
-    int best = 0;
-    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++)
-        if (known[i] <= sm && known[i] > best) best = known[i];
-    if (!best) { chosen = base; return chosen; }
-
-    snprintf(pack, sizeof pack, "%s/sm_%d", base, best);
-    chosen = dir_readable(pack) ? pack : base;
+    // Walk down until a pack that actually exists: a card newer than the
+    // newest installed pack still gets the nearest older one, which is
+    // forward compatible, instead of falling back to the flat build.
+    chosen = base;
+    for (int i = (int)(sizeof known / sizeof known[0]) - 1; i >= 0; i--) {
+        if (known[i] > sm) continue;
+        snprintf(pack, sizeof pack, "%s/sm_%d", base, known[i]);
+        if (dir_readable(pack)) { chosen = pack; break; }
+    }
     if (getenv("KLLM_KERNELS_DEBUG"))
         fprintf(stderr, "[kernels] device sm_%d, base=%s, using %s\n", sm, base, chosen);
     return chosen;

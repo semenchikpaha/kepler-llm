@@ -14,6 +14,22 @@ def ptx_version(sm):
         m = int(sm)
     except (TypeError, ValueError):
         return "6.0"
+    # From the PTX ISA release notes: sm_80 needs 7.0, sm_86 7.1, sm_87 7.4,
+    # sm_89/sm_90 7.8, sm_100/101 8.6, sm_120 8.7, sm_103/sm_121 8.8.
+    if m >= 121:
+        return "8.8"
+    if m >= 120:
+        return "8.7"
+    if m >= 103:
+        return "8.8"
+    if m >= 100:
+        return "8.6"
+    if m >= 89:
+        return "7.8"
+    if m >= 87:
+        return "7.4"
+    if m >= 86:
+        return "7.1"
     if m >= 80:
         return "7.0"
     if m >= 75:
