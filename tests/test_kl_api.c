@@ -25,6 +25,14 @@ int main(int argc, char **argv) {
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     kl_error err;
+    // A failed load must explain itself in err.msg, not only on stderr.
+    kl_error_init(&err);
+    kl_model *bad = NULL;
+    if (kl_model_load("/tmp/kepler-no-such-model.gguf", NULL, &bad, &err) == KL_OK ||
+        !err.msg[0] || !strstr(err.msg, "kepler-no-such-model"))
+        { printf("  FAIL missing-model error: %s\n", err.msg); return 1; }
+    printf("  FAIL-path message: %.70s\n", err.msg);
+
     kl_model_opts mo;
     kl_model_opts_default(&mo);
     mo.n_ctx = 512;

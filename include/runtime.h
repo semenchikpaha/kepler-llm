@@ -14,6 +14,8 @@ typedef struct { const char *role, *content; } ChatMsg;
 // the weights, tokenizer and GPU weight tensors are single copies. The model
 // must outlive its sessions. rt_new()/rt_free() still do both in one call.
 RtModel *rt_model_load(const char *path, int n_ctx);  // n_ctx <= 1 => auto
+// Why the last rt_model_load()/session creation failed; "" when none.
+const char *rt_last_error(void);
 void     rt_model_free(RtModel *m);
 Runtime *rt_session_new(RtModel *m);                  // borrows m
 // Same, but the session may use a shorter context than the model (n_ctx <= 0

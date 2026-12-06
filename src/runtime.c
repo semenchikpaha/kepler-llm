@@ -11,6 +11,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdarg.h>
+
+// Last load/session failure, for callers that do not read stderr (libkepler).
+static char g_rt_error[256];
+static const char *rt_set_error(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_rt_error, sizeof g_rt_error, fmt, ap);
+    va_end(ap);
+    return g_rt_error;
+}
+const char *rt_last_error(void) { return g_rt_error; }
 
 // RtModel is the shared part: weights, tokenizer, the GPU weight upload and
 // the context length. A Runtime is one session that borrows it. Stage 0's
@@ -162,20 +174,28 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
         n_ctx = kc.ctx;
     }
     RtModel *r = calloc(1, sizeof *r);
-    if (!r) return NULL;
+    if (!r) { rt_set_error("out of memory for the model handle"); return NULL; }
     r->n_ctx = n_ctx > 1 ? n_ctx : 8192;
 
     // Tokenizer first: load it, then release the file copy before weights land.
     GgufFile gf;
     if (gguf_open(&gf, path)) {
         fprintf(stderr, "runtime: %s: %s\n", path, gguf_error(&gf));
+        rt_set_error("%s: %s", path, gguf_error(&gf));
         free(r); return NULL;
     }
     r->tok = tok_load(&gf);
     gguf_close(&gf);
-    if (!r->tok) { fprintf(stderr, "runtime: tokenizer failed\n"); free(r); return NULL; }
+    if (!r->tok) {
+        fprintf(stderr, "runtime: tokenizer failed\n");
+        rt_set_error("%s: tokenizer metadata is missing or unreadable", path);
+        free(r); return NULL;
+    }
 
-    if (qw_load(&r->m, path)) { tok_free(r->tok); free(r); return NULL; }
+    if (qw_load(&r->m, path)) {
+        rt_set_error("%s: unsupported or corrupt GGUF (details above)", path);
+        tok_free(r->tok); free(r); return NULL;
+    }
     if (r->m.hp.ctx_train > 0 && r->n_ctx > r->m.hp.ctx_train) {
         fprintf(stderr, "runtime: requested ctx %d > model context_length %d; clamping\n",
                 r->n_ctx, r->m.hp.ctx_train);
@@ -352,6 +372,12 @@ fail:
             fprintf(stderr, "runtime:   one session needs about %zu MB at ctx %d\n",
                     qw_gpu_state_bytes(&r->m, rt->n_ctx) >> 20, rt->n_ctx);
         fprintf(stderr, "runtime: lower --ctx or the number of sessions\n");
+        if (tot)
+            rt_set_error("cannot allocate %s at ctx %d: GPU is using %llu of %llu MB; "
+                         "lower --ctx or close another session", why, rt->n_ctx,
+                         (tot - fr) >> 20, tot >> 20);
+        else
+            rt_set_error("cannot allocate %s at ctx %d", why, rt->n_ctx);
     }
     if (rt->g) qw_gpu_free(rt->g);
     if (rt->st) qw_state_free(rt->st, &r->m);

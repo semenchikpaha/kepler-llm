@@ -133,8 +133,11 @@ kl_status kl_model_load(const char *path, const kl_model_opts *opt,
     RtModel *r = rt_model_load(path, opt->n_ctx);
     env_restore(&se);
 
-    if (!r)
-        return fail(err, KL_EIO, "cannot load model: %s", path);
+    if (!r) {
+        const char *why = rt_last_error();
+        return fail(err, KL_EIO, "cannot load %s: %s", path,
+                    why && *why ? why : "engine refused the model (see stderr)");
+    }
     kl_model *m = calloc(1, sizeof *m);
     if (!m) { rt_model_free(r); return fail(err, KL_ENOMEM, "out of memory"); }
     m->r = r;
@@ -178,7 +181,10 @@ kl_status kl_session_new(kl_model *m, const kl_session_opts *opt,
                     "session ctx %d exceeds model context %d", want_ctx, model_ctx);
 
     Runtime *rt = rt_session_new_ctx(m->r, want_ctx);
-    if (!rt) return fail(err, KL_ENOMEM, "cannot allocate session state");
+    if (!rt) {
+        const char *why = rt_last_error();
+        return fail(err, KL_ENOMEM, "%s", why && *why ? why : "cannot allocate session state");
+    }
 
     kl_session *s = calloc(1, sizeof *s);
     if (!s) { rt_session_free(rt); return fail(err, KL_ENOMEM, "out of memory"); }
