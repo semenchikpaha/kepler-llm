@@ -10,12 +10,12 @@
 
 CC      ?= cc
 CFLAGS  ?= -O2 -g
-# Host SIMD: Ivy Bridge (the reference machine) has SSE4.1 + AVX but no AVX2.
-# Without these flags GCC keeps the target("sse4.1") helpers out of line and
-# the GEMV inner loop pays a call per 32-weight block (~15% on CPU decode).
-# SSE4.1 is required by the int8 path; use ARCHFLAGS="-msse4.1" on a CPU
-# without AVX (Nehalem/Westmere), and override with the host's real flags.
-ARCHFLAGS ?= -msse4.1 -mavx
+# Host SIMD: SSE4.1 is what the int8/fused-dot helpers use, and it is the
+# default so one binary runs on every CPU from Nehalem (2008) on. AVX gave no
+# measurable gain on the reference Ivy Bridge (`make avx` opts in). For older
+# CPUs `make baseline` builds with -msse2; qfmt detects the missing SSE4.1 at
+# runtime and takes its scalar dot path.
+ARCHFLAGS ?= -msse4.1
 CFLAGS  += $(ARCHFLAGS) -pthread -Iinclude -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation
 LDLIBS  += -ldl -lm -pthread
 
@@ -71,7 +71,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke python-test serve-test install uninstall drift ref baseline
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke python-test serve-test install uninstall drift ref baseline avx
 
 all: kernels $(BINS)
 
@@ -294,12 +294,17 @@ python-test: lib
 serve-test: all
 	$(PY) tests/test_serve_http.py "$(MODEL)"
 
-# Portable host build: no AVX. The engine still needs SSE4.1 for the int8
-# dot products, so this is the oldest CPU a distributed binary can target.
+# Oldest CPU: SSE2 only. qfmt turns off its SSE4.1/SSSE3 helpers at runtime and
+# uses the scalar dot path, so one binary still runs everywhere.
 # Object files do not record their flags, so run it in a clean tree (or after
-# `make clean`) when switching back and forth with the AVX default.
+# `make clean`) when switching between this and the SSE4.1 default.
 baseline:
-	$(MAKE) ARCHFLAGS="-msse4.1" all
+	$(MAKE) ARCHFLAGS="-msse2" all
+
+# Ivy Bridge-class build; no measurable gain over the default on the reference
+# machine, kept for newer hosts that may benefit.
+avx:
+	$(MAKE) ARCHFLAGS="-msse4.1 -mavx" all
 
 lint: kernels $(BINS)
 	@./tools/lint_ptx kernels

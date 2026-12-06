@@ -26,6 +26,25 @@
 #define QF_AVX
 #endif
 
+#if QF_HAVE_SIMD
+// The int8/fused-dot helpers need SSE4.1 and SSSE3 (maddubs, cvtepi8_epi16).
+// A build made for an older CPU (`make baseline`, -msse2) must not run them,
+// so the scalar branches in row_dot_fused take over. KLLM_CPU_NO_SIMD=1
+// forces the same path for testing.
+static int qf_host_simd(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    if (getenv("KLLM_CPU_NO_SIMD")) return cached = 0;
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    __builtin_cpu_init();
+    cached = __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("ssse3");
+#else
+    cached = 0;
+#endif
+    return cached;
+}
+#endif
+
 float qf_half2float(uint16_t h) {
     uint32_t sign = (h & 0x8000u) << 16, exp = (h >> 10) & 0x1f, mant = h & 0x3ff, f;
     if (exp == 0) {
@@ -651,7 +670,7 @@ static float row_dot_fused(const QTensor *t, int row, const float *x) {
 // blocks go through maddubs (16 MAC/instruction) and the row accumulates in a
 // float vector, reducing once per row. Used for generation; the int16 path
 // below stays available as qf_gemv_cpu_ref and is what the tests compare to.
-static float row_dot8(const QTensor *t, int row) {
+QF_SSE41 static float row_dot8(const QTensor *t, int row) {
     const int K = t->K;
     const float *sh = t->scf ? t->scf + (size_t)row * t->nb : NULL;
     const float *mh = t->mnf ? t->mnf + (size_t)row * t->nb : NULL;
@@ -782,7 +801,7 @@ static int batch_bufs(int K, int nb, int B) {
     return 0;
 }
 
-static void row_dot8_b(const QTensor *t, int row, int B,
+QF_SSE41 static void row_dot8_b(const QTensor *t, int row, int B,
                        const int8_t *X, const float *S, const int32_t *U,
                        const float *FS, float *yrow) {
     const int K = t->K, nb = t->nb, M = t->M;
@@ -989,12 +1008,13 @@ static void gemv_run(const QTensor *t, const float *x, float *y, int use8) {
 #if QF_HAVE_SIMD
     // Quantise x once for the whole GEMV; every row (and every worker) reuses
     // it. Workers only read these globals, so no locking is needed here.
-    if (t->fmt != QF_F32) {
+    int simd = qf_host_simd();
+    if (simd && t->fmt != QF_F32) {
         if (!t->scf) qf_build_scf(t);
         xq_build(x, t->K);
     } else { g_xq_ok = 0; g_x8_ok = 0; }
     // KLLM_CPU_ACCURATE=1 forces the exact int16 reference path.
-    g_use8 = use8 && t->fmt != QF_F32 && g_x8_ok && !getenv("KLLM_CPU_ACCURATE");
+    g_use8 = use8 && simd && t->fmt != QF_F32 && g_x8_ok && !getenv("KLLM_CPU_ACCURATE");
 #else
     (void)use8;
     g_use8 = 0;

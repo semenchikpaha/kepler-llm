@@ -76,9 +76,11 @@
   64 MB, 512 MB)`; `kc_plan_budget` принимает снимок устройства,
   `pick_il0`/`pick_core_plan` получают его один раз на загрузку вместо
   повторных `gpu_mem_info()`.
-- [ ] **CPU runtime dispatch.** Baseline SSE2 + `target_clones` (или
-  отдельные объекты) вместо обязательного `-mavx`; иначе бинарник падает
-  на старых CPU.
+- [x] **CPU runtime dispatch.** Default `-msse4.1`; `make baseline` — SSE2,
+  SIMD-функции помечены `target("sse4.1")`, `qf_host_simd()` через
+  `__builtin_cpu_supports` выключает SSE4.1/SSSE3-пути без поддержки;
+  `KLLM_CPU_NO_SIMD=1` форсирует скалярный путь (проверено
+  `test_decode_cpu`). `make avx` — опционально, выигрыша не дал.
 - [ ] **Очередь запросов.** Отмена, таймауты, честная очередь на одно
   устройство; snapshot/prefix cache на уровне модели. 3–5 дней.
 - [x] **Биндинги.** `python/kepler` — ctypes-обёртка (Model/Session,
