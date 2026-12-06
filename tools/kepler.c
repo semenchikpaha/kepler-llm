@@ -12,6 +12,7 @@
 // live next to them.
 #define _GNU_SOURCE
 #include "config.h"
+#include "gpu.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -340,13 +341,13 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
     const char *ge = getenv("KLLM_GPU_LAYERS");
     if (ge && *ge) kc.n_gpu_layers = atoi(ge);
     char *path = resolve_model(&kc, arg, arg == NULL && isatty(fileno(stdin)));
-    if (!path) return 1;
-    if (kc.ctx <= 0) {
+    if (!path && arg) return 1;      // a model was named but not found
+    if (path && kc.ctx <= 0) {
         kc.ctx = 0;
         kc_ctx_auto(path, &kc);
     }
     KcPlan pl;
-    int have = kc_plan(path, &kc, &pl) == 0;
+    int have = path && kc_plan(path, &kc, &pl) == 0;
 
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu < 1) ncpu = 1;
@@ -374,9 +375,28 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
     if (ram_total) printf("  ram:      %.1f GB total, %.1f GB available\n",
                           (double)ram_total / 1073741824.0, (double)ram_avail / 1073741824.0);
     if (!have) {
-        fprintf(stderr, "kepler: cannot read %s\n", path);
-        free(path);
-        return 1;
+        // No model (or an unreadable one): still report the host and the
+        // device, which is what people run `doctor` for on a new machine.
+        unsigned long long fr = 0, tot = 0;
+        int sm = 0, nsm = 0;
+        char name[128] = {0};
+        if (gpu_mem_info(&fr, &tot) == 0 &&
+            gpu_device_name(name, sizeof name) == 0) {
+            gpu_device_caps(&sm, &nsm);
+            printf("  gpu:      #%d %s sm_%d, %d SM, %.1f GB total, %.1f GB free now\n",
+                   gpu_device_index(), name, sm, nsm,
+                   (double)tot / 1073741824.0, (double)fr / 1073741824.0);
+        } else {
+            printf("  gpu:      NOT DETECTED (%s)\n",
+                   gpu_last_error()[0] ? gpu_last_error() : "no CUDA device");
+        }
+        if (path) {
+            fprintf(stderr, "kepler: cannot read %s\n", path);
+            free(path);
+            return 1;
+        }
+        printf("  model:    none selected; pass a model for the VRAM plan\n");
+        return 0;
     }
 
     if (pl.budget_bytes)

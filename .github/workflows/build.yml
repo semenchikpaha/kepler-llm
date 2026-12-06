@@ -26,3 +26,4 @@ jobs:
           ./tools/kepler --help >/dev/null
           ./tools/chat --help >/dev/null
           ./tools/serve --help >/dev/null
+          ./tools/bench --help >/dev/null
