@@ -117,8 +117,10 @@ streaming response stops generation instead of blocking the next request.
 
 ## Install
 
-Requirements: Linux x86-64, NVIDIA driver with `libcuda` (Kepler or newer),
-`gcc`, `make`, `python3`. **The CUDA toolkit is not required.**
+Requirements: Linux x86-64, an NVIDIA driver with `libcuda` (Kepler or
+newer). **The CUDA toolkit is not required.** The one-command installer uses
+a prebuilt archive when the release publishes one; otherwise it builds from
+source, which additionally needs `gcc`, `make` and `python3`.
 
 The default host build uses SSE4.1 (every x86-64 CPU since Nehalem, 2008).
 `make baseline` targets SSE2 and falls back to the scalar dot path at
@@ -129,11 +131,16 @@ Makefile asks `libcuda` for its compute capability (device `KLLM_DEVICE`,
 default 0) and falls back to `sm_30`.
 Override with `make SM=61` (or `KLLM_SM=61 make`) for a newer card.
 
-### One command (builds from source)
+### One command (prebuilt or source)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
 ```
+
+It installs the Linux x86-64 archive attached to the latest release when one
+is available, or builds from source otherwise. Set `KEPLER_PREBUILT=0` to
+force a source build, or `KEPLER_TARBALL=./archive.tar.gz` for an offline
+install.
 
 Installs into `~/.local` by default. Use `PREFIX=/usr/local` for a system-wide
 install:
@@ -160,7 +167,19 @@ More options and troubleshooting: [INSTALL.md](INSTALL.md).
 ## Get a model
 
 The engine reads standard GGUF files with `general.architecture = qwen35`.
-Models are not bundled. For example, the Unsloth quantizations:
+Models are not bundled. The fastest way to get one:
+
+```sh
+kepler pull qwen3.5-0.8b      # ~533 MB, good default for a 2 GB card
+kepler pull --list            # the built-in list
+```
+
+`kepler pull` downloads from Hugging Face, resumes an interrupted download,
+checks the GGUF signature, and saves into `[model].dir` (default `~/models`).
+It also accepts any file: `kepler pull hf:owner/repo/file.gguf` or a direct
+`https://` URL.
+
+The same file can be fetched with the Hugging Face CLI:
 
 ```sh
 pip install -U "huggingface_hub[cli]"
@@ -177,21 +196,21 @@ works too (`--n-gpu-layers 0`).
 
 ```sh
 # interactive chat
-kepler chat -m models/Qwen3.5-0.8B-Q4_K_M.gguf
+kepler chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 
 # one-shot, raw prompt (no chat template)
-chat -m models/Qwen3.5-0.8B-Q4_K_M.gguf --raw --greedy \
+chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --raw --greedy \
      -p "The capital of France is" -n 32
 
 # OpenAI/Ollama-compatible HTTP server
-serve -m models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
+serve -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
 ```
 
 Check the host and the chosen backend:
 
 ```sh
-kepler doctor models/Qwen3.5-0.8B-Q4_K_M.gguf
-kepler info   models/Qwen3.5-0.8B-Q4_K_M.gguf
+kepler doctor ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
+kepler info   ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 ```
 
 Context defaults to **8192 tokens**, with `q8_0` K/V cache and tiled prefill

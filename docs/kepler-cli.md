@@ -5,6 +5,14 @@
 
 ## Установка
 
+```sh
+curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
+```
+
+Установщик берёт готовый архив из релиза, а если его нет — собирает из
+исходников (`KEPLER_PREBUILT=0` форсирует сборку). Дальше можно ставить
+обновления из чекаута:
+
 ```bash
 cd ~/kepler-llm
 make -s install          # ставит kepler в ~/.local/bin
@@ -21,6 +29,8 @@ PTX-ядра (`kernels/*.ptx`) ищутся относительно самог�
 ```bash
 cd ~/kepler-llm
 ./tools/kepler list                 # модели в [model].dir
+./tools/kepler pull qwen3.5-0.8b    # скачать GGUF в [model].dir
+./tools/kepler pull --list          # встроенный список моделей
 ./tools/kepler run                  # меню выбора (на TTY), затем сервер
 ./tools/kepler run qwen3.5          # подстрока имени -> единственное совпадение
 ./tools/kepler chat Qwen3.5-0.8B    # интерактивный чат вместо сервера
@@ -39,6 +49,23 @@ cd ~/kepler-llm
 движок — `~/.local/share/kepler/engine.json` и `engine.log`.
 Остановка — SIGTERM, затем SIGKILL через 3 с (движку даётся 15 с, чтобы
 успеть выгрузить модель).
+
+## Модели: `kepler pull`
+
+```bash
+kepler pull qwen3.5-0.8b      # ~533 МБ, встроенное имя
+kepler pull --list            # qwen3.5-0.8b / 2b / 4b с размерами
+kepler pull hf:unsloth/Qwen3.5-2B-GGUF/Qwen3.5-2B-Q4_K_M.gguf
+kepler pull https://example.com/model.gguf
+```
+
+Файл кладётся в `[model].dir` (по умолчанию `~/models`), качается через
+`curl` или `wget` с докачкой (`.part` остаётся после обрыва) и проверяется
+по сигнатуре `GGUF` — мусор не попадёт в список моделей. Уже скачанный файл
+не перекачивается; `--force` — заново, `--dir`/`--out` — другое место,
+`--dry-run` — только показать URL и путь. Для встроенных имён размер
+сверяется с манифестом: если файл на Hugging Face обновили, будет
+предупреждение, а не тихая подмена.
 
 ## Движок (`kepler start`) и порты
 

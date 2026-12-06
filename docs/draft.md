@@ -90,6 +90,15 @@
 
 ## P2 — инфраструктура и продукт
 
+- [x] **Prebuilt-архив и `kepler pull`.** `make release-tarball` собирает
+  `kepler-llm-linux-<arch>.tar.gz` (bin + libkepler + PTX + заголовки +
+  python), release-workflow прикладывает его и `SHA256SUMS`, `install.sh`
+  ставит архив и откатывается на сборку. `kepler pull` качает встроенные
+  имена (`qwen3.5-0.8b/2b/4b`), `hf:owner/repo/file.gguf` и прямые URL,
+  докачивает `.part`, проверяет `GGUF`, не перекачивает готовое.
+- [x] **Относительные симлинки в `make install`.** `$PREFIX/bin/*` теперь
+  ссылаются на `../lib/kepler-llm/bin/*`, поэтому префикс можно перенести
+  и упаковать в архив без правки путей.
 - [x] **CI: больше проверок.** `build.yml` собирает проект, `make lib &&
   make smoke`, гоняет CPU-only тесты (`test_sampler`, `test_jsongram`,
   `test_think`) и `make dist`. `make lint` в CI не добавлен: раннер без

@@ -115,8 +115,10 @@ CLI и API выдают одинаковый текст при том же пр�
 
 ## Установка
 
-Требуется: Linux x86-64, драйвер NVIDIA с `libcuda` (Kepler или новее),
-`gcc`, `make`, `python3`. **CUDA toolkit не нужен.**
+Требуется: Linux x86-64 и драйвер NVIDIA с `libcuda` (Kepler или новее).
+**CUDA toolkit не нужен.** Установщик одной командой берёт готовый архив,
+если он опубликован в релизе; иначе собирает из исходников — тогда нужны
+ещё `gcc`, `make` и `python3`.
 
 Сборка хоста по умолчанию использует SSE4.1 (любой x86-64 с Nehalem, 2008).
 `make baseline` целится в SSE2 и на CPU без SSE4.1 сам переключается на
@@ -126,11 +128,15 @@ Makefile спрашивает compute capability устройства `KLLM_DEVI
 умолчанию 0) через `libcuda` и откатывается на `sm_30`. Для новой карты можно явно указать `make SM=61`
 (или `KLLM_SM=61 make`).
 
-### Одной командой (сборка из исходников)
+### Одной командой (готовый архив или сборка)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
 ```
+
+Скрипт ставит архив для Linux x86-64 из последнего релиза, если он там есть,
+а иначе собирает из исходников. `KEPLER_PREBUILT=0` форсирует сборку,
+`KEPLER_TARBALL=./archive.tar.gz` ставит из локального архива (без сети).
 
 По умолчанию ставится в `~/.local`. Для системной установки:
 
@@ -155,7 +161,19 @@ make install               # PREFIX=~/.local по умолчанию
 ## Модель
 
 Движок читает обычные GGUF с `general.architecture = qwen35`. Модели в
-репозиторий не входят. Например, кванты Unsloth:
+репозиторий не входят. Быстрее всего:
+
+```sh
+kepler pull qwen3.5-0.8b      # ~533 МБ, хороший дефолт для карты на 2 ГБ
+kepler pull --list            # встроенный список
+```
+
+`kepler pull` качает с Hugging Face, докачивает после обрыва, проверяет
+сигнатуру GGUF и кладёт файл в `[model].dir` (по умолчанию `~/models`).
+Можно указать любой файл: `kepler pull hf:owner/repo/file.gguf` или прямую
+ссылку `https://`.
+
+Тот же файл можно скачать через Hugging Face CLI:
 
 ```sh
 pip install -U "huggingface_hub[cli]"
@@ -172,21 +190,21 @@ huggingface-cli download unsloth/Qwen3.5-0.8B-GGUF \
 
 ```sh
 # интерактивный чат
-kepler chat -m models/Qwen3.5-0.8B-Q4_K_M.gguf
+kepler chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 
 # один запрос, сырой промпт (без chat-шаблона)
-chat -m models/Qwen3.5-0.8B-Q4_K_M.gguf --raw --greedy \
+chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --raw --greedy \
      -p "The capital of France is" -n 32
 
 # HTTP-сервер, совместимый с Ollama/OpenAI
-serve -m models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
+serve -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
 ```
 
 Проверить хост и выбранный backend:
 
 ```sh
-kepler doctor models/Qwen3.5-0.8B-Q4_K_M.gguf
-kepler info   models/Qwen3.5-0.8B-Q4_K_M.gguf
+kepler doctor ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
+kepler info   ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 ```
 
 Контекст по умолчанию — **8192 токена**, KV-кэш `q8_0`, плиточный prefill

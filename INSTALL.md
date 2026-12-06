@@ -4,9 +4,11 @@
 > basics, driver setup, model download and first chat:
 > [docs/beginner.ru.md](docs/beginner.ru.md).
 
-kepler-llm is a from-source project. There are no prebuilt binaries: the build
-generates PTX kernels for your target GPU and compiles a small C runtime. You
-do **not** need the CUDA toolkit, `nvcc`, Vulkan or a C++ compiler.
+kepler-llm is a small C engine with hand-written PTX kernels. Release builds
+produce a prebuilt Linux x86-64 archive; the installer uses it when available
+and otherwise builds from source (which generates PTX for your target GPU and
+compiles the C runtime). You do **not** need the CUDA toolkit, `nvcc`, Vulkan
+or a C++ compiler.
 
 > **Experimental status.** The engine works and its forward pass is verified
 > against llama.cpp, but it is not a product: the CLI/API may change and only
@@ -20,11 +22,13 @@ when a very new kernel no longer accepts the stock package.
 
 ## Requirements
 
-- Linux x86-64.
+- Linux x86-64 (prebuilt archives are built for this platform; other
+  architectures can build from source).
 - An NVIDIA GPU supported by the installed driver. Kepler (`sm_30`) is the
   primary target; newer cards work with `KLLM_SM=...`.
 - The NVIDIA driver and `libcuda.so` (driver 470 works on Kepler).
-- `gcc` (or another C99 compiler), `make`, `python3`.
+- **Prebuilt install:** `curl`, `tar`.
+- **Source build:** `gcc` (or another C99 compiler), `make`, `python3`.
 - A GGUF model with `general.architecture = qwen35` (for example a Qwen3.5
   quantization). Models are not bundled.
 
@@ -37,8 +41,10 @@ need a working GPU at runtime.
 curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
 ```
 
-This clones the repository into a temporary directory, builds it, and installs
-into `~/.local`:
+This downloads the published prebuilt archive into a temporary directory and
+installs it into `~/.local`. If no archive matches the system (or it fails to
+run, for example on a much older glibc), the script falls back to a source
+build:
 
 | path | contents |
 |---|---|
@@ -47,6 +53,13 @@ into `~/.local`:
 | `~/.local/bin/serve` | HTTP API server |
 | `~/.local/lib/kepler-llm/bin/` | the real binaries |
 | `~/.local/lib/kepler-llm/kernels/` | generated PTX kernels |
+
+Force a source build with `KEPLER_PREBUILT=0`, or install a local archive
+without network:
+
+```sh
+KEPLER_TARBALL=./kepler-llm-linux-x86_64.tar.gz sh install.sh
+```
 
 The binaries are symlinked into `~/.local/bin`, and resolve their kernels from
 `../kernels` next to the real executable — so they work from any directory.
@@ -93,7 +106,15 @@ kepler config set model.dir /data/models
 kepler list
 ```
 
-Example download (Unsloth Qwen3.5 quantizations):
+Example download with the built-in helper (resumes, checks the GGUF magic):
+
+```sh
+kepler pull qwen3.5-0.8b     # ~533 MB
+kepler pull --list           # qwen3.5-0.8b / 2b / 4b
+```
+
+Any other file works too: `kepler pull hf:owner/repo/file.gguf` or a direct
+`https://` URL. The same file can be fetched with the Hugging Face CLI:
 
 ```sh
 pip install -U "huggingface_hub[cli]"
