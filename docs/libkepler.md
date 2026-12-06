@@ -222,8 +222,8 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
 ### 0. Ядро как библиотека — сделано
 
 `libkepler.so`/`.a`, `kepler.h` (типизированный API поверх движка) плюс
-`runtime.h`/`sampler.h` для низкоуровневого доступа, `make lib`,
-`kepler.pc`, установка в `PREFIX`.
+`runtime.h`/`sampler.h` для низкоуровневого доступа и header-only
+`kepler.hpp` (C++17 RAII), `make lib`, `kepler.pc`, установка в `PREFIX`.
 
 ```sh
 make lib                       # lib/libkepler.{so,a}, lib/pkgconfig/kepler.pc
@@ -255,6 +255,21 @@ lib = ctypes.CDLL("libkepler.so")
 lib.kepler_version.restype = ctypes.c_char_p
 print(lib.kepler_version())
 ```
+
+C++17: `kepler.hpp` — move-only `Model`/`Session`, ошибки бросаются как
+`kepler::Error` с `kl_status` внутри.
+
+```cpp
+#include <kepler.hpp>
+
+kepler::Model m("model.gguf");
+kepler::Session s(m);
+std::string out = s.generate(s.encode("The capital of France is"),
+                             kepler::sample_params(0.0f), 16);
+```
+
+Приёмка — `make test` (`tests/test_kepler_cpp`, CPU-only) и CI на обоих
+сборках: обычной и `make baseline`.
 
 Ядра ищутся в таком порядке: `$KLLM_KERNELS`, рядом с исполняемым файлом,
 рядом с `libkepler.so` (через `dladdr`), затем дефолт `kernels`. Поэтому
@@ -338,7 +353,8 @@ CPU runtime dispatch (сейчас без AVX собирается отдель�
   модели (один горячий системный префикс);
 - метрики: tok/s, prompt eval, cached_tokens, VRAM;
 - `tools/serve.c` — тонкий слой над библиотекой;
-- биндинги: Python через `ctypes`, опционально C++ RAII;
+- биндинги: Python через `ctypes` и header-only C++17 `kepler.hpp` —
+  сделано; Rust/Go — по запросу;
 - ABI: `KEPLER_API_VERSION` (сейчас 2), opaque-структуры, `struct_size`
   в opts — сделано;
   стабильность — только после этапа 1.

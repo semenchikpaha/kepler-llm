@@ -22,6 +22,7 @@ jobs:
           ./tests/test_jsongram
           ./tests/test_think
           ./tests/test_kl_err
+          ./tests/test_kepler_cpp
       - name: Distribution tarball
         run: make dist
       - name: CLI smoke test
@@ -48,3 +49,4 @@ jobs:
           ./tests/test_jsongram
           ./tests/test_think
           ./tests/test_kl_err
+          ./tests/test_kepler_cpp

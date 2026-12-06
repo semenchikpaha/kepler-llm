@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifndef KEPLER_VERSION
 #define KEPLER_VERSION "0.1.0"
@@ -141,6 +142,8 @@ kl_status kl_model_load(const char *path, const kl_model_opts *opt,
                         kl_model **out, kl_error *err) {
     if (!path || !out) return fail(err, KL_EINVAL, "path and out are required");
     *out = NULL;
+    if (access(path, R_OK) != 0)
+        return fail(err, KL_ENOENT, "cannot open %s", path);
     kl_model_opts def;
     model_opts_copy(&def, opt);
     opt = &def;

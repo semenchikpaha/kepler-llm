@@ -8,6 +8,10 @@
 #define KLLM_SAMPLER_H
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct {
     float temp;            // <= 0 => greedy (argmax after penalty)
     int   top_k;           // <= 0 => whole candidate window (max(top_k,1024))
@@ -40,5 +44,9 @@ int sp_sample_allow(const float *logits, int n, const int *hist, int n_hist,
 // splitmix64 step and a uniform float in [0,1).
 uint64_t sp_splitmix64(uint64_t *state);
 float    sp_rng_f32(uint64_t *state);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

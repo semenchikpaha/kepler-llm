@@ -348,6 +348,23 @@ with Model("model.gguf", n_ctx=4096) as m:
 `$(PREFIX)/lib/kepler-llm/lib` в `LD_LIBRARY_PATH`, если префикс не
 системный). `make python-test` гоняет CPU-only проверки.
 
+## C++
+
+`include/kepler.hpp` — header-only обёртка C++17 над тем же C API. Хэндлы
+move-only, ошибки бросаются как `kepler::Error` с кодом `kl_status`:
+
+```cpp
+#include <kepler.hpp>
+
+kepler::Model model("model.gguf");
+kepler::Session s(model);
+auto ids = s.encode("The capital of France is");
+std::string out = s.generate(ids, kepler::sample_params(0.0f), 16);
+```
+
+`make test` запускает `tests/test_kepler_cpp` (без GPU и модели), а
+`make install` кладёт заголовок рядом с `kepler.h`.
+
 ## Документация
 
 | файл | о чём |

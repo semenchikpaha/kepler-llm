@@ -10,6 +10,8 @@
 
 CC      ?= cc
 CFLAGS  ?= -O2 -g
+CXX     ?= c++
+CXXFLAGS ?= -O2 -g -std=c++17
 # Host SIMD: SSE4.1 is what the int8/fused-dot helpers use, and it is the
 # default so one binary runs on every CPU from Nehalem (2008) on. AVX gave no
 # measurable gain on the reference Ivy Bridge (`make avx` opts in). For older
@@ -17,6 +19,7 @@ CFLAGS  ?= -O2 -g
 # runtime and takes its scalar dot path.
 ARCHFLAGS ?= -msse4.1
 CFLAGS  += $(ARCHFLAGS) -pthread -Iinclude -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation
+CXXFLAGS += -Iinclude -Wall -Wextra
 LDLIBS  += -ldl -lm -pthread
 
 PY      ?= python3
@@ -67,7 +70,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_kepler_cpp tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied
 
 OPS_PTX := kernels/ops.ptx
 
@@ -254,6 +257,10 @@ tests/test_config: tests/test_config.c $(OBJ_CORE)
 tests/test_kl_err: tests/test_kl_err.c src/kepler.o $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+# C++17 header-only RAII wrapper. CPU-only: no model or GPU needed.
+tests/test_kepler_cpp: tests/test_kepler_cpp.cpp include/kepler.hpp src/kepler.o $(OBJ_MODEL) $(OBJ_CORE)
+	$(CXX) $(CXXFLAGS) -o $@ $< src/kepler.o $(OBJ_MODEL) $(OBJ_CORE) $(LDLIBS)
+
 tools/budget: tools/budget.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -347,6 +354,7 @@ test: all
 	./tests/test_sessions "$(MODEL)"
 	./tests/test_kl_api "$(MODEL)"
 	./tests/test_kl_err
+	./tests/test_kepler_cpp
 	./tests/test_prefill_b "$(MODEL)"
 	./tests/test_prefill_hyb "$(MODEL)"
 	KLLM_TEST_CTX=16384 ./tests/bench_prefill "$(MODEL)" 1509
@@ -399,7 +407,7 @@ install: all lib
 	    test -d "$$d" || continue; \
 	    mkdir -p "$(LIBDIR)/$$d"; cp "$$d"/*.ptx "$(LIBDIR)/$$d/"; \
 	done
-	cp include/kepler.h include/runtime.h include/sampler.h $(LIBDIR)/include/
+	cp include/kepler.h include/kepler.hpp include/runtime.h include/sampler.h $(LIBDIR)/include/
 	cp $(LIB_SO) $(LIB_A) $(LIBDIR)/lib/
 	cp $(KEPLER_PC) $(LIBDIR)/lib/pkgconfig/
 	cp README.md README.ru.md INSTALL.md CONTRIBUTING.md CONTRIBUTORS.md LICENSE $(LIBDIR)/

@@ -350,6 +350,24 @@ automatically. After `make install`, add `$(PREFIX)/lib/kepler-llm/python` to
 `PYTHONPATH` (and `$(PREFIX)/lib/kepler-llm/lib` to `LD_LIBRARY_PATH` if the
 prefix is not a system one). `make python-test` runs the CPU-only checks.
 
+## C++
+
+`include/kepler.hpp` is a header-only C++17 wrapper over the same C API. The
+handles are move-only and errors throw `kepler::Error` carrying the
+`kl_status` code:
+
+```cpp
+#include <kepler.hpp>
+
+kepler::Model model("model.gguf");
+kepler::Session s(model);
+auto ids = s.encode("The capital of France is");
+std::string out = s.generate(ids, kepler::sample_params(0.0f), 16);
+```
+
+`make test` runs `tests/test_kepler_cpp` (no GPU or model required), and
+`make install` ships the header next to `kepler.h`.
+
 ## Documentation
 
 | file | contents |

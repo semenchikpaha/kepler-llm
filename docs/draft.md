@@ -85,8 +85,8 @@
   устройство; snapshot/prefix cache на уровне модели. 3–5 дней.
 - [x] **Биндинги.** `python/kepler` — ctypes-обёртка (Model/Session,
   device_info, generate), `make python-test`, входит в install/dist.
-  `struct_size` в opts (API 2) даёт forward-compatible ABI. C++ RAII —
-  опционально, не начато.
+  `struct_size` в opts (API 2) даёт forward-compatible ABI. C++17 RAII —
+  `include/kepler.hpp`, `tests/test_kepler_cpp` в `make test` и CI.
 
 ## P2 — инфраструктура и продукт
 
