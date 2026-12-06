@@ -57,7 +57,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels clean test lint install uninstall drift ref
+.PHONY: all kernels clean test lint fuzz install uninstall drift ref
 
 all: kernels $(BINS)
 
@@ -213,6 +213,14 @@ src/%.o: src/%.c $(wildcard include/*.h)
 
 lint: kernels $(BINS)
 	@./tools/lint_ptx kernels
+
+# Parser fuzz: ASan/UBSan build of gguf.c and its only dependency. Kept out of
+# `make test` so the normal suite stays fast; run `make fuzz` manually.
+fuzz: tools/fuzz_gguf
+	./tools/fuzz_gguf
+
+tools/fuzz_gguf: tools/fuzz_gguf.c src/gguf.c src/qfmt.c
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $^ $(LDLIBS)
 
 # Model used by the correctness tests. Override for a different GGUF:
 #   make test MODEL=/path/to/model.gguf

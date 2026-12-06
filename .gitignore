@@ -18,6 +18,7 @@ tools/ref_dump
 tools/sweep_model
 tools/tokenize
 tools/lint_ptx
+tools/fuzz_gguf
 tests/test_fmt
 tests/test_matrix
 tests/test_logits

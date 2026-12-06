@@ -1,5 +1,6 @@
 // gguf.c — minimal GGUF v3 reader.
 #include "gguf.h"
+#include "qfmt.h"
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,6 +49,26 @@ static int arr_sane(uint64_t n, size_t elem) {
     if (n > (1u << 24)) return 0;
     if (elem && n > SIZE_MAX / elem) return 0;
     return 1;
+}
+
+// Exact byte span of a tensor from its GGML type and shape. Returns -1 for a
+// type qfmt does not know (the loader rejects it before reading), or when the
+// product overflows. The block table lives in qfmt so the parser and the
+// loader cannot drift apart.
+static int tensor_bytes(const GgufTensor *t, uint64_t *out) {
+    size_t bv = qf_ggml_block_vals((int)t->type);
+    size_t bb = qf_ggml_block_bytes((int)t->type);
+    if (!bv || !bb) return -1;
+    uint64_t elems = 1;
+    for (uint32_t d = 0; d < t->nd; d++) {
+        if (elems > UINT64_MAX / t->dims[d]) return -1;
+        elems *= t->dims[d];
+    }
+    if (elems % bv) return -1;
+    uint64_t blocks = elems / bv;
+    if (blocks > UINT64_MAX / bb) return -1;
+    *out = blocks * bb;
+    return 0;
 }
 
 int gguf_open(GgufFile *g, const char *path) {
@@ -165,7 +186,7 @@ int gguf_open(GgufFile *g, const char *path) {
         if (dbad || t->nd > 4) goto fail;
         for (uint32_t d = 0; d < t->nd; d++) {
             t->dims[d] = rdu64();
-            if (t->dims[d] > INT_MAX) goto fail;
+            if (t->dims[d] == 0 || t->dims[d] > INT_MAX) goto fail;
         }
         t->type = rdu32();
         t->off = rdu64();
@@ -183,10 +204,17 @@ int gguf_open(GgufFile *g, const char *path) {
     if (pad > fsz - fp) goto fail;
     g->data_start = fp + pad;
 
-    // The tensor table must at least point inside the mapped file. The exact
-    // quantised size is format-specific and checked by the loader.
-    for (uint64_t i = 0; i < nt; i++)
-        if (g->tensors[i].off > fsz - g->data_start) goto fail;
+    // Every tensor must fit inside the mapped data section. For a known type
+    // check the whole span (offset + blocks * block_bytes), not just the
+    // start; an unknown type is left to the loader, which rejects it before
+    // reading a single byte.
+    uint64_t data_size = fsz - g->data_start;
+    for (uint64_t i = 0; i < nt; i++) {
+        GgufTensor *t = &g->tensors[i];
+        if (t->off > data_size) goto fail;
+        uint64_t bytes;
+        if (!tensor_bytes(t, &bytes) && bytes > data_size - t->off) goto fail;
+    }
     return 0;
 
 fail:
