@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: make -j"$(nproc)"
+      - name: Library
+        run: make lib && make smoke
       - name: CLI smoke test
         run: |
           ./tools/kepler --help >/dev/null

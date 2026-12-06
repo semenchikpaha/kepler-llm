@@ -1,0 +1,11 @@
+prefix=${pcfiledir}/../../../..
+exec_prefix=${prefix}
+libdir=${pcfiledir}/..
+includedir=${pcfiledir}/../../include
+
+Name: kepler
+Description: LLM inference for old NVIDIA GPUs (Kepler and newer), no CUDA toolkit
+Version: @VERSION@
+Libs: -L${libdir} -lkepler
+Libs.private: -ldl -lm -pthread
+Cflags: -I${includedir}

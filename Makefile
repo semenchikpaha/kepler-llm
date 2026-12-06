@@ -35,6 +35,15 @@ SRC_MODEL := src/model.c src/runtime.c src/sampler.c src/forward_cpu.c src/forwa
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
 
+# ---- libkepler (stage 0) -----------------------------------------------
+# A shared/static library around the current Runtime. PIC objects are built
+# separately so the normal tool build keeps its flags untouched.
+LIB_OBJ := $(SRC_MODEL:.c=.pic.o) $(SRC_CORE:.c=.pic.o) src/kepler.pic.o
+LIB_SO  := lib/libkepler.so
+LIB_A   := lib/libkepler.a
+LIB_VERSION := 0.1.0
+KEPLER_PC   := lib/pkgconfig/kepler.pc
+
 FMTS    := q4 q4k q5k q6k q8
 CONFIGS ?= 1:2 1:4 2:2 2:4 4:2 4:4 4:8 8:2 8:4
 # batched kernels keep B*R <= 8 live accumulators; B*R > 8 uses the folded
@@ -57,7 +66,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels clean test lint fuzz install uninstall drift ref
+.PHONY: all kernels clean test lint fuzz lib smoke install uninstall drift ref
 
 all: kernels $(BINS)
 
@@ -211,6 +220,31 @@ tools/budget: tools/budget.c $(OBJ_MODEL) $(OBJ_CORE)
 src/%.o: src/%.c $(wildcard include/*.h)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# PIC variants go only into libkepler; the tools keep the plain objects.
+src/%.pic.o: src/%.c $(wildcard include/*.h)
+	$(CC) $(CFLAGS) -fPIC -c -o $@ $<
+
+$(LIB_SO): $(LIB_OBJ)
+	@mkdir -p lib
+	$(CC) -shared -Wl,-soname,libkepler.so -o $@ $^ $(LDLIBS)
+
+$(LIB_A): $(LIB_OBJ)
+	@mkdir -p lib
+	ar rcs $@ $^
+
+$(KEPLER_PC): kepler.pc.in Makefile
+	@mkdir -p $(dir $@)
+	sed -e 's|@VERSION@|$(LIB_VERSION)|g' $< > $@
+
+# One shared and one static library around the current Runtime, plus the
+# pkg-config file. Stage 0: one model and one session per process.
+lib: $(LIB_SO) $(LIB_A) $(KEPLER_PC)
+
+# ctypes smoke test: loads the .so, checks the version and that the Runtime
+# symbols are exported. With KLLM_MODEL set it also loads a model.
+smoke: lib kernels
+	$(PY) tools/smoke_lib.py $(LIB_SO)
+
 lint: kernels $(BINS)
 	@./tools/lint_ptx kernels
 
@@ -278,14 +312,19 @@ dist: all
 	rm -rf $(DIST)
 	@ls -lh $(DIST).tar.gz
 
-install: all
+install: all lib
 	mkdir -p $(PREFIX)/bin $(LIBDIR)/bin $(LIBDIR)/kernels
+	mkdir -p $(LIBDIR)/include $(LIBDIR)/lib/pkgconfig
 	cp tools/kepler tools/chat tools/serve tools/engine tools/tokenize $(LIBDIR)/bin/
 	cp kernels/*.ptx $(LIBDIR)/kernels/
+	cp include/kepler.h include/runtime.h include/sampler.h $(LIBDIR)/include/
+	cp $(LIB_SO) $(LIB_A) $(LIBDIR)/lib/
+	cp $(KEPLER_PC) $(LIBDIR)/lib/pkgconfig/
 	cp README.md README.ru.md INSTALL.md CONTRIBUTING.md CONTRIBUTORS.md LICENSE $(LIBDIR)/
 	cp -r docs $(LIBDIR)/
 	for t in kepler chat serve engine tokenize; do ln -sf $(LIBDIR)/bin/$$t $(PREFIX)/bin/$$t; done
 	@echo "installed into $(LIBDIR); binaries linked from $(PREFIX)/bin"
+	@echo "libkepler: pkg-config --define-prefix --cflags --libs $(LIBDIR)/lib/pkgconfig/kepler.pc"
 
 uninstall:
 	rm -f $(PREFIX)/bin/kepler $(PREFIX)/bin/chat $(PREFIX)/bin/serve \
@@ -295,4 +334,5 @@ uninstall:
 .PHONY: dist
 
 clean:
-	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(BINS) kernels/*.ptx
+	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(BINS) kernels/*.ptx
+	rm -rf lib

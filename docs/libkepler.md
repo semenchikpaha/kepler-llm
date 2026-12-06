@@ -175,12 +175,41 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
 
 ## Этапы
 
-### 0. Ядро как библиотека (1–2 дня)
+### 0. Ядро как библиотека — сделано
 
-Без разреза структур: `libkepler.so`/`.a`, один публичный `kepler.h`,
-`make lib`, `kepler.pc`, установка в `PREFIX`. Внутри — сегодняшний
-`Runtime`, с честным комментарием «одна модель и одна сессия на процесс».
-Сразу даёт встраивание и ctypes-смоук-тест.
+`libkepler.so`/`.a`, один публичный `kepler.h` (включает `runtime.h` и
+`sampler.h`), `make lib`, `kepler.pc`, установка в `PREFIX`. Внутри —
+сегодняшний `Runtime`, с честным комментарием «одна модель и одна сессия
+на процесс».
+
+```sh
+make lib                       # lib/libkepler.{so,a}, lib/pkgconfig/kepler.pc
+make smoke                     # ctypes: смоук без модели
+KLLM_MODEL=model.gguf make smoke   # ctypes: загрузить и освободить модель
+```
+
+```c
+#include <kepler.h>
+Runtime *rt = rt_new("model.gguf", 4096);
+```
+
+```sh
+# встраивание в другой проект
+cc $(pkg-config --cflags kepler) app.c $(pkg-config --libs kepler)
+```
+
+```python
+import ctypes
+lib = ctypes.CDLL("libkepler.so")
+lib.kepler_version.restype = ctypes.c_char_p
+print(lib.kepler_version())
+```
+
+Ядра ищутся в таком порядке: `$KLLM_KERNELS`, рядом с исполняемым файлом,
+рядом с `libkepler.so` (через `dladdr`), затем дефолт `kernels`. Поэтому
+установленная библиотека работает и из Python, и из чужого приложения без
+`cd` в каталог сборки. `kepler.pc` переносимый (`${pcfiledir}`), так что
+`make install PREFIX=...` не ломает пути.
 
 ### 1. Разрез `QwGpu`: модель / сессия / устройство (3–5 дней)
 

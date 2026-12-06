@@ -1,4 +1,5 @@
 // gpu.c — minimal libcuda driver wrapper (no CUDA toolkit needed).
+#define _GNU_SOURCE   // dladdr(), for locating kernels next to libkepler.so
 #include "gpu.h"
 #include "launch_plan.h"
 #include <stdio.h>
@@ -184,27 +185,60 @@ const char *gpu_shape_cfg(qfmt_t f, int M, int K, int *R, int *W) {
 #define KLLM_KERNELS_DIR "kernels"
 #endif
 
-// PTX directory: "kernels" when run from the build tree, otherwise next to
-// (or one level above) the executable, so an installed/symlinked `kepler`
-// works from any working directory.
+static int dir_readable(const char *d) { return d && *d && access(d, R_OK) == 0; }
+
+// Check `base + rel` for a kernels directory; returns 1 and writes `out` on a
+// hit. `rels` are tried in order.
+static int probe_rels(const char *base, char *out, size_t cap) {
+    static const char *rels[] = { "/kernels", "/../kernels", "/../kernels-llm/kernels" };
+    for (size_t i = 0; i < sizeof rels / sizeof rels[0]; i++) {
+        char cand[4200];
+        snprintf(cand, sizeof cand, "%s%s", base, rels[i]);
+        if (dir_readable(cand)) { snprintf(out, cap, "%s", cand); return 1; }
+    }
+    return 0;
+}
+
+// PTX directory. Resolution order:
+//   1. $KLLM_KERNELS (explicit override, needed when embedding the .so);
+//   2. next to / one level above the executable (installed `kepler`);
+//   3. next to / one level above libkepler.so (Python/ctypes, any client).
+// The compile-time KLLM_KERNELS_DIR is the fallback, i.e. "kernels" in the
+// build tree.
 const char *kllm_kernels_dir(void) {
     static char buf[4096];
     static int done;
     if (done) return buf;
     done = 1;
+
+    const char *env = getenv("KLLM_KERNELS");
+    if (dir_readable(env)) { snprintf(buf, sizeof buf, "%s", env); return buf; }
+
     snprintf(buf, sizeof buf, "%s", KLLM_KERNELS_DIR);
+
     char exe[4096];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (n <= 0) return buf;
-    exe[n] = 0;
-    char *slash = strrchr(exe, '/');
-    if (!slash) return buf;
-    *slash = 0;
-    static const char *rels[] = { "/kernels", "/../kernels", "/../kernels-llm/kernels" };
-    for (size_t i = 0; i < sizeof rels / sizeof rels[0]; i++) {
-        char cand[4200];
-        snprintf(cand, sizeof cand, "%s%s", exe, rels[i]);
-        if (access(cand, R_OK) == 0) { snprintf(buf, sizeof buf, "%s", cand); break; }
+    if (n > 0) {
+        exe[n] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            if (probe_rels(exe, buf, sizeof buf)) return buf;
+        }
+    }
+
+    // Embedding: the host executable is python or some app, so look relative
+    // to this shared object instead. dladdr does not resolve for a static
+    // build; the exe probe above already covers that case.
+    Dl_info info;
+    if (dladdr((void *)kllm_kernels_dir, &info) && info.dli_fname && info.dli_fname[0]) {
+        char so[4096];
+        snprintf(so, sizeof so, "%s", info.dli_fname);
+        char *slash = strrchr(so, '/');
+        if (slash) {
+            *slash = 0;
+            if (probe_rels(so, buf, sizeof buf)) return buf;
+        }
     }
     return buf;
 }

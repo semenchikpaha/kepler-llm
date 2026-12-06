@@ -7,9 +7,10 @@
 
 ## P1 — следующее
 
-- [ ] **libkepler, этап 0.** Упаковать текущий `Runtime` в
-  `libkepler.so`/`.a` + публичный `kepler.h`, `make lib`, `kepler.pc`,
-  ctypes-смоук. 1–2 дня. Детали — `libkepler.md`.
+- [x] **libkepler, этап 0.** `libkepler.so`/`.a`, `kepler.h`, `make lib`,
+  переносимый `kepler.pc`, `make smoke` (ctypes), установка в `PREFIX`.
+  Внутри — текущий `Runtime`: одна модель и одна сессия на процесс.
+  Детали — `libkepler.md`.
 - [ ] **Qwen3.8: swish-гейт.** В `attn_decode` гейт зашит как sigmoid; у
   27B в конфиге `swish`. Вынести активацию в параметр ядра и сверить с
   llama.cpp. ~20 строк.
@@ -101,6 +102,10 @@
 
 ## Сделано (чтобы не искать заново)
 
+- [x] **libkepler этап 0.** `libkepler.so`/`.a`, `kepler.h`, `make lib`,
+  `kepler.pc` (`${pcfiledir}`), `make smoke`, установка. Проверено:
+  ctypes грузит реальную модель из Python, C-клиент собирается через
+  `pkg-config`.
 - [x] Аудит сервера #1–8: `db4607f`, `77f735c` (крэш `/api/chat`, bind,
   лимит тела, экранирование `model`, OOB `j_str`, таймауты, границы GGUF,
   confine `model_dir`).
