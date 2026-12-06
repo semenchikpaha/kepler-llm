@@ -51,9 +51,10 @@ typedef struct {
     int n_ctx;          // shared max context for the model's sessions; 0 = auto
 } kl_model_opts;
 
-// Capability report for one device. Index 0 reports the GPU this process
-// drives; KLLM_DEVICE picks its CUDA index (default 0). Other indices return
-// KL_EUNSUPPORTED until one process can drive several devices at once.
+// Capability report for one CUDA device. `index` is the driver's device
+// index; every installed card can be queried. Free VRAM and graph support
+// are reported only for the device this process drives (KLLM_DEVICE, default
+// 0); other cards get 0 there.
 typedef struct {
     int index;                  // CUDA index the process is using
     int sm;                     // compute capability, e.g. 30, 86; 0 if unknown
@@ -65,6 +66,8 @@ typedef struct {
 } kl_device_info;
 
 kl_status kl_device_query(int index, kl_device_info *out, kl_error *err);
+// Number of CUDA devices the driver reports (0 when libcuda is missing).
+int       kl_device_count(void);
 
 typedef struct {
     int n_ctx;          // 0 = model context; a smaller value gives the session

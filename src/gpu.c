@@ -36,9 +36,12 @@ static int (*cuFuncGetAttribute)(int*, int, CUfunction);
 static CUresult (*cuDeviceGetAttribute)(int*, int, CUdevice);
 static CUresult (*cuMemGetInfo)(size_t*, size_t*);
 static CUresult (*cuDeviceGetName)(char*, int, CUdevice);
+static CUresult (*cuDeviceGetCount)(int*);
+static CUresult (*cuDeviceTotalMem)(size_t*, CUdevice);
 static CUdevice g_dev;
 static int g_dev_index;                 // index chosen by KLLM_DEVICE
 static int g_inited;
+static int g_driver_loaded;
 
 // ---- optional stream / graph support (CUDA 11+) -------------------------
 typedef void *CUstream; typedef void *CUgraph; typedef void *CUgraphExec;
@@ -316,8 +319,12 @@ static void parse_cfg(void) {
     }
 }
 
-int gpu_init(void) {
-    if (g_inited) return 0;
+// Load libcuda and the driver entry points. Idempotent; a failed load is not
+// retried (the driver is either there or not). Device queries (enumeration,
+// name, SM) use this path too, so they work before a context exists.
+static int load_driver(void) {
+    if (g_driver_loaded) return culib ? 0 : -1;
+    g_driver_loaded = 1;
     culib = dlopen("libcuda.so.1", RTLD_NOW);
     if (!culib) { snprintf(errbuf, sizeof errbuf, "%s", dlerror()); return -1; }
     #define G(v) v = csym(#v)
@@ -330,9 +337,20 @@ int gpu_init(void) {
     G(cuLaunchKernel); G(cuCtxSynchronize); G(cuFuncGetAttribute);
     cuMemGetInfo = csym("cuMemGetInfo_v2");
     cuDeviceGetName = csym("cuDeviceGetName");
-    #undef G
-    // Optional: capability discovery. Older drivers may not expose it.
+    cuDeviceGetCount = dlsym(culib, "cuDeviceGetCount");
+    cuDeviceTotalMem = dlsym(culib, "cuDeviceTotalMem_v2");
     cuDeviceGetAttribute = dlsym(culib, "cuDeviceGetAttribute");
+    #undef G
+    if (!cuInit || !cuDeviceGet || !cuCtxCreate || !cuModuleLoadData || !cuModuleGetFunction ||
+        !cuMemAlloc || !cuMemcpyHtoD || !cuMemcpyDtoH || !cuLaunchKernel || !cuCtxSynchronize)
+        return -1;
+    return 0;
+}
+
+int gpu_init(void) {
+    if (g_inited) return 0;
+    if (load_driver()) return -1;
+    // Optional: graph capture. Older drivers may not expose it.
     cuStreamCreate = dlsym(culib, "cuStreamCreate_v2");
     if (!cuStreamCreate) cuStreamCreate = dlsym(culib, "cuStreamCreate");
     cuStreamDestroy = dlsym(culib, "cuStreamDestroy_v2");
@@ -346,8 +364,6 @@ int gpu_init(void) {
     cuGraphLaunch = dlsym(culib, "cuGraphLaunch");
     cuGraphExecDestroy = dlsym(culib, "cuGraphExecDestroy");
     cuGraphDestroy = dlsym(culib, "cuGraphDestroy");
-    if (!cuInit || !cuDeviceGet || !cuCtxCreate || !cuModuleLoadData || !cuModuleGetFunction ||
-        !cuMemAlloc || !cuMemcpyHtoD || !cuMemcpyDtoH || !cuLaunchKernel || !cuCtxSynchronize) return -1;
     CUdevice dev; CUcontext ctx;
     CUresult rc = cuInit(0);
     if (rc) {
@@ -416,6 +432,51 @@ int gpu_device_caps(int *sm, int *n_sm) {
 }
 
 int gpu_device_index(void) { return gpu_init() ? 0 : g_dev_index; }
+
+// Number of CUDA devices the driver reports (0 when libcuda is missing).
+int gpu_device_count(void) {
+    if (load_driver()) return 0;
+    if (cuInit(0)) return 0;
+    int n = 0;
+    if (!cuDeviceGetCount || cuDeviceGetCount(&n)) return 0;
+    return n;
+}
+
+// Stateless query of any installed device: no context is created, so this is
+// safe for indices the process does not drive. name/sm/n_sm/total may be NULL.
+// Free VRAM is only meaningful for the active device and is left to
+// gpu_mem_info().
+int gpu_query_device(int index, char *name, int cap, int *sm, int *n_sm,
+                     unsigned long long *total_b) {
+    if (load_driver()) return -1;
+    CUresult rc = cuInit(0);
+    if (rc) { snprintf(errbuf, sizeof errbuf, "cuInit failed: %d", (int)rc); return -1; }
+    int count = 0;
+    if (cuDeviceGetCount && cuDeviceGetCount(&count) == 0 &&
+        (index < 0 || index >= count)) {
+        snprintf(errbuf, sizeof errbuf, "no CUDA device %d (%d present)", index, count);
+        return -1;
+    }
+    CUdevice dev;
+    if (cuDeviceGet(&dev, index)) {
+        snprintf(errbuf, sizeof errbuf, "no CUDA device %d", index);
+        return -1;
+    }
+    if (name && cap > 0 && cuDeviceGetName) cuDeviceGetName(name, cap, dev);
+    int major = 0, minor = 0, nm = 0;
+    if (cuDeviceGetAttribute) {
+        cuDeviceGetAttribute(&major, 75, dev);
+        cuDeviceGetAttribute(&minor, 76, dev);
+        cuDeviceGetAttribute(&nm, 16, dev);
+    }
+    if (sm) *sm = major * 10 + minor;
+    if (n_sm) *n_sm = nm;
+    if (total_b && cuDeviceTotalMem) {
+        size_t t = 0;
+        if (!cuDeviceTotalMem(&t, dev)) *total_b = t;
+    }
+    return 0;
+}
 
 int gpu_graph_supported(void) {
     return cuStreamBeginCapture && cuStreamEndCapture && cuGraphLaunch &&

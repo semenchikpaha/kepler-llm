@@ -154,8 +154,12 @@ typedef struct {
     unsigned long long vram_total, vram_free;
 } kl_device_info;
 kl_status kl_device_query(int index, kl_device_info *out, kl_error *err);
-// index 0 = the GPU this process drives; $KLLM_DEVICE selects its CUDA index
-// (default 0). Другие индексы пока KL_EUNSUPPORTED: один процесс — одна карта.
+int       kl_device_count(void);
+// index — индекс CUDA-устройства; перечисляются все установленные карты,
+// контекст не создаётся. $KLLM_DEVICE выбирает, какую карту ведёт процесс
+// (по умолчанию 0). vram_free/has_graphs заполняются только для неё;
+// несуществующий индекс — KL_ENOENT. Один процесс по-прежнему ведёт одну
+// карту, но может сообщить о всех.
 
 typedef struct { int use_gpu, n_gpu_layers, n_ctx; } kl_model_opts;
 typedef struct { int n_ctx, n_threads, kv_k, kv_v; } kl_session_opts;

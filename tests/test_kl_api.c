@@ -38,19 +38,28 @@ int main(int argc, char **argv) {
     int V = kl_model_n_vocab(m);
     if (V <= 0) { printf("  FAIL vocab=%d\n", V); fails++; }
 
-    // Device report: index 0 names the process device; any other index is
-    // rejected until a process can drive several cards.
-    kl_device_info di;
-    if (kl_device_query(0, &di, &err) == KL_OK) {
-        printf("  device %d: %s sm=%d sms=%d graphs=%d\n",
-               di.index, di.name, di.sm, di.n_sm, di.has_graphs);
-        if (di.index != gpu_device_index() || !di.name[0])
-            { printf("  FAIL device report\n"); fails++; }
-    } else if (kl_model_on_gpu(m)) {
-        printf("  FAIL device query: %s\n", err.msg); fails++;
+    // Device report: every installed card enumerates; free VRAM and graphs
+    // are only meaningful for the device this process drives.
+    int ndev = kl_device_count();
+    printf("  devices: %d (process drives %d)\n", ndev, gpu_device_index());
+    int active = gpu_device_index();
+    for (int i = 0; i < ndev; i++) {
+        kl_device_info di;
+        if (kl_device_query(i, &di, &err) != KL_OK) {
+            printf("  FAIL device %d: %s\n", i, err.msg); fails++; continue;
+        }
+        if (!di.name[0] || di.index != i || di.vram_total == 0) {
+            printf("  FAIL device %d report\n", i); fails++;
+        }
+        if (i == active && (!di.has_graphs || di.vram_free == 0 || di.vram_free > di.vram_total)) {
+            printf("  FAIL active device %d free/graphs\n", i); fails++;
+        }
     }
-    if (kl_device_query(1, &di, &err) != KL_EUNSUPPORTED)
-        { printf("  FAIL device 1 should be unsupported\n"); fails++; }
+    kl_device_info di;
+    if (kl_model_on_gpu(m) && ndev > 0 && kl_device_query(active, &di, &err) != KL_OK)
+        { printf("  FAIL device query: %s\n", err.msg); fails++; }
+    if (kl_device_query(ndev, &di, &err) != KL_ENOENT)
+        { printf("  FAIL device %d should not exist\n", ndev); fails++; }
 
     kl_session_opts so;
     kl_session_opts_default(&so);

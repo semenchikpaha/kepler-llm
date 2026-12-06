@@ -86,19 +86,26 @@ static void env_restore(SavedEnv *s) {
 
 // ---- device ---------------------------------------------------------------
 
+int kl_device_count(void) { return gpu_device_count(); }
+
 kl_status kl_device_query(int index, kl_device_info *out, kl_error *err) {
     if (!out) return fail(err, KL_EINVAL, "out is required");
     memset(out, 0, sizeof *out);
-    if (index != 0)
-        return fail(err, KL_EUNSUPPORTED,
-                    "only the process device is queryable: index 0 reports the GPU "
-                    "selected by KLLM_DEVICE");
-    if (gpu_device_name(out->name, (int)sizeof out->name) != 0)
-        return fail(err, KL_EGPU, "no CUDA device: %s", gpu_last_error());
-    out->index = gpu_device_index();
-    gpu_device_caps(&out->sm, &out->n_sm);
-    gpu_mem_info(&out->vram_free, &out->vram_total);
-    out->has_graphs = gpu_graph_supported();
+    if (index < 0) return fail(err, KL_EINVAL, "device index must be >= 0");
+    if (!gpu_device_count())
+        return fail(err, KL_EGPU, "no CUDA device: %s",
+                    gpu_last_error()[0] ? gpu_last_error() : "libcuda not found");
+    if (gpu_query_device(index, out->name, (int)sizeof out->name,
+                         &out->sm, &out->n_sm, &out->vram_total))
+        return fail(err, KL_ENOENT, "%s", gpu_last_error());
+    out->index = index;
+    // Free VRAM and graph capture are per process context: only the device
+    // this process drives can report them. Other cards still enumerate.
+    int active = gpu_device_index();
+    if (index == active) {
+        gpu_mem_info(&out->vram_free, &out->vram_total);
+        out->has_graphs = gpu_graph_supported();
+    }
     return ok(err);
 }
 

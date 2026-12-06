@@ -55,7 +55,7 @@ def main() -> int:
 
     need = [
         "kl_model_load", "kl_model_unref", "kl_model_n_vocab",
-        "kl_model_state_bytes", "kl_device_query",
+        "kl_model_state_bytes", "kl_device_query", "kl_device_count",
         "kl_session_new", "kl_session_free", "kl_session_reset",
         "kl_prefill", "kl_feed", "kl_sample", "kl_logits", "kl_generate",
         "rt_new", "rt_free", "rt_model_load", "rt_model_free",
@@ -94,10 +94,14 @@ def main() -> int:
         lib.kl_device_query.argtypes = [ctypes.c_int, ctypes.POINTER(KlDeviceInfo),
                                         ctypes.POINTER(KlError)]
         lib.kl_device_query.restype = ctypes.c_int
+        lib.kl_device_count.restype = ctypes.c_int
+        ndev = lib.kl_device_count()
+        print(f"smoke: {ndev} CUDA device(s)")
         di = KlDeviceInfo()
-        if lib.kl_device_query(0, ctypes.byref(di), ctypes.byref(err)) == 0:
-            print(f"smoke: device {di.name.decode()}: sm={di.sm} sms={di.n_sm} "
-                  f"graphs={di.has_graphs} vram={di.vram_total >> 20}MB")
+        for i in range(ndev):
+            if lib.kl_device_query(i, ctypes.byref(di), ctypes.byref(err)) == 0:
+                print(f"smoke: device {i} {di.name.decode()}: sm={di.sm} sms={di.n_sm} "
+                      f"graphs={di.has_graphs} vram={di.vram_total >> 20}MB")
 
         mdl = ctypes.c_void_p()
         rc = lib.kl_model_load(model.encode(), ctypes.byref(opt),

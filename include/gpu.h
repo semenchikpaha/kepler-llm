@@ -21,6 +21,12 @@ int  gpu_device_name(char *out, int cap);
 int  gpu_device_caps(int *sm, int *n_sm);
 // CUDA device index this process drives (KLLM_DEVICE, default 0).
 int  gpu_device_index(void);
+// Devices the driver reports, and a stateless per-index query. The query
+// creates no context, so it is safe for cards this process does not drive;
+// free VRAM is only meaningful for the active device (gpu_mem_info).
+int  gpu_device_count(void);
+int  gpu_query_device(int index, char *name, int cap, int *sm, int *n_sm,
+                      unsigned long long *total_b);
 // 1 when the driver exports the stream-capture / graph entry points.
 int  gpu_graph_supported(void);
 int  gpu_upload(GpuTensor *g, const QTensor *t);
