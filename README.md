@@ -297,6 +297,11 @@ GTX 960, `61` for GTX 1060 / 1080 Ti / P102-100 / P106, and `75`/`86` for
 newer cards (with a matching newer driver). Only `sm_30` is validated on real
 hardware here; reports from other cards are very welcome.
 
+On a multi-GPU host `kepler doctor` lists every CUDA device and marks the one
+`KLLM_DEVICE` selects. One process drives one card (`--device N` or
+`KLLM_DEVICE=N`); run one server per card to use several at once, each with
+its own port and model.
+
 ## Environment variables
 
 | variable | meaning |
