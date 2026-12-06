@@ -1,5 +1,7 @@
 // gguf.c — minimal GGUF v3 reader.
 #include "gguf.h"
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,16 +10,27 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 
-static uint8_t *fb; static size_t fp;
-static void rd(void *p, size_t n) { memcpy(p, fb + fp, n); fp += n; }
-static uint16_t rdu16(void) { uint16_t v; rd(&v, 2); return v; }
-static uint32_t rdu32(void) { uint32_t v; rd(&v, 4); return v; }
-static uint64_t rdu64(void) { uint64_t v; rd(&v, 8); return v; }
+// Everything below reads from an mmap'ed file that may be truncated or
+// malicious. `fsz` is the hard end; a single out-of-range read poisons the
+// parse (`dbad`) so the rest of gguf_open bails out instead of following a
+// wild pointer.
+static uint8_t *fb; static size_t fp, fsz;
+static int dbad;
+
+static int rd(void *p, size_t n) {
+    if (dbad || n > fsz - fp) { dbad = 1; return -1; }
+    memcpy(p, fb + fp, n); fp += n;
+    return 0;
+}
+static uint32_t rdu32(void) { uint32_t v = 0; rd(&v, 4); return v; }
+static uint64_t rdu64(void) { uint64_t v = 0; rd(&v, 8); return v; }
 
 static char *rdstr(void) {
     uint64_t n = rdu64();
-    char *s = malloc(n + 1);
-    rd(s, n); s[n] = 0;
+    if (dbad || n > (uint64_t)(fsz - fp)) { dbad = 1; return NULL; }
+    char *s = malloc((size_t)n + 1);
+    if (!s) { dbad = 1; return NULL; }
+    rd(s, (size_t)n); s[n] = 0;
     return s;
 }
 
@@ -29,6 +42,12 @@ static size_t scalar_size(uint32_t t) {
         case 10: case 11: case 12: return 8;
         default: return 0;
     }
+}
+
+static int arr_sane(uint64_t n, size_t elem) {
+    if (n > (1u << 24)) return 0;
+    if (elem && n > SIZE_MAX / elem) return 0;
+    return 1;
 }
 
 int gguf_open(GgufFile *g, const char *path) {
@@ -51,55 +70,71 @@ int gguf_open(GgufFile *g, const char *path) {
     if (!g->data) {
         FILE *f = fopen(path, "rb");
         if (!f) { perror(path); return -1; }
-        fseek(f, 0, SEEK_END); g->size = ftell(f); fseek(f, 0, SEEK_SET);
+        fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+        if (sz <= 0) { fclose(f); return -1; }
+        g->size = (size_t)sz;
         g->data = malloc(g->size);
         if (!g->data || fread(g->data, 1, g->size, f) != g->size) { fclose(f); return -1; }
         fclose(f);
     }
-    fb = g->data; fp = 0;
+    fb = g->data; fp = 0; fsz = g->size; dbad = 0;
     char magic[4]; rd(magic, 4);
-    if (memcmp(magic, "GGUF", 4)) { fprintf(stderr, "not a gguf\n"); return -1; }
+    if (dbad || memcmp(magic, "GGUF", 4)) { fprintf(stderr, "not a gguf\n"); goto fail; }
     uint32_t ver = rdu32();
-    if (ver < 2 || ver > 3) { fprintf(stderr, "gguf v%u unsupported\n", ver); return -1; }
+    if (dbad || ver < 2 || ver > 3) { fprintf(stderr, "gguf v%u unsupported\n", ver); goto fail; }
     uint64_t nt = rdu64(), nk = rdu64();
+    if (dbad || nk > (1u << 20) || nt > (1u << 20) || nk > fsz / 8) goto fail;
+    g->kv = calloc(nk ? (size_t)nk : 1, sizeof(GgufKV));
+    if (!g->kv) goto fail;
     g->n_kv = (int)nk;
-    g->kv = calloc(nk ? nk : 1, sizeof(GgufKV));
     g->align = 32;
 
     for (uint64_t i = 0; i < nk; i++) {
         GgufKV *e = &g->kv[i];
         char *k = rdstr();
+        if (!k) goto fail;
         snprintf(e->key, sizeof e->key, "%s", k);
         free(k);
         e->type = rdu32();
+        if (dbad) goto fail;
         if (e->type == 8) {
             e->v.s = rdstr();
+            if (!e->v.s) goto fail;
         } else if (e->type == 9) {
             e->arr_type = rdu32();
             e->arr_n = rdu64();
+            if (dbad) goto fail;
             if (e->arr_type == 8) {
-                e->arr_str = malloc(sizeof(char*) * (e->arr_n ? e->arr_n : 1));
-                for (uint64_t j = 0; j < e->arr_n; j++) e->arr_str[j] = rdstr();
+                if (!arr_sane(e->arr_n, sizeof(char *))) goto fail;
+                e->arr_str = calloc(e->arr_n ? (size_t)e->arr_n : 1, sizeof(char *));
+                if (!e->arr_str) goto fail;
+                for (uint64_t j = 0; j < e->arr_n; j++) {
+                    e->arr_str[j] = rdstr();
+                    if (!e->arr_str[j]) goto fail;
+                }
             } else {
                 size_t ss = scalar_size(e->arr_type);
-                if (!ss) { fprintf(stderr, "bad array elem type %u\n", e->arr_type); return -1; }
-                uint8_t *raw = fb + fp;
-                fp += ss * e->arr_n;
+                if (!ss || !arr_sane(e->arr_n, ss)) { fprintf(stderr, "bad array elem type %u\n", e->arr_type); goto fail; }
+                size_t bytes = ss * (size_t)e->arr_n;
+                if (bytes > fsz - fp) goto fail;
+                uint8_t *raw = fb + fp; fp += bytes;
                 if (e->arr_type == 4 || e->arr_type == 5 || e->arr_type == 0 || e->arr_type == 7) {
-                    e->arr_u32 = malloc((e->arr_n ? e->arr_n : 1) * 4);
+                    e->arr_u32 = malloc((e->arr_n ? (size_t)e->arr_n : 1) * 4);
+                    if (!e->arr_u32) goto fail;
                     for (uint64_t j = 0; j < e->arr_n; j++) {
-                        if (e->arr_type == 4) e->arr_u32[j] = *(uint32_t*)(raw + j*4);
-                        else if (e->arr_type == 5) e->arr_u32[j] = (uint32_t)(*(int32_t*)(raw + j*4));
+                        if (e->arr_type == 4) { uint32_t v; memcpy(&v, raw + j*4, 4); e->arr_u32[j] = v; }
+                        else if (e->arr_type == 5) { int32_t v; memcpy(&v, raw + j*4, 4); e->arr_u32[j] = (uint32_t)v; }
                         else e->arr_u32[j] = raw[j];
                     }
                 } else if (e->arr_type == 6) {
-                    e->arr_f32 = malloc((e->arr_n ? e->arr_n : 1) * 4);
-                    memcpy(e->arr_f32, raw, e->arr_n * 4);
+                    e->arr_f32 = malloc((e->arr_n ? (size_t)e->arr_n : 1) * 4);
+                    if (!e->arr_f32) goto fail;
+                    memcpy(e->arr_f32, raw, bytes);
                 }
             }
         } else {
             size_t ss = scalar_size(e->type);
-            if (!ss) { fprintf(stderr, "bad kv type %u for %s\n", e->type, e->key); return -1; }
+            if (!ss || ss > fsz - fp) { fprintf(stderr, "bad kv type %u for %s\n", e->type, e->key); goto fail; }
             uint8_t *raw = fb + fp; fp += ss;
             switch (e->type) {
                 case 0: case 7: e->v.u = raw[0]; break;
@@ -116,27 +151,47 @@ int gguf_open(GgufFile *g, const char *path) {
         }
     }
     if (!strcmp(g->kv[0].key, "") ) { /* noop */ }
-    g->n_tensors = nt;
-    g->tensors = calloc(nt ? nt : 1, sizeof(GgufTensor));
+
+    g->n_tensors = (int)nt;
+    g->tensors = calloc(nt ? (size_t)nt : 1, sizeof(GgufTensor));
+    if (!g->tensors) goto fail;
     for (uint64_t i = 0; i < nt; i++) {
         GgufTensor *t = &g->tensors[i];
         char *n = rdstr();
+        if (!n) goto fail;
         snprintf(t->name, sizeof t->name, "%s", n);
         free(n);
         t->nd = rdu32();
-        for (uint32_t d = 0; d < t->nd && d < 4; d++) t->dims[d] = rdu64();
+        if (dbad || t->nd > 4) goto fail;
+        for (uint32_t d = 0; d < t->nd; d++) {
+            t->dims[d] = rdu64();
+            if (t->dims[d] > INT_MAX) goto fail;
+        }
         t->type = rdu32();
         t->off = rdu64();
+        if (dbad) goto fail;
     }
-    g->data_start = (fp + g->align - 1) / g->align * g->align;
-    // general.alignment may override
+
+    // general.alignment may override the default; it must be a sane power of
+    // two, otherwise the round-up below can divide by zero or wrap.
     for (int i = 0; i < g->n_kv; i++) {
-        if (!strcmp(g->kv[i].key, "general.alignment") && g->kv[i].type == 4) {
+        if (!strcmp(g->kv[i].key, "general.alignment") && g->kv[i].type == 4)
             g->align = g->kv[i].v.u;
-            g->data_start = (fp + g->align - 1) / g->align * g->align;
-        }
     }
+    if (g->align == 0 || g->align > (1u << 24) || (g->align & (g->align - 1))) goto fail;
+    size_t pad = (g->align - fp % g->align) % g->align;
+    if (pad > fsz - fp) goto fail;
+    g->data_start = fp + pad;
+
+    // The tensor table must at least point inside the mapped file. The exact
+    // quantised size is format-specific and checked by the loader.
+    for (uint64_t i = 0; i < nt; i++)
+        if (g->tensors[i].off > fsz - g->data_start) goto fail;
     return 0;
+
+fail:
+    gguf_close(g);
+    return -1;
 }
 
 void gguf_close(GgufFile *g) {
@@ -180,5 +235,6 @@ const char *gguf_str(GgufFile *g, const char *key) {
 }
 uint32_t *gguf_arr_u32(GgufFile *g, const char *key, uint64_t *n) {
     GgufKV *e = gguf_kv(g, key); if (!e || e->type != 9 || !e->arr_u32) return NULL;
-    if (n) *n = e->arr_n; return e->arr_u32;
+    if (n) { *n = e->arr_n; }
+    return e->arr_u32;
 }

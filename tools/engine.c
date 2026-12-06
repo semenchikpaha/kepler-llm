@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -121,7 +122,9 @@ static void json_esc(char *dst, size_t cap, const char *src) {
 
 static int read_header(int fd, char *buf, int cap) {
     int n = 0;
+    time_t deadline = time(NULL) + 30;   // total: a dribbling client cannot pin us
     while (n < cap - 1) {
+        if (time(NULL) > deadline) return -1;
         ssize_t r = read(fd, buf + n, 1);
         if (r <= 0) return -1;
         n++;
@@ -177,7 +180,9 @@ static int read_body(int fd, char **out, size_t *outlen, long len) {
     char *b = malloc((size_t)len + 1);
     if (!b) return -1;
     size_t got = 0;
+    time_t deadline = time(NULL) + 120;
     while (got < (size_t)len) {
+        if (time(NULL) > deadline) { free(b); return -1; }
         ssize_t r = read(fd, b + got, (size_t)len - got);
         if (r <= 0) { if (errno == EINTR) continue; free(b); return -1; }
         got += (size_t)r;
@@ -204,6 +209,13 @@ static int port_free(int port) {
 static int pick_port(int start) {
     for (int p = start; p < start + 200; p++) if (port_free(p)) return p;
     return -1;
+}
+
+// Do not let a stalled client hold the accept loop (slowloris).
+static void sock_timeouts(int fd) {
+    struct timeval rv = { 30, 0 }, sv = { 60, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rv, sizeof rv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sv, sizeof sv);
 }
 
 static int connect_local(int port) {
@@ -257,20 +269,36 @@ static int ci_find(const char *hay, const char *needle) {
     return 0;
 }
 
+// A client-supplied path is only accepted if it resolves inside model_dir.
+// Without this, "model": "/etc/passwd" made the engine open (and try to parse)
+// any readable file on the host.
+static int path_under_model_dir(const char *path, char *out, size_t cap) {
+    char dir[4096], real[4096];
+    if (!g_kc.model_dir[0] || !realpath(g_kc.model_dir, dir)) return -1;
+    if (!realpath(path, real)) return -1;
+    size_t dl = strlen(dir);
+    if (strncmp(real, dir, dl) != 0) return -1;
+    if (real[dl] != '/' && real[dl] != 0) return -1;
+    if (strlen(real) >= cap) return -1;
+    snprintf(out, cap, "%s", real);
+    return 0;
+}
+
 // Resolve a client-supplied model name to a path. Returns 0 on success.
 static int resolve_model(const char *want, char *out, size_t cap) {
-    if (want && strchr(want, '/')) {
-        if (access(want, R_OK) == 0) { snprintf(out, cap, "%s", want); return 0; }
-        return -1;
-    }
+    if (want && strchr(want, '/'))
+        return path_under_model_dir(want, out, cap);
     scan_models();
     if (want && *want) {
+        // Entries come from readdir, but a symlink inside model_dir can still
+        // point outside it, so re-check the resolved path.
         for (int i = 0; i < g_nent; i++)
-            if (!strcmp(g_ent[i].name, want)) { snprintf(out, cap, "%s", g_ent[i].path); return 0; }
+            if (!strcmp(g_ent[i].name, want))
+                return path_under_model_dir(g_ent[i].path, out, cap);
         int hits = 0, first = -1;
         for (int i = 0; i < g_nent; i++)
             if (ci_find(g_ent[i].name, want)) { hits++; if (first < 0) first = i; }
-        if (hits == 1) { snprintf(out, cap, "%s", g_ent[first].path); return 0; }
+        if (hits == 1) return path_under_model_dir(g_ent[first].path, out, cap);
         return -1;
     }
     if (g_kc.model[0]) {
@@ -577,6 +605,7 @@ int main(int argc, char **argv) {
         if (!(pfd.revents & POLLIN)) continue;
         int c = accept(g_srv, NULL, NULL);
         if (c < 0) continue;
+        sock_timeouts(c);
 
         char head[8192], target[1024], ctype[128];
         if (read_header(c, head, sizeof head) < 0) { close(c); continue; }

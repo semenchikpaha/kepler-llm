@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <poll.h>
@@ -479,7 +480,9 @@ static char *j_arr_str_next(J *arr) {
 // ---- HTTP ----
 static int read_header(int fd, char *buf, size_t cap) {
     size_t n = 0;
+    time_t deadline = time(NULL) + 30;   // total, not per-read: no slowloris
     while (n + 3 < cap) {
+        if (time(NULL) > deadline) return -1;
         char c;
         if (read(fd, &c, 1) <= 0) return -1;
         buf[n++] = c;
@@ -515,7 +518,9 @@ static int read_body(int fd, char **buf, size_t *len, size_t cl) {
     char *b = malloc(cl + 1);          // always NUL-terminated for the JSON parsers
     if (!b) return -1;
     size_t got = 0;
+    time_t deadline = time(NULL) + 120;
     while (got < cl) {
+        if (time(NULL) > deadline) { free(b); return -1; }
         ssize_t r = read(fd, b + got, cl - got);
         if (r <= 0) {
             if (r < 0 && errno == EINTR) continue;
@@ -1240,6 +1245,15 @@ static int handle_embed(int fd, const char *body, size_t blen, int mode) {
     return rc;
 }
 
+// A client that opens a connection and dribbles bytes must not pin the single
+// accept loop forever. Reads (header + body) time out at 30 s; writes get a
+// longer budget so a slow reader can still drain a streamed answer.
+static void sock_timeouts(int fd) {
+    struct timeval rv = { 30, 0 }, sv = { 60, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rv, sizeof rv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sv, sizeof sv);
+}
+
 static int srv_listen(const char *host, int port) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return -1;
@@ -1344,6 +1358,7 @@ int main(int argc, char **argv) {
         if (poll(&pfd, 1, 200) <= 0) continue;
         int c = accept(srv, NULL, NULL);
         if (c < 0) continue;
+        sock_timeouts(c);
 
         char head[8192];
         int hlen = read_header(c, head, sizeof head);
