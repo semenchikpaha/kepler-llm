@@ -8,11 +8,9 @@
 драйвер JIT-компилирует при старте. Это небольшой читаемый C-движок для старых
 GPU, которые современные стеки уже плохо поддерживают.
 
-> Документация есть на двух языках: **русский** (этот файл) и **английский**
-> ([README.md](README.md)).
+> Этот README есть на русском (этот файл) и английском ([README.md](README.md)).
 >
-> **English documentation:** [README.md](README.md) — this is the Russian
-> README; the English version is one click away.
+> **English version:** [README.md](README.md).
 >
 > **Впервые запускаете LLM?** Пошаговая инструкция для новичков, без опыта
 > Linux и программирования: [docs/beginner.ru.md](docs/beginner.ru.md).
@@ -48,7 +46,7 @@ GPU, которые современные стеки уже плохо подд
 GT 740M (GK107, 2 ГБ). На ней стоят Ubuntu 26.04.1 LTS, mainline-ядро
 `7.2.6-070206-generic` и кастомная DKMS-сборка драйвера NVIDIA `470.256.02`
 (штатный пакет 470 это ядро уже не знает), GCC 15.2. Сборка по умолчанию
-рассчитана ровно на эту базу: SSE4.1+AVX на хосте и автоопределение PTX под
+рассчитана ровно на эту базу: SSE4.1 на хосте и автоопределение PTX под
 локальную GPU. AVX2 и `sm_35` не требуются; Makefile сам запрашивает
 compute capability у `libcuda`, а `KLLM_SM` по-прежнему переопределяет цель.
 
@@ -187,8 +185,8 @@ serve -m models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
 Проверить хост и выбранный backend:
 
 ```sh
-kepler doctor -m models/Qwen3.5-0.8B-Q4_K_M.gguf
-kepler info   -m models/Qwen3.5-0.8B-Q4_K_M.gguf
+kepler doctor models/Qwen3.5-0.8B-Q4_K_M.gguf
+kepler info   models/Qwen3.5-0.8B-Q4_K_M.gguf
 ```
 
 Контекст по умолчанию — **8192 токена**, KV-кэш `q8_0`, плиточный prefill
@@ -233,8 +231,9 @@ Ollama. Статус и логи:
 `systemctl --user status kepler-serve`,
 `journalctl --user -u kepler-serve -f`.
 
-`serve` слушает все интерфейсы (`INADDR_ANY`), а не только loopback. Если
-машина не в доверенной сети, ограничьте порт файрволом.
+`serve` по умолчанию слушает `127.0.0.1`. Чтобы открыть его в локальной сети,
+задайте `host = 0.0.0.0` в `kepler.conf` или `--host 0.0.0.0`; делайте это
+только в доверенной сети и ограничивайте порт файрволом.
 
 ## Модели больше VRAM
 
@@ -258,8 +257,9 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 ## Возможности
 
 - Гибридный forward Qwen3.5: full attention + gated delta-net (GDN).
-- Кванты: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, F16/F32; типы GGUF перепаковываются
-  в GPU-нативные раскладки при загрузке.
+- Кванты: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0 для матриц, F16/F32 для норм и
+  мелких тензоров; типы GGUF перепаковываются в GPU-нативные раскладки при
+  загрузке.
 - Вся модель на GPU, только CPU или автоматический разрез GPU+CPU для моделей
   больше VRAM (`--n-gpu-layers N` фиксирует разрез).
 - Батчевый prefill, CUDA-граф на токен, argmax LM head на устройстве.
@@ -336,7 +336,7 @@ extension-модуля и отдельной сборки):
 import sys; sys.path.insert(0, "python")
 from kepler import Model, device_info
 
-print(device_info())                # все карты: имя, SM, VRAM
+print(device_info())                # карта 0: имя, SM, VRAM
 with Model("model.gguf", n_ctx=4096) as m:
     with m.session(n_ctx=2048) as s:
         print(s.generate("The capital of France is", max_tokens=16))

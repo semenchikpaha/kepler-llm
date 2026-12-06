@@ -7,14 +7,15 @@
 
 ```bash
 cd ~/kepler-llm
-make -s install          # ~/.local/bin/kepler -> tools/kepler
+make -s install          # ставит kepler в ~/.local/bin
 kepler list              # из любого каталога
 ```
 
 `make install` кладёт симлинк в `~/.local/bin` (переопределяется
-`PREFIX=...`), `make uninstall` его убирает. PATH дописан в `~/.bashrc`
-и `~/.profile`; в уже открытом терминале — `source ~/.bashrc` или новый
-терминал. PTX-ядра (`kernels/*.ptx`) ищутся относительно самого бинарника,
+`PREFIX=...`), `make uninstall` его убирает. **PATH установщик не меняет**:
+добавьте `$PREFIX/bin` в `~/.profile` или `~/.bashrc` сами (см.
+`INSTALL.md`), в уже открытом терминале — `source ~/.profile`.
+PTX-ядра (`kernels/*.ptx`) ищутся относительно самого бинарника,
 поэтому рабочий каталог не важен.
 
 ```bash

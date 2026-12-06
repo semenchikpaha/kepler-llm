@@ -8,11 +8,10 @@ kepler-llm talks to `libcuda` directly and ships its own PTX kernels, which the
 driver JIT-compiles at startup. It is a small, readable C engine built for old
 GPUs that modern stacks no longer support well.
 
-> Documentation is available in both languages: **English** (this file) and
-> **Russian** ([README.ru.md](README.ru.md)).
+> This README is available in English (this file) and Russian
+> ([README.ru.md](README.ru.md)).
 >
-> **Русская документация:** [README.ru.md](README.ru.md) — это английский
-> README, русская версия доступна по ссылке.
+> **Русская версия:** [README.ru.md](README.ru.md).
 >
 > New to Linux or LLMs? Step-by-step beginner guide (in Russian):
 > [docs/beginner.ru.md](docs/beginner.ru.md).
@@ -49,7 +48,7 @@ The reference machine is a 2012 laptop: Intel Core i3-3217U (Ivy Bridge,
 2 GB). It runs Ubuntu 26.04.1 LTS on the mainline `7.2.6-070206-generic` kernel
 with a custom DKMS build of the NVIDIA `470.256.02` driver (the stock 470
 package predates that kernel), and GCC 15.2. The default build targets that
-baseline — SSE4.1+AVX on the host and autodetected PTX on the GPU. AVX2 and
+baseline — SSE4.1 on the host and autodetected PTX on the GPU. AVX2 and
 `sm_35` are not required; the Makefile probes the local card and `KLLM_SM`
 still overrides the target.
 
@@ -191,8 +190,8 @@ serve -m models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
 Check the host and the chosen backend:
 
 ```sh
-kepler doctor -m models/Qwen3.5-0.8B-Q4_K_M.gguf
-kepler info   -m models/Qwen3.5-0.8B-Q4_K_M.gguf
+kepler doctor models/Qwen3.5-0.8B-Q4_K_M.gguf
+kepler info   models/Qwen3.5-0.8B-Q4_K_M.gguf
 ```
 
 Context defaults to **8192 tokens**, with `q8_0` K/V cache and tiled prefill
@@ -235,8 +234,9 @@ first. Check its status and logs with
 `systemctl --user status kepler-serve` and
 `journalctl --user -u kepler-serve -f`.
 
-`serve` currently binds all interfaces (`INADDR_ANY`), not only loopback. On a
-machine that is not on a trusted network, restrict the port with a firewall.
+`serve` binds `127.0.0.1` by default. To expose it on the LAN, set
+`host = 0.0.0.0` in `kepler.conf` or pass `--host 0.0.0.0`; only do that on a
+trusted network and restrict the port with a firewall.
 
 ## Bigger models than VRAM
 
@@ -261,8 +261,9 @@ same machine).
 ## Features
 
 - Hybrid Qwen3.5 forward: full attention + gated delta-net (GDN) layers.
-- Quantization: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, F16/F32; GGUF tensor types are
-  repacked into GPU-native layouts at load time.
+- Quantization: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0 for matrices, F16/F32 for norms
+  and other small tensors; GGUF tensor types are repacked into GPU-native
+  layouts at load time.
 - Whole model on GPU, CPU-only, or an automatic GPU+CPU layer split for
   models larger than VRAM (`--n-gpu-layers N` to pin it).
 - Batched prefill, CUDA graphs per token, argmax LM head on device.
@@ -339,7 +340,7 @@ extension module, no build step):
 import sys; sys.path.insert(0, "python")
 from kepler import Model, device_info
 
-print(device_info())                # every card: name, SM, VRAM
+print(device_info())                # card 0: name, SM, VRAM
 with Model("model.gguf", n_ctx=4096) as m:
     with m.session(n_ctx=2048) as s:
         print(s.generate("The capital of France is", max_tokens=16))

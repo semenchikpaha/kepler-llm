@@ -2,6 +2,12 @@
 
 **2026-12-03**
 
+> **Historical snapshot.** This page describes the `v0.1.0` tag. The prefill
+> numbers and the `B=2` limitation below belong to that build; later
+> optimizations raised prefill to ~93–95 tok/s. Current figures are in
+> [README.md](https://github.com/semenchikpaha/kepler-llm/blob/main/README.md)
+> and [docs/state.md](state.md).
+
 The first tagged release. kepler-llm runs Qwen3.5 GGUF models on NVIDIA Kepler
 (sm_30) GPUs through `libcuda` and hand-written PTX. It does not need a CUDA
 toolkit, `nvcc`, or Vulkan: the 470 driver JIT-compiles the kernels at startup.

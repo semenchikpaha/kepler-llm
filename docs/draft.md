@@ -12,7 +12,7 @@
   Детали — `libkepler.md`.
 - [x] **Публичный `kl_*` API.** `kl_model_load`/`kl_session_new`/
   `kl_generate`, `kl_status`+`kl_error`, refcount модели, дефолты опций.
-  `kepler.h` теперь самодостаточен; `API_VERSION` = 1. Тесты
+  `kepler.h` теперь самодостаточен; `API_VERSION` = 2. Тесты
   `tools/smoke_lib.py` (две сессии через ctypes) и `tests/test_kl_api`
   (encode/prefill/sample/generate/reset).
 - [ ] **Qwen3.8: swish-гейт.** В `attn_decode` гейт зашит как sigmoid; у
