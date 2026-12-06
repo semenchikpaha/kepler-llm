@@ -40,9 +40,10 @@
   `kl_model_state_bytes` считают KV/GDN/scratch одной сессии; на 0.8B при
   ctx 512 прогноз 25.7 MB против 25.2 MB фактических (тест сверяет
   свободную VRAM до/после `kl_session_new`).
-- [ ] **Свой контекст у сессии.** Сейчас все сессии делят `max_t` модели;
-  `kl_session_opts.n_ctx` принимает только 0 или ctx модели. Нужно
-  пересчитывать `max_t`/`attn_ng`/KV при клонировании состояния.
+- [x] **Свой контекст у сессии.** `rt_session_new_ctx`/`kl_session_opts.n_ctx`
+  дают сессии свой `max_t`: `qw_gpu_clone_state` пересчитывает `attn_ng` и
+  `kv_nchunk` и аллоцирует KV/score под меньший контекст; RoPE общий.
+  Сессия с ctx 256 на модели 512 проверена в `test_kl_api`.
 - [~] **`kl_backend` + `kl_caps`.** `kl_device_query`/`gpu_device_caps`/
   `gpu_graph_supported` уже отдают SM, число SM, VRAM и наличие графов.
   Осталось: CUDA-вызовы из `gpu.c` за vtable; CPU-бэкенд за тем же

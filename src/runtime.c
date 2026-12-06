@@ -291,13 +291,15 @@ void rt_model_free(RtModel *r) {
 }
 
 // Allocate one session on `r`. `owns` memories the model so rt_free() of a
-// standalone rt_new() session tears everything down.
-static Runtime *session_new(RtModel *r, int owns) {
+// standalone rt_new() session tears everything down. n_ctx <= 0 or larger
+// than the model clamps to the model's context; a smaller value gives this
+// session its own shorter KV cache.
+static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
     if (!r) return NULL;
     Runtime *rt = calloc(1, sizeof *rt);
     if (!rt) { if (owns) rt_model_free(r); return NULL; }
     rt->mdl = r;
-    rt->n_ctx = r->n_ctx;
+    rt->n_ctx = (n_ctx > 0 && n_ctx < r->n_ctx) ? n_ctx : r->n_ctx;
     rt->rng = 0x9E3779B97F4A7C15ull;
     rt->owns_model = owns;
 
@@ -306,7 +308,7 @@ static Runtime *session_new(RtModel *r, int owns) {
     if (!rt->logits || !rt->hist) goto fail;
 
     if (r->g) {
-        rt->g = qw_gpu_clone_state(&r->m, r->g);
+        rt->g = qw_gpu_clone_state(&r->m, r->g, rt->n_ctx);
         if (!rt->g) goto fail;
         rt->il0 = r->g->il0;
     }
@@ -336,12 +338,13 @@ fail:
     return NULL;
 }
 
-Runtime *rt_session_new(RtModel *r) { return session_new(r, 0); }
+Runtime *rt_session_new(RtModel *r) { return session_new(r, 0, 0); }
+Runtime *rt_session_new_ctx(RtModel *r, int n_ctx) { return session_new(r, 0, n_ctx); }
 
 Runtime *rt_new(const char *path, int n_ctx) {
     RtModel *r = rt_model_load(path, n_ctx);
     if (!r) return NULL;
-    return session_new(r, 1);
+    return session_new(r, 1, 0);
 }
 
 void rt_session_free(Runtime *rt) {

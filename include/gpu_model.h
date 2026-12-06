@@ -89,7 +89,10 @@ void   qw_gpu_free(QwGpu *g);
 // pointers) but allocates KV, recurrent state, scratch and the position
 // scalar itself. Free a clone with qw_gpu_free(); it will not touch weights.
 void   qw_gpu_drop_state(QwGpu *g);
-QwGpu *qw_gpu_clone_state(const QwModel *m, const QwGpu *t);
+// max_t == 0 uses the template's context; a smaller value gives the session
+// its own shorter KV cache and score scratch (the RoPE table is shared and
+// sized for the model, which covers any smaller context).
+QwGpu *qw_gpu_clone_state(const QwModel *m, const QwGpu *t, int max_t);
 
 // Zero the recurrent state (conv ring + delta-net state) for a new sequence.
 void   qw_gpu_reset(QwGpu *g, const QwModel *m);

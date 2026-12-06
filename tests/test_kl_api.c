@@ -40,6 +40,7 @@ int main(int argc, char **argv) {
 
     kl_session_opts so;
     kl_session_opts_default(&so);
+    so.n_ctx = 256;         // model was loaded with 512: smaller per session
 
     // One session's device state is reported by the model. Measure the real
     // free-VRAM drop of the first session against that prediction.
@@ -74,6 +75,9 @@ int main(int argc, char **argv) {
     }
     if (kl_session_pos(a) != 0 || kl_session_pos(b) != 0)
         { printf("  FAIL fresh positions\n"); fails++; }
+    if (kl_session_n_ctx(a) != 256 || kl_session_n_ctx(b) != 256)
+        { printf("  FAIL per-session ctx A=%d B=%d\n",
+                 kl_session_n_ctx(a), kl_session_n_ctx(b)); fails++; }
 
     int ids[64];
     int n = 0;

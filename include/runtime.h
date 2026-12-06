@@ -16,6 +16,9 @@ typedef struct { const char *role, *content; } ChatMsg;
 RtModel *rt_model_load(const char *path, int n_ctx);  // n_ctx <= 1 => auto
 void     rt_model_free(RtModel *m);
 Runtime *rt_session_new(RtModel *m);                  // borrows m
+// Same, but the session may use a shorter context than the model (n_ctx <= 0
+// or > model ctx clamps to the model's). The weights are still shared.
+Runtime *rt_session_new_ctx(RtModel *m, int n_ctx);
 void     rt_session_free(Runtime *s);
 
 Runtime *rt_new(const char *model_path, int n_ctx);   // model + first session

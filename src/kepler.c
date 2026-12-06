@@ -164,12 +164,11 @@ kl_status kl_session_new(kl_model *m, const kl_session_opts *opt,
     *out = NULL;
     int want_ctx = opt ? opt->n_ctx : 0;
     int model_ctx = rt_model_n_ctx(m->r);
-    if (want_ctx > 0 && want_ctx != model_ctx)
-        return fail(err, KL_EUNSUPPORTED,
-                    "per-session ctx is not supported yet: model is %d, session asked %d",
-                    model_ctx, want_ctx);
+    if (want_ctx > model_ctx)
+        return fail(err, KL_ECTX,
+                    "session ctx %d exceeds model context %d", want_ctx, model_ctx);
 
-    Runtime *rt = rt_session_new(m->r);
+    Runtime *rt = rt_session_new_ctx(m->r, want_ctx);
     if (!rt) return fail(err, KL_ENOMEM, "cannot allocate session state");
 
     kl_session *s = calloc(1, sizeof *s);

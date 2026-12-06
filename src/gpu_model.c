@@ -612,17 +612,23 @@ void qw_gpu_drop_state(QwGpu *g) {
     free_state(g);
 }
 
-QwGpu *qw_gpu_clone_state(const QwModel *m, const QwGpu *t) {
+QwGpu *qw_gpu_clone_state(const QwModel *m, const QwGpu *t, int max_t) {
     if (!m || !t) return NULL;
     QwGpu *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     *c = *t;                 // share weight pointers and config
     c->owns_weights = 0;
     clear_state(c);          // do not alias the template's state
+    if (max_t <= 0 || max_t > t->max_t) max_t = t->max_t;
+    // The score scratch and split-K plan are sized from the context, not the
+    // weights, so a shorter session must recompute them before allocating.
+    c->max_t = max_t;
+    c->attn_ng = attn_ng(m->hp.n_head, max_t);
+    c->kv_nchunk = (max_t + c->kv_chunk - 1) / c->kv_chunk;
     // CUDA graph policy is the caller's: the runtime disables the shared
     // graph slots only once a second session exists, so a lone session keeps
     // the captured graphs.
-    if (alloc_state(c, m, t->max_t)) { qw_gpu_free(c); return NULL; }
+    if (alloc_state(c, m, max_t)) { qw_gpu_free(c); return NULL; }
     return c;
 }
 
