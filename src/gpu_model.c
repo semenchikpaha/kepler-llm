@@ -609,6 +609,7 @@ static void free_weights(QwGpu *g) {
 // and the pointers cleared, so every live session allocates its own.
 void qw_gpu_drop_state(QwGpu *g) {
     if (!g) return;
+    gpu_graph_free(&g->graphs);
     free_state(g);
 }
 
@@ -619,6 +620,7 @@ QwGpu *qw_gpu_clone_state(const QwModel *m, const QwGpu *t, int max_t) {
     *c = *t;                 // share weight pointers and config
     c->owns_weights = 0;
     clear_state(c);          // do not alias the template's state
+    memset(&c->graphs, 0, sizeof c->graphs);
     if (max_t <= 0 || max_t > t->max_t) max_t = t->max_t;
     // The score scratch and split-K plan are sized from the context, not the
     // weights, so a shorter session must recompute them before allocating.
@@ -657,6 +659,7 @@ void qw_gpu_reset(QwGpu *g, const QwModel *m) {
 
 void qw_gpu_free(QwGpu *g) {
     if (!g) return;
+    gpu_graph_free(&g->graphs);
     if (g->owns_weights) free_weights(g);
     free_state(g);
     free(g);

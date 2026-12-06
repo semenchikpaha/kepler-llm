@@ -55,6 +55,7 @@ typedef struct {
     int max_m, max_k;
     int full_ready;                    // set when the whole chain is resident
     int owns_weights;                  // 1 = this handle owns the weight tensors
+    GpuGraphSet graphs;                // captured decode/prefill nodes for this state
 } QwGpu;
 
 // Upload every quantized weight. Returns NULL on failure (gpu_last_error()).

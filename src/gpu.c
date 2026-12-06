@@ -55,16 +55,6 @@ static CUresult (*cuGraphExecDestroy)(CUgraphExec);
 static CUresult (*cuGraphDestroy)(CUgraph);
 
 static CUstream g_stream;                  // NULL until graph mode is enabled
-#define GSLOTS 2
-static CUgraph g_graph[GSLOTS];
-static CUgraphExec g_graph_exec[GSLOTS];
-static int g_capture_slot;
-static int g_graph_nodes;
-static int g_graph_off;                    // set once a second session exists
-
-void gpu_graph_disable(void) { g_graph_off = 1; gpu_graph_free(); }
-void gpu_graph_enable(void)  { g_graph_off = 0; }
-int  gpu_graph_disabled(void) { return g_graph_off; }
 
 int gpu_use_stream(void) {
     if (g_stream) return 0;
@@ -72,46 +62,45 @@ int gpu_use_stream(void) {
     if (cuStreamCreate(&g_stream, 0)) { snprintf(errbuf, sizeof errbuf, "cuStreamCreate failed"); return -1; }
     return 0;
 }
-int gpu_capture_begin_slot(int slot) {
-    if (slot < 0 || slot >= GSLOTS) return -1;
+int gpu_capture_begin(GpuGraphSet *s, int slot) {
+    if (!s || slot < 0 || slot >= GPU_GRAPH_SLOTS) return -1;
     if (gpu_use_stream()) return -1;
     if (!cuStreamBeginCapture) { snprintf(errbuf, sizeof errbuf, "no cuStreamBeginCapture"); return -1; }
     CUresult r = cuStreamBeginCapture(g_stream, 1 /* GLOBAL */);
     if (r) { snprintf(errbuf, sizeof errbuf, "beginCapture(%d)", r); return -1; }
-    g_capture_slot = slot;
     return 0;
 }
-int gpu_capture_end_slot(int slot) {
+int gpu_capture_end(GpuGraphSet *s, int slot) {
+    if (!s || slot < 0 || slot >= GPU_GRAPH_SLOTS) return -1;
     CUgraph g = NULL;
     CUresult r = cuStreamEndCapture(g_stream, &g);
     if (r) { snprintf(errbuf, sizeof errbuf, "endCapture(%d)", r); return -1; }
-    g_graph[slot] = g;
+    s->graph[slot] = g;
     if (cuGraphInstantiateWithFlags)
-        r = cuGraphInstantiateWithFlags(&g_graph_exec[slot], g, 0);
+        r = cuGraphInstantiateWithFlags((CUgraphExec *)&s->exec[slot], g, 0);
     else if (cuGraphInstantiate)
-        r = cuGraphInstantiate(&g_graph_exec[slot], g, NULL, NULL, 0);
+        r = cuGraphInstantiate((CUgraphExec *)&s->exec[slot], g, NULL, NULL, 0);
     else { snprintf(errbuf, sizeof errbuf, "no graph instantiate"); return -1; }
     if (r) { snprintf(errbuf, sizeof errbuf, "instantiate(%d)", r); return -1; }
+    if (getenv("KLLM_GRAPH_DEBUG"))
+        fprintf(stderr, "[graph] captured slot %d set %p\n", slot, (void *)s);
     return 0;
 }
-int gpu_graph_launch_slot(int slot) {
-    if (slot < 0 || slot >= GSLOTS || !g_graph_exec[slot]) return -1;
-    CUresult r = cuGraphLaunch(g_graph_exec[slot], g_stream);
+int gpu_graph_launch(GpuGraphSet *s, int slot) {
+    if (!s || slot < 0 || slot >= GPU_GRAPH_SLOTS || !s->exec[slot]) return -1;
+    CUresult r = cuGraphLaunch((CUgraphExec)s->exec[slot], g_stream);
     if (r) { snprintf(errbuf, sizeof errbuf, "graphLaunch(%d)", r); return -1; }
     return 0;
 }
-int gpu_graph_active_slot(int slot) {
-    return slot >= 0 && slot < GSLOTS && g_graph_exec[slot] != NULL;
+int gpu_graph_active(const GpuGraphSet *s, int slot) {
+    return s && slot >= 0 && slot < GPU_GRAPH_SLOTS && s->exec[slot] != NULL;
 }
-int gpu_capture_begin(void) { return gpu_capture_begin_slot(0); }
-int gpu_capture_end(void) { return gpu_capture_end_slot(g_capture_slot); }
-int gpu_graph_launch(void) { return gpu_graph_launch_slot(0); }
-int gpu_graph_active(void) { return gpu_graph_active_slot(0); }
-void gpu_graph_free(void) {
-    for (int i = 0; i < GSLOTS; i++) {
-        if (g_graph_exec[i] && cuGraphExecDestroy) cuGraphExecDestroy(g_graph_exec[i]);
-        if (g_graph[i] && cuGraphDestroy) cuGraphDestroy(g_graph[i]);
-        g_graph_exec[i] = NULL; g_graph[i] = NULL;
+void gpu_graph_free(GpuGraphSet *s) {
+    if (!s) return;
+    for (int i = 0; i < GPU_GRAPH_SLOTS; i++) {
+        if (s->exec[i] && cuGraphExecDestroy) cuGraphExecDestroy((CUgraphExec)s->exec[i]);
+        if (s->graph[i] && cuGraphDestroy) cuGraphDestroy((CUgraph)s->graph[i]);
+        s->exec[i] = NULL; s->graph[i] = NULL;
     }
 }
 int gpu_mem_h2d_async(unsigned long long dst, const void *src, size_t n) {
@@ -869,7 +858,18 @@ int gpu_load_module_multi(const char *path, const char *const *names, void **fns
 
 int gpu_mem_alloc(size_t bytes, unsigned long long *out) {
     CUresult r = cuMemAlloc((CUdeviceptr*)out, bytes);
-    if (r) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc(%zu)=%d", bytes, r); return -1; }
+    if (r) {
+        size_t fr = 0, tot = 0;
+        if (cuMemGetInfo) cuMemGetInfo(&fr, &tot);
+        if (fr || tot)
+            snprintf(errbuf, sizeof errbuf,
+                     "cuMemAlloc(%zu MB)=%d: %zu MB free of %zu MB; "
+                     "lower --ctx / n_gpu_layers or close other sessions",
+                     bytes >> 20, (int)r, fr >> 20, tot >> 20);
+        else
+            snprintf(errbuf, sizeof errbuf, "cuMemAlloc(%zu MB)=%d", bytes >> 20, (int)r);
+        return -1;
+    }
     return 0;
 }
 void gpu_mem_free(unsigned long long p) { if (p) cuMemFree(p); }

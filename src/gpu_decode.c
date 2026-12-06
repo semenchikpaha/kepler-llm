@@ -110,9 +110,6 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, int token, const float *xsrc, int pos,
     // A CPU FFN inside the chain does host round-trips, which cannot be
     // captured into a CUDA graph, so that mode always runs eagerly.
     if (!G->ffn_all) no_graph = 1;
-    // A second session disables the shared graph slots (their captured
-    // pointers belong to one session's scratch).
-    if (gpu_graph_disabled()) no_graph = 1;
 
     if (xsrc) {
         gpu_mem_h2d_async(G->d_x, xsrc, (size_t)E * 4);
@@ -127,8 +124,8 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, int token, const float *xsrc, int pos,
     if (no_graph) {
         gpu_emit_token(m, G, with_head);
     } else {
-        if (!gpu_graph_active_slot(slot)) {
-            if (gpu_capture_begin_slot(slot)) {
+        if (!gpu_graph_active(&G->graphs, slot)) {
+            if (gpu_capture_begin(&G->graphs, slot)) {
                 // Capture needs its own stream; the per-shape tuner may have
                 // made that impossible in this context. Fall back to eager
                 // launches (a few % slower) instead of dying.
@@ -136,7 +133,7 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, int token, const float *xsrc, int pos,
                 if (!warned) { warned = 1; fprintf(stderr, "graphs unavailable; running eagerly\n"); }
                 no_graph = 1;
                 gpu_emit_token(m, G, with_head);
-            } else if ((gpu_emit_token(m, G, with_head), 0) || gpu_capture_end_slot(slot)) {
+            } else if ((gpu_emit_token(m, G, with_head), 0) || gpu_capture_end(&G->graphs, slot)) {
                 // Instantiation can fail when the weights leave only a few MB
                 // free (a 21/24-layer split on a 2 GB card is one example).
                 // Capture records work without executing it, so the state is
@@ -150,7 +147,7 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, int token, const float *xsrc, int pos,
                 gpu_emit_token(m, G, with_head);
             }
         }
-        if (!no_graph && gpu_graph_launch_slot(slot)) {
+        if (!no_graph && gpu_graph_launch(&G->graphs, slot)) {
             fprintf(stderr, "graph: %s\n", gpu_last_error());
             exit(1);
         }

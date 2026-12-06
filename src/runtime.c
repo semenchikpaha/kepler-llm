@@ -298,6 +298,7 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
     if (!r) return NULL;
     Runtime *rt = calloc(1, sizeof *rt);
     if (!rt) { if (owns) rt_model_free(r); return NULL; }
+    const char *why = "session";
     rt->mdl = r;
     rt->n_ctx = (n_ctx > 0 && n_ctx < r->n_ctx) ? n_ctx : r->n_ctx;
     rt->rng = 0x9E3779B97F4A7C15ull;
@@ -305,31 +306,43 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
 
     rt->logits = malloc((size_t)r->m.hp.n_vocab * 4);
     rt->hist = malloc((size_t)r->n_ctx * sizeof(int));
-    if (!rt->logits || !rt->hist) goto fail;
+    if (!rt->logits || !rt->hist) { why = "host logits/history buffer"; goto fail; }
 
     if (r->g) {
         rt->g = qw_gpu_clone_state(&r->m, r->g, rt->n_ctx);
-        if (!rt->g) goto fail;
+        if (!rt->g) { why = "device KV/recurrent/scratch state"; goto fail; }
         rt->il0 = r->g->il0;
     }
     if (!rt->g || rt->il0 > 0) {
         // CPU KV/state is only useful when the GPU path is not in use: at a
         // 40k context it is ~1 GiB of host RAM that the GPU path never touches.
         rt->st = qw_state_new(&r->m, rt->n_ctx);
-        if (!rt->st) goto fail;
+        if (!rt->st) { why = "host KV state"; goto fail; }
         // Room for one CPU prefill chunk: the CPU fills B hidden states, then
         // either the GPU suffix or the LM head consumes them.
         rt->hx = malloc((size_t)r->m.hp.n_embd * 4 * 4);
-        if (!rt->hx) goto fail;
+        if (!rt->hx) { why = "host prefill handoff buffer"; goto fail; }
     }
 
-    // The CUDA graph slots are process-global and embed one session's scratch
-    // pointers; from the second live session on, decode runs eagerly.
-    if (r->n_sessions >= 1) gpu_graph_disable();
+    // Each session owns its graph set (QwGpu.graphs), so several sessions
+    // keep the captured decode path instead of falling back to eager launches.
     r->n_sessions++;
     return rt;
 
 fail:
+    {
+        unsigned long long fr = 0, tot = 0;
+        gpu_mem_info(&fr, &tot);
+        fprintf(stderr, "runtime: session alloc failed at %s (ctx %d)\n",
+                why, rt->n_ctx);
+        if (tot)
+            fprintf(stderr, "runtime:   GPU %llu MB free of %llu MB\n",
+                    fr >> 20, tot >> 20);
+        if (r->g)
+            fprintf(stderr, "runtime:   one session needs about %zu MB at ctx %d\n",
+                    qw_gpu_state_bytes(&r->m, rt->n_ctx) >> 20, rt->n_ctx);
+        fprintf(stderr, "runtime: lower --ctx or the number of sessions\n");
+    }
     if (rt->g) qw_gpu_free(rt->g);
     if (rt->st) qw_state_free(rt->st, &r->m);
     free(rt->hx); free(rt->hist); free(rt->logits);
@@ -358,8 +371,6 @@ void rt_session_free(Runtime *rt) {
     int owns = rt->owns_model;
     if (r) {
         if (r->n_sessions > 0) r->n_sessions--;
-        // Back to a single live session: graphs may be captured again.
-        if (r->n_sessions == 1) gpu_graph_enable();
     }
     free(rt);
     if (owns) rt_model_free(r);
