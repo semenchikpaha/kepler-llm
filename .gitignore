@@ -58,3 +58,4 @@ tests/test_llama_drift
 tests/test_untied
 tests/test_gdn
 tests/test_kl_api
+tools/fuzz_json

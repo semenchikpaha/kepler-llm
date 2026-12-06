@@ -273,10 +273,14 @@ lint: kernels $(BINS)
 
 # Parser fuzz: ASan/UBSan build of gguf.c and its only dependency. Kept out of
 # `make test` so the normal suite stays fast; run `make fuzz` manually.
-fuzz: tools/fuzz_gguf
+fuzz: tools/fuzz_gguf tools/fuzz_json
 	./tools/fuzz_gguf
+	./tools/fuzz_json
 
 tools/fuzz_gguf: tools/fuzz_gguf.c src/gguf.c src/qfmt.c
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $^ $(LDLIBS)
+
+tools/fuzz_json: tools/fuzz_json.c src/jsongram.c
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $^ $(LDLIBS)
 
 # Model used by the correctness tests. Override for a different GGUF:
