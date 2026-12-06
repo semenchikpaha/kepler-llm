@@ -23,6 +23,7 @@
 #include <time.h>
 #include <stdarg.h>
 #include <math.h>
+#include <limits.h>
 
 #ifndef PORT
 #define PORT 11434
@@ -149,6 +150,26 @@ static int http_reply(int fd, int code, const char *status, const char *body) {
     if (h < 0) return -1;
     if (swrite_s(fd, head)) return -1;
     return swrite(fd, body, strlen(body));
+}
+
+// JSON error body with the message escaped. Used where the reason is known
+// (a failed generation names the buffer or context that ran out, not just
+// "generation failed"), so clients can show something actionable.
+static int reply_error(int fd, int code, const char *reason, const char *msg) {
+    char esc[512];
+    size_t k = 0;
+    for (const char *p = msg ? msg : ""; *p && k + 6 < sizeof esc; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '"' || ch == '\\') { esc[k++] = '\\'; esc[k++] = (char)ch; }
+        else if (ch == '\n')          { esc[k++] = '\\'; esc[k++] = 'n'; }
+        else if (ch == '\r' || ch == '\t') esc[k++] = ' ';
+        else if (ch < 0x20)           esc[k++] = '?';
+        else                          esc[k++] = (char)ch;
+    }
+    esc[k] = 0;
+    char body[600];
+    snprintf(body, sizeof body, "{\"error\":\"%s\"}\n", esc);
+    return http_reply(fd, code, reason, body);
 }
 
 static int http_stream_start(int fd) {
@@ -417,6 +438,17 @@ static int j_get_json_format(const J *j, int *unsupported) {
         }
     }
     return 0;
+}
+
+// One complete top-level object/array, no trailing garbage. Without this the
+// tolerant j_get_* helpers read garbage as empty defaults and answer 200 with
+// an empty prompt.
+static int json_body_bad(const char *body, size_t len) {
+    if (!body || !len || len > (size_t)INT_MAX) return 1;
+    JsonGram g;
+    jgram_reset_object(&g);
+    if (jgram_feed(&g, (const unsigned char *)body, (int)len)) return 1;
+    return !jgram_complete(&g);
 }
 
 static int j_get_bool(const J *j, const char *key, int def) {
@@ -1379,6 +1411,12 @@ int main(int argc, char **argv) {
             close(c);
             continue;
         }
+        if (method == 1 && json_body_bad(body, blen)) {
+            free(body);
+            reply_error(c, 400, "Bad Request", "request body is not a JSON object");
+            close(c);
+            continue;
+        }
         uint64_t req_t0 = now_ns();
         g_status = 0;
 
@@ -1421,9 +1459,11 @@ int main(int argc, char **argv) {
         else
             rc = http_reply(c, 404, "Not Found", "{\"error\":\"not found\"}\n");
 
-        if (rc && !g_status)
-            http_reply(c, 500, "Internal Server Error",
-                       "{\"error\":\"generation failed\"}\n");
+        if (rc && !g_status) {
+            const char *why = rt_last_error();
+            reply_error(c, 500, "Internal Server Error",
+                        why && *why ? why : "generation failed");
+        }
         double req_ms = (double)(now_ns() - req_t0) / 1e6;
         fprintf(stderr, "serve: %s %s -> %d%s (%.1f ms)\n",
                 method == 0 ? "GET" : method == 1 ? "POST" : "OTHER", path,

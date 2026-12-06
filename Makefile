@@ -71,7 +71,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke python-test install uninstall drift ref baseline
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke python-test serve-test install uninstall drift ref baseline
 
 all: kernels $(BINS)
 
@@ -288,6 +288,11 @@ smoke: lib kernels
 # ctypes binding (python/kepler). CPU-only unless KLLM_MODEL is set.
 python-test: lib
 	KEPLER_LIB=$(abspath $(LIB_SO)) $(PY) python/test_kepler.py
+
+# HTTP robustness of tools/serve. Needs KLLM_MODEL, so it is a local check;
+# without the variable it prints a skip and exits 0 (safe for CI).
+serve-test: all
+	$(PY) tests/test_serve_http.py "$(MODEL)"
 
 # Portable host build: no AVX. The engine still needs SSE4.1 for the int8
 # dot products, so this is the oldest CPU a distributed binary can target.

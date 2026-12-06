@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""HTTP robustness checks for tools/serve.
+
+Starts the real server on a temporary port and throws malformed requests at
+it: an unknown path, broken JSON, an oversized Content-Length, a body that
+ends early, and finally a normal small generation. The last /api/version
+request proves the accept loop survived all of it.
+
+Needs a model, so it is a local check (CI skips it):
+
+    KLLM_MODEL=/path/model.gguf make serve-test
+    python3 tests/test_serve_http.py /path/model.gguf
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+failures = 0
+
+
+def check(cond, what):
+    global failures
+    print(f"{what:<58} {'OK' if cond else 'FAIL'}")
+    if not cond:
+        failures += 1
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def exchange(port, raw, timeout=10.0):
+    """Send bytes, return (status, body) of the HTTP reply."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    try:
+        s.sendall(raw)
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        chunks = []
+        while True:
+            try:
+                b = s.recv(65536)
+            except socket.timeout:
+                break
+            if not b:
+                break
+            chunks.append(b)
+    finally:
+        s.close()
+    data = b"".join(chunks)
+    if not data:
+        return 0, b""
+    head, _, body = data.partition(b"\r\n\r\n")
+    first = head.split(b"\r\n", 1)[0]
+    try:
+        status = int(first.split()[1])
+    except (IndexError, ValueError):
+        status = 0
+    return status, body
+
+
+def post(port, path, body, headers=""):
+    if isinstance(body, str):
+        body = body.encode()
+    raw = (f"POST {path} HTTP/1.1\r\nHost: localhost\r\n"
+           f"Content-Length: {len(body)}\r\n{headers}\r\n").encode() + body
+    return exchange(port, raw)
+
+
+def get(port, path):
+    return exchange(port, f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+
+
+def wait_ready(port, proc, timeout=120.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                return True
+        except OSError:
+            time.sleep(0.2)
+    return False
+
+
+def main():
+    model = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("KLLM_MODEL")
+    if not model or not os.path.exists(model):
+        print("serve-test: no KLLM_MODEL, skipped")
+        return 0
+
+    port = free_port()
+    proc = subprocess.Popen(
+        [os.path.join(ROOT, "tools", "serve"), "-m", model,
+         "--port", str(port), "--ctx", "256"],
+        cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        if not wait_ready(port, proc):
+            err = b""
+            if proc.poll() is not None:
+                err = proc.stderr.read()[-800:]
+            print("serve-test: server did not start")
+            if err:
+                print(err.decode(errors="replace"))
+            return 1
+
+        status, body = get(port, "/api/version")
+        check(status == 200 and b"version" in body, "GET /api/version is 200")
+
+        status, _ = get(port, "/definitely-not-here")
+        check(status == 404, "unknown path is 404")
+
+        status, body = post(port, "/api/generate", "{not json")
+        check(status == 400, "broken JSON is 400")
+        check(b"error" in body, "400 body names an error")
+
+        raw = (b"POST /api/generate HTTP/1.1\r\nHost: localhost\r\n"
+               b"Content-Length: 999999999\r\n\r\n")
+        status, body = exchange(port, raw)
+        check(status == 413, "oversized Content-Length is 413")
+
+        raw = (b"POST /api/generate HTTP/1.1\r\nHost: localhost\r\n"
+               b"Content-Length: 500\r\n\r\n{\"model\":")
+        status, body = exchange(port, raw)
+        check(status == 400, "body ending early is 400")
+
+        req = json.dumps({
+            "model": "test", "prompt": "Say hi", "stream": False,
+            "options": {"num_predict": 2},
+        })
+        status, body = post(port, "/api/generate", req)
+        check(status == 200, "small generation is 200")
+        try:
+            obj = json.loads(body.decode())
+            check("response" in obj, "generation body has a response field")
+        except (ValueError, UnicodeDecodeError):
+            check(False, "generation body is JSON")
+
+        status, _ = get(port, "/api/version")
+        check(status == 200, "server still answers after bad requests")
+        check(proc.poll() is None, "server process is still alive")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        proc.stderr.close()
+
+    print(f"{failures} failure(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

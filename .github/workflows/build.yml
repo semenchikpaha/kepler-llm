@@ -30,3 +30,4 @@ jobs:
           ./tools/chat --help >/dev/null
           ./tools/serve --help >/dev/null
           ./tools/bench --help >/dev/null
+          make serve-test          # skips without KLLM_MODEL
