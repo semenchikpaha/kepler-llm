@@ -12,17 +12,30 @@
 #include <string.h>
 #include <math.h>
 
+// RtModel is the shared part: weights, tokenizer, the GPU weight upload and
+// the context length. A Runtime is one session that borrows it. Stage 0's
+// rt_new() still creates both and frees both, so existing callers are source
+// compatible; rt_model_load()/rt_session_new() expose the split.
+typedef struct RtModel RtModel;
+struct RtModel {
+    QwModel    m;
+    QwGpu     *g;       // weight tensors; state lives in each session
+    Tokenizer *tok;
+    int        n_ctx;
+    int        n_sessions;
+};
+
 struct Runtime {
-    QwModel     m;
+    RtModel    *mdl;    // borrowed
     QwState    *st;
-    QwGpu      *g;
-    Tokenizer  *tok;
+    QwGpu      *g;      // this session's GPU state (NULL on the CPU path)
     int         n_ctx, pos;
     int        *hist, n_hist;
     float      *logits;
     uint64_t    rng;
     int         il0;      // first layer on the GPU (0 = fully on GPU)
     float      *hx;       // CPU->GPU hidden-state handoff for partial offload
+    int         owns_model;
 };
 
 // Fill the planner's KV format from the environment (0=f16, 1=q8, 2=q4).
@@ -36,7 +49,7 @@ static void plan_cfg_kv(KeplerConfig *kc) {
 // Pick the smallest GPU-resident suffix (largest il0) that fits free VRAM.
 // Layer weights are taken as layer_bytes/n_layer and KV/state per layer from
 // the planner, so the estimate stays within a few MB of the real allocation.
-static int pick_il0(Runtime *rt, const char *path, int ctx, int *out) {
+static int pick_il0(RtModel *r, const char *path, int ctx, int *out) {
     KeplerConfig kc;
     kc_defaults(&kc);
     kc.ctx = ctx;
@@ -51,16 +64,16 @@ static int pick_il0(Runtime *rt, const char *path, int ctx, int *out) {
     // 48 MB -> 20 layers at 6.9 tok/s).
     unsigned long long reserve = pl.reserve_bytes;
     if (reserve > (48ULL << 20)) reserve = 48ULL << 20;
-    int n = rt->m.hp.n_layer;
+    int n = r->m.hp.n_layer;
     // Plan from the bytes the upload really allocates, layer by layer. The
     // GGUF average is ~20% low here: Q6_K is expanded to one byte per weight
     // and Q4_K/Q5_K get a packed scale+min word, so the average predicted
     // 20/32 layers where only 15 fit and the auto split then fell back to CPU.
-    unsigned long long fixed = qw_gpu_shared_bytes(&rt->m, ctx) + reserve;
+    unsigned long long fixed = qw_gpu_shared_bytes(&r->m, ctx) + reserve;
     unsigned long long layer[QW_MAX_LAYER];
     unsigned long long suffix = 0;
     for (int il = 0; il < n; il++) {
-        layer[il] = qw_gpu_layer_bytes(&rt->m, il, ctx);
+        layer[il] = qw_gpu_layer_bytes(&r->m, il, ctx);
         suffix += layer[il];
     }
     for (int il0 = 0; il0 < n; il0++) {
@@ -79,7 +92,7 @@ static int pick_il0(Runtime *rt, const char *path, int ctx, int *out) {
 // matmul that can run on the host. If all cores fit, spend the rest of VRAM on
 // as many FFNs as possible instead of dropping whole layers. Returns 1 and
 // fills ffn_gpu[] when a plan exists, 0 when even the cores do not fit.
-static int pick_core_plan(Runtime *rt, const char *path, int ctx, unsigned char *ffn_gpu,
+static int pick_core_plan(RtModel *r, const char *path, int ctx, unsigned char *ffn_gpu,
                           unsigned long long *cpu_bytes) {
     KeplerConfig kc;
     kc_defaults(&kc);
@@ -93,15 +106,15 @@ static int pick_core_plan(Runtime *rt, const char *path, int ctx, unsigned char 
     // all cores), and the exact per-layer accounting below already covers the
     // scratch, so keep only a driver-sized margin.
     if (reserve > (24ULL << 20)) reserve = 24ULL << 20;
-    int n = rt->m.hp.n_layer;
-    unsigned long long fixed = qw_gpu_shared_bytes(&rt->m, ctx) + reserve;
+    int n = r->m.hp.n_layer;
+    unsigned long long fixed = qw_gpu_shared_bytes(&r->m, ctx) + reserve;
     unsigned long long *core = malloc((size_t)n * sizeof *core);
     unsigned long long *fb = malloc((size_t)n * sizeof *fb);
     if (!core || !fb) { free(core); free(fb); return 0; }
     unsigned long long cores = 0;
     for (int il = 0; il < n; il++) {
-        core[il] = qw_gpu_layer_core_bytes(&rt->m, il, ctx);
-        fb[il] = qw_gpu_layer_ffn_bytes(&rt->m, il, ctx);
+        core[il] = qw_gpu_layer_core_bytes(&r->m, il, ctx);
+        fb[il] = qw_gpu_layer_ffn_bytes(&r->m, il, ctx);
         cores += core[il];
     }
     if (getenv("KLLM_DBG_PLAN"))
@@ -127,7 +140,11 @@ static int pick_core_plan(Runtime *rt, const char *path, int ctx, unsigned char 
     return 1;
 }
 
-Runtime *rt_new(const char *path, int n_ctx) {
+// Load the shared part once. The GPU handle this returns is a weights-only
+// template: its temporary session state is dropped before returning, and each
+// rt_session_new() clones fresh state. Keeps the planning logic that used to
+// live in rt_new().
+RtModel *rt_model_load(const char *path, int n_ctx) {
     if (!path) return NULL;
     if (n_ctx <= 1) {
         // --ctx auto / ctx = auto: size the context from live free VRAM.
@@ -140,45 +157,42 @@ Runtime *rt_new(const char *path, int n_ctx) {
         kc_ctx_auto(path, &kc);
         n_ctx = kc.ctx;
     }
-    Runtime *rt = calloc(1, sizeof *rt);
-    if (!rt) return NULL;
-    rt->n_ctx = n_ctx > 1 ? n_ctx : 8192;
-    rt->rng = 0x9E3779B97F4A7C15ull;
+    RtModel *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
+    r->n_ctx = n_ctx > 1 ? n_ctx : 8192;
 
     // Tokenizer first: load it, then release the file copy before weights land.
     GgufFile gf;
-    if (gguf_open(&gf, path)) { free(rt); return NULL; }
-    rt->tok = tok_load(&gf);
+    if (gguf_open(&gf, path)) { free(r); return NULL; }
+    r->tok = tok_load(&gf);
     gguf_close(&gf);
-    if (!rt->tok) { fprintf(stderr, "runtime: tokenizer failed\n"); free(rt); return NULL; }
+    if (!r->tok) { fprintf(stderr, "runtime: tokenizer failed\n"); free(r); return NULL; }
 
-    if (qw_load(&rt->m, path)) { tok_free(rt->tok); free(rt); return NULL; }
-    if (rt->m.hp.ctx_train > 0 && rt->n_ctx > rt->m.hp.ctx_train) {
+    if (qw_load(&r->m, path)) { tok_free(r->tok); free(r); return NULL; }
+    if (r->m.hp.ctx_train > 0 && r->n_ctx > r->m.hp.ctx_train) {
         fprintf(stderr, "runtime: requested ctx %d > model context_length %d; clamping\n",
-                rt->n_ctx, rt->m.hp.ctx_train);
-        rt->n_ctx = rt->m.hp.ctx_train;
+                r->n_ctx, r->m.hp.ctx_train);
+        r->n_ctx = r->m.hp.ctx_train;
     }
-    rt->logits = malloc((size_t)rt->m.hp.n_vocab * 4);
-    rt->hist = malloc((size_t)rt->n_ctx * sizeof(int));
-    if (!rt->logits || !rt->hist) goto fail;
 
     int want = -1;
     {
         const char *ge = getenv("KLLM_GPU_LAYERS");
         if (ge && *ge) want = atoi(ge);
-        if (want > rt->m.hp.n_layer) want = rt->m.hp.n_layer;
+        if (want > r->m.hp.n_layer) want = r->m.hp.n_layer;
     }
-    int n_layer = rt->m.hp.n_layer;
+    int n_layer = r->m.hp.n_layer;
+    int il0 = 0;
     if (!getenv("KLLM_CPU") && want != 0) {
         int gin = gpu_init() == 0;
         if (!gin) fprintf(stderr, "runtime: gpu_init failed: %s\n", gpu_last_error());
         if (gin) {
             int gl = want < 0 ? n_layer : want;      // layers wanted on the GPU
-            int il0 = n_layer - gl;
-            rt->g = qw_gpu_new_layers(&rt->m, rt->n_ctx, il0);
-            if (rt->g) rt->il0 = il0;
+            il0 = n_layer - gl;
+            r->g = qw_gpu_new_layers(&r->m, r->n_ctx, il0);
+            if (!r->g) il0 = 0;
         }
-        if (gin && !rt->g && want < 0 && !getenv("KLLM_GPU_CORE_OFF")) {
+        if (gin && !r->g && want < 0 && !getenv("KLLM_GPU_CORE_OFF")) {
             // Full layers do not fit. Compare two plans before allocating:
             //  - contiguous suffix of whole layers (the proven path);
             //  - priority plan: attention/GDN of every layer on the device,
@@ -188,124 +202,176 @@ Runtime *rt_new(const char *path, int n_ctx) {
             // the cores, so the suffix stays the better trade there.
             unsigned char *ffn_gpu = calloc((size_t)n_layer, 1);
             unsigned long long core_cpu = 0, suffix_cpu = 0;
-            int core_ok = ffn_gpu && pick_core_plan(rt, path, rt->n_ctx, ffn_gpu, &core_cpu);
+            int core_ok = ffn_gpu && pick_core_plan(r, path, r->n_ctx, ffn_gpu, &core_cpu);
             int il0s = -1;
-            int suffix_ok = pick_il0(rt, path, rt->n_ctx, &il0s) == 0;
+            int suffix_ok = pick_il0(r, path, r->n_ctx, &il0s) == 0;
             if (suffix_ok)
                 for (int il = 0; il < il0s; il++)
-                    suffix_cpu += qw_gpu_layer_bytes(&rt->m, il, rt->n_ctx);
+                    suffix_cpu += qw_gpu_layer_bytes(&r->m, il, r->n_ctx);
             if (getenv("KLLM_DBG_PLAN"))
                 fprintf(stderr, "[plan] core cpu=%llu MB (ok=%d) suffix cpu=%llu MB (ok=%d, il0=%d)\n",
                         core_cpu >> 20, core_ok, suffix_cpu >> 20, suffix_ok, il0s);
             if (core_ok && (!suffix_ok || core_cpu * 100 < suffix_cpu * 90)) {
-                rt->g = qw_gpu_new_core(&rt->m, rt->n_ctx, ffn_gpu);
-                if (rt->g) {
+                r->g = qw_gpu_new_core(&r->m, r->n_ctx, ffn_gpu);
+                if (r->g) {
                     int k = 0;
                     for (int il = 0; il < n_layer; il++) k += ffn_gpu[il] != 0;
-                    rt->il0 = 0;
+                    il0 = 0;
                     fprintf(stderr, "runtime: priority offload: all %d layers' attention on GPU, "
                                     "%d/%d FFN on GPU, %d FFN on CPU (ctx %d)\n",
-                            n_layer, k, n_layer, n_layer - k, rt->n_ctx);
+                            n_layer, k, n_layer, n_layer - k, r->n_ctx);
                 }
             }
             free(ffn_gpu);
         }
-        if (gin && !rt->g && (want < 0 || want >= n_layer)) {
+        if (gin && !r->g && (want < 0 || want >= n_layer)) {
             // The requested ctx may simply be too large for the card. Rather
             // than dropping to a single-threaded CPU fallback, find the
             // largest ctx that fits and retry on the GPU. The whole point of
             // the q8 KV is that context is cheap; this keeps it on the GPU.
             KeplerConfig kc;
             kc_defaults(&kc);
-            kc.ctx = rt->n_ctx;
+            kc.ctx = r->n_ctx;
             plan_cfg_kv(&kc);
             KcPlan pl;
             if (kc_plan(path, &kc, &pl) == 0 && pl.ctx_max_fit > 0 &&
-                pl.ctx_max_fit < rt->n_ctx) {
+                pl.ctx_max_fit < r->n_ctx) {
                 int fit = pl.ctx_max_fit;
                 // The plan can be slightly optimistic (fragmentation); walk it
                 // down a few times rather than giving up after one failure.
                 for (int attempt = 0; attempt < 5 && fit >= 512; attempt++) {
                     int cand = fit > 512 ? fit - fit / 20 : fit;   // 5% margin
-                    rt->g = qw_gpu_new_layers(&rt->m, cand, 0);
-                    if (rt->g) {
+                    r->g = qw_gpu_new_layers(&r->m, cand, 0);
+                    if (r->g) {
                         fprintf(stderr, "runtime: ctx %d does not fit VRAM; using %d on GPU instead\n",
-                                rt->n_ctx, cand);
-                        rt->n_ctx = cand;
-                        rt->il0 = 0;
+                                r->n_ctx, cand);
+                        r->n_ctx = cand;
+                        il0 = 0;
                         break;
                     }
                     fit = fit * 3 / 4;
                 }
             }
         }
-        if (gin && !rt->g && (want < 0)) {
+        if (gin && !r->g && (want < 0)) {
             // Still no room: keep a suffix of layers on the GPU instead of
             // giving the whole model to the CPU.
-            int il0;
-            if (pick_il0(rt, path, rt->n_ctx, &il0) == 0) {
+            if (pick_il0(r, path, r->n_ctx, &il0) == 0) {
                 for (int attempt = 0; attempt < 6 && il0 < n_layer; attempt++) {
-                    rt->g = qw_gpu_new_layers(&rt->m, rt->n_ctx, il0);
-                    if (rt->g) {
-                        rt->il0 = il0;
+                    r->g = qw_gpu_new_layers(&r->m, r->n_ctx, il0);
+                    if (r->g) {
                         fprintf(stderr, "runtime: partial offload: %d layers on GPU, %d on CPU "
-                                        "(ctx %d)\n", n_layer - il0, il0, rt->n_ctx);
+                                        "(ctx %d)\n", n_layer - il0, il0, r->n_ctx);
                         break;
                     }
                     il0 += 1;
                 }
             }
         }
-        if (!rt->g)
+        if (!r->g)
             fprintf(stderr, "runtime: GPU path unavailable at ctx %d; FALLING BACK TO CPU "
                             "(single-threaded, ~1 tok/s). Lower --ctx / [model] ctx to fit VRAM "
-                            "or set KLLM_GPU_LAYERS.\n", rt->n_ctx);
+                            "or set KLLM_GPU_LAYERS.\n", r->n_ctx);
     } else {
         fprintf(stderr, "runtime: KLLM_CPU=1, using CPU (single-threaded)\n");
+    }
+
+    // Turn the fully loaded handle into a weights-only template. Each session
+    // then pays for exactly one set of KV/recurrent/scratch buffers.
+    if (r->g) qw_gpu_drop_state(r->g);
+    return r;
+}
+
+void rt_model_free(RtModel *r) {
+    if (!r) return;
+    qw_gpu_free(r->g);
+    qw_free(&r->m);
+    tok_free(r->tok);
+    free(r);
+}
+
+// Allocate one session on `r`. `owns` memories the model so rt_free() of a
+// standalone rt_new() session tears everything down.
+static Runtime *session_new(RtModel *r, int owns) {
+    if (!r) return NULL;
+    Runtime *rt = calloc(1, sizeof *rt);
+    if (!rt) { if (owns) rt_model_free(r); return NULL; }
+    rt->mdl = r;
+    rt->n_ctx = r->n_ctx;
+    rt->rng = 0x9E3779B97F4A7C15ull;
+    rt->owns_model = owns;
+
+    rt->logits = malloc((size_t)r->m.hp.n_vocab * 4);
+    rt->hist = malloc((size_t)r->n_ctx * sizeof(int));
+    if (!rt->logits || !rt->hist) goto fail;
+
+    if (r->g) {
+        rt->g = qw_gpu_clone_state(&r->m, r->g);
+        if (!rt->g) goto fail;
+        rt->il0 = r->g->il0;
     }
     if (!rt->g || rt->il0 > 0) {
         // CPU KV/state is only useful when the GPU path is not in use: at a
         // 40k context it is ~1 GiB of host RAM that the GPU path never touches.
-        rt->st = qw_state_new(&rt->m, rt->n_ctx);
+        rt->st = qw_state_new(&r->m, rt->n_ctx);
         if (!rt->st) goto fail;
-    }
-    if (!rt->g || rt->il0 > 0) {
         // Room for one CPU prefill chunk: the CPU fills B hidden states, then
         // either the GPU suffix or the LM head consumes them.
-        rt->hx = malloc((size_t)rt->m.hp.n_embd * 4 * 4);
+        rt->hx = malloc((size_t)r->m.hp.n_embd * 4 * 4);
         if (!rt->hx) goto fail;
     }
+
+    // The CUDA graph slots are process-global and embed one session's scratch
+    // pointers; from the second live session on, decode runs eagerly.
+    if (r->n_sessions >= 1) gpu_graph_disable();
+    r->n_sessions++;
     return rt;
 
 fail:
-    fprintf(stderr, "runtime: out of memory\n");
-    free(rt->hist); free(rt->logits);
-    qw_state_free(rt->st, &rt->m);
-    qw_free(&rt->m);
-    tok_free(rt->tok);
+    if (rt->g) qw_gpu_free(rt->g);
+    if (rt->st) qw_state_free(rt->st, &r->m);
+    free(rt->hx); free(rt->hist); free(rt->logits);
     free(rt);
+    if (owns) rt_model_free(r);
     return NULL;
 }
 
-void rt_free(Runtime *rt) {
-    if (!rt) return;
-    qw_gpu_free(rt->g);
-    qw_state_free(rt->st, &rt->m);
-    qw_free(&rt->m);
-    tok_free(rt->tok);
-    free(rt->hist);
-    free(rt->logits);
-    free(rt);
+Runtime *rt_session_new(RtModel *r) { return session_new(r, 0); }
+
+Runtime *rt_new(const char *path, int n_ctx) {
+    RtModel *r = rt_model_load(path, n_ctx);
+    if (!r) return NULL;
+    return session_new(r, 1);
 }
 
+void rt_session_free(Runtime *rt) {
+    if (!rt) return;
+    RtModel *r = rt->mdl;
+    if (rt->g) qw_gpu_free(rt->g);
+    if (rt->st) qw_state_free(rt->st, &r->m);
+    free(rt->hx);
+    free(rt->hist);
+    free(rt->logits);
+    int owns = rt->owns_model;
+    if (r) {
+        if (r->n_sessions > 0) r->n_sessions--;
+        // Back to a single live session: graphs may be captured again.
+        if (r->n_sessions == 1) gpu_graph_enable();
+    }
+    free(rt);
+    if (owns) rt_model_free(r);
+}
+
+void rt_free(Runtime *rt) { rt_session_free(rt); }
+
 int rt_n_ctx(Runtime *rt)     { return rt ? rt->n_ctx : 0; }
-int rt_n_vocab(Runtime *rt)   { return rt ? rt->m.hp.n_vocab : 0; }
+int rt_n_vocab(Runtime *rt)   { return rt ? rt->mdl->m.hp.n_vocab : 0; }
 int rt_pos(Runtime *rt)       { return rt ? rt->pos : 0; }
 
 // K+V bytes occupied by one token in all full-attention layers.
 size_t rt_kv_bytes_per_token(Runtime *rt) {
     if (!rt) return 0;
-    const QwHparams *h = &rt->m.hp;
+    const QwHparams *h = &rt->mdl->m.hp;
     // Match the formats gpu_model actually allocates (KLLM_KV_K/V), instead
     // of assuming f16: q8 halves this and q4 V halves it again.
     int kk = (getenv("KLLM_KV_K")) ? atoi(getenv("KLLM_KV_K")) : 1;
@@ -319,27 +385,27 @@ size_t rt_kv_bytes_per_token(Runtime *rt) {
               : vv == 1 ? (size_t)h->head_dim : ((size_t)h->head_dim + 1) / 2;
     size_t sc = (kk != 0 ? 4u : 0u) + (vv != 0 ? (vv == 2 ? 4u * (h->head_dim / 32) : 4u) : 0u);
     int full = 0;
-    for (int il = 0; il < h->n_layer; il++) if (!rt->m.layers[il].is_recr) full++;
+    for (int il = 0; il < h->n_layer; il++) if (!rt->mdl->m.layers[il].is_recr) full++;
     return (kb + vb + sc) * (size_t)h->n_head_kv * (size_t)full;
 }
 int rt_gpu_active(Runtime *rt){ return rt && rt->g; }
-int rt_eos(Runtime *rt)       { return rt ? tok_eos(rt->tok) : -1; }
-int rt_is_eog(Runtime *rt, int id) { return rt ? tok_is_eog(rt->tok, id) : 0; }
+int rt_eos(Runtime *rt)       { return rt ? tok_eos(rt->mdl->tok) : -1; }
+int rt_is_eog(Runtime *rt, int id) { return rt ? tok_is_eog(rt->mdl->tok, id) : 0; }
 
 int rt_encode(Runtime *rt, const char *text, int *ids, int max_ids) {
     if (!rt || !text) return -1;
-    return tok_encode(rt->tok, text, ids, max_ids, 1);
+    return tok_encode(rt->mdl->tok, text, ids, max_ids, 1);
 }
 
 int rt_piece(Runtime *rt, int id, char *buf, int cap) {
     if (!rt) return -1;
-    return tok_piece(rt->tok, id, buf, cap);
+    return tok_piece(rt->mdl->tok, id, buf, cap);
 }
 
 void rt_reset(Runtime *rt) {
     if (!rt) return;
-    qw_state_reset(rt->st, &rt->m);
-    qw_gpu_reset(rt->g, &rt->m);
+    qw_state_reset(rt->st, &rt->mdl->m);
+    qw_gpu_reset(rt->g, &rt->mdl->m);
     rt->pos = rt->n_hist = 0;
 }
 
@@ -415,7 +481,7 @@ int rt_snapshot_match(const RtSnap *s, const int *ids, int n) {
 
 RtSnap *rt_snapshot(Runtime *rt) {
     if (!rt || !rt->g || !rt->g->full_ready || rt->pos <= 0) return NULL;
-    QwModel *m = &rt->m;
+    QwModel *m = &rt->mdl->m;
     QwGpu *g = rt->g;
     RtSnap *s = calloc(1, sizeof *s);
     if (!s) return NULL;
@@ -482,7 +548,7 @@ RtSnap *rt_snapshot(Runtime *rt) {
 
 int rt_restore(Runtime *rt, const RtSnap *s) {
     if (!rt || !s || !rt->g || s->n <= 0 || s->n > rt->n_ctx) return -1;
-    QwModel *m = &rt->m;
+    QwModel *m = &rt->mdl->m;
     QwGpu *g = rt->g;
     if (s->il0 != g->il0) return -1;
     size_t sb, cb; snap_layer_sizes(m, &sb, &cb);
@@ -525,15 +591,15 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
 }
 
 int rt_feed(Runtime *rt, int token) {
-    if (!rt || token < 0 || token >= rt->m.hp.n_vocab) return -1;
+    if (!rt || token < 0 || token >= rt->mdl->m.hp.n_vocab) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
     if (rt->g && rt->il0 == 0) {
-        qw_forward_gpu(&rt->m, rt->st, rt->g, token, rt->pos, rt->logits);
+        qw_forward_gpu(&rt->mdl->m, rt->st, rt->g, token, rt->pos, rt->logits);
     } else if (rt->g) {
-        qw_forward_cpu_part(&rt->m, rt->st, token, rt->pos, rt->hx, rt->il0);
-        qw_forward_gpu_suffix(&rt->m, rt->g, rt->hx, rt->pos, rt->logits);
+        qw_forward_cpu_part(&rt->mdl->m, rt->st, token, rt->pos, rt->hx, rt->il0);
+        qw_forward_gpu_suffix(&rt->mdl->m, rt->g, rt->hx, rt->pos, rt->logits);
     } else {
-        qw_forward(&rt->m, rt->st, token, rt->pos, rt->logits);
+        qw_forward(&rt->mdl->m, rt->st, token, rt->pos, rt->logits);
     }
     rt->hist[rt->n_hist++] = token;
     rt->pos++;
@@ -541,15 +607,15 @@ int rt_feed(Runtime *rt, int token) {
 }
 
 int rt_feed_prefill(Runtime *rt, int token) {
-    if (!rt || token < 0 || token >= rt->m.hp.n_vocab) return -1;
+    if (!rt || token < 0 || token >= rt->mdl->m.hp.n_vocab) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
     if (rt->g && rt->il0 == 0) {
-        qw_forward_gpu_prefill(&rt->m, rt->st, rt->g, token, rt->pos);
+        qw_forward_gpu_prefill(&rt->mdl->m, rt->st, rt->g, token, rt->pos);
     } else if (rt->g) {
-        qw_forward_cpu_part(&rt->m, rt->st, token, rt->pos, rt->hx, rt->il0);
-        qw_forward_gpu_suffix_prefill(&rt->m, rt->g, rt->hx, rt->pos);
+        qw_forward_cpu_part(&rt->mdl->m, rt->st, token, rt->pos, rt->hx, rt->il0);
+        qw_forward_gpu_suffix_prefill(&rt->mdl->m, rt->g, rt->hx, rt->pos);
     } else {
-        qw_forward(&rt->m, rt->st, token, rt->pos, rt->logits);
+        qw_forward(&rt->mdl->m, rt->st, token, rt->pos, rt->logits);
     }
     rt->hist[rt->n_hist++] = token;
     rt->pos++;
@@ -559,12 +625,11 @@ int rt_feed_prefill(Runtime *rt, int token) {
 int rt_prefill(Runtime *rt, const int *ids, int n) {
     if (!rt || !ids || n <= 0) return -1;
     for (int i = 0; i < n; i++)
-        if (ids[i] < 0 || ids[i] >= rt->m.hp.n_vocab) return -1;
+        if (ids[i] < 0 || ids[i] >= rt->mdl->m.hp.n_vocab) return -1;
     if (rt->pos + n > rt->n_ctx) return -1;
     int m = n - 1;
-    const int E = rt->m.hp.n_embd;
     if (m > 0 && rt->g && rt->il0 == 0) {
-        qw_forward_gpu_prefill_batch(&rt->m, rt->st, rt->g, ids, m, rt->pos);
+        qw_forward_gpu_prefill_batch(&rt->mdl->m, rt->st, rt->g, ids, m, rt->pos);
         for (int i = 0; i < m; i++) rt->hist[rt->n_hist++] = ids[i];
         rt->pos += m;
     } else if (m > 0 && rt->g) {
@@ -579,9 +644,9 @@ int rt_prefill(Runtime *rt, const int *ids, int n) {
         int done = 0;
         while (done < m) {
             int nb = m - done; if (nb > pb) nb = pb;
-            qw_forward_cpu_part_batch(&rt->m, rt->st, ids + done, nb,
+            qw_forward_cpu_part_batch(&rt->mdl->m, rt->st, ids + done, nb,
                                       rt->pos + done, rt->hx, rt->il0);
-            qw_forward_gpu_suffix_prefill_batch(&rt->m, rt->g, rt->hx,
+            qw_forward_gpu_suffix_prefill_batch(&rt->mdl->m, rt->g, rt->hx,
                                                 rt->pos + done, nb);
             for (int j = 0; j < nb; j++) rt->hist[rt->n_hist++] = ids[done + j];
             done += nb;
@@ -595,8 +660,8 @@ int rt_prefill(Runtime *rt, const int *ids, int n) {
         int done = 0;
         while (done < m) {
             int nb = m - done; if (nb > pb) nb = pb;
-            qw_forward_cpu_part_batch(&rt->m, rt->st, ids + done, nb,
-                                      rt->pos + done, rt->hx, rt->m.hp.n_layer);
+            qw_forward_cpu_part_batch(&rt->mdl->m, rt->st, ids + done, nb,
+                                      rt->pos + done, rt->hx, rt->mdl->m.hp.n_layer);
             for (int j = 0; j < nb; j++) rt->hist[rt->n_hist++] = ids[done + j];
             done += nb;
         }
@@ -609,34 +674,34 @@ const float *rt_logits(Runtime *rt) { return rt ? rt->logits : NULL; }
 
 int rt_sample(Runtime *rt, const SampleParams *p) {
     if (!rt || !p) return -1;
-    return sp_sample(rt->logits, rt->m.hp.n_vocab, rt->hist, rt->n_hist, p, &rt->rng);
+    return sp_sample(rt->logits, rt->mdl->m.hp.n_vocab, rt->hist, rt->n_hist, p, &rt->rng);
 }
 
 int rt_sample_allow(Runtime *rt, const SampleParams *p, const unsigned char *allow) {
     if (!rt || !p) return -1;
-    return sp_sample_allow(rt->logits, rt->m.hp.n_vocab, rt->hist, rt->n_hist,
+    return sp_sample_allow(rt->logits, rt->mdl->m.hp.n_vocab, rt->hist, rt->n_hist,
                            p, &rt->rng, allow);
 }
 
 int rt_token_bytes(Runtime *rt, int id, const unsigned char **out) {
     if (!rt) return -1;
-    return tok_token_bytes(rt->tok, id, out);
+    return tok_token_bytes(rt->mdl->tok, id, out);
 }
 
 int rt_greedy(Runtime *rt) {
     if (!rt) return -1;
     int bi = 0;
-    for (int i = 1; i < rt->m.hp.n_vocab; i++)
+    for (int i = 1; i < rt->mdl->m.hp.n_vocab; i++)
         if (rt->logits[i] > rt->logits[bi]) bi = i;
     return bi;
 }
 
 int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
     if (!rt || !ids || n <= 0 || !out) return -1;
-    const int E = rt->m.hp.n_embd;
+    const int E = rt->mdl->m.hp.n_embd;
     if (cap < E) return -1;
     for (int i = 0; i < n; i++)
-        if (ids[i] < 0 || ids[i] >= rt->m.hp.n_vocab) return -1;
+        if (ids[i] < 0 || ids[i] >= rt->mdl->m.hp.n_vocab) return -1;
     if (n > rt->n_ctx) n = rt->n_ctx;
     if (n > 4096) n = 4096;            // bound the hidden-state buffer
     rt_reset(rt);
@@ -645,28 +710,28 @@ int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
     if (!hx) return -1;
     int ok = 0;
     if (rt->g && rt->il0 == 0) {
-        ok = qw_forward_gpu_hidden_batch(&rt->m, rt->g, ids, n, 0, hx) == 0;
+        ok = qw_forward_gpu_hidden_batch(&rt->mdl->m, rt->g, ids, n, 0, hx) == 0;
     } else if (rt->g) {
         // Prefix on CPU in small chunks, suffix on GPU; the same buffer holds
         // the prefix output, then the suffix overwrites it chunk by chunk.
         for (int i = 0; i < n; i += 4) {
             int nb = n - i < 4 ? n - i : 4;
-            qw_forward_cpu_part_batch(&rt->m, rt->st, ids + i, nb, i,
+            qw_forward_cpu_part_batch(&rt->mdl->m, rt->st, ids + i, nb, i,
                                       hx + (size_t)i * E, rt->il0);
         }
-        ok = qw_forward_gpu_suffix_hidden_batch(&rt->m, rt->g, hx, 0, n, hx) == 0;
+        ok = qw_forward_gpu_suffix_hidden_batch(&rt->mdl->m, rt->g, hx, 0, n, hx) == 0;
     } else {
         for (int i = 0; i < n; i += 4) {
             int nb = n - i < 4 ? n - i : 4;
-            qw_forward_cpu_part_batch(&rt->m, rt->st, ids + i, nb, i,
-                                      hx + (size_t)i * E, rt->m.hp.n_layer);
+            qw_forward_cpu_part_batch(&rt->mdl->m, rt->st, ids + i, nb, i,
+                                      hx + (size_t)i * E, rt->mdl->m.hp.n_layer);
         }
         ok = 1;
     }
     if (!ok) { free(hx); return -1; }
 
     // Final norm, mean pool over tokens, then L2 normalise.
-    const float eps = rt->m.hp.eps;
+    const float eps = rt->mdl->m.hp.eps;
     double *acc = calloc((size_t)E, sizeof(double));
     if (!acc) { free(hx); return -1; }
     for (int t = 0; t < n; t++) {
@@ -675,7 +740,7 @@ int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
         for (int i = 0; i < E; i++) ss += (double)x[i] * x[i];
         float inv = 1.0f / sqrtf((float)(ss / E) + eps);
         for (int i = 0; i < E; i++) {
-            float v = x[i] * inv * (rt->m.output_norm ? rt->m.output_norm[i] : 1.0f);
+            float v = x[i] * inv * (rt->mdl->m.output_norm ? rt->mdl->m.output_norm[i] : 1.0f);
             acc[i] += v;
         }
     }

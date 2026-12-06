@@ -23,8 +23,15 @@
 
 ## P2 — движок и карты
 
-- [ ] **Разрез `QwGpu`.** Вынести KV, GDN/conv state, scratch и graph в
-  `QwGpuState`; `Runtime` → `kl_model` + `kl_session`. 3–5 дней.
+- [x] **Разрез модели и сессии (1a).** `rt_model_load`/`rt_session_new`/
+  `rt_session_free`; `alloc_state`/`free_state`/`free_weights` разделяют
+  веса и состояние, `qw_gpu_clone_state` даёт каждой сессии свои KV/GDN/
+  scratch. Тест `tests/test_sessions` — две сессии на одной модели, точное
+  совпадение, `reset` не задевает соседнюю.
+- [ ] **Разрез 1b: `QwGpuState` как тип.** Убрать алиасинг полей весов и
+  состояния в одной `QwGpu`, вынести состояние в отдельную структуру и
+  передавать её в forward; тогда графы станут per-session, а не
+  процесными. Зависит от этапа 2 (`kl_device`).
 - [ ] **`kl_backend` + `kl_caps`.** CUDA-вызовы из `gpu.c` за vtable;
   CPU-бэкенд за тем же интерфейсом; `kl_caps` из
   `cuDeviceGetAttribute`/`cuMemGetInfo`, без констант про 2 ГБ. 2–3 дня.
@@ -106,6 +113,8 @@
   `kepler.pc` (`${pcfiledir}`), `make smoke`, установка. Проверено:
   ctypes грузит реальную модель из Python, C-клиент собирается через
   `pkg-config`.
+- [x] **Этап 1a: модель + сессии.** Один набор весов, у каждой сессии свои
+  KV/GDN/scratch; две сессии дают точные логиты, `rt_reset` изолирован.
 - [x] Аудит сервера #1–8: `db4607f`, `77f735c` (крэш `/api/chat`, bind,
   лимит тела, экранирование `model`, OOB `j_str`, таймауты, границы GGUF,
   confine `model_dir`).

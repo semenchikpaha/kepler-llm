@@ -29,7 +29,9 @@ def main() -> int:
         sys.exit(f"smoke: unexpected API version {api}")
 
     need = [
-        "rt_new", "rt_free", "rt_encode", "rt_prefill", "rt_sample",
+        "rt_new", "rt_free", "rt_model_load", "rt_model_free",
+        "rt_session_new", "rt_session_free",
+        "rt_encode", "rt_prefill", "rt_sample",
         "rt_reset", "rt_snapshot", "rt_restore", "rt_embed",
         "sp_defaults", "sp_sample",
     ]

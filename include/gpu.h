@@ -70,6 +70,14 @@ int  gpu_capture_end_slot(int slot);
 int  gpu_graph_launch_slot(int slot);
 int  gpu_graph_active_slot(int slot);
 void gpu_graph_free(void);
+// With more than one session the global graph slots would replay kernels that
+// point at another session's scratch. Cloning a state calls this once; the
+// decode path then runs eagerly for every session.
+void gpu_graph_disable(void);
+int  gpu_graph_disabled(void);
+// Re-allow capture once the extra sessions are gone (graphs are recaptured
+// lazily on the next decode).
+void gpu_graph_enable(void);
 int  gpu_mem_h2d_async(unsigned long long dst, const void *src, size_t n);
 int  gpu_mem_d2h_async(void *dst, unsigned long long src, size_t n);
 int  gpu_stream_sync(void);

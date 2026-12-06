@@ -6,9 +6,19 @@
 #include "sampler.h"
 
 typedef struct Runtime Runtime;
+typedef struct RtModel RtModel;
 typedef struct { const char *role, *content; } ChatMsg;
 
-Runtime *rt_new(const char *model_path, int n_ctx);   // n_ctx <= 1 => auto (8192 fallback)
+// Stage 1: a model can be loaded once and shared by several sessions. Each
+// session has its own KV cache, recurrent state, history and sampler position;
+// the weights, tokenizer and GPU weight tensors are single copies. The model
+// must outlive its sessions. rt_new()/rt_free() still do both in one call.
+RtModel *rt_model_load(const char *path, int n_ctx);  // n_ctx <= 1 => auto
+void     rt_model_free(RtModel *m);
+Runtime *rt_session_new(RtModel *m);                  // borrows m
+void     rt_session_free(Runtime *s);
+
+Runtime *rt_new(const char *model_path, int n_ctx);   // model + first session
 void     rt_free(Runtime *rt);
 
 int      rt_n_ctx(Runtime *rt);

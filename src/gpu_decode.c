@@ -110,6 +110,9 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, int token, const float *xsrc, int pos,
     // A CPU FFN inside the chain does host round-trips, which cannot be
     // captured into a CUDA graph, so that mode always runs eagerly.
     if (!G->ffn_all) no_graph = 1;
+    // A second session disables the shared graph slots (their captured
+    // pointers belong to one session's scratch).
+    if (gpu_graph_disabled()) no_graph = 1;
 
     if (xsrc) {
         gpu_mem_h2d_async(G->d_x, xsrc, (size_t)E * 4);

@@ -59,6 +59,11 @@ static CUgraph g_graph[GSLOTS];
 static CUgraphExec g_graph_exec[GSLOTS];
 static int g_capture_slot;
 static int g_graph_nodes;
+static int g_graph_off;                    // set once a second session exists
+
+void gpu_graph_disable(void) { g_graph_off = 1; gpu_graph_free(); }
+void gpu_graph_enable(void)  { g_graph_off = 0; }
+int  gpu_graph_disabled(void) { return g_graph_off; }
 
 int gpu_use_stream(void) {
     if (g_stream) return 0;

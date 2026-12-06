@@ -54,6 +54,7 @@ typedef struct {
     int ffn_all;                       // every layer's FFN resident (graphs usable)
     int max_m, max_k;
     int full_ready;                    // set when the whole chain is resident
+    int owns_weights;                  // 1 = this handle owns the weight tensors
 } QwGpu;
 
 // Upload every quantized weight. Returns NULL on failure (gpu_last_error()).
@@ -76,6 +77,15 @@ size_t qw_gpu_layer_bytes(const QwModel *m, int il, int max_t);
 size_t qw_gpu_layer_core_bytes(const QwModel *m, int il, int max_t);
 size_t qw_gpu_layer_ffn_bytes(const QwModel *m, int il, int max_t);
 void   qw_gpu_free(QwGpu *g);
+
+// Stage 1 split: the handle returned by qw_gpu_new* owns both the weight
+// tensors and one session's state. Drop that state to turn it into a
+// weights-only template; each live session then gets its own state with
+// qw_gpu_clone_state(). A clone shares the weight tensors (same device
+// pointers) but allocates KV, recurrent state, scratch and the position
+// scalar itself. Free a clone with qw_gpu_free(); it will not touch weights.
+void   qw_gpu_drop_state(QwGpu *g);
+QwGpu *qw_gpu_clone_state(const QwModel *m, const QwGpu *t);
 
 // Zero the recurrent state (conv ring + delta-net state) for a new sequence.
 void   qw_gpu_reset(QwGpu *g, const QwModel *m);
