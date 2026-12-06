@@ -76,6 +76,9 @@ prompt length does.
 | 1509 | 89.7 | |
 | 5686 | 77.1 | long context |
 
+`kepler benchmark model.gguf` prints this table (prefill and decode at
+128/512/2048/4096 tokens) for any model, so a new GPU can be compared without
+hand-running the test binaries.
 
 The two Vulkan columns are two different scenarios. "Default" means the stock
 `ubatch 512`, which collapses on Kepler: prefill drops to ~7 tok/s at 1k (and

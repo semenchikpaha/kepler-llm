@@ -66,11 +66,11 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean test lint fuzz lib smoke install uninstall drift ref
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke install uninstall drift ref
 
 all: kernels $(BINS)
 
@@ -226,6 +226,9 @@ tools/check_quant: tools/check_quant.c src/gguf.o src/qfmt.o
 tools/bench_bw: tools/bench_bw.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+tools/bench: tools/bench.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 tools/sweep_model: tools/sweep_model.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -297,6 +300,11 @@ tools/fuzz_json: tools/fuzz_json.c src/jsongram.c
 #   make test MODEL=/path/to/model.gguf
 MODEL ?= $(HOME)/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf
 
+# Reproducible prefill/decode table for README and new hardware. Heavier than
+# `make test`: pass ARGS to trim it, e.g. make benchmark ARGS="--prompts 128 --gen 8".
+benchmark: tools/bench
+	./tools/bench $(MODEL) $(ARGS)
+
 test: all
 	./tests/test_matrix "$(MODEL)"
 	./tests/test_gemv_b "$(MODEL)"
@@ -343,7 +351,7 @@ DIST ?= kepler-llm-$(shell date +%Y%m%d)
 dist: all
 	rm -rf $(DIST) $(DIST).tar.gz
 	mkdir -p $(DIST)/bin $(DIST)/kernels
-	cp tools/kepler tools/chat tools/serve tools/engine tools/tokenize $(DIST)/bin/
+	cp tools/kepler tools/chat tools/serve tools/engine tools/tokenize tools/bench $(DIST)/bin/
 	cp kernels/*.ptx $(DIST)/kernels/
 	@for d in kernels/sm_*; do \
 	    test -d "$$d" || continue; \
@@ -358,7 +366,7 @@ dist: all
 install: all lib
 	mkdir -p $(PREFIX)/bin $(LIBDIR)/bin $(LIBDIR)/kernels
 	mkdir -p $(LIBDIR)/include $(LIBDIR)/lib/pkgconfig
-	cp tools/kepler tools/chat tools/serve tools/engine tools/tokenize $(LIBDIR)/bin/
+	cp tools/kepler tools/chat tools/serve tools/engine tools/tokenize tools/bench $(LIBDIR)/bin/
 	cp kernels/*.ptx $(LIBDIR)/kernels/
 	@for d in kernels/sm_*; do \
 	    test -d "$$d" || continue; \

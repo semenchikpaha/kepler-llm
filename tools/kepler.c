@@ -43,6 +43,7 @@ static void help(FILE *f) {
 "\n"
 "  list                     models in the configured directory\n"
 "  info   [model]           memory plan (weights / kv / state / scratch)\n"
+"  benchmark [model]        prefill/decode table at 128/512/2048/4096 tokens\n"
 "  doctor [model]           host/device diagnostics: CPU threads, VRAM, ctx fit, backend\n"
 "  run    [model]           start one model server (picker on a tty)\n"
 "  chat   [model]           interactive terminal chat\n"
@@ -58,6 +59,9 @@ static void help(FILE *f) {
 "\n"
 "start options:\n"
 "  --port N   --ctx N   --idle SEC   --foreground, -f\n"
+"\n"
+"benchmark options:\n"
+"  --ctx N   --gen N   --prompts 128,512,2048,4096\n"
 "\n"
 "engine: keeps the configured port open (default 11435, since Ollama owns\n"
 "11434) and loads the model named in the first API request. One model is\n"
@@ -939,6 +943,33 @@ int main(int argc, char **argv) {
             if (argv[i][0] != '-' && !model) model = argv[i];
         }
         return cmd_info(&c, model);
+    }
+    if (!strcmp(cmd, "benchmark") || !strcmp(cmd, "bench")) {
+        const char *model_arg = NULL;
+        int mi = -1;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--model") && i + 1 < argc) {
+                model_arg = argv[++i]; mi = -2; continue;   // forwarded as-is
+            }
+            if (!strcmp(argv[i], "--ctx") || !strcmp(argv[i], "--gen") ||
+                !strcmp(argv[i], "--prompts")) { i++; continue; }
+            if (argv[i][0] != '-' && !model_arg) { model_arg = argv[i]; mi = i; }
+        }
+        char *path = resolve_model(&c, model_arg, model_arg == NULL);
+        if (!path) return 1;
+        char binpath[4200];
+        spawned_bin("bench", binpath, sizeof binpath);
+        char *args[32];
+        int n = 0;
+        args[n++] = binpath;
+        args[n++] = "--model"; args[n++] = path;
+        for (int i = 2; i < argc && n < 30; i++)
+            if (i != mi) args[n++] = argv[i];
+        args[n] = NULL;
+        execv(binpath, args);
+        perror(binpath);
+        free(path);
+        return 1;
     }
     if (!strcmp(cmd, "run") || !strcmp(cmd, "chat")) {
         const char *model = NULL;

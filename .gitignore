@@ -10,6 +10,7 @@ tools/engine
 tools/chat
 tools/serve
 tools/kepler
+tools/bench
 tools/bench_bw
 tools/budget
 tools/check_quant
