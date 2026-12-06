@@ -21,6 +21,7 @@ jobs:
           ./tests/test_sampler
           ./tests/test_jsongram
           ./tests/test_think
+          make tests/test_kepler_cpp
           ./tests/test_kl_err
           ./tests/test_kepler_cpp
       - name: Distribution tarball
@@ -33,7 +34,7 @@ jobs:
           ./tools/bench --help >/dev/null
           make serve-test          # skips without KLLM_MODEL
 
-  # The default build uses -mavx. This one proves the no-AVX fallback still
+  # The default build uses SSE4.1. This one proves the SSE2 fallback still
   # compiles and the CPU-only tests pass on it.
   baseline:
     runs-on: ubuntu-latest
@@ -48,5 +49,6 @@ jobs:
           ./tests/test_sampler
           ./tests/test_jsongram
           ./tests/test_think
+          make tests/test_kepler_cpp
           ./tests/test_kl_err
           ./tests/test_kepler_cpp

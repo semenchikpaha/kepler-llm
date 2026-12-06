@@ -70,7 +70,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_kepler_cpp tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied
 
 OPS_PTX := kernels/ops.ptx
 
@@ -337,7 +337,9 @@ MODEL ?= $(HOME)/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf
 benchmark: tools/bench
 	./tools/bench $(MODEL) $(ARGS)
 
-test: all
+# The C++ wrapper test needs a C++17 compiler, so it is not part of the
+# default build: `make`/`make install` must work with a C compiler alone.
+test: all tests/test_kepler_cpp
 	./tests/test_matrix "$(MODEL)"
 	./tests/test_gemv_b "$(MODEL)"
 	./tests/test_gemv_cpu_b "$(MODEL)"
@@ -394,6 +396,7 @@ dist: all
 	cp README.md CONTRIBUTORS.md $(DIST)/
 	cp -r docs $(DIST)/docs
 	cp -r python $(DIST)/python
+	find $(DIST)/python -name __pycache__ -type d -exec rm -rf {} +
 	tar czf $(DIST).tar.gz $(DIST)
 	rm -rf $(DIST)
 	@ls -lh $(DIST).tar.gz
@@ -413,6 +416,7 @@ install: all lib
 	cp README.md README.ru.md INSTALL.md CONTRIBUTING.md CONTRIBUTORS.md LICENSE $(LIBDIR)/
 	cp -r docs $(LIBDIR)/
 	cp -r python $(LIBDIR)/python
+	find $(LIBDIR)/python -name __pycache__ -type d -exec rm -rf {} +
 	for t in kepler chat serve engine tokenize; do ln -sf $(LIBDIR)/bin/$$t $(PREFIX)/bin/$$t; done
 	@echo "installed into $(LIBDIR); binaries linked from $(PREFIX)/bin"
 	@echo "libkepler: pkg-config --define-prefix --cflags --libs $(LIBDIR)/lib/pkgconfig/kepler.pc"
@@ -425,6 +429,6 @@ uninstall:
 .PHONY: dist
 
 clean:
-	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(BINS) kernels/*.ptx
+	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(BINS) tests/test_kepler_cpp kernels/*.ptx
 	rm -rf kernels/sm_*
 	rm -rf lib

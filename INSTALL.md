@@ -75,7 +75,9 @@ make install                 # PREFIX=~/.local by default
 
 `make install` does the same layout as `install.sh`. To build only the
 binaries: `make`. To check every PTX kernel is valid for the installed driver:
-`make lint`. To run the correctness tests: `make test`.
+`make lint`. To run the correctness tests: `make test` (this additionally
+needs a C++17 compiler for the header-only wrapper test; building and
+installing do not).
 
 If you run `./install.sh` from inside a checkout, it builds that checkout
 instead of downloading a second copy.
