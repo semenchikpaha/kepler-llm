@@ -66,8 +66,10 @@
   заполняются для активной, несуществующий индекс даёт `KL_ENOENT`. Один
   процесс по-прежнему ведёт одну карту: несколько `kl_device` в процессе —
   следующий шаг.
-- [ ] **Launch plan под карту.** Per-arch таблица `(fmt, M, K) -> (R,W)` +
-  autotune мелких shape с кэшем
+- [~] **Launch plan под карту.** Kepler-таблица (`include/launch_plan.h`)
+  теперь применяется только на sm_30; на других картах — per-format
+  дефолты, `KLLM_LAUNCH_PLAN=on` форсирует. Осталось: per-arch таблица
+  `(fmt, M, K) -> (R,W)` + autotune мелких shape с кэшем
   `~/.cache/kepler/autotune-<gpu>-<driver>-<sm>.json`. 3–5 дней.
 - [x] **Планировщик VRAM.** `reserve_mb = 0` (auto) = `clamp(5% VRAM,
   64 MB, 512 MB)`; `kc_plan_budget` принимает снимок устройства,

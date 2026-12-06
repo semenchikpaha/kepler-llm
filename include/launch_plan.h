@@ -3,8 +3,10 @@
 // One decode GEMV costs ~ (weight bytes / achievable bandwidth), and the
 // achievable bandwidth depends on the shape: a tall matrix (256k-row LM head)
 // has more blocks than the 2 SM can use, a short one (512 rows) has too few.
-// The table is the map that tools/sweep_model measured on this card for the
-// shapes Qwen3.5 GGUF files contain (KLLM_SWEEP_ALL=1 prints every timing).
+// The table is the map that tools/sweep_model measured on this card (sm_30,
+// 2 SM, 2 GB) for the shapes Qwen3.5 GGUF files contain (KLLM_SWEEP_ALL=1
+// prints every timing). Runtime applies it only on sm_30; other cards keep
+// the per-format defaults unless KLLM_LAUNCH_PLAN=on.
 // Most shapes peak at the per-format default 4:4; the rows below are the ones
 // that measurably do not. Shapes not listed keep the per-format default.
 //

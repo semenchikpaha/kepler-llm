@@ -854,6 +854,19 @@ void gpu_clear_shapes(void) {
 
 // Table lookup for the shapes the model has: see include/launch_plan.h.
 int gpu_apply_launch_plan(void) {
+    // The table was measured on sm_30 (2 SM, 2 GB). On a different card its
+    // per-shape (R,W) is an untested guess, while the per-format defaults are
+    // architecture-neutral; keep them there. KLLM_LAUNCH_PLAN=on forces it
+    // for someone who wants to try the Kepler numbers elsewhere.
+    int sm = 0;
+    gpu_device_caps(&sm, NULL);
+    const char *force = getenv("KLLM_LAUNCH_PLAN");
+    int want_force = force && (!strcmp(force, "on") || !strcmp(force, "force"));
+    if (sm && sm != 30 && !want_force) {
+        if (getenv("KLLM_DBG_CFG"))
+            fprintf(stderr, "[cfg] launch plan measured on sm_30, skipped on sm_%d\n", sm);
+        return 0;
+    }
     int n = 0;
     for (int i = 0; i < KLLM_LAUNCH_PLAN_N; i++) {
         const LaunchPlan *p = &kllm_launch_plan[i];
