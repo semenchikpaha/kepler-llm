@@ -89,11 +89,13 @@ static void env_restore(SavedEnv *s) {
 kl_status kl_device_query(int index, kl_device_info *out, kl_error *err) {
     if (!out) return fail(err, KL_EINVAL, "out is required");
     memset(out, 0, sizeof *out);
-    out->index = index;
     if (index != 0)
-        return fail(err, KL_EUNSUPPORTED, "only device 0 is supported yet");
+        return fail(err, KL_EUNSUPPORTED,
+                    "only the process device is queryable: index 0 reports the GPU "
+                    "selected by KLLM_DEVICE");
     if (gpu_device_name(out->name, (int)sizeof out->name) != 0)
         return fail(err, KL_EGPU, "no CUDA device: %s", gpu_last_error());
+    out->index = gpu_device_index();
     gpu_device_caps(&out->sm, &out->n_sm);
     gpu_mem_info(&out->vram_free, &out->vram_total);
     out->has_graphs = gpu_graph_supported();

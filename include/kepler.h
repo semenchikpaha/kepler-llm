@@ -51,10 +51,11 @@ typedef struct {
     int n_ctx;          // shared max context for the model's sessions; 0 = auto
 } kl_model_opts;
 
-// Capability report for one device. Index 0 is the default device; other
-// indices return KL_EUNSUPPORTED until multi-device is implemented.
+// Capability report for one device. Index 0 reports the GPU this process
+// drives; KLLM_DEVICE picks its CUDA index (default 0). Other indices return
+// KL_EUNSUPPORTED until one process can drive several devices at once.
 typedef struct {
-    int index;
+    int index;                  // CUDA index the process is using
     int sm;                     // compute capability, e.g. 30, 86; 0 if unknown
     int n_sm;                   // streaming multiprocessors
     int has_graphs;             // stream capture available
@@ -66,8 +67,8 @@ typedef struct {
 kl_status kl_device_query(int index, kl_device_info *out, kl_error *err);
 
 typedef struct {
-    int n_ctx;          // 0 = use the model's context; a smaller value is not
-                        // supported yet and returns KL_EUNSUPPORTED
+    int n_ctx;          // 0 = model context; a smaller value gives the session
+                        // its own KV/score buffers, larger returns KL_ECTX
     int n_threads;      // reserved
     int kv_k, kv_v;     // reserved: 0 = engine default
 } kl_session_opts;

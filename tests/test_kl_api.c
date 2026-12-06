@@ -38,6 +38,20 @@ int main(int argc, char **argv) {
     int V = kl_model_n_vocab(m);
     if (V <= 0) { printf("  FAIL vocab=%d\n", V); fails++; }
 
+    // Device report: index 0 names the process device; any other index is
+    // rejected until a process can drive several cards.
+    kl_device_info di;
+    if (kl_device_query(0, &di, &err) == KL_OK) {
+        printf("  device %d: %s sm=%d sms=%d graphs=%d\n",
+               di.index, di.name, di.sm, di.n_sm, di.has_graphs);
+        if (di.index != gpu_device_index() || !di.name[0])
+            { printf("  FAIL device report\n"); fails++; }
+    } else if (kl_model_on_gpu(m)) {
+        printf("  FAIL device query: %s\n", err.msg); fails++;
+    }
+    if (kl_device_query(1, &di, &err) != KL_EUNSUPPORTED)
+        { printf("  FAIL device 1 should be unsupported\n"); fails++; }
+
     kl_session_opts so;
     kl_session_opts_default(&so);
     so.n_ctx = 256;         // model was loaded with 512: smaller per session

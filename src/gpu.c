@@ -37,6 +37,7 @@ static CUresult (*cuDeviceGetAttribute)(int*, int, CUdevice);
 static CUresult (*cuMemGetInfo)(size_t*, size_t*);
 static CUresult (*cuDeviceGetName)(char*, int, CUdevice);
 static CUdevice g_dev;
+static int g_dev_index;                 // index chosen by KLLM_DEVICE
 static int g_inited;
 
 // ---- optional stream / graph support (CUDA 11+) -------------------------
@@ -356,8 +357,18 @@ int gpu_init(void) {
             snprintf(errbuf, sizeof errbuf, "cuInit failed: %d", (int)rc);
         return -1;
     }
-    if (cuDeviceGet(&dev, 0)) { snprintf(errbuf, sizeof errbuf, "no device"); return -1; }
+    // One process still drives one GPU, but on a multi-GPU host it can be any
+    // of them. KLLM_DEVICE selects the index (default 0).
+    const char *denv = getenv("KLLM_DEVICE");
+    int devi = denv && *denv ? atoi(denv) : 0;
+    if (devi < 0) devi = 0;
+    if (cuDeviceGet(&dev, devi)) {
+        snprintf(errbuf, sizeof errbuf,
+                 "no CUDA device %d (set KLLM_DEVICE to a valid index)", devi);
+        return -1;
+    }
     if (cuCtxCreate(&ctx, 0, dev)) { snprintf(errbuf, sizeof errbuf, "ctx create failed"); return -1; }
+    g_dev_index = devi;
     g_dev = dev;
     parse_cfg();
     g_inited = 1;
@@ -400,6 +411,8 @@ int gpu_device_caps(int *sm, int *n_sm) {
     if (n_sm) *n_sm = nm;
     return 0;
 }
+
+int gpu_device_index(void) { return gpu_init() ? 0 : g_dev_index; }
 
 int gpu_graph_supported(void) {
     return cuStreamBeginCapture && cuStreamEndCapture && cuGraphLaunch &&

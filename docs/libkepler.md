@@ -108,7 +108,8 @@ make kernel-packs SM_PACKS="30 50 61 75 86"
 новый пакет `sm_<N> <= sm` карты (PTX forward-compatible); если пакета нет,
 остаётся плоский `kernels/`. `$KLLM_KERNELS` по-прежнему задаёт каталог
 явно и пакеты не применяет; `$KLLM_SM_PACK` форсирует номер, а
-`$KLLM_KERNELS_DEBUG=1` печатает выбор.
+`$KLLM_KERNELS_DEBUG=1` печатает выбор. `make lint-packs SM_PACKS="..."`
+прогоняет каждый пакет через драйвер (на карте, которая умеет его SM).
 
 Ограничение — драйвер: новые драйверы уже не поддерживают sm_30, так что
 «все карты» = все, что
@@ -144,6 +145,8 @@ typedef struct {
     unsigned long long vram_total, vram_free;
 } kl_device_info;
 kl_status kl_device_query(int index, kl_device_info *out, kl_error *err);
+// index 0 = the GPU this process drives; $KLLM_DEVICE selects its CUDA index
+// (default 0). Другие индексы пока KL_EUNSUPPORTED: один процесс — одна карта.
 
 typedef struct { int use_gpu, n_gpu_layers, n_ctx; } kl_model_opts;
 typedef struct { int n_ctx, n_threads, kv_k, kv_v; } kl_session_opts;

@@ -19,6 +19,8 @@ int  gpu_device_name(char *out, int cap);
 // Compute capability as major*10+minor (e.g. 30, 86) and SM count. Falls back
 // to the build-time KLLM_SM when the driver does not expose attributes.
 int  gpu_device_caps(int *sm, int *n_sm);
+// CUDA device index this process drives (KLLM_DEVICE, default 0).
+int  gpu_device_index(void);
 // 1 when the driver exports the stream-capture / graph entry points.
 int  gpu_graph_supported(void);
 int  gpu_upload(GpuTensor *g, const QTensor *t);

@@ -70,7 +70,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tests/
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels _kernels kernel-packs clean test lint fuzz lib smoke install uninstall drift ref
+.PHONY: all kernels _kernels kernel-packs lint-packs clean test lint fuzz lib smoke install uninstall drift ref
 
 all: kernels $(BINS)
 
@@ -122,6 +122,16 @@ kernel-packs:
 	@test -n "$(SM_PACKS)" || { echo "set SM_PACKS, e.g. SM_PACKS=\"30 50 61 75 86\""; exit 1; }
 	@for sm in $(SM_PACKS); do \
 	    $(MAKE) --no-print-directory _kernels KDIR=kernels/sm_$$sm SM=$$sm || exit 1; \
+	done
+
+# JIT every generated pack through the driver. PTX is forward compatible only
+# upwards: a pack must assemble on the card's own SM, so run this on a machine
+# with libcuda and at least the packs it wants to ship.
+lint-packs: $(BINS)
+	@test -n "$(SM_PACKS)" || { echo "set SM_PACKS, e.g. SM_PACKS=\"30 50 61 75 86\""; exit 1; }
+	@for sm in $(SM_PACKS); do \
+	    test -d kernels/sm_$$sm || { echo "missing kernels/sm_$$sm (run make kernel-packs)"; exit 1; }; \
+	    echo "== sm_$$sm"; ./tools/lint_ptx kernels/sm_$$sm || exit 1; \
 	done
 
 $(OPS_PTX): kernels/gen_ops.py kernels/attn_tile.py kernels/arch.py
