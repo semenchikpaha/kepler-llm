@@ -19,7 +19,8 @@ int  gpu_device_name(char *out, int cap);
 // Compute capability as major*10+minor (e.g. 30, 86) and SM count. Falls back
 // to the build-time KLLM_SM when the driver does not expose attributes.
 int  gpu_device_caps(int *sm, int *n_sm);
-// CUDA device index this process drives (KLLM_DEVICE, default 0).
+// CUDA device index this process drives (KLLM_DEVICE, default 0), or -1
+// when no device can be opened.
 int  gpu_device_index(void);
 // Devices the driver reports, and a stateless per-index query. The query
 // creates no context, so it is safe for cards this process does not drive;

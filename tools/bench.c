@@ -99,8 +99,10 @@ int main(int argc, char **argv) {
            rt_model_n_layer(m), nctx, rt_model_gpu_active(m) ? "GPU" : "CPU");
 
     // The text repeats a whole paragraph, so it tokenises to more than
-    // max_prompt tokens; encode into a roomy buffer and use the first L.
-    int ecap = nctx > max_prompt * 4 ? nctx : max_prompt * 4;
+    // max_prompt tokens (roughly 1.5x plus a fixed paragraph); encode into a
+    // roomy buffer and use the first L.
+    int ecap = max_prompt * 2 + 1024;
+    if (nctx > ecap) ecap = nctx;
     int *ids = malloc((size_t)ecap * sizeof *ids);
     if (!ids) { fprintf(stderr, "bench: out of memory\n"); return 1; }
     int n = make_prompt(rt, max_prompt, ids, ecap);

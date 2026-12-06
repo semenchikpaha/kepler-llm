@@ -431,7 +431,9 @@ int gpu_device_caps(int *sm, int *n_sm) {
     return 0;
 }
 
-int gpu_device_index(void) { return gpu_init() ? 0 : g_dev_index; }
+// -1 when the process cannot drive a device (missing libcuda, bad KLLM_DEVICE);
+// 0 is a real device index, so callers must not treat it as "no GPU".
+int gpu_device_index(void) { return gpu_init() ? -1 : g_dev_index; }
 
 // Number of CUDA devices the driver reports (0 when libcuda is missing).
 int gpu_device_count(void) {

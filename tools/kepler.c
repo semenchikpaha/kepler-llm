@@ -64,6 +64,10 @@ static void help(FILE *f) {
 "benchmark options:\n"
 "  --ctx N   --gen N   --prompts 128,512,2048,4096\n"
 "\n"
+"global options:\n"
+"  --device N   CUDA device index (same as KLLM_DEVICE, default 0)\n"
+"  --json       machine-readable output where supported\n"
+"\n"
 "engine: keeps the configured port open (default 11435, since Ollama owns\n"
 "11434) and loads the model named in the first API request. One model is\n"
 "resident at a time; it is unloaded after --idle seconds (default 300) or\n"
@@ -364,6 +368,9 @@ static void print_devices(void) {
         printf("\n");
     }
     if (n > 1) printf("            (* = KLLM_DEVICE selects the one this process drives)\n");
+    if (active < 0)
+        printf("  gpu:      the selected device cannot be opened: %s\n",
+               gpu_last_error()[0] ? gpu_last_error() : "CUDA init failed");
 }
 
 static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
@@ -948,7 +955,16 @@ int main(int argc, char **argv) {
     kc_defaults(&c);
     kc_load_default(&c);
 
-    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--json")) g_json = 1;
+    // Global options are removed before the subcommand parses its own argv.
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--json")) { g_json = 1; continue; }
+        if (!strcmp(argv[i], "--device") && i + 1 < argc) {
+            setenv("KLLM_DEVICE", argv[i + 1], 1);
+            for (int j = i; j + 2 <= argc; j++) argv[j] = argv[j + 2];
+            argc -= 2;
+            i--;
+        }
+    }
 
     const char *cmd = argc > 1 ? argv[1] : "help";
     if (!strcmp(cmd, "help") || !strcmp(cmd, "--help") || !strcmp(cmd, "-h")) { help(stdout); return 0; }
