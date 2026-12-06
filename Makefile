@@ -345,6 +345,10 @@ dist: all
 	mkdir -p $(DIST)/bin $(DIST)/kernels
 	cp tools/kepler tools/chat tools/serve tools/engine tools/tokenize $(DIST)/bin/
 	cp kernels/*.ptx $(DIST)/kernels/
+	@for d in kernels/sm_*; do \
+	    test -d "$$d" || continue; \
+	    mkdir -p "$(DIST)/$$d"; cp "$$d"/*.ptx "$(DIST)/$$d/"; \
+	done
 	cp README.md CONTRIBUTORS.md $(DIST)/
 	cp -r docs $(DIST)/docs
 	tar czf $(DIST).tar.gz $(DIST)
@@ -356,6 +360,10 @@ install: all lib
 	mkdir -p $(LIBDIR)/include $(LIBDIR)/lib/pkgconfig
 	cp tools/kepler tools/chat tools/serve tools/engine tools/tokenize $(LIBDIR)/bin/
 	cp kernels/*.ptx $(LIBDIR)/kernels/
+	@for d in kernels/sm_*; do \
+	    test -d "$$d" || continue; \
+	    mkdir -p "$(LIBDIR)/$$d"; cp "$$d"/*.ptx "$(LIBDIR)/$$d/"; \
+	done
 	cp include/kepler.h include/runtime.h include/sampler.h $(LIBDIR)/include/
 	cp $(LIB_SO) $(LIB_A) $(LIBDIR)/lib/
 	cp $(KEPLER_PC) $(LIBDIR)/lib/pkgconfig/
@@ -374,4 +382,5 @@ uninstall:
 
 clean:
 	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(BINS) kernels/*.ptx
+	rm -rf kernels/sm_*
 	rm -rf lib
