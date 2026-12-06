@@ -336,6 +336,36 @@ static int cmd_info(const KeplerConfig *c0, const char *arg) {
     return 0;
 }
 
+// Every installed CUDA device, with free VRAM and the graph flag on the one
+// this process drives. Does not create a context for the others.
+static void print_devices(void) {
+    int n = gpu_device_count();
+    if (n <= 0) {
+        printf("  gpu:      NOT DETECTED (%s)\n",
+               gpu_last_error()[0] ? gpu_last_error() : "no CUDA device");
+        return;
+    }
+    int active = gpu_device_index();
+    for (int i = 0; i < n; i++) {
+        char name[128] = {0};
+        int sm = 0, nsm = 0;
+        unsigned long long total = 0, free_b = 0;
+        if (gpu_query_device(i, name, sizeof name, &sm, &nsm, &total)) {
+            printf("  gpu:      #%d query failed: %s\n", i, gpu_last_error());
+            continue;
+        }
+        if (i == active) gpu_mem_info(&free_b, &total);
+        printf("  gpu:      #%d%s %s sm_%d, %d SM, %.1f GB total",
+               i, i == active ? " *" : " ", name, sm, nsm,
+               (double)total / 1073741824.0);
+        if (i == active)
+            printf(", %.1f GB free now, graphs=%d", (double)free_b / 1073741824.0,
+                   gpu_graph_supported());
+        printf("\n");
+    }
+    if (n > 1) printf("            (* = KLLM_DEVICE selects the one this process drives)\n");
+}
+
 static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
     KeplerConfig kc = *c0;
     const char *ge = getenv("KLLM_GPU_LAYERS");
@@ -377,19 +407,7 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
     if (!have) {
         // No model (or an unreadable one): still report the host and the
         // device, which is what people run `doctor` for on a new machine.
-        unsigned long long fr = 0, tot = 0;
-        int sm = 0, nsm = 0;
-        char name[128] = {0};
-        if (gpu_mem_info(&fr, &tot) == 0 &&
-            gpu_device_name(name, sizeof name) == 0) {
-            gpu_device_caps(&sm, &nsm);
-            printf("  gpu:      #%d %s sm_%d, %d SM, %.1f GB total, %.1f GB free now\n",
-                   gpu_device_index(), name, sm, nsm,
-                   (double)tot / 1073741824.0, (double)fr / 1073741824.0);
-        } else {
-            printf("  gpu:      NOT DETECTED (%s)\n",
-                   gpu_last_error()[0] ? gpu_last_error() : "no CUDA device");
-        }
+        print_devices();
         if (path) {
             fprintf(stderr, "kepler: cannot read %s\n", path);
             free(path);
@@ -399,11 +417,7 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
         return 0;
     }
 
-    if (pl.budget_bytes)
-        printf("  gpu:      %s, %.1f GB total, %.1f GB free now\n", pl.gpu_name,
-               (double)pl.budget_bytes / 1073741824.0, (double)pl.free_bytes / 1073741824.0);
-    else
-        printf("  gpu:      NOT DETECTED (CUDA init failed or no device)\n");
+    print_devices();
 
     printf("  model:    %s, %d layers (%d attn + %d recurrent), hidden %d, ffn %d, vocab %d\n",
            pl.arch, pl.n_layer, pl.n_layer_full, pl.n_layer_recr, pl.n_embd, pl.n_ff, pl.n_vocab);
