@@ -91,6 +91,9 @@ int       kl_model_n_layer(const kl_model *m);
 int       kl_model_n_ctx(const kl_model *m);
 int       kl_model_n_vocab(const kl_model *m);   // 0 until a session exists
 int       kl_model_on_gpu(const kl_model *m);
+// Device bytes one more session costs at the given context (0 = model ctx).
+// 0 on the CPU path or when the model is not resident.
+size_t    kl_model_state_bytes(const kl_model *m, const kl_session_opts *o);
 
 // ---- session --------------------------------------------------------------
 kl_status kl_session_new(kl_model *m, const kl_session_opts *opt,

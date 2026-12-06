@@ -27,6 +27,9 @@ int      rt_model_n_layer(RtModel *m);
 int      rt_model_n_ctx(RtModel *m);
 int      rt_model_n_vocab(RtModel *m);
 int      rt_model_gpu_active(RtModel *m);
+// Device bytes one more session's state costs at `n_ctx` (<= model ctx, 0 =
+// model ctx). 0 on the CPU path.
+size_t   rt_model_state_bytes(RtModel *m, int n_ctx);
 int      rt_pos(Runtime *rt);
 size_t   rt_kv_bytes_per_token(Runtime *rt);
 int      rt_gpu_active(Runtime *rt);

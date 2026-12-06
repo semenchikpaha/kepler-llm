@@ -528,8 +528,48 @@ static int alloc_state(QwGpu *g, const QwModel *m, int max_t) {
     return 0;
 }
 
-static void free_state(QwGpu *g) {
-    for (int il = 0; il < g->n_layer; il++) {
+size_t qw_gpu_state_bytes(const QwModel *m, int max_t) {
+    if (!m || max_t <= 0) return 0;
+    const QwHparams *h = &m->hp;
+    const int E = h->n_embd;
+    const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
+    const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
+    const int VEC = E > h->ssm_d_inner ? E : h->ssm_d_inner;
+    int kk, vv;
+    gpu_kv_types(h, &kk, &vv);
+
+    const size_t sbytes = (size_t)VH * KD * KD * 4;
+    const size_t cbytes = (size_t)(h->ssm_conv_kernel - 1) * CD * 4;
+    const size_t row = (size_t)max_t * h->n_head_kv * h->head_dim;
+    const size_t kb = kk == 0 ? row * 2 : row;
+    const size_t vb = vv == 0 ? row * 2 : vv == 1 ? row : (row + 1) / 2;
+    const size_t kvs = (size_t)max_t * h->n_head_kv * 4;
+    const size_t vsb = kvs * (vv == 2 ? (size_t)(h->head_dim / 32) : 1);
+    const int kv_chunk = 128;
+    const int kv_nchunk = (max_t + kv_chunk - 1) / kv_chunk;
+    const size_t pbytes = (size_t)kv_nchunk * h->n_head * h->head_dim * 4;
+    const size_t mbytes = (size_t)kv_nchunk * h->n_head * 2 * 4;
+
+    size_t total = 0;
+    for (int il = 0; il < h->n_layer; il++) {
+        if (m->layers[il].is_recr) {
+            total += sbytes + cbytes;
+        } else {
+            total += kb + vb;
+            if (kk) total += kvs + pbytes + mbytes;
+            if (vv) total += vsb;
+        }
+    }
+    total += (size_t)attn_ng(h->n_head, max_t) * (size_t)h->n_head * (size_t)max_t * 4;
+    total += 4;  // d_pos
+    total += (size_t)(E + E + E + CD + CD + h->ssm_d_inner + VEC +
+                      h->n_head_kv * h->head_dim + h->n_head_kv * h->head_dim +
+                      h->n_ff + h->n_ff + VH + VH + h->n_vocab) * 4;
+    total += 4 + 4;  // argmax value/index
+    return total;
+}
+
+static void free_state(QwGpu *g) {    for (int il = 0; il < g->n_layer; il++) {
         QwGpuLayer *G = &g->layers[il];
         gpu_ops_free(g->d_kcache[il]); gpu_ops_free(g->d_vcache[il]);
         gpu_ops_free(g->d_kscale[il]); gpu_ops_free(g->d_vscale[il]);

@@ -159,6 +159,7 @@ int       kl_model_n_layer(const kl_model *m);
 int       kl_model_n_ctx(const kl_model *m);
 int       kl_model_n_vocab(const kl_model *m);
 int       kl_model_on_gpu(const kl_model *m);
+size_t    kl_model_state_bytes(const kl_model *m, const kl_session_opts *o);
 
 kl_status kl_session_new(kl_model *m, const kl_session_opts *o,
                          kl_session **out, kl_error *err);
@@ -191,7 +192,7 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
 
 Ограничения текущей реализации: `kl_session_opts.n_ctx` пока должен быть 0
 или равен контексту модели (`KL_EUNSUPPORTED` иначе); `n_threads`, `kv_k`,
-`kv_v` зарезервированы; `kl_model_state_bytes` ещё не реализован.
+`kv_v` зарезервированы.
 
 ## Этапы
 

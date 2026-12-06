@@ -6,6 +6,7 @@
 //
 //   test_kl_api [model.gguf]
 #include "kepler.h"
+#include "gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,9 +40,35 @@ int main(int argc, char **argv) {
 
     kl_session_opts so;
     kl_session_opts_default(&so);
+
+    // One session's device state is reported by the model. Measure the real
+    // free-VRAM drop of the first session against that prediction.
+    size_t pred = kl_model_state_bytes(m, &so);
+    unsigned long long free0 = 0, total = 0;
+    int gpu = kl_model_on_gpu(m);
+    if (gpu) gpu_mem_info(&free0, &total);
+
     kl_session *a = NULL, *b = NULL;
-    if (kl_session_new(m, &so, &a, &err) != KL_OK ||
-        kl_session_new(m, &so, &b, &err) != KL_OK) {
+    if (kl_session_new(m, &so, &a, &err) != KL_OK) {
+        fprintf(stderr, "session failed: %s\n", err.msg);
+        return 1;
+    }
+    if (gpu) {
+        unsigned long long free1 = 0;
+        gpu_mem_info(&free1, &total);
+        long long used = (long long)(free0 - free1);
+        long long diff = used - (long long)pred;
+        printf("  state bytes: predicted=%zu actual=%lld (%+lld)\n",
+               pred, used, diff);
+        if (pred == 0) { printf("  FAIL predicted 0 on GPU\n"); fails++; }
+        // cuMemAlloc rounds; allow one page of slack either way.
+        if (used < (long long)pred - (8LL << 20) ||
+            used > (long long)pred + (32LL << 20)) {
+            printf("  FAIL state bytes off by %+lld\n", diff); fails++;
+        }
+    }
+
+    if (kl_session_new(m, &so, &b, &err) != KL_OK) {
         fprintf(stderr, "session failed: %s\n", err.msg);
         return 1;
     }

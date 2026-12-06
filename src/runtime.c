@@ -370,6 +370,11 @@ int rt_model_n_layer(RtModel *m) { return m ? m->m.hp.n_layer : 0; }
 int rt_model_n_ctx(RtModel *m)   { return m ? m->n_ctx : 0; }
 int rt_model_n_vocab(RtModel *m) { return m ? m->m.hp.n_vocab : 0; }
 int rt_model_gpu_active(RtModel *m) { return m && m->g; }
+size_t rt_model_state_bytes(RtModel *m, int n_ctx) {
+    if (!m || !m->g) return 0;
+    if (n_ctx <= 0 || n_ctx > m->n_ctx) n_ctx = m->n_ctx;
+    return qw_gpu_state_bytes(&m->m, n_ctx);
+}
 int rt_pos(Runtime *rt)       { return rt ? rt->pos : 0; }
 
 // K+V bytes occupied by one token in all full-attention layers.

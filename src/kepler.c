@@ -151,6 +151,10 @@ int kl_model_n_layer(const kl_model *m) { return m ? rt_model_n_layer(m->r) : 0;
 int kl_model_n_ctx(const kl_model *m)   { return m ? rt_model_n_ctx(m->r) : 0; }
 int kl_model_n_vocab(const kl_model *m) { return m ? rt_model_n_vocab(m->r) : 0; }
 int kl_model_on_gpu(const kl_model *m)  { return m ? rt_model_gpu_active(m->r) : 0; }
+size_t kl_model_state_bytes(const kl_model *m, const kl_session_opts *o) {
+    if (!m) return 0;
+    return rt_model_state_bytes(m->r, o ? o->n_ctx : 0);
+}
 
 // ---- session --------------------------------------------------------------
 

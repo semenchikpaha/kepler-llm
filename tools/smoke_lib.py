@@ -55,7 +55,7 @@ def main() -> int:
 
     need = [
         "kl_model_load", "kl_model_unref", "kl_model_n_vocab",
-        "kl_device_query",
+        "kl_model_state_bytes", "kl_device_query",
         "kl_session_new", "kl_session_free", "kl_session_reset",
         "kl_prefill", "kl_feed", "kl_sample", "kl_logits", "kl_generate",
         "rt_new", "rt_free", "rt_model_load", "rt_model_free",

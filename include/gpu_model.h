@@ -76,6 +76,10 @@ size_t qw_gpu_shared_bytes(const QwModel *m, int max_t);
 size_t qw_gpu_layer_bytes(const QwModel *m, int il, int max_t);
 size_t qw_gpu_layer_core_bytes(const QwModel *m, int il, int max_t);
 size_t qw_gpu_layer_ffn_bytes(const QwModel *m, int il, int max_t);
+// Device bytes one session's state costs after the weights are resident: KV
+// caches, GDN/conv state, scores, position and the per-token scratch. Assumes
+// every layer is resident (the full-offload case); a partial split is smaller.
+size_t qw_gpu_state_bytes(const QwModel *m, int max_t);
 void   qw_gpu_free(QwGpu *g);
 
 // Stage 1 split: the handle returned by qw_gpu_new* owns both the weight
