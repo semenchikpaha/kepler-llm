@@ -250,7 +250,7 @@ static int ndjson_chunk(int fd, int chat, const char *model, const char *created
     char *b = NULL; size_t n = 0, cap = 0;
     char tmp[32];
     BUF_S(b, n, cap, "{\"model\":\"");
-    BUF_S(b, n, cap, model);
+    json_escape_cat(&b, &n, &cap, model ? model : "");
     BUF_S(b, n, cap, "\",\"created_at\":\"");
     BUF_S(b, n, cap, created);
     if (chat) {
@@ -329,6 +329,7 @@ static char *j_str(J *j) {
         char c = *j->s++;
         if (c == '"') break;
         if (c == '\\') {
+            if (j->s >= j->end) break;   // trailing backslash: malformed JSON
             char e = *j->s++;
             if (e == '"') c = '"'; else if (e == '\\') c = '\\'; else if (e == '/') c = '/';
             else if (e == 'b') c = '\b'; else if (e == 'f') c = '\f'; else if (e == 'n') c = '\n';
@@ -486,12 +487,17 @@ static int read_header(int fd, char *buf, size_t cap) {
     }
     return -1;
 }
+#define SERVE_MAX_BODY (64u << 20)   // same ceiling as the engine front-end
+
 static int get_content_length(const char *head) {
     const char *p = strcasestr(head, "content-length:");
     if (!p) return 0;
     p += 15;
     while (*p == ' ') p++;
-    return atoi(p);
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (end == p || v < 0 || (unsigned long)v > SERVE_MAX_BODY) return -1;
+    return (int)v;
 }
 static int parse_req_line(const char *head, int *method, char *path, size_t pathsz) {
     const char *p = head;
@@ -505,15 +511,21 @@ static int parse_req_line(const char *head, int *method, char *path, size_t path
     return 0;
 }
 static int read_body(int fd, char **buf, size_t *len, size_t cl) {
-    *buf = malloc(cl ? cl : 1);
-    if (!*buf) return -1;
+    if (cl > SERVE_MAX_BODY) return -1;
+    char *b = malloc(cl + 1);          // always NUL-terminated for the JSON parsers
+    if (!b) return -1;
     size_t got = 0;
     while (got < cl) {
-        ssize_t r = read(fd, *buf + got, cl - got);
-        if (r <= 0) break;
+        ssize_t r = read(fd, b + got, cl - got);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            free(b);
+            return -1;                 // client hung up mid-body
+        }
         got += (size_t)r;
     }
-    *len = got;
+    b[got] = 0;
+    *buf = b; *len = got;
     return 0;
 }
 
@@ -542,7 +554,8 @@ static int oai_chunk(int fd, const char *model, const char *id, long created,
     BUF_S(b, n, cap, id);
     BUF_S(b, n, cap, "\",\"object\":\"chat.completion.chunk\",\"created\":");
     snprintf(tmp, sizeof tmp, "%ld", created); BUF_S(b, n, cap, tmp);
-    BUF_S(b, n, cap, ",\"model\":\""); BUF_S(b, n, cap, model);
+    BUF_S(b, n, cap, ",\"model\":\"");
+    json_escape_cat(&b, &n, &cap, model ? model : "");
     BUF_S(b, n, cap, "\",\"choices\":[{\"index\":0,\"delta\":{");
     int wrote = 0;
     if (first) { BUF_S(b, n, cap, "\"role\":\"assistant\""); wrote = 1; }
@@ -567,7 +580,8 @@ static int oai_reply(int fd, const char *model, const char *id, long created,
     BUF_S(b, n, cap, "{\"id\":\"chatcmpl-"); BUF_S(b, n, cap, id);
     BUF_S(b, n, cap, "\",\"object\":\"chat.completion\",\"created\":");
     snprintf(tmp, sizeof tmp, "%ld", created); BUF_S(b, n, cap, tmp);
-    BUF_S(b, n, cap, ",\"model\":\""); BUF_S(b, n, cap, model);
+    BUF_S(b, n, cap, ",\"model\":\"");
+    json_escape_cat(&b, &n, &cap, model ? model : "");
     BUF_S(b, n, cap, "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"");
     json_escape_cat(&b, &n, &cap, resp ? resp : "");
     BUF_S(b, n, cap, "\"},\"finish_reason\":\""); BUF_S(b, n, cap, finish); BUF_S(b, n, cap, "\"}]");
@@ -814,7 +828,7 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
         char *b = NULL; size_t nb = 0, cb = 0;
         char tmp[32];
         BUF_S(b, nb, cb, "{\"model\":\"");
-        BUF_S(b, nb, cb, model);
+        json_escape_cat(&b, &nb, &cb, model ? model : "");
         BUF_S(b, nb, cb, "\",\"created_at\":\"");
         BUF_S(b, nb, cb, created);
         if (chat) {
@@ -923,12 +937,23 @@ static int handle_generate(int fd, const char *body, size_t blen) {
     } else {
         size_t cap = (prompt ? strlen(prompt) : 0) + (system ? strlen(system) : 0) + 512;
         text = malloc(cap);
-        if (!text) { /* */ }
-        ChatMsg msgs[2]; int nm = 0;
-        if (system) msgs[nm++] = (ChatMsg){ "system", system };
-        msgs[nm++] = (ChatMsg){ "user", prompt ? prompt : "" };
-        int plen = rt_chat_prompt(g_rt, msgs, nm, text, cap, think);
-        if (plen < 0) { free(text); return http_reply(fd, 413, "Entity Too Large", "{\"error\":\"prompt too long\"}\n"); }
+        if (text) {
+            ChatMsg msgs[2]; int nm = 0;
+            if (system) msgs[nm++] = (ChatMsg){ "system", system };
+            msgs[nm++] = (ChatMsg){ "user", prompt ? prompt : "" };
+            int plen = rt_chat_prompt(g_rt, msgs, nm, text, cap, think);
+            if (plen < 0) {
+                free(text);
+                for (int i = 0; i < nstop; i++) free(stop[i]);
+                free(stop); free(prompt); free(system); free(model);
+                return http_reply(fd, 413, "Entity Too Large", "{\"error\":\"prompt too long\"}\n");
+            }
+        }
+    }
+    if (!text) {
+        for (int i = 0; i < nstop; i++) free(stop[i]);
+        free(stop); free(prompt); free(system); free(model);
+        return http_reply(fd, 500, "Internal Server Error", "{\"error\":\"out of memory\"}\n");
     }
 
     int rc = run_generation(fd, 0, model ? model : g_model_name, g_rt, text, raw, stream, think,
@@ -998,14 +1023,21 @@ static int handle_chat(int fd, const char *body, size_t blen) {
         char *role = NULL, *content = NULL;
         j_get_str(&m, "role", &role);
         j_get_str(&m, "content", &content);
-        msgs[nm].role = role;
-        msgs[nm].content = content;
+        msgs[nm].role = role ? role : strdup("user");
+        msgs[nm].content = content ? content : strdup("");
         nm++;
     }
 
     size_t tcap = 4096;
     for (int i = 0; i < nm; i++) { tcap += strlen(msgs[i].role) + strlen(msgs[i].content); }
     char *text = malloc(tcap);
+    if (!text) {
+        for (int i = 0; i < nm; i++) { free((void*)msgs[i].role); free((void*)msgs[i].content); }
+        free(msgs);
+        for (int i = 0; i < nstop; i++) free(stop[i]);
+        free(stop); free(model);
+        return http_reply(fd, 500, "Internal Server Error", "{\"error\":\"out of memory\"}\n");
+    }
     int plen = rt_chat_prompt(g_rt, msgs, nm, text, tcap, think);
     for (int i = 0; i < nm; i++) { free((void*)msgs[i].role); free((void*)msgs[i].content); }
     free(msgs);
@@ -1113,22 +1145,23 @@ static int handle_openai_chat(int fd, const char *body, size_t blen) {
 
 typedef struct { char *p; size_t n, cap; } SB;
 static void sb_printf(SB *b, const char *fmt, ...) {
-    char tmp[256];
-    va_list ap; va_start(ap, fmt);
-    int k = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int k = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
-    if (k < 0) return;
+    if (k < 0) { va_end(ap2); return; }
     size_t need = b->n + (size_t)k + 1;
     if (need > b->cap) {
         size_t nc = b->cap ? b->cap * 2 : 4096;
         while (nc < need) nc *= 2;
         char *np = realloc(b->p, nc);
-        if (!np) return;
+        if (!np) { va_end(ap2); return; }
         b->p = np; b->cap = nc;
     }
-    if ((size_t)k < sizeof tmp) memcpy(b->p + b->n, tmp, (size_t)k);
+    vsnprintf(b->p + b->n, b->cap - b->n, fmt, ap2);
+    va_end(ap2);
     b->n += (size_t)k;
-    b->p[b->n] = 0;
 }
 
 // /api/embed (mode 0), OpenAI /v1/embeddings (mode 1), legacy /api/embeddings
@@ -1207,13 +1240,18 @@ static int handle_embed(int fd, const char *body, size_t blen, int mode) {
     return rc;
 }
 
-static int srv_listen(int port) {
+static int srv_listen(const char *host, int port) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return -1;
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in a; memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = htons(port);
+    a.sin_family = AF_INET;
+    // Same policy as the engine: opt in to the LAN with host = 0.0.0.0,
+    // everything else stays on loopback.
+    a.sin_addr.s_addr = (host && !strcmp(host, "0.0.0.0"))
+                            ? htonl(INADDR_ANY) : htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(port);
     if (bind(s, (struct sockaddr*)&a, sizeof a) < 0) { close(s); return -1; }
     if (listen(s, 8) < 0) { close(s); return -1; }
     return s;
@@ -1229,6 +1267,8 @@ int main(int argc, char **argv) {
                    "  -m, --model PATH   GGUF file (or KLLM_MODEL)\n"
                    "      --ctx N        context size (default 8192, `auto` = fit VRAM)\n"
                    "      --port N       listen port (default from kepler.conf, else 11435)\n"
+                   "      --host H       bind address (default from kepler.conf: 127.0.0.1;\n"
+                   "                     use 0.0.0.0 to expose the server on the LAN)\n"
                    "      --config FILE  alternate kepler.conf\n"
                    "  -h, --help         this text\n"
                    "\n"
@@ -1249,8 +1289,11 @@ int main(int argc, char **argv) {
     const char *model = getenv("KLLM_MODEL");
     if (!model && kc.model[0]) model = kc.model;
     int port = kc.port;
+    const char *host = kc.host;
     const char *ep = getenv("KLLM_PORT");
     if (ep) port = atoi(ep);
+    const char *eh = getenv("KLLM_HOST");
+    if (eh) host = eh;
     int ctx = kc.ctx;
     const char *ec = getenv("KLLM_CTX");
     if (ec) ctx = atoi(ec);
@@ -1258,6 +1301,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--model")) && i + 1 < argc) { model = argv[++i]; }
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) { port = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--host") && i + 1 < argc) { host = argv[++i]; }
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) { ctx = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--config") && i + 1 < argc) { i++; }
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); return 1; }
@@ -1290,10 +1334,10 @@ int main(int argc, char **argv) {
     const char *base = strrchr(model, '/');
     g_model_name = base ? base + 1 : model;
 
-    int srv = srv_listen(port);
-    if (srv < 0) { fprintf(stderr, "serve: cannot listen on :%d\n", port); rt_free(g_rt); return 1; }
-    fprintf(stderr, "serve: model=%s port=%d ctx=%d backend=%s\n", g_model_name, port, ctx,
-            rt_gpu_active(g_rt) ? "gpu" : "cpu");
+    int srv = srv_listen(host, port);
+    if (srv < 0) { fprintf(stderr, "serve: cannot listen on %s:%d\n", host, port); rt_free(g_rt); return 1; }
+    fprintf(stderr, "serve: model=%s host=%s port=%d ctx=%d backend=%s\n",
+            g_model_name, host, port, ctx, rt_gpu_active(g_rt) ? "gpu" : "cpu");
 
     while (!g_done) {
         struct pollfd pfd = { srv, POLLIN, 0 };
@@ -1308,7 +1352,18 @@ int main(int argc, char **argv) {
         if (parse_req_line(head, &method, path, sizeof path) < 0) { close(c); continue; }
         int cl = get_content_length(head);
         char *body = NULL; size_t blen = 0;
-        if (cl > 0) { if (read_body(c, &body, &blen, cl) < 0) blen = 0; }
+        if (cl < 0) {
+            http_reply(c, 413, "Payload Too Large",
+                       "{\"error\":\"bad or too large Content-Length\"}\n");
+            close(c);
+            continue;
+        }
+        if (read_body(c, &body, &blen, (size_t)cl) < 0) {
+            free(body);
+            http_reply(c, 400, "Bad Request", "{\"error\":\"truncated request body\"}\n");
+            close(c);
+            continue;
+        }
         uint64_t req_t0 = now_ns();
         g_status = 0;
 
