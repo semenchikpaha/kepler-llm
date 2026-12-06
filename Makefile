@@ -287,6 +287,8 @@ smoke: lib kernels
 
 # Portable host build: no AVX. The engine still needs SSE4.1 for the int8
 # dot products, so this is the oldest CPU a distributed binary can target.
+# Object files do not record their flags, so run it in a clean tree (or after
+# `make clean`) when switching back and forth with the AVX default.
 baseline:
 	$(MAKE) ARCHFLAGS="-msse4.1" all
 
