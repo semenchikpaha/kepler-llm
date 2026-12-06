@@ -26,7 +26,8 @@ GENF    := kernels/gen_gemv_f32.py
 # ctypes probe, then sm_30 so the build still works on a machine without CUDA.
 SM      ?= $(if $(KLLM_SM),$(KLLM_SM),$(shell $(PY) tools/detect_sm.py 2>/dev/null || echo 30))
 # Optional multi-arch packs: `make kernel-packs SM_PACKS="30 50 61 75 86"`
-# writes kernels/sm_<N>/ and the runtime picks the newest pack <= the card.
+# writes kernels/sm_<N>/ and the runtime picks the newest installed pack
+# whose SM is not newer than the card.
 SM_PACKS ?=
 KDIR    ?= kernels
 

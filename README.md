@@ -306,6 +306,9 @@ hardware here; reports from other cards are very welcome.
 | `KLLM_NOGRAPH=1` | disable the CUDA graph |
 | `KLLM_PROF=1` / `2` | token time / per-stage profile |
 | `KLLM_SM=30` | override the probed PTX target (`35`/`50`/`52`/`61`/`75`/`86`) |
+| `KLLM_DEVICE=N` | CUDA device index to use (default 0) |
+| `KLLM_SM_PACK=N` | force `kernels/sm_<N>` instead of the card's own SM |
+| `KLLM_KERNELS=DIR` | explicit kernel directory (disables SM pack selection) |
 | `KLLM_GPU_LAYERS=N` | layers kept on the GPU (`0` = CPU only) |
 | `KLLM_PREFILL_B=N` | CPU prefill chunk size (1..4) |
 | `KLLM_GBATCH_B=N` | GPU prefill batch width, default 64 (1..64) |
