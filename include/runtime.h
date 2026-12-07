@@ -64,6 +64,7 @@ typedef struct RtSnap RtSnap;
 RtSnap  *rt_snapshot(Runtime *rt);           // NULL on CPU-only/OOM/empty
 void     rt_snapshot_free(RtSnap *s);
 int      rt_snapshot_len(const RtSnap *s);
+size_t   rt_snapshot_bytes(const RtSnap *s);
 // len if `ids[0..len)` matches the snapshot, else 0.
 int      rt_snapshot_match(const RtSnap *s, const int *ids, int n);
 int      rt_restore(Runtime *rt, const RtSnap *s);   // pos becomes len

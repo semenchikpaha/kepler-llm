@@ -46,13 +46,6 @@ static int need_mat_into(QwModel *m, const char *name, QTensor *dst, int expM, i
     return 0;
 }
 
-// Bytes per row in the internal packed layout.
-static size_t qf_row_bytes(const QTensor *t) {
-    if (t->fmt == QF_Q4 || t->fmt == QF_Q4K) return (size_t)t->nb * 16;
-    if (t->fmt == QF_Q5K || t->fmt == QF_Q6K || t->fmt == QF_Q8) return (size_t)t->K;
-    return 0;
-}
-
 // Split the fused linear-attention matrix [qkv | z] into two tensors: `lower`
 // receives rows [0,a) and `dst` rows [a,b] (either may be NULL), then `src` is
 // released.  The quantized layout is kept (dequantizing the gate to F32 made

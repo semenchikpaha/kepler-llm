@@ -1,5 +1,9 @@
-# Local working notes (not published)
+# Local working notes (not published). Everything about the agent's own
+# process, drafts and discussion lives in these files and stays off GitHub.
 AGENT.md
+PLAN-DRAFT.md
+*-draft.md
+*.openai.txt
 
 # Build artifacts
 *.o
@@ -66,4 +70,6 @@ tests/test_kl_api
 tools/fuzz_json
 tests/test_kl_err
 tests/test_sampler
+tests/test_repack_band
+tests/test_chat
 tests/test_kepler_cpp

@@ -196,7 +196,7 @@ kepler chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --raw --greedy \
      -p "The capital of France is" -n 32
 
-# HTTP-сервер, совместимый с Ollama/OpenAI
+# HTTP-сервер, совместимый с Ollama/OpenAI (stream и tools)
 serve -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
 ```
 
@@ -283,7 +283,8 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 - Батчевый prefill, CUDA-граф на токен, argmax LM head на устройстве.
 - KV-кэш f16 / Q8_0 / Q4_0; снапшоты префикса для быстрых повторных запросов.
 - Токенизатор, сэмплер, JSON-грамматика, эмбеддинги.
-- HTTP: `/api/generate`, `/api/chat`, `/v1/chat/completions`, `/api/embed`,
+- HTTP: `/api/generate`, `/api/chat`, `/v1/chat/completions` (stream и
+  `tools` — вызов функций в родном шаблоне модели), `/api/embed`,
   `/v1/embeddings` (стиль Ollama/OpenAI).
 - Без CUDA toolkit и nvcc: PTX генерируется Python-скриптами и JIT-компилируется
   установленным драйвером.

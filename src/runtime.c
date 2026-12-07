@@ -1,5 +1,6 @@
 // runtime.c — glue: GGUF + tokenizer + weights + KV/recurrent state.
 #include "runtime.h"
+#include "chat.h"
 #include "think.h"
 #include "model.h"
 #include "forward.h"
@@ -533,6 +534,12 @@ void rt_snapshot_free(RtSnap *s) {
 
 int rt_snapshot_len(const RtSnap *s) { return s ? s->n : 0; }
 
+size_t rt_snapshot_bytes(const RtSnap *s) {
+    if (!s) return 0;
+    return sizeof *s + (size_t)s->n * sizeof(int) + s->rec_bytes + s->kv_bytes +
+           s->crec_bytes + s->ckv_bytes;
+}
+
 int rt_snapshot_match(const RtSnap *s, const int *ids, int n) {
     if (!s || !ids || s->n <= 0 || s->n > n) return 0;
     return memcmp(s->hist, ids, (size_t)s->n * sizeof(int)) == 0 ? s->n : 0;
@@ -812,39 +819,11 @@ int rt_embed(Runtime *rt, const int *ids, int n, float *out, int cap) {
     return E;
 }
 
-static int app(char *out, size_t cap, size_t *len, const char *s) {
-    size_t n = strlen(s);
-    if (*len + n >= cap) return -1;
-    memcpy(out + *len, s, n);
-    *len += n;
-    out[*len] = 0;
-    return 0;
-}
-
+// Chat rendering lives in chat.c: tools and tool results follow the model's
+// own Qwen ChatML dialect. The CLI keeps the no-tools form.
 int rt_chat_prompt(Runtime *rt, const ChatMsg *msgs, int n,
                    char *out, size_t cap, int think) {
     (void)rt;
-    if (!out || cap == 0) return -1;
-    out[0] = 0;
-    size_t len = 0;
-    for (int i = 0; i < n; i++) {
-        const char *role = msgs[i].role ? msgs[i].role : "";
-        // Only assistant turns can carry a reasoning block; never strip a user
-        // message that happens to contain the literal tag.
-        char *content = strcmp(role, "assistant") == 0
-                            ? think_strip_history(msgs[i].content)
-                            : strdup(msgs[i].content ? msgs[i].content : "");
-        int rc = app(out, cap, &len, "<|im_start|>") ||
-                 app(out, cap, &len, role) ||
-                 app(out, cap, &len, "\n") ||
-                 app(out, cap, &len, content ? content : "") ||
-                 app(out, cap, &len, "<|im_end|>\n");
-        free(content);
-        if (rc) return -1;
-    }
-    if (app(out, cap, &len, "<|im_start|>assistant\n")) return -1;
-    if (app(out, cap, &len, think ? THINK_OPEN "\n"
-                                 : THINK_OPEN "\n\n" THINK_CLOSE "\n\n")) return -1;
-    return (int)len;
+    return chat_prompt_mode(msgs, n, NULL, 0, CHAT_MODE_QWEN, think, out, cap);
 }
 

@@ -18,6 +18,7 @@
 // parse (`dbad`) so the rest of gguf_open bails out instead of following a
 // wild pointer.
 static uint8_t *fb; static size_t fp, fsz;
+static void *last_map; static size_t last_map_len;
 static int dbad;
 
 static int rd(void *p, size_t n) {
@@ -93,6 +94,8 @@ int gguf_open(GgufFile *g, const char *path) {
             void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
             if (p != MAP_FAILED) {
                 g->data = p; g->size = (size_t)st.st_size; g->mmapped = 1;
+                qf_mapped_note(p, (size_t)st.st_size);
+                last_map = p; last_map_len = (size_t)st.st_size;
             }
         }
         close(fd);
@@ -310,6 +313,9 @@ GgufTensor *gguf_find(GgufFile *g, const char *name) {
         if (!strcmp(g->tensors[i].name, name)) return &g->tensors[i];
     return NULL;
 }
+
+const void *gguf_last_mapping(size_t *len) { if (len) *len = last_map_len; return last_map; }
+uint64_t gguf_data_start(const GgufFile *g) { return g->data_start; }
 
 const uint8_t *gguf_tensor_data(GgufFile *g, const GgufTensor *t) { return g->data + g->data_start + t->off; }
 

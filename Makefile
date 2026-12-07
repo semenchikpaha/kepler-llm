@@ -39,7 +39,7 @@ R ?= 4
 W ?= 4
 
 SRC_CORE := src/gguf.c src/qfmt.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c
-SRC_MODEL := src/model.c src/runtime.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c
+SRC_MODEL := src/model.c src/runtime.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
 
@@ -70,11 +70,11 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_think tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke python-test pull-test serve-test install uninstall drift ref baseline avx
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke python-test pull-test serve-test serve-tools-test install uninstall drift ref baseline avx
 
 all: kernels $(BINS)
 
@@ -175,6 +175,13 @@ tests/test_embed: tests/test_embed.c $(OBJ_MODEL) $(OBJ_CORE)
 
 tests/test_untied: tests/test_untied.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+# Chat rendering + tool-call parsing. CPU-only: no model or GPU needed.
+tests/test_chat: tests/test_chat.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_repack_band: tests/test_repack_band.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $< $(OBJ_MODEL) $(OBJ_CORE) $(LDLIBS)
 
 tests/test_think: tests/test_think.c src/think.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
@@ -305,6 +312,12 @@ pull-test: tools/kepler
 serve-test: all
 	$(PY) tests/test_serve_http.py "$(MODEL)"
 
+# Tool calling on a real checkpoint (slow: a few generations on the GPU).
+# Pass an already loaded server with SERVE_PORT to skip the second copy of
+# the model in RAM (a 4B Q4 model with a large context is ~5 GB on the CPU).
+serve-tools-test: all
+	$(PY) tests/test_serve_tools.py "$(MODEL)" $(if $(SERVE_PORT),--port $(SERVE_PORT))
+
 # Oldest CPU: SSE2 only. qfmt turns off its SSE4.1/SSSE3 helpers at runtime and
 # uses the scalar dot path, so one binary still runs everywhere.
 # Object files do not record their flags, so run it in a clean tree (or after
@@ -354,6 +367,7 @@ test: all tests/test_kepler_cpp
 	./tests/test_gdn
 	./tests/test_jsongram
 	./tests/test_think
+	./tests/test_chat
 	./tests/test_sampler
 	./tests/test_embed "$(MODEL)"
 	./tests/test_snapshot "$(MODEL)"

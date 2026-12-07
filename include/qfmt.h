@@ -44,6 +44,11 @@ int  qf_repack(QTensor *t, int ggml_type, const uint8_t *src, int M, int K);
 // lossy on top of the source format, so callers must check quality.
 int  qf_requant_q4(QTensor *dst, const QTensor *src);
 void qf_free(QTensor *t);
+// Bytes one quantized row occupies in the internal layout (0 for QF_F32).
+size_t qf_row_bytes(const QTensor *t);
+// Tell qf_repack that [p, p+len) is a read-only file mapping whose pages may
+// be dropped once a row band is consumed (see qf_repack).
+void qf_mapped_note(const void *p, size_t len);
 
 // CPU helpers (reference / validation)
 void qf_row_f32(const QTensor *t, int row, float *out);

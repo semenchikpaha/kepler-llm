@@ -1,0 +1,170 @@
+// test_chat — rendering of the Qwen ChatML prompt with tools, and parsing of
+// <tool_call> blocks back into JSON arguments. CPU only: no model or GPU.
+#include "chat.h"
+#include "think.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures = 0;
+
+static void check(int cond, const char *what) {
+    printf("%-62s %s\n", what, cond ? "OK" : "FAIL");
+    if (!cond) failures++;
+}
+
+static int contains(const char *hay, const char *needle) {
+    return hay && strstr(hay, needle) != NULL;
+}
+
+static int count_of(const char *hay, const char *needle) {
+    int n = 0;
+    if (!hay) return 0;
+    for (const char *p = hay; (p = strstr(p, needle)); p += strlen(needle)) n++;
+    return n;
+}
+
+static void test_params(void) {
+    char *out = NULL;
+    check(chat_render_tool_call(&out, "bash", "{\"command\":\"ls -la\",\"timeout\":5}") == 0,
+          "render_tool_call: returns 0");
+    check(contains(out, "<tool_call>\n<function=bash>\n"), "render_tool_call: opens block");
+    check(contains(out, "<parameter=command>\nls -la\n</parameter>"), "render_tool_call: string param");
+    check(contains(out, "<parameter=timeout>\n5\n</parameter>"), "render_tool_call: number param");
+    check(contains(out, "</function>\n</tool_call>"), "render_tool_call: closes block");
+    free(out);
+
+    out = NULL;
+    check(chat_render_tool_call(&out, "read", "{\"path\":\"a\\\"b.py\"}") == 0 &&
+                  contains(out, "<parameter=path>\na\"b.py\n</parameter>"),
+          "render_tool_call: unescapes quotes");
+    free(out);
+
+    out = NULL;
+    check(chat_render_tool_call(&out, "x", "{\"n\":{\"deep\":[1,2]}}") == 0 &&
+                  contains(out, "<parameter=n>\n{\"deep\":[1,2]}\n</parameter>"),
+          "render_tool_call: nested JSON stays JSON");
+    free(out);
+}
+
+static void test_parse(void) {
+    ChatToolCalls tc;
+    char *clean = NULL;
+    const char *gen =
+        "I will check the file.\n"
+        "<tool_call>\n<function=read>\n<parameter=path>\nbug.py\n</parameter>\n</function>\n</tool_call>";
+    check(chat_parse_tool_calls(gen, &tc, &clean) == 0, "parse: returns 0");
+    check(tc.n == 1, "parse: one call");
+    check(tc.n == 1 && !strcmp(tc.v[0].name, "read"), "parse: name");
+    check(tc.n == 1 && !strcmp(tc.v[0].args, "{\"path\":\"bug.py\"}"), "parse: args JSON");
+    check(clean && !strcmp(clean, "I will check the file."), "parse: clean text");
+    chat_tool_calls_free(&tc);
+    free(clean);
+
+    const char *two =
+        "<tool_call>\n<function=bash>\n<parameter=command>\npython3 bug.py\n</parameter>\n</function>\n</tool_call>\n"
+        "<tool_call>\n<function=edit>\n<parameter=path>\nbug.py\n</parameter>\n<parameter=old>\na - b\n</parameter>\n"
+        "<parameter=new>\na + b\n</parameter>\n</function>\n</tool_call>";
+    check(chat_parse_tool_calls(two, &tc, &clean) == 0 && tc.n == 2, "parse: two blocks");
+    check(tc.n == 2 && !strcmp(tc.v[1].name, "edit"), "parse: second name");
+    check(tc.n == 2 && contains(tc.v[1].args, "\"old\":\"a - b\""), "parse: second args");
+    chat_tool_calls_free(&tc);
+    free(clean);
+
+    check(chat_parse_tool_calls("No tools needed here.", &tc, &clean) == 0 && tc.n == 0 &&
+                  clean && !strcmp(clean, "No tools needed here."),
+          "parse: plain answer passthrough");
+    chat_tool_calls_free(&tc);
+    free(clean);
+
+    check(chat_parse_tool_calls("<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n"
+                                "</function>\n</tool_call>",
+                                &tc, &clean) == 0 &&
+                  tc.n == 1 && !strcmp(tc.v[0].args, "{\"command\":\"ls\"}") && clean && !*clean,
+          "parse: call only, empty clean text");
+    chat_tool_calls_free(&tc);
+    free(clean);
+}
+
+static void test_prompt(void) {
+    ChatTool tools[2] = {
+        {"read", "Read a file", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}"},
+        {"bash", "Run a command", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}"},
+    };
+    ChatMsg msgs[5] = {
+        {"system", "You fix code."},
+        {"user", "Fix bug.py. prints 42"},
+        {"assistant", "I read it.\n<tool_call>\n<function=read>\n<parameter=path>\nbug.py\n</parameter>\n</function>\n</tool_call>"},
+        {"tool", "return a - b"},
+        {"user", ""},
+    };
+    char buf[8192];
+    int n = chat_prompt(msgs, 4, tools, 2, CHAT_MODE_QWEN, 0, buf, sizeof buf);
+    check(n > 0, "prompt: renders");
+    check(contains(buf, "<|im_start|>system\n# Tools\n"), "prompt: tool block first");
+    check(contains(buf, "<tools>\n{\"type\":\"function\",\"function\":{\"name\":\"read\""), "prompt: tool spec");
+    check(contains(buf, "with your current knowledge and do not tell the user about function calls\n</IMPORTANT>"),
+          "prompt: reminder verbatim");
+    check(contains(buf, "\n\nYou fix code.<|im_end|>\n"), "prompt: system merged after tools");
+    check(count_of(buf, "<|im_start|>system") == 1, "prompt: one system turn");
+    check(contains(buf, "<|im_start|>assistant\n" THINK_OPEN "\n\n" THINK_CLOSE "\n\nI read it.\n"
+                        "<tool_call>\n<function=read>"),
+          "prompt: assistant call replayed after closed think");
+    check(contains(buf, "<|im_start|>user\n<tool_response>\nreturn a - b\n</tool_response><|im_end|>\n"),
+          "prompt: tool result as user turn");
+    {
+        const char *gen = "<|im_start|>assistant\n" THINK_OPEN "\n\n" THINK_CLOSE "\n\n";
+        check(n > 0 && n >= (int)strlen(gen) && !strcmp(buf + n - strlen(gen), gen),
+              "prompt: generation prompt closes thinking");
+    }
+
+    // No tools, no system: plain ChatML, thinking left open when asked.
+    ChatMsg one[1] = {{"user", "Hi"}};
+    n = chat_prompt(one, 1, NULL, 0, CHAT_MODE_QWEN, 1, buf, sizeof buf);
+    {
+        const char *want = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n" THINK_OPEN "\n";
+        check(n > 0 && !strcmp(buf, want), "prompt: plain open-thinking form");
+    }
+
+    // Two tool results in a row share one user turn.
+    ChatMsg multi[3] = {{"tool", "a"}, {"tool", "b"}, {"user", "next"}};
+    n = chat_prompt(multi, 3, NULL, 0, CHAT_MODE_QWEN, 0, buf, sizeof buf);
+    check(count_of(buf, "<|im_start|>user") == 2, "prompt: consecutive tool results share a turn");
+    check(contains(buf, "<tool_response>\na\n</tool_response>\n<tool_response>\nb\n</tool_response><|im_end|>"),
+          "prompt: two responses joined");
+
+    // Dialect detection: the model's own render decides.
+    check(chat_detect_mode(buf) == CHAT_MODE_QWEN, "detect: chatml is qwen");
+    check(chat_detect_mode("<|start_header_id|>user<|end_header_id|>\n") == CHAT_MODE_GENERIC,
+          "detect: llama headers are generic");
+    check(chat_detect_mode("plain text") == CHAT_MODE_GENERIC, "detect: no markers is generic");
+    check(chat_detect_mode(NULL) == CHAT_MODE_GENERIC, "detect: NULL is generic");
+
+    // Blank lines around the tags (the model writes them) and a call with no
+    // closing tag yet (cut off by the limit) must still parse.
+    {
+        ChatToolCalls tc; char *clean = NULL;
+        const char *txt = "<tool_call>\n\n<function=read_file>\n\n<parameter=path>\n\nbug.py\n\n"
+                          "</parameter>\n\n</function>\n\n</tool_call>\n\n";
+        chat_parse_calls_mode(txt, CHAT_MODE_QWEN, &tc, &clean);
+        check(tc.n == 1 && !strcmp(tc.v[0].name, "read_file") && !strcmp(tc.v[0].args, "{\"path\":\"bug.py\"}"),
+              "parse: blank lines around tags");
+        chat_tool_calls_free(&tc); free(clean); clean = NULL;
+        const char *cut = "<tool_call>\n\n<function=read_file>\n\n<parameter=path>\n\nbug.py";
+        chat_parse_calls_mode(cut, CHAT_MODE_QWEN, &tc, &clean);
+        check(tc.n == 0, "parse: cut-off block yields no call");
+        chat_tool_calls_free(&tc); free(clean);
+    }
+
+    // Overflow is reported, not truncated.
+    check(chat_prompt(one, 1, NULL, 0, CHAT_MODE_QWEN, 0, buf, 8) == -1, "prompt: overflow returns -1");
+}
+
+int main(void) {
+    test_params();
+    test_parse();
+    test_prompt();
+    printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "all chat checks passed",
+           failures, failures == 1 ? "" : "s");
+    return failures ? 1 : 0;
+}

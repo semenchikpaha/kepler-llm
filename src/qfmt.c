@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -121,6 +122,10 @@ static void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
            *m = (uint8_t)((q[j+4] >>  4) | ((q[j  ] >> 6) << 4)); }
 }
 
+// Row banding: a tensor is converted `r0` rows at a time so the source rows
+// can be read straight from a file mapping and released page by page (see
+// qf_repack).  Internally the SIMD helpers take an explicit first row; the
+// band pointers `src` already start at that row.
 #if QF_HAVE_SIMD
 // Bit-unpacking is memory-bound on small cores (a single-core memset is only
 // a few hundred MB/s on the reference i3-3217U), so the scalar K-quant loops
@@ -128,12 +133,12 @@ static void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
 // These helpers do the same nibble/6-bit expansion 16 values at a time with
 // SSE2.  Output is byte-identical to the scalar code: verified on every
 // quantized tensor of the 0.8B (159) and 4B (249) Q4_K_M models.
-static QF_SSE41 void qf_repack_q4k_simd(QTensor *t, const uint8_t *src) {
+static QF_SSE41 void qf_repack_q4k_simd(QTensor *t, int r0, int rows, const uint8_t *src) {
     const int K = t->K;
     const size_t rowb = (size_t)(K / 256) * 144;
     const __m128i m0f = _mm_set1_epi8(0x0f), mf0 = _mm_set1_epi8((char)0xf0);
-    for (int r = 0; r < t->M; r++) {
-        const uint8_t *row = src + (size_t)r * rowb;
+    for (int r = r0; r < r0 + rows; r++) {
+        const uint8_t *row = src + (size_t)(r - r0) * rowb;
         for (int blk_i = 0; blk_i < K / 256; blk_i++) {
             const uint8_t *b = row + (size_t)blk_i * 144;
             float d = qf_half2float(*(const uint16_t*)(b));
@@ -160,12 +165,12 @@ static QF_SSE41 void qf_repack_q4k_simd(QTensor *t, const uint8_t *src) {
     }
 }
 
-static QF_SSE41 void qf_repack_q5k_simd(QTensor *t, const uint8_t *src) {
+static QF_SSE41 void qf_repack_q5k_simd(QTensor *t, int r0, int rows, const uint8_t *src) {
     const int K = t->K;
     const size_t rowb = (size_t)(K / 256) * 176;
     const __m128i m0f = _mm_set1_epi8(0x0f), sixteen = _mm_set1_epi8(16), zero = _mm_setzero_si128();
-    for (int r = 0; r < t->M; r++) {
-        const uint8_t *row = src + (size_t)r * rowb;
+    for (int r = r0; r < r0 + rows; r++) {
+        const uint8_t *row = src + (size_t)(r - r0) * rowb;
         for (int blk_i = 0; blk_i < K / 256; blk_i++) {
             const uint8_t *b = row + (size_t)blk_i * 176;
             float d = qf_half2float(*(const uint16_t*)(b));
@@ -199,12 +204,12 @@ static QF_SSE41 void qf_repack_q5k_simd(QTensor *t, const uint8_t *src) {
     }
 }
 
-static QF_SSE41 void qf_repack_q6k_simd(QTensor *t, const uint8_t *src) {
+static QF_SSE41 void qf_repack_q6k_simd(QTensor *t, int r0, int rows, const uint8_t *src) {
     const int K = t->K;
     const size_t rowb = (size_t)(K / 256) * 210;
     const __m128i m0f = _mm_set1_epi8(0x0f), m03 = _mm_set1_epi8(3), c32 = _mm_set1_epi8(32);
-    for (int r = 0; r < t->M; r++) {
-        const uint8_t *row = src + (size_t)r * rowb;
+    for (int r = r0; r < r0 + rows; r++) {
+        const uint8_t *row = src + (size_t)(r - r0) * rowb;
         for (int blk_i = 0; blk_i < K / 256; blk_i++) {
             const uint8_t *b = row + (size_t)blk_i * 210;
             float d = qf_half2float(*(const uint16_t*)(b + 208));
@@ -246,6 +251,58 @@ static QF_SSE41 void qf_repack_q6k_simd(QTensor *t, const uint8_t *src) {
 // `q` point into that block and `raw` keeps the malloc base.  Slicing a tensor
 // into independent owners (mat_split) therefore needs no shared-ownership
 // tricks: each half is a new one-allocation tensor.
+// Rows converted per band, rounded up to whole scale groups (QF_PAD rows).
+// KLLM_REPACK_BAND overrides it; 0 converts each tensor in one piece.
+// Bytes per row in the internal packed layout (mirrors the format table in
+// qf_repack).
+size_t qf_row_bytes(const QTensor *t) {
+    if (t->fmt == QF_Q4 || t->fmt == QF_Q4K) return (size_t)t->nb * 16;
+    if (t->fmt == QF_Q5K || t->fmt == QF_Q6K || t->fmt == QF_Q8) return (size_t)t->K;
+    return 0;
+}
+
+static int qf_band_rows(void) {
+    const char *e = getenv("KLLM_REPACK_BAND");
+    int n = e && *e ? atoi(e) : 64;
+    if (n < 0) n = 0;
+    const int pad = 1 << QF_PAD;
+    if (n % pad) n = (n + pad - 1) / pad * pad;
+    return n;
+}
+
+// File mappings this process loads models from.  qf_repack may be called with
+// a heap buffer or mapping by tests and helpers; only a band that lies wholly
+// inside a registered mapping is released.
+static const uint8_t *g_map[8]; static size_t g_map_len[8]; static int g_nmap;
+
+void qf_mapped_note(const void *p, size_t len) {
+    if (!p || !len || g_nmap == 8) return;
+    g_map[g_nmap] = p; g_map_len[g_nmap++] = len;
+}
+
+// Resident part of the source, page by page: consumed bands are made
+// non-resident (MADV_DONTNEED keeps the mapping valid and drops only the
+// physical pages, which the page cache refills on the next read).  Written
+// with explicit ints so the end arithmetic cannot overflow.
+static void qf_drop_band(const uint8_t *src, size_t rowb, int r0, int rows) {
+    static long pg = -1;
+    if (pg < 0) pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0) return;
+    const uintptr_t a0 = (uintptr_t)src, b0 = (uintptr_t)(src + (size_t)(r0 + rows) * rowb);
+    int mapped = 0;
+    for (int i = 0; i < g_nmap; i++)
+        if (a0 >= (uintptr_t)g_map[i] && b0 <= (uintptr_t)g_map[i] + g_map_len[i]) mapped = 1;
+    if (!mapped) return;
+    const uintptr_t a = a0 + (uintptr_t)((size_t)r0 * rowb);
+    const uintptr_t b = a0 + (uintptr_t)((size_t)(r0 + rows) * rowb);
+    const uintptr_t pa = a + (uintptr_t)((uintptr_t)pg - 1) - (a + (uintptr_t)((uintptr_t)pg - 1)) % (uintptr_t)pg;
+    const uintptr_t pb = b - b % (uintptr_t)pg;
+    if (pb > pa && pb - pa < (uintptr_t)1 << 40) madvise((void *)pa, (size_t)(pb - pa), MADV_DONTNEED);
+}
+
+static int qf_convert_rows(QTensor *t, int type, const uint8_t *src, int r0, int M, int K,
+                           size_t rowb);
+
 int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
     memset(t, 0, sizeof(*t));
     t->M = M; t->K = K;
@@ -286,9 +343,28 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
     t->mn = has_mn ? (uint16_t *)(blk + sc_bytes) : NULL;
     t->q  = blk + sc_bytes + (has_mn ? sc_bytes : 0);
 
+    // Convert in bands so the peak covers one band of source rows, not the
+    // whole tensor on top of the whole file (see qf_convert_rows).
+    int band = qf_band_rows();
+    if (band > 0 && band < QF_PAD) band = QF_PAD;
+    if (band <= 0 || M <= band) {
+        if (qf_convert_rows(t, type, src, 0, M, K, rowb)) { qf_free(t); return -1; }
+        return 0;
+    }
+    for (int r0 = 0; r0 < M; r0 += band) {
+        int rows = M - r0 < band ? M - r0 : band;
+        if (qf_convert_rows(t, type, src + (size_t)r0 * rowb, r0, rows, K, rowb)) return -1;
+        qf_drop_band(src, rowb, r0, rows);
+    }
+    return 0;
+}
+
+// Convert source rows [r0, r0+rows) of `t`; loops index the output from r0.
+static int qf_convert_rows(QTensor *t, int type, const uint8_t *src, int r0, int M, int K,
+                           size_t rowb) {
     if (type == GG_Q4_0) {
-        for (int r = 0; r < M; r++) {
-            const uint8_t *row = src + (size_t)r * rowb;
+        for (int r = r0, rn = r0 + M; r < rn; r++) {
+            const uint8_t *row = src + (size_t)(r - r0) * rowb;
             for (int b = 0; b < t->nb; b++) {
                 t->sc[(size_t)r * t->nb + b] = *(const uint16_t*)(row + b*18);
                 memcpy(t->q + ((size_t)r * t->nb + b) * 16, row + b*18 + 2, 16);
@@ -298,8 +374,8 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
     }
 
     if (type == GG_Q8_0) {
-        for (int r = 0; r < M; r++) {
-            const uint8_t *row = src + (size_t)r * rowb;
+        for (int r = r0, rn = r0 + M; r < rn; r++) {
+            const uint8_t *row = src + (size_t)(r - r0) * rowb;
             for (int b = 0; b < t->nb; b++) {
                 t->sc[(size_t)r * t->nb + b] = *(const uint16_t*)(row + b*34);
                 memcpy(t->q + (size_t)r * K + b*32, row + b*34 + 2, 32);
@@ -310,10 +386,10 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
 
     if (type == GG_Q4_K) {
 #if QF_HAVE_SIMD
-        if (qf_host_simd()) { qf_repack_q4k_simd(t, src); return 0; }
+        if (qf_host_simd()) { qf_repack_q4k_simd(t, r0, M, src); return 0; }
 #endif
-        for (int r = 0; r < M; r++) {
-            const uint8_t *row = src + (size_t)r * rowb;
+        for (int r = r0, rn = r0 + M; r < rn; r++) {
+            const uint8_t *row = src + (size_t)(r - r0) * rowb;
             for (int blk_i = 0; blk_i < K / 256; blk_i++) {
                 const uint8_t *b = row + (size_t)blk_i * 144;
                 float d = qf_half2float(*(const uint16_t*)(b));
@@ -341,10 +417,10 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
 
     if (type == GG_Q5_K) {
 #if QF_HAVE_SIMD
-        if (qf_host_simd()) { qf_repack_q5k_simd(t, src); return 0; }
+        if (qf_host_simd()) { qf_repack_q5k_simd(t, r0, M, src); return 0; }
 #endif
-        for (int r = 0; r < M; r++) {
-            const uint8_t *row = src + (size_t)r * rowb;
+        for (int r = r0, rn = r0 + M; r < rn; r++) {
+            const uint8_t *row = src + (size_t)(r - r0) * rowb;
             for (int blk_i = 0; blk_i < K / 256; blk_i++) {
                 const uint8_t *b = row + (size_t)blk_i * 176;
                 float d = qf_half2float(*(const uint16_t*)(b));
@@ -375,10 +451,10 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
 
     // Q6_K
 #if QF_HAVE_SIMD
-    if (qf_host_simd()) { qf_repack_q6k_simd(t, src); return 0; }
+    if (qf_host_simd()) { qf_repack_q6k_simd(t, r0, M, src); return 0; }
 #endif
-    for (int r = 0; r < M; r++) {
-        const uint8_t *row = src + (size_t)r * rowb;
+    for (int r = r0, rn = r0 + M; r < rn; r++) {
+        const uint8_t *row = src + (size_t)(r - r0) * rowb;
         for (int blk_i = 0; blk_i < K / 256; blk_i++) {
             const uint8_t *b = row + (size_t)blk_i * 210;
             float d = qf_half2float(*(const uint16_t*)(b + 208));
