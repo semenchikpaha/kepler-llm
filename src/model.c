@@ -343,6 +343,40 @@ int qw_load(QwModel *m, const char *path) {
 #undef U32
 }
 
+// Free only the data behind a QTensor and keep fmt/M/K so callers that ask
+// "what is this tensor" (the prefill batch heuristic, the planner) still get a
+// truthful answer. Mirrors qf_free(), which lives with the layout code.
+static void qf_drop_data(QTensor *t) {
+    if (!t) return;
+    if (t->raw) free(t->raw);
+    if (t->scf) free(t->scf);
+    if (t->f32 && t->f32 != t->raw) free(t->f32);
+    if (t->f32_il) free(t->f32_il);
+    if (t->raw_il) free(t->raw_il);
+    t->raw = NULL; t->sc = NULL; t->mn = NULL; t->q = NULL;
+    t->scf = NULL; t->mnf = NULL;
+    t->f32 = NULL; t->f32_il = NULL; t->raw_il = NULL;
+}
+
+// Aliases in QwLayer are struct copies of the owner slots; blank their
+// pointers without touching the metadata or freeing anything twice.
+static void qf_blank(QTensor *t) {
+    t->raw = NULL; t->sc = NULL; t->mn = NULL; t->q = NULL;
+    t->scf = NULL; t->mnf = NULL;
+    t->f32 = NULL; t->f32_il = NULL; t->raw_il = NULL;
+}
+
+void qw_layer_drop_host(QwModel *m, int il) {
+    if (!m || il < 0 || il >= m->hp.n_layer) return;
+    QTensor *slot = m->gq_wq ? m->gq_wq[il] : NULL;
+    if (!slot) return;
+    for (int k = 0; k < QW_OWN_SLOTS; k++) qf_drop_data(&slot[k]);
+    QwLayer *L = &m->layers[il];
+    qf_blank(&L->wq); qf_blank(&L->wk); qf_blank(&L->wv); qf_blank(&L->wo);
+    qf_blank(&L->wqkv); qf_blank(&L->wgate); qf_blank(&L->w_ba); qf_blank(&L->w_ssm_out);
+    qf_blank(&L->w_ffn_gate); qf_blank(&L->w_ffn_up); qf_blank(&L->w_ffn_down);
+}
+
 void qw_free(QwModel *m) {
     // tensors point into the GGUF mapping; free only our copies
     qf_free(&m->tok_embd);

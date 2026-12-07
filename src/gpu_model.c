@@ -269,6 +269,11 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
                               const unsigned char *ffn_gpu) {
     QwGpu *g = calloc(1, sizeof *g);
     if (!g) return NULL;
+    // Own every upload from the start: if any step below fails, qw_gpu_free()
+    // must release the partially uploaded weights. Setting this only after the
+    // last allocation leaked ~1.9 GB of VRAM on a failed 32-layer attempt and
+    // made every retry (and the auto partial-offload plan) fail too.
+    g->owns_weights = 1;
     const QwHparams *h = &m->hp;
     const int E = h->n_embd;
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
@@ -414,7 +419,6 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
     }
 
     if (alloc_state(g, m, max_t)) goto fail;
-    g->owns_weights = 1;
 
     // Per-shape launch configs from include/launch_plan.h. Skipped with
     // KLLM_CFG_SHAPE=off (per-format defaults only).
@@ -422,6 +426,15 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int core_mode,
     {
         const char *off = getenv("KLLM_CFG_SHAPE");
         if (!off || strcmp(off, "off")) install_launch_plan();
+    }
+    // Whole layers that now live on the device need no second copy in host
+    // RAM. On the 4B model the GPU suffix is ~1.2 GB of repacked weights.
+    // Core mode is excluded: there an individual layer's FFN may still run on
+    // the CPU (gpu_ffn_cpu reads the host matrices). KLLM_KEEP_HOST=1 keeps
+    // the copies for debugging tests that compare a GPU run with a CPU
+    // reference on the same model handle.
+    if (!core_mode && !getenv("KLLM_KEEP_HOST")) {
+        for (int il = g->il0; il < g->n_layer; il++) qw_layer_drop_host(m, il);
     }
     return g;
 fail:

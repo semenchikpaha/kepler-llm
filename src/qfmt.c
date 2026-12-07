@@ -265,7 +265,7 @@ static int qf_band_rows(void) {
     const char *e = getenv("KLLM_REPACK_BAND");
     int n = e && *e ? atoi(e) : 64;
     if (n < 0) n = 0;
-    const int pad = 1 << QF_PAD;
+    const int pad = QF_PAD;   // rows per scale group, not a bit count
     if (n % pad) n = (n + pad - 1) / pad * pad;
     return n;
 }

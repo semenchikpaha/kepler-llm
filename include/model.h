@@ -80,6 +80,12 @@ int qw_load(QwModel *m, const char *path);
 void qw_free(QwModel *m);
 void qw_dump_wq_rows(QwModel *m, int il);   // KLLM_DUMP_WQ diagnostics
 
+// Release the host copy of every matrix weight of layer `il` once the layer
+// lives on the GPU. Format/shape metadata stays, so planning and the batch
+// heuristic still see the same values; the pointer fields become NULL and
+// qw_free() turns into a no-op for these tensors.
+void qw_layer_drop_host(QwModel *m, int il);
+
 // Read one (dequantized) row of the token embedding into out[n_embd].
 void qw_embed_row(const QwModel *m, int token, float *out);
 

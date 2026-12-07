@@ -841,7 +841,11 @@ static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_o
         http_reply(fd, 503, "Service Unavailable", "{\"error\":\"server is stopping\"}\n");
         return 1;
     }
-    if (rt_prefill(rt, ids + cached, n - cached)) { free(ids); return -1; }
+    // cached == n means the session already sits exactly at the end of this
+    // prompt (e.g. the previous reply stopped after one token, before feeding
+    // it). rt_prefill() rejects n == 0, and there is nothing to do: the
+    // logits for the last prompt token are already in place.
+    if (n > cached && rt_prefill(rt, ids + cached, n - cached)) { free(ids); return -1; }
     // Keep the start of this prompt for the next request. Taken only under the
     // default single-threaded server (rt_snapshot copies RT state): the
     // in-process server serves on several threads, and a private scratch copy

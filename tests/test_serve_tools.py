@@ -132,23 +132,11 @@ def main():
         name = os.path.basename(model)
         msgs = [{"role": "user", "content": "Read the file bug.py, then tell me what it does."}]
 
-        # 1. streamed call (the test's own SSE reader: header, [DONE], deltas)
-        if os.environ.get("KLLM_TOOLS_FAST"):
-            ctype, events, _ = post(port, {"model": name, "messages": msgs, "tools": [TOOL],
-                                           "stream": True, "max_tokens": 512,
-                                           "temperature": 0}, text=True)
-        else:
-            ctype, events, _ = post(port, {"model": name, "messages": msgs, "tools": [TOOL],
-                                           "stream": True, "max_tokens": 512,
-                                           "temperature": 0}, text=False)
-            # Shaped like the stream the server produces: role, call deltas,
-            # then a final frame with the reason. No [DONE] is generated here;
-            # the SSE case checks the marker itself.
-            src = events["choices"][0]
-            events = ["data: " + json.dumps({"choices": [{"delta": {"tool_calls":
-                      src["message"].get("tool_calls") or []}, "finish_reason": None}]}),
-                      "data: " + json.dumps({"choices": [{"delta": {},
-                      "finish_reason": src["finish_reason"]}]})]
+        # 1. streamed call: SSE headers, tool_calls deltas, finish_reason
+        # and the [DONE] marker, all from one real stream.
+        ctype, events, _ = post(port, {"model": name, "messages": msgs, "tools": [TOOL],
+                                       "stream": True, "max_tokens": 512,
+                                       "temperature": 0}, text=True)
         check("text/event-stream" in ctype, "stream: SSE content type")
         data = [e[5:].strip() for e in events if e.startswith("data:")]
         check(data and data[-1] == "[DONE]", "stream: ends with [DONE]")
@@ -171,19 +159,6 @@ def main():
             check(args.get("path", "").endswith("bug.py"), f"stream: arguments {args}")
             check(calls[0].get("type") == "function" and calls[0].get("id"),
                   "stream: delta carries id and type")
-
-        # 1b. the same call over a real SSE connection: frame type and [DONE].
-        ctype, events, _ = post(port, {"model": name, "messages": msgs, "tools": [TOOL],
-                                       "stream": True, "max_tokens": 512,
-                                       "temperature": 0}, text=True)
-        check("text/event-stream" in ctype, "sse: content type")
-        data = [e[5:].strip() for e in events if e.startswith("data:")]
-        check(data and data[-1] == "[DONE]", "sse: ends with [DONE]")
-        sse_finish = None
-        for d in data:
-            if d != "[DONE]":
-                sse_finish = json.loads(d)["choices"][0].get("finish_reason") or sse_finish
-        check(sse_finish == "tool_calls", f"sse: finish_reason tool_calls ({sse_finish})")
 
         # 2. non-streamed call
         ctype, obj, _ = post(port, {"model": name, "messages": msgs, "tools": [TOOL],
