@@ -500,6 +500,7 @@ struct RtSnap {
     unsigned char *kv;   size_t kv_bytes;       // GPU suffix KV cache
     unsigned char *crec; size_t crec_bytes;     // CPU prefix recurrent state
     unsigned char *ckv;  size_t ckv_bytes;      // CPU prefix KV cache
+    float *logits;       size_t logits_bytes;   // logits of the last prompt token
 };
 
 static void snap_layer_sizes(const QwModel *m, size_t *sbytes, size_t *cbytes) {
@@ -529,7 +530,7 @@ static size_t snap_kv_layer_bytes(const QwModel *m, const QwGpu *g, int n, size_
 void rt_snapshot_free(RtSnap *s) {
     if (!s) return;
     free(s->hist); free(s->rec); free(s->kv);
-    free(s->crec); free(s->ckv); free(s);
+    free(s->crec); free(s->ckv); free(s->logits); free(s);
 }
 
 int rt_snapshot_len(const RtSnap *s) { return s ? s->n : 0; }
@@ -537,7 +538,7 @@ int rt_snapshot_len(const RtSnap *s) { return s ? s->n : 0; }
 size_t rt_snapshot_bytes(const RtSnap *s) {
     if (!s) return 0;
     return sizeof *s + (size_t)s->n * sizeof(int) + s->rec_bytes + s->kv_bytes +
-           s->crec_bytes + s->ckv_bytes;
+           s->crec_bytes + s->ckv_bytes + s->logits_bytes;
 }
 
 int rt_snapshot_match(const RtSnap *s, const int *ids, int n) {
@@ -570,14 +571,19 @@ RtSnap *rt_snapshot(Runtime *rt) {
     s->kv = s->kv_bytes ? malloc(s->kv_bytes) : NULL;
     s->crec = s->crec_bytes ? malloc(s->crec_bytes) : NULL;
     s->ckv = s->ckv_bytes ? malloc(s->ckv_bytes) : NULL;
+    // The logits of the last prompt token are part of the restorable state:
+    // skipping the prefill after a restore is only correct if they come back.
+    s->logits_bytes = (size_t)m->hp.n_vocab * 4;
+    s->logits = malloc(s->logits_bytes);
     if (!s->hist || (s->rec_bytes && !s->rec) || (s->kv_bytes && !s->kv) ||
-        (s->crec_bytes && !s->crec) || (s->ckv_bytes && !s->ckv)) {
+        (s->crec_bytes && !s->crec) || (s->ckv_bytes && !s->ckv) || !s->logits) {
         rt_snapshot_free(s);
         return NULL;
     }
     memcpy(s->hist, rt->hist, (size_t)s->n * sizeof(int));
 
     int bad = 0;
+    bad |= gpu_mem_d2h(s->logits, g->d_logits, s->logits_bytes);
     unsigned char *p = s->rec;
     for (int il = g->il0; il < m->hp.n_layer && il < g->n_layer && !bad; il++) {
         if (!m->layers[il].is_recr) continue;
@@ -617,8 +623,13 @@ int rt_restore(Runtime *rt, const RtSnap *s) {
     QwModel *m = &rt->mdl->m;
     QwGpu *g = rt->g;
     if (s->il0 != g->il0) return -1;
+    if (!s->logits || s->logits_bytes != (size_t)m->hp.n_vocab * 4) return -1;
     size_t sb, cb; snap_layer_sizes(m, &sb, &cb);
     int bad = 0;
+    bad |= gpu_mem_h2d(g->d_logits, s->logits, s->logits_bytes);
+    // Sampling reads the host mirror, not the device buffer; restore both or
+    // the first token after a snapshot comes from the previous reply.
+    memcpy(rt->logits, s->logits, s->logits_bytes);
     const unsigned char *p = s->rec;
     for (int il = g->il0; il < m->hp.n_layer && il < g->n_layer && !bad; il++) {
         if (!m->layers[il].is_recr) continue;

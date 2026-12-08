@@ -1236,9 +1236,10 @@ static int oai_tool_stream(int fd, const char *model, const char *text, int thin
     if (!tc.n && all && strstr(all, "<tool_call>") && !strstr(all, "</tool_call>")) why = 3;
     char *thinking = NULL, *content = NULL;
     split_think(clean ? clean : "", think, &thinking, &content);
-    // `why` is set only by an incomplete tool block; hitting the limit or the
-    // context on a plain answer is "length" because no call was produced.
-    const char *fin = tc.n ? "tool_calls" : (why ? "length" : "stop");
+    // `why`: 0 the loop ended at the limit, 1 eos, 2 stop string, 3 context
+    // or a truncated tool block. Only eos/stop-string mean the model finished
+    // on its own; everything else is a length stop.
+    const char *fin = tc.n ? "tool_calls" : (why == 1 || why == 2) ? "stop" : "length";
 
     int w = 0;
     if (!want_stream) {
