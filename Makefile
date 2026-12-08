@@ -62,7 +62,7 @@ B4CONFIGS ?= 1:2 1:4 2:2 2:4 4:2 4:4 4:8
 GENB    := kernels/gen_gemv_b.py
 GENSMEM := kernels/gen_gemm_smem.py
 GENTILE := kernels/gen_gemm_tile.py
-TILEFMTS ?= q4k q5k q6k
+TILEFMTS ?= q4 q4k q5k q6k
 BS      ?= 2
 # Shared-memory batched kernels for B=3..8. Only the formats the generator
 # supports are emitted; gpu.c falls back to per-row launches otherwise.
