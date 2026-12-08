@@ -1,6 +1,6 @@
 // test_gemv_cpu_b.c — the batched CPU GEMV must match the single-row GEMV.
-// It streams each weight block once for B activation rows; a layout or scale
-// mistake shows up immediately as a large relative error on real tensors.
+// It streams each weight block once for B activation rows; every row must
+// match the single-row GEMV bit for bit (memcmp) on real tensors.
 #include "model.h"
 #include "qfmt.h"
 #include <stdio.h>
@@ -22,18 +22,19 @@ static int check(const char *name, const QTensor *t) {
             x[(size_t)j * K + i] = sinf((float)(i * 7 + j * 13) * 0.017f) * 0.9f;
     qf_gemv_cpu_b(t, x, B, yb);
     double worst = 0;
+    int bitwise = 1;
     for (int j = 0; j < B; j++) {
         qf_gemv_cpu(t, x + (size_t)j * K, ys);
+        if (memcmp(yb + (size_t)j * M, ys, (size_t)M * 4) != 0) bitwise = 0;
         for (int i = 0; i < M; i++) {
             double d = fabs((double)yb[(size_t)j * M + i] - ys[i]);
             double s = fabs((double)ys[i]) + 1.0;
             if (d / s > worst) worst = d / s;
         }
     }
-    // The batched dot mirrors the single-row dot block for block, so on
-    // this target the two are bit-identical; keep a tiny epsilon so a
-    // future ISA that contracts differently still passes if it is exact
-    // enough. A real scheduling bug shows up far above this bar.
+    // The contract is exact: the batched dot decodes each weight block once but
+    // keeps the single-row accumulation order, so every row must memcmp equal.
+    // An AVX2/AVX-512 build of the same kernel has to pass this same gate.
     // Interleave single and batch reps: measuring all singles first then all
     // batches biases the second loop on a throttling laptop. Take the min.
     double tsin = 1e9, tbat = 1e9;
@@ -45,11 +46,11 @@ static int check(const char *name, const QTensor *t) {
         qf_gemv_cpu_b(t, x, B, yb);
         dt = now_ms() - t0; if (dt < tbat) tbat = dt;
     }
-    printf("  %-18s %-5s M=%-6d K=%-5d rel=%.1e  single=%.2fms batch=%.2fms speedup=%.2fx %s\n",
-           name, qf_name(t->fmt), M, K, worst, tsin, tbat, tsin / tbat,
-           worst <= 1e-6 ? "OK" : "FAIL");
+    printf("  %-18s %-5s M=%-6d K=%-5d rel=%.1e bitwise=%s  single=%.2fms batch=%.2fms speedup=%.2fx %s\n",
+           name, qf_name(t->fmt), M, K, worst, bitwise ? "yes" : "NO",
+           tsin, tbat, tsin / tbat, bitwise ? "OK" : "FAIL");
     free(x); free(yb); free(ys);
-    return worst <= 1e-6 ? 0 : 1;
+    return bitwise ? 0 : 1;
 }
 
 int main(int argc, char **argv) {

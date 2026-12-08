@@ -36,6 +36,7 @@ tests/test_attn_q8
 tests/test_decode_cpu
 tests/test_config
 tests/test_gemv_cpu_b
+tests/test_isa
 tests/test_embed
 tests/test_think
 tests/test_jsongram

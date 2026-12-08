@@ -1,5 +1,6 @@
 // qfmt.c — universal GGUF quant -> GPU-native repack layer.
 #include "qfmt.h"
+#include "cpu_isa.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +13,22 @@
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #define QF_HAVE_SIMD 1
+// The hot dots are pinned to an explicit target so a binary built with
+// -mavx2 (for a newer host) still keeps a version that runs on an older one.
+// Under an AVX build the target includes AVX: GCC then emits VEX-encoded
+// 128-bit integer ops (same lane width, fewer register moves), which is
+// bit-identical to the SSE4.1 encoding. A 256-bit integer kernel needs AVX2
+// and is added separately; -mavx must not be mistaken for it.
+#if defined(__AVX__)
+#define QF_SSE41 __attribute__((target("avx,sse4.1")))
+#else
 #define QF_SSE41 __attribute__((target("sse4.1")))
+#endif
+#if defined(__AVX2__)
+#define QF_HAVE_AVX2 1
+#else
+#define QF_HAVE_AVX2 0
+#endif
 #if defined(__AVX__)
 #define QF_HAVE_AVX 1
 #define QF_AVX __attribute__((target("avx,sse4.1")))
@@ -23,6 +39,7 @@
 #else
 #define QF_HAVE_SIMD 0
 #define QF_HAVE_AVX 0
+#define QF_HAVE_AVX2 0
 #define QF_SSE41
 #define QF_AVX
 #endif
@@ -31,17 +48,12 @@
 // The int8/fused-dot helpers need SSE4.1 and SSSE3 (maddubs, cvtepi8_epi16).
 // A build made for an older CPU (`make baseline`, -msse2) must not run them,
 // so the scalar branches in row_dot_fused take over. KLLM_CPU_NO_SIMD=1
-// forces the same path for testing.
+// forces the same path for testing; KLLM_CPU_ISA caps the detected level.
 static int qf_host_simd(void) {
     static int cached = -1;
     if (cached >= 0) return cached;
     if (getenv("KLLM_CPU_NO_SIMD")) return cached = 0;
-#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
-    __builtin_cpu_init();
-    cached = __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("ssse3");
-#else
-    cached = 0;
-#endif
+    cached = qf_isa_at_least(QF_ISA_SSE41);
     return cached;
 }
 #endif
@@ -336,8 +348,15 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
     else return -1;
 
     size_t total = sc_bytes + (has_mn ? sc_bytes : 0) + q_bytes;
-    uint8_t *blk = calloc(total ? total : 1, 1);
-    if (!blk) return -1;
+    // 64-byte alignment: one cache line, and enough for AVX2/AVX-512 loads
+    // that a future kernel may use without straddling a line. Scale tables
+    // come first and are sized in whole 64-byte multiples for the model
+    // dimensions, so t->q lands on the same 64-byte boundary.
+    void *mem = NULL;
+    size_t need = total ? total : 1;
+    if (posix_memalign(&mem, 64, need)) return -1;
+    memset(mem, 0, need);
+    uint8_t *blk = mem;
     t->raw = blk;
     t->sc = (uint16_t *)blk;
     t->mn = has_mn ? (uint16_t *)(blk + sc_bytes) : NULL;
@@ -1258,15 +1277,8 @@ static void gemv_run(const QTensor *t, const float *x, float *y, int use8) {
 // (same x quantisation, same accumulators), so a batched prefill gives bitwise
 // identical hidden states to a token-by-token one. Only the loop nesting is
 // swapped: the accumulators for all B rows live side by side and every weight
-// block is decoded once, which is where the prefill win comes from.
-// Batched form: x is B contiguous rows of K floats, y is B rows of M floats.
-//
-// Each row goes through exactly the single-row GEMV (same activation
-// quantisation, same block loop, same accumulator order), so a batched prefill
-// is bitwise identical to a token-by-token one. Rows are independent, so they
-// run in parallel across the worker pool instead of sharing one weight pass:
-// the B=1 kernel is already tuned for this CPU, and a shared-block loop that
-// reorders the float adds drifts enough to destabilise the recurrent scan.
+// block is decoded once, which is where the prefill win comes from. Rows of
+// one output band run in parallel across the worker pool.
 void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y) {
     if (!t || !x || !y || B <= 0) return;
     if (B > QF_MAXB) B = QF_MAXB;

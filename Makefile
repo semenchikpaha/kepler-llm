@@ -13,10 +13,12 @@ CFLAGS  ?= -O2 -g
 CXX     ?= c++
 CXXFLAGS ?= -O2 -g -std=c++17
 # Host SIMD: SSE4.1 is what the int8/fused-dot helpers use, and it is the
-# default so one binary runs on every CPU from Nehalem (2008) on. AVX gave no
-# measurable gain on the reference Ivy Bridge (`make avx` opts in). For older
-# CPUs `make baseline` builds with -msse2; qfmt detects the missing SSE4.1 at
-# runtime and takes its scalar dot path.
+# default so one binary runs on every CPU from Nehalem (2008) on. `make avx`
+# switches the same 128-bit kernels to VEX encoding (target(avx,sse4.1)),
+# bit-identical but no measurable gain on the reference Ivy Bridge. A real
+# 256-bit integer kernel needs AVX2 and is selected only through cpu_isa.h.
+# For older CPUs `make baseline` builds with -msse2; qfmt detects the missing
+# SSE4.1 at runtime and takes its scalar dot path.
 ARCHFLAGS ?= -msse4.1
 CFLAGS  += $(ARCHFLAGS) -pthread -Iinclude -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation
 
@@ -44,7 +46,7 @@ KDIR    ?= kernels
 R ?= 4
 W ?= 4
 
-SRC_CORE := src/gguf.c src/qfmt.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c
+SRC_CORE := src/gguf.c src/qfmt.c src/cpu_isa.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c
 SRC_MODEL := src/model.c src/runtime.c src/chat.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
@@ -76,7 +78,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied
 
 OPS_PTX := kernels/ops.ptx
 
@@ -218,6 +220,9 @@ tests/test_decode_cpu: tests/test_decode_cpu.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_gemv_cpu_b: tests/test_gemv_cpu_b.c $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_isa: tests/test_isa.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_offload: tests/test_offload.c $(OBJ_MODEL) $(OBJ_CORE)
@@ -363,6 +368,7 @@ benchmark: tools/bench
 # The C++ wrapper test needs a C++17 compiler, so it is not part of the
 # default build: `make`/`make install` must work with a C compiler alone.
 test: all tests/test_kepler_cpp
+	./tests/test_isa
 	./tests/test_matrix "$(MODEL)"
 	./tests/test_gemv_b "$(MODEL)"
 	./tests/test_gemv_cpu_b "$(MODEL)"
