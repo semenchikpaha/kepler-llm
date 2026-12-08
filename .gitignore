@@ -51,6 +51,7 @@ tests/test_offload
 dist/
 build/
 *.tar.gz
+SHA256SUMS
 lib/
 
 # Models are never part of the repo
