@@ -54,6 +54,9 @@ void qf_mapped_note(const void *p, size_t len);
 void qf_row_f32(const QTensor *t, int row, float *out);
 void qf_build_scf(const QTensor *t);   // fill scf/mnf (fp32 scale copies)
 void qf_gemv_cpu(const QTensor *t, const float *x, float *y);
+// Largest B qf_gemv_cpu_b handles in one weight pass. Callers that may hand
+// over a larger batch (e.g. prompt chunks) must split it.
+#define QF_GEMV_MAXB 4
 // B rows at once: one weight pass for the whole batch (CPU prefill).
 void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y);
 // Exact int16 reference (no int8 activation quantisation); used by tests and

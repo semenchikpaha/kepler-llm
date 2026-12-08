@@ -956,7 +956,7 @@ QF_SSE41 static float row_dot8(const QTensor *t, int row) {
 // A prefill token is bandwidth-bound: every weight row is read once per token.
 // Computing B rows inside the same block loop reads the same bytes once for B
 // outputs, which is what makes the CPU prefix of a hybrid prefill fast.
-#define QF_MAXB 4
+#define QF_MAXB QF_GEMV_MAXB
 static int8_t  *g_bx;      // [B][K+16]
 static float   *g_bsc;     // [B][nb]
 static int32_t *g_bis;     // [B][nb*2]
@@ -1014,13 +1014,18 @@ static int batch_bufs(int K, int nb, int B) {
     return 0;
 }
 
-QF_SSE41 static void row_dot8_b(const QTensor *t, int row, int B,
-                       const int8_t *X, const float *S, const int32_t *U,
-                       const float *FS, float *yrow) {
+// Mirrors row_dot8 exactly, per row: same helpers, same block order, same two
+// accumulator chains. Only the weight block is decoded once for all B rows, so
+// each row is bitwise identical to the B=1 GEMV. B is a compile-time constant
+// at every call site below, otherwise GCC keeps the accumulators on the stack.
+static inline __attribute__((always_inline))
+void row_dot8_bn(const QTensor *t, int row, const int B,
+                 const int8_t *X, const float *S, const float *FS, float *yrow) {
     const int K = t->K, nb = t->nb, M = t->M;
     const float *sh = t->scf ? t->scf + (size_t)row * nb : NULL;
     const float *mh = t->mnf ? t->mnf + (size_t)row * nb : NULL;
     const size_t xs = (size_t)(K + 16);
+    const int nbx = (K + 31) / 32;      // 32-value blocks: S/FS row stride
     if (t->fmt == QF_F32) {
         const float *r = t->f32 + (size_t)row * K;
         for (int j = 0; j < B; j++) yrow[(size_t)j * M] = 0;
@@ -1032,87 +1037,65 @@ QF_SSE41 static void row_dot8_b(const QTensor *t, int row, int B,
     }
     __m128 A0[QF_MAXB], A1[QF_MAXB];
     float C0[QF_MAXB], C1[QF_MAXB];
-    for (int j = 0; j < B; j++) {
-        A0[j] = A1[j] = _mm_setzero_ps(); C0[j] = C1[j] = 0;
-    }
+    for (int j = 0; j < B; j++) { A0[j] = A1[j] = _mm_setzero_ps(); C0[j] = C1[j] = 0; }
     if (t->fmt == QF_Q4 || t->fmt == QF_Q4K) {
-        // t->nb counts 16-value blocks (Q4_K: 2 * K/32), so a 32-value step
-        // covers two blocks with two scales. Splitting the nibble planes keeps
-        // each half on its own scale and gives the disk layout's min term.
         const uint8_t *q = t->q + (size_t)row * nb * 16;
-        const __m128i m0f = _mm_set1_epi8(0x0f);
-        const __m128i ones = _mm_set1_epi16(1);
-        for (int b = 0; b < nb / 2; b++) {
-            const uint8_t *qb = q + b * 16;
-            __m128i qi = _mm_loadu_si128((const __m128i *)qb);
-            __m128i qlo = _mm_and_si128(qi, m0f);
-            __m128i qhi = _mm_and_si128(_mm_srli_epi16(qi, 4), m0f);
-            float s0 = sh[2 * b], s1 = sh[2 * b + 1];
+        for (int b = 0; b < nb; b++) {
+            float s = sh[b];
             for (int j = 0; j < B; j++) {
                 const int8_t *x = X + (size_t)j * xs + b * 32;
-                __m128i vlo = _mm_madd_epi16(_mm_maddubs_epi16(
-                    qlo, _mm_loadu_si128((const __m128i *)x)), ones);
-                __m128i vhi = _mm_madd_epi16(_mm_maddubs_epi16(
-                    qhi, _mm_loadu_si128((const __m128i *)(x + 16))), ones);
-                __m128 ta = _mm_add_ps(
-                    _mm_mul_ps(_mm_cvtepi32_ps(vlo), _mm_set1_ps(s0 * S[(size_t)j * nb + 2 * b])),
-                    _mm_mul_ps(_mm_cvtepi32_ps(vhi), _mm_set1_ps(s1 * S[(size_t)j * nb + 2 * b + 1])));
-                float corr = t->fmt == QF_Q4
-                    ? -8.0f * (s0 + s1) * FS[(size_t)j * nb + b]
-                    : ((mh ? mh[2 * b] : 0.0f) + (mh ? mh[2 * b + 1] : 0.0f)) * FS[(size_t)j * nb + b];
-                if (b & 1) { A1[j] = _mm_add_ps(A1[j], ta); C1[j] += corr; }
-                else       { A0[j] = _mm_add_ps(A0[j], ta); C0[j] += corr; }
+                __m128i v = vq4_16(q + b * 16, x, x + 16);
+                __m128 tacc = _mm_mul_ps(_mm_cvtepi32_ps(v),
+                                         _mm_set1_ps(s * S[(size_t)j * nbx + b]));
+                if (b & 1) A1[j] = _mm_add_ps(A1[j], tacc);
+                else       A0[j] = _mm_add_ps(A0[j], tacc);
+                if (t->fmt == QF_Q4) {
+                    if (b & 1) C1[j] -= 8.0f * s * FS[(size_t)j * nbx + b];
+                    else       C0[j] -= 8.0f * s * FS[(size_t)j * nbx + b];
+                } else {
+                    float m = mh[b] * FS[(size_t)j * nbx + b];
+                    if (b & 1) C1[j] += m; else C0[j] += m;
+                }
             }
         }
     } else if (t->fmt == QF_Q5K) {
         const uint8_t *q = t->q + (size_t)row * K;
-        for (int b = 0; b < nb / 2; b++) {
-            const uint8_t *qb = q + b * 32;
-            float s0 = sh[2 * b], s1 = sh[2 * b + 1];
+        for (int b = 0; b < nb; b++) {
+            float s = sh[b];
             for (int j = 0; j < B; j++) {
                 const int8_t *x = X + (size_t)j * xs + b * 32;
-                __m128 ta;
-                {
-                    const __m128i m0f = _mm_set1_epi8(0x0f), ones = _mm_set1_epi16(1);
-                    __m128i qi = _mm_loadu_si128((const __m128i *)qb);
-                    __m128i vlo = _mm_madd_epi16(_mm_maddubs_epi16(
-                        _mm_and_si128(qi, m0f), _mm_loadu_si128((const __m128i *)x)), ones);
-                    __m128i vhi = _mm_madd_epi16(_mm_maddubs_epi16(
-                        _mm_and_si128(_mm_srli_epi16(qi, 4), m0f),
-                        _mm_loadu_si128((const __m128i *)(x + 16))), ones);
-                    ta = _mm_add_ps(
-                        _mm_mul_ps(_mm_cvtepi32_ps(vlo), _mm_set1_ps(s0 * S[(size_t)j * nb + 2 * b])),
-                        _mm_mul_ps(_mm_cvtepi32_ps(vhi), _mm_set1_ps(s1 * S[(size_t)j * nb + 2 * b + 1])));
-                }
-                float corr = ((mh ? mh[2 * b] : 0.0f) + (mh ? mh[2 * b + 1] : 0.0f)) * FS[(size_t)j * nb + b];
-                if (b & 1) { A1[j] = _mm_add_ps(A1[j], ta); C1[j] += corr; }
-                else       { A0[j] = _mm_add_ps(A0[j], ta); C0[j] += corr; }
+                __m128i v = vu8i8_32(q + b * 32, x);
+                __m128 tacc = _mm_mul_ps(_mm_cvtepi32_ps(v),
+                                         _mm_set1_ps(s * S[(size_t)j * nbx + b]));
+                if (b & 1) A1[j] = _mm_add_ps(A1[j], tacc);
+                else       A0[j] = _mm_add_ps(A0[j], tacc);
+                float m = mh[b] * FS[(size_t)j * nbx + b];
+                if (b & 1) C1[j] += m; else C0[j] += m;
             }
         }
     } else if (t->fmt == QF_Q6K) {
         const int8_t *q = (const int8_t*)(t->q + (size_t)row * K);
         for (int b = 0; b < nb; b++) {
-            const int8_t *qb = q + b * 16;
             for (int j = 0; j < B; j++) {
                 const int8_t *x = X + (size_t)j * xs + b * 16;
-                __m128i v = vi8i8_16(qb, x);
-                __m128 ta = _mm_mul_ps(_mm_cvtepi32_ps(v),
-                                       _mm_set1_ps(sh[b] * S[(size_t)j * nb + b / 2]));
-                if (b & 1) A1[j] = _mm_add_ps(A1[j], ta);
-                else       A0[j] = _mm_add_ps(A0[j], ta);
+                __m128i v = vi8i8_16(q + b * 16, x);
+                __m128 tacc = _mm_mul_ps(_mm_cvtepi32_ps(v),
+                                         _mm_set1_ps(sh[b] * S[(size_t)j * nbx + b / 2]));
+                if (b & 1) A1[j] = _mm_add_ps(A1[j], tacc);
+                else       A0[j] = _mm_add_ps(A0[j], tacc);
             }
         }
     } else if (t->fmt == QF_Q8) {
         const int8_t *q = (const int8_t*)(t->q + (size_t)row * K);
         for (int b = 0; b < nb; b++) {
-            const int8_t *qb = q + b * 32;
+            float s = sh[b];
             for (int j = 0; j < B; j++) {
                 const int8_t *x = X + (size_t)j * xs + b * 32;
-                __m128i v = vi8i8_32(qb, x);
-                __m128 ta = _mm_mul_ps(_mm_cvtepi32_ps(v),
-                                       _mm_set1_ps(sh[b] * S[(size_t)j * nb + b]));
-                if (b & 1) A1[j] = _mm_add_ps(A1[j], ta);
-                else       A0[j] = _mm_add_ps(A0[j], ta);
+                __m128i v = vi8i8_32(q + b * 32, x);
+                __m128 tacc = _mm_mul_ps(_mm_cvtepi32_ps(v),
+                                         _mm_set1_ps(s * S[(size_t)j * nbx + b]));
+                if (b & 1) A1[j] = _mm_add_ps(A1[j], tacc);
+                else       A0[j] = _mm_add_ps(A0[j], tacc);
             }
         }
     }
@@ -1120,13 +1103,30 @@ QF_SSE41 static void row_dot8_b(const QTensor *t, int row, int B,
         yrow[(size_t)j * M] = hsum_ps(_mm_add_ps(A0[j], A1[j])) + C0[j] + C1[j];
 }
 
+QF_SSE41 static void row_dot8_b2(const QTensor *t, int row,
+                                 const int8_t *X, const float *S, const float *FS, float *y) {
+    row_dot8_bn(t, row, 2, X, S, FS, y);
+}
+QF_SSE41 static void row_dot8_b3(const QTensor *t, int row,
+                                 const int8_t *X, const float *S, const float *FS, float *y) {
+    row_dot8_bn(t, row, 3, X, S, FS, y);
+}
+QF_SSE41 static void row_dot8_b4(const QTensor *t, int row,
+                                 const int8_t *X, const float *S, const float *FS, float *y) {
+    row_dot8_bn(t, row, 4, X, S, FS, y);
+}
+
 static void gemv_rows_b(const QTensor *t, int id, int nthr, int B,
                         float *y, const int8_t *X, const float *S,
                         const int32_t *U, const float *FS) {
+    (void)U;
     int lo = id * t->Mp / nthr;
     int hi = (id + 1) * t->Mp / nthr;
-    for (int r = lo; r < hi; r++)
-        row_dot8_b(t, r, B, X, S, U, FS, y + r);
+    for (int r = lo; r < hi; r++) {
+        if (B == 2)      row_dot8_b2(t, r, X, S, FS, y + r);
+        else if (B == 3) row_dot8_b3(t, r, X, S, FS, y + r);
+        else             row_dot8_b4(t, r, X, S, FS, y + r);
+    }
 }
 
 static void gemv_rows(const QTensor *t, const float *x, float *y, int id, int nthr) {
@@ -1268,7 +1268,39 @@ static void gemv_run(const QTensor *t, const float *x, float *y, int use8) {
 // the B=1 kernel is already tuned for this CPU, and a shared-block loop that
 // reorders the float adds drifts enough to destabilise the recurrent scan.
 void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y) {
+    if (!t || !x || !y || B <= 0) return;
     if (B > QF_MAXB) B = QF_MAXB;
+    pool_start();
+#if QF_HAVE_SIMD
+    if (B > 1 && qf_host_simd() && t->fmt != QF_F32 && !getenv("KLLM_CPU_ACCURATE")) {
+        if (!t->scf) qf_build_scf(t);
+        int nbx = (t->K + 31) / 32;
+        if (batch_bufs(t->K, nbx, B) == 0) {
+            for (int j = 0; j < B; j++)
+                quant8_row(x + (size_t)j * t->K, t->K,
+                           g_bx + (size_t)j * (t->K + 16),
+                           g_bsc + (size_t)j * nbx,
+                           g_bis + (size_t)j * nbx * 2,
+                           g_bfs + (size_t)j * nbx);
+            if (g_pool_n <= 1 || (long long)t->Mp * t->K < 262144) {
+                gemv_rows_b(t, 0, 1, B, y, g_bx, g_bsc, g_bis, g_bfs);
+            } else {
+                pthread_mutex_lock(&g_pool.mu);
+                g_pool.t = t; g_pool.x = x; g_pool.y = y; g_pool.nthr = g_pool_n;
+                g_pool.B = B; g_pool.done = 0; g_pool.gen++;
+                pthread_cond_broadcast(&g_pool.cv);
+                pthread_mutex_unlock(&g_pool.mu);
+                gemv_rows_b(t, 0, g_pool_n, B, y, g_bx, g_bsc, g_bis, g_bfs);
+                pthread_mutex_lock(&g_pool.mu);
+                while (g_pool.done < g_pool.nthr - 1)
+                    pthread_cond_wait(&g_pool.cv, &g_pool.mu);
+                pthread_mutex_unlock(&g_pool.mu);
+            }
+            return;
+        }
+    }
+#endif
+    // Fallback: one row at a time, same code as the single-row GEMV.
     for (int j = 0; j < B; j++)
         qf_gemv_cpu(t, x + (size_t)j * t->K, y + (size_t)j * t->M);
 }

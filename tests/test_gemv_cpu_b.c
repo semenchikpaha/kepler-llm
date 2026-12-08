@@ -30,19 +30,26 @@ static int check(const char *name, const QTensor *t) {
             if (d / s > worst) worst = d / s;
         }
     }
-    double t0 = now_ms();
-    for (int it = 0; it < 3; it++)
+    // The batched dot mirrors the single-row dot block for block, so on
+    // this target the two are bit-identical; keep a tiny epsilon so a
+    // future ISA that contracts differently still passes if it is exact
+    // enough. A real scheduling bug shows up far above this bar.
+    // Interleave single and batch reps: measuring all singles first then all
+    // batches biases the second loop on a throttling laptop. Take the min.
+    double tsin = 1e9, tbat = 1e9;
+    for (int it = 0; it < 5; it++) {
+        double t0 = now_ms();
         for (int j = 0; j < B; j++) qf_gemv_cpu(t, x + (size_t)j * K, ys);
-    double single = (now_ms() - t0) / 3;
-    t0 = now_ms();
-    for (int it = 0; it < 3; it++) qf_gemv_cpu_b(t, x, B, yb);
-    double batch = (now_ms() - t0) / 3;
-    double gb = (double)M * K * B * 2.0 * 1e-9;   // weight bytes read once for B
-    printf("  %-18s %-5s M=%-6d K=%-5d rel=%.1e  single=%.2fms batch=%.2fms speedup=%.2fx (%.1f GB/s) %s\n",
-           name, qf_name(t->fmt), M, K, worst, single, batch, single / batch,
-           (double)M * K * B * 1e-9 / (batch * 1e-3), worst < 2e-3 ? "OK" : "FAIL");
+        double dt = now_ms() - t0; if (dt < tsin) tsin = dt;
+        t0 = now_ms();
+        qf_gemv_cpu_b(t, x, B, yb);
+        dt = now_ms() - t0; if (dt < tbat) tbat = dt;
+    }
+    printf("  %-18s %-5s M=%-6d K=%-5d rel=%.1e  single=%.2fms batch=%.2fms speedup=%.2fx %s\n",
+           name, qf_name(t->fmt), M, K, worst, tsin, tbat, tsin / tbat,
+           worst <= 1e-6 ? "OK" : "FAIL");
     free(x); free(yb); free(ys);
-    return worst < 2e-3 ? 0 : 1;
+    return worst <= 1e-6 ? 0 : 1;
 }
 
 int main(int argc, char **argv) {

@@ -436,14 +436,187 @@ void qw_forward_cpu_part2(QwModel *m, QwState *st, int token, int pos,
     if (il_end > m->hp.n_layer) il_end = m->hp.n_layer;
     forward_impl(m, st, NULL, token, pos, NULL, il_end, out_x, o2);
 }
+// Batched CPU prefix: per layer, the quantized projections run once for all B
+// tokens, so one weight pass serves B rows (the prefill win). Everything a
+// chunk shares -- conv history, delta-net state, KV cache -- still runs in
+// token order inside the layer, which keeps the recurrent scan bit-identical
+// to the token-sequential path. The batched GEMV mirrors the single-row dot
+// operation for operation, so each row matches B=1 exactly.
+static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
+                                    int B, int pos0, float *out_x, int il_end,
+                                    QwPart2Out *o2) {
+    const QwHparams *h = &m->hp;
+    const int E = h->n_embd, F = h->n_ff;
+    const int H = h->n_head, KVH = h->n_head_kv, D = h->head_dim;
+    const int KD = h->ssm_d_state;
+    const int VH = h->ssm_dt_rank;
+    const int CD = conv_dim_of(h);
+    const int KEYD = KD * h->ssm_n_group;
+    const int QD = VH * KD;
+    const int INN = h->ssm_d_inner > QD ? h->ssm_d_inner : QD;
+
+    if (il_end < 0) il_end = 0;
+    if (il_end > h->n_layer) il_end = h->n_layer;
+
+    float *x    = calloc((size_t)B * E, 4);
+    float *xn   = calloc((size_t)B * E, 4);
+    float *attn = calloc((size_t)B * E, 4);
+    float *inp  = malloc((size_t)B * E * 4);
+    float *res  = malloc((size_t)B * E * 4);
+    if (!x || !xn || !attn || !inp || !res) goto done;
+
+    for (int j = 0; j < B; j++) qw_embed_row(m, tokens[j], x + (size_t)j * E);
+
+    for (int il = 0; il < il_end; il++) {
+        QwLayer *L = &m->layers[il];
+        memcpy(inp, x, (size_t)B * E * 4);
+        for (int j = 0; j < B; j++)
+            rmsnorm(x + (size_t)j * E, L->attn_norm, E, h->eps, xn + (size_t)j * E);
+
+        if (L->is_recr) {
+            float *qkv = malloc((size_t)B * CD * 4);
+            float *z   = malloc((size_t)B * INN * 4);
+            const int BAM = L->w_ba.M;    // VH*2; batched rows are densely packed at stride M
+            float *ba  = malloc((size_t)B * BAM * 4);
+            float *qn  = malloc((size_t)B * QD * 4);
+            float *ctmp = malloc((size_t)CD * 4);
+            float *gout = malloc((size_t)QD * 4);
+            if (!qkv || !z || !ba || !qn || !ctmp || !gout) {
+                free(qkv); free(z); free(ba); free(qn); free(ctmp); free(gout);
+                goto done;
+            }
+            qf_gemv_cpu_b(&L->wqkv, xn, B, qkv);
+            qf_gemv_cpu_b(&L->wgate, xn, B, z);
+            qf_gemv_cpu_b(&L->w_ba, xn, B, ba);
+            for (int j = 0; j < B; j++) {
+                float *qk = qkv + (size_t)j * CD;
+                float *zj = z + (size_t)j * INN;
+                const float *baj = ba + (size_t)j * BAM;
+                float *cs = st->conv[il];
+                int hist = h->ssm_conv_kernel - 1;
+                for (int c = 0; c < CD; c++) {
+                    float v = 0;
+                    for (int k = 0; k < h->ssm_conv_kernel; k++) {
+                        float xv = (k < hist) ? cs[(size_t)k * CD + c] : qk[c];
+                        v += L->conv1d[(size_t)c * h->ssm_conv_kernel + k] * xv;
+                    }
+                    ctmp[c] = silu_f(v);
+                }
+                for (int k = 0; k < hist - 1; k++)
+                    memcpy(cs + (size_t)k * CD, cs + (size_t)(k + 1) * CD, CD * 4);
+                if (hist > 0) memcpy(cs + (size_t)(hist - 1) * CD, qk, CD * 4);
+                memcpy(qk, ctmp, CD * 4);
+
+                float *q = qk, *k = qk + KEYD, *v = qk + 2 * KEYD;
+                float alpha[64], beta[64], decay[64], bt[64];
+                for (int vv = 0; vv < VH; vv++) {
+                    beta[vv]  = baj[2 * vv];
+                    alpha[vv] = baj[2 * vv + 1];
+                }
+                for (int hh = 0; hh < VH; hh++) {
+                    float a = alpha[hh] + L->ssm_dt[hh];
+                    float sp = a > 20.0f ? a : log1pf(expf(a));
+                    decay[hh] = expf(sp * L->ssm_a[hh]);
+                    bt[hh] = 1.0f / (1.0f + expf(-beta[hh]));
+                }
+                for (int hh = 0; hh < h->ssm_n_group; hh++) {
+                    l2norm(q + hh * KD, KD, h->eps);
+                    l2norm(k + hh * KD, KD, h->eps);
+                }
+                for (int hh = 0; hh < VH; hh++) {
+                    int kg = hh % h->ssm_n_group;
+                    float *sv = st->gdn[il] + (size_t)hh * KD * KD;
+                    gdn_head(sv, q + kg * KD, k + kg * KD, v + hh * KD,
+                             decay[hh], bt[hh], KD, gout + hh * KD, 1);
+                }
+                memcpy(q, gout, (size_t)QD * 4);
+                for (int hh = 0; hh < VH; hh++) {
+                    float *oh = q + hh * KD, *zh = zj + hh * KD;
+                    double ss = 0;
+                    for (int i = 0; i < KD; i++) ss += (double)oh[i] * oh[i];
+                    float inv = 1.0f / sqrtf((float)(ss / KD) + h->eps);
+                    for (int i = 0; i < KD; i++)
+                        oh[i] = oh[i] * inv * L->ssm_norm[i] * silu_f(zh[i]);
+                }
+                memcpy(qn + (size_t)j * QD, q, (size_t)QD * 4);
+            }
+            qf_gemv_cpu_b(&L->w_ssm_out, qn, B, attn);
+            free(qkv); free(z); free(ba); free(qn); free(ctmp); free(gout);
+        } else {
+            float *qg = malloc((size_t)B * H * D * 2 * 4);
+            float *kk = malloc((size_t)B * KVH * D * 4);
+            float *vv = malloc((size_t)B * KVH * D * 4);
+            float *out = malloc((size_t)B * H * D * 4);
+            if (!qg || !kk || !vv || !out) {
+                free(qg); free(kk); free(vv); free(out);
+                goto done;
+            }
+            qf_gemv_cpu_b(&L->wq, xn, B, qg);
+            qf_gemv_cpu_b(&L->wk, xn, B, kk);
+            qf_gemv_cpu_b(&L->wv, xn, B, vv);
+            for (int j = 0; j < B; j++)
+                qw_attn_decode(m, st, il, pos0 + j,
+                               qg + (size_t)j * H * D * 2,
+                               kk + (size_t)j * KVH * D,
+                               vv + (size_t)j * KVH * D,
+                               out + (size_t)j * H * D);
+            qf_gemv_cpu_b(&L->wo, out, B, attn);
+            free(qg); free(kk); free(vv); free(out);
+        }
+
+        for (int i = 0; i < B * E; i++) x[i] = inp[i] + attn[i];
+        memcpy(res, x, (size_t)B * E * 4);
+        for (int j = 0; j < B; j++)
+            rmsnorm(x + (size_t)j * E, L->post_attention_norm, E, h->eps,
+                    xn + (size_t)j * E);
+        float *fg = malloc((size_t)B * F * 4);
+        float *fu = malloc((size_t)B * F * 4);
+        if (!fg || !fu) { free(fg); free(fu); goto done; }
+        qf_gemv_cpu_b(&L->w_ffn_gate, xn, B, fg);
+        qf_gemv_cpu_b(&L->w_ffn_up, xn, B, fu);
+        for (int i = 0; i < B * F; i++) fg[i] = silu_f(fg[i]) * fu[i];
+        qf_gemv_cpu_b(&L->w_ffn_down, fg, B, attn);
+        for (int i = 0; i < B * E; i++) x[i] = res[i] + attn[i];
+        free(fg); free(fu);
+    }
+
+    if (out_x) memcpy(out_x, x, (size_t)B * E * 4);
+    if (o2) {
+        o2->x = malloc((size_t)E * 4);
+        o2->attn = malloc((size_t)E * 4);
+        if (o2->x) memcpy(o2->x, x + (size_t)(B - 1) * E, (size_t)E * 4);
+        if (o2->attn) memcpy(o2->attn, attn + (size_t)(B - 1) * E, (size_t)E * 4);
+    }
+
+done:
+    free(x); free(xn); free(attn); free(inp); free(res);
+}
+
+// The batch GEMV serves at most QF_GEMV_MAXB rows per weight pass, so a larger
+// chunk is split into groups that fit. Each group still gets one weight read
+// per projection; groups stay in token order so the recurrent state carries
+// across them exactly as in the chunk kernel.
+static void forward_cpu_batch(QwModel *m, QwState *st, const int *tokens,
+                              int B, int pos0, float *out_x, int il_end,
+                              QwPart2Out *o2) {
+    const int E = m->hp.n_embd;
+    for (int off = 0; off < B; off += QF_GEMV_MAXB) {
+        int nb = B - off;
+        if (nb > QF_GEMV_MAXB) nb = QF_GEMV_MAXB;
+        float *dst = out_x ? out_x + (size_t)off * E : NULL;
+        QwPart2Out *last = (off + nb == B) ? o2 : NULL;
+        forward_cpu_batch_chunk(m, st, tokens + off, nb, pos0 + off,
+                                dst, il_end, last);
+    }
+}
+
 // Batched CPU prefix for hybrid prefill.
 //
 // Everything a chunk shares -- the conv history, the delta-net state and, for
 // attention layers, the KV cache -- is per-token state that the next layer and
-// the next token both consume. So the chunk runs token by token, in order:
-// each token goes end to end through the CPU layers before the next one
-// starts. That is what keeps the recurrent scan bit-identical to the
-// token-sequential path; the same call also serves the suffix hand-off.
+// the next token both consume, so the per-token state updates still run in
+// order inside each group. Only the quantized projections are batched, which is
+// what keeps the recurrent scan matching the token-sequential path.
 void qw_forward_cpu_part_batch(QwModel *m, QwState *st, const int *tokens,
                                int B, int pos0, float *hx, int il_end) {
     qw_forward_cpu_part_batch2(m, st, tokens, B, pos0, hx, il_end, NULL);
@@ -457,12 +630,14 @@ void qw_forward_cpu_part_batch2(QwModel *m, QwState *st, const int *tokens,
     if (il_end < 0) il_end = 0;
     if (il_end > m->hp.n_layer) il_end = m->hp.n_layer;
 
-    // Everything a chunk shares -- the conv history, the delta-net state and,
-    // for attention layers, the KV cache -- is per-token state that the next
-    // token already consumes, so the chunk has to run one token end to end
-    // before starting the next. That is what keeps the recurrent scan
-    // bit-identical to the token-sequential path; the same call also serves
-    // the suffix hand-off.
+    // Per-layer batch: projections are computed once for all B rows while the
+    // conv/GDN/KV state updates still run in token order, so the recurrent scan
+    // stays bit-identical. KLLM_CPU_BATCH=0 restores the token-by-token loop.
+    const char *eb = getenv("KLLM_CPU_BATCH");
+    if (B > 1 && !(eb && *eb == '0')) {
+        forward_cpu_batch(m, st, tokens, B, pos0, hx, il_end, o2);
+        return;
+    }
     for (int j = 0; j < B; j++)
         qw_forward_cpu_part2(m, st, tokens[j], pos0 + j, hx + (size_t)j * E,
                              il_end, j + 1 == B ? o2 : NULL);

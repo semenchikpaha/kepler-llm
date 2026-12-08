@@ -19,6 +19,12 @@ CXXFLAGS ?= -O2 -g -std=c++17
 # runtime and takes its scalar dot path.
 ARCHFLAGS ?= -msse4.1
 CFLAGS  += $(ARCHFLAGS) -pthread -Iinclude -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation
+
+# The CPU dot kernels (qfmt.c) are the one place where -O3's register
+# allocation and loop transforms measurably help: the batched prefill GEMV
+# goes from ~1.0x to ~1.3x (Q4_0) / ~1.6x (Q8) over -O2. The rest of the tree
+# stays at -O2.
+src/qfmt.o src/qfmt.pic.o: CFLAGS += -O3
 CXXFLAGS += -Iinclude -Wall -Wextra
 LDLIBS  += -ldl -lm -pthread
 
