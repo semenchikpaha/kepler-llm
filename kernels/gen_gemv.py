@@ -62,6 +62,13 @@ HASMIN = CFG["has_min"]
 NIB    = CFG["nib"]
 SIGNED = CFG["signed"]
 NIBFMT = FMT in ("q4", "q4k")
+# Q4_0 stores (nib - 8). Subtracting 8 from every nibble costs two integer ops
+# per weight, and with one u32 holding 8 weights the kernel is issue-bound, not
+# bandwidth-bound (measured 13.2 GB/s vs Q8_0's 22.0 on the same card). Fold the
+# offset into a scalar term instead:  sum s*(n-8)*x = s*sum(n*x) - 8*s*sum(x).
+# The x sum is shared by all R rows of the iteration, so the replacement is one
+# extra FMA per row in place of eight subs.
+NIB_OFFSET = FMT == "q4" and R == 4
 
 # bytes per (row, block) of the fp16 scale record: q4k/q5k pack s and min into
 # one u32 so the kernel does a single coalesced load per chunk.
@@ -247,6 +254,8 @@ for r in range(R):
 
 for r in range(R):
     e(f"    mov.f32 %f{r}, 0f00000000;")
+    if NIB_OFFSET:
+        e(f"    mov.f32 %f{112 + r}, 0f00000000;")   # -8*s*sum(x) correction
     if HASMIN:
         e(f"    mov.f32 %f{72 + r}, 0f00000000;")
 # Body of one loop iteration: x loads + one chunk of every row. Built once and
@@ -274,6 +283,16 @@ else:
         e("    add.f32 %f32, %f16, %f17;")
         e("    add.f32 %f33, %f18, %f19;")
         e("    add.f32 %f32, %f32, %f33;")
+
+if NIB_OFFSET:
+    # sum of the 8 x values this lane pairs with the 8 nibbles of one block
+    e("    add.f32 %f26, %f16, %f17;")
+    e("    add.f32 %f27, %f18, %f19;")
+    e("    add.f32 %f26, %f26, %f27;")
+    e("    add.f32 %f27, %f20, %f21;")
+    e("    add.f32 %f28, %f22, %f23;")
+    e("    add.f32 %f27, %f27, %f28;")
+    e("    add.f32 %f26, %f26, %f27;")
 
 # ---- per-row body --------------------------------------------------------
 XB = [16, 17, 18, 19]
@@ -309,7 +328,7 @@ for r in range(R):
         if NIB:
             e("    and.b32 %r41, %r40, 0xf;")
             e("    shr.u32 %r42, %r40, 4;")
-            if FMT == "q4":
+            if FMT == "q4" and not NIB_OFFSET:
                 e("    sub.s32 %r41, %r41, 8;")
                 e("    sub.s32 %r42, %r42, 8;")
             e("    cvt.rn.f32.s32 %f24, %r41;")
@@ -336,6 +355,9 @@ for r in range(R):
         e(f"    fma.rn.f32 %f{72 + r}, {mn}, %f32, %f{72 + r};")
     else:
         e(f"    fma.rn.f32 %f{r}, {sc}, {ab}, %f{r};")
+        if NIB_OFFSET:
+            # acc holds sum(n*x); remember sum(s*sum_x) so REDUCE can subtract 8x
+            e(f"    fma.rn.f32 %f{112 + r}, {sc}, %f26, %f{112 + r};")
 
 # ---- advance -------------------------------------------------------------
 e = L.append
@@ -371,6 +393,8 @@ e("REDUCE:")
 for r in range(R):
     if HASMIN:
         e(f"    add.f32 %f{r}, %f{r}, %f{72 + r};")
+    if NIB_OFFSET:
+        e(f"    fma.rn.f32 %f{r}, %f{112 + r}, 0fC1000000, %f{r};")
     for off in (16, 8, 4, 2, 1):
         e(f"    mov.b32 %r50, %f{r};")
         e(f"    shfl.sync.down.b32 %r51, %r50, {off}, 0x1f, 0xffffffff;")
