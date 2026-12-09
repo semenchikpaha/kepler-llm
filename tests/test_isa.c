@@ -35,6 +35,7 @@ int main(int argc, char **argv) {
     printf("  detected: %s (level %d)\n", qf_isa_name(hw), (int)hw);
     printf("  simd dot active: %s\n", qf_simd_active() ? "yes" : "no");
     printf("  avx2 dot active: %s\n", qf_avx2_active() ? "yes" : "no");
+    printf("  avx1 dot active: %s\n", qf_avx1_active() ? "yes" : "no");
     printf("  worker threads: %d\n", qf_threads());
 
     int fail = 0;

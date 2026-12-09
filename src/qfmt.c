@@ -40,9 +40,13 @@
 #if (defined(__GNUC__) || defined(__clang__))
 #define QF_AVX2 __attribute__((target("avx2")))
 #define QF_HAVE_AVX2_KERNEL 1
+#define QF_AVX1 __attribute__((target("avx")))
+#define QF_HAVE_AVX1_KERNEL 1
 #else
 #define QF_AVX2
 #define QF_HAVE_AVX2_KERNEL 0
+#define QF_AVX1
+#define QF_HAVE_AVX1_KERNEL 0
 #endif
 #if defined(__AVX__)
 #define QF_HAVE_AVX 1
@@ -56,9 +60,11 @@
 #define QF_HAVE_AVX 0
 #define QF_HAVE_AVX2 0
 #define QF_HAVE_AVX2_KERNEL 0
+#define QF_HAVE_AVX1_KERNEL 0
 #define QF_SSE41
 #define QF_AVX
 #define QF_AVX2
+#define QF_AVX1
 #endif
 
 #if QF_HAVE_SIMD
@@ -83,6 +89,16 @@ static int qf_host_avx2(void) {
     cached = QF_HAVE_AVX2_KERNEL && qf_isa_at_least(QF_ISA_AVX2);
     return cached;
 }
+
+// AVX1 kernel: used only when the host has AVX but not the preferred AVX2
+// path. Same guard against forcing SIMD off.
+static int qf_host_avx1(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    if (getenv("KLLM_CPU_NO_SIMD")) return cached = 0;
+    cached = QF_HAVE_AVX1_KERNEL && qf_isa_at_least(QF_ISA_AVX);
+    return cached;
+}
 #endif
 
 int qf_simd_active(void) {
@@ -99,6 +115,17 @@ int qf_simd_active(void) {
 int qf_avx2_active(void) {
 #if QF_HAVE_SIMD && QF_HAVE_AVX2_KERNEL
     return qf_host_avx2();
+#else
+    return 0;
+#endif
+}
+
+// True when the AVX1 float-pairing GEMV kernel is compiled in and selected.
+// On an AVX2 host this is reported as 0 because the 256-bit kernel wins.
+int qf_avx1_active(void) {
+#if QF_HAVE_SIMD && QF_HAVE_AVX1_KERNEL
+    if (qf_host_avx2()) return 0;
+    return qf_host_avx1();
 #else
     return 0;
 #endif
@@ -600,7 +627,7 @@ typedef struct {
     float *y;
     int nthr;
     int B;              // >1 while a batched GEMV is running
-    int avx2;           // worker should run the 256-bit kernel
+    int isa;            // 0 = SSE, 1 = AVX1 float pairing, 2 = AVX2
     pthread_mutex_t mu;
     pthread_cond_t cv;
     unsigned gen, seen;
@@ -1375,6 +1402,293 @@ QF_AVX2 static void row_dot8_bn_avx2(const QTensor *t, int row, const int B,
 }
 #endif
 
+#if QF_HAVE_SIMD && QF_HAVE_AVX1_KERNEL
+// AVX1 has no 256-bit integer madd, but the integer dot already produces int32
+// that must be scaled per block anyway. Pairing two blocks in one ymm halves
+// the float side of the decode loop while the integer part stays 128-bit. This
+// is what AVX1 can add over SSE4.1; on AVX2 hosts the 256-bit integer kernel is
+// preferred instead.
+QF_AVX1 static float hsum_ps256a(__m256 v) {
+    return hsum_ps(_mm_add_ps(_mm256_castps256_ps128(v),
+                              _mm256_extractf128_ps(v, 1)));
+}
+
+QF_AVX1 static float row_dot8_avx_x(const QTensor *t, int row,
+                                    const int8_t *x, const float *sx,
+                                    const float *fx) {
+    const int nb = t->nb;
+    const float *sh = t->scf ? t->scf + (size_t)row * nb : NULL;
+    const float *mh = t->mnf ? t->mnf + (size_t)row * nb : NULL;
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    float accs0 = 0, accs1 = 0;
+    __m128 tail = _mm_setzero_ps();
+    int b = 0;
+
+    for (; b + 1 < nb; b += 2) {
+        __m128i v0, v1;
+        __m256 sc;
+        if (t->fmt == QF_Q4 || t->fmt == QF_Q4K) {
+            const uint8_t *q = t->q + (size_t)row * nb * 16;
+            v0 = vq4_16(q + b * 16, x + b * 32, x + b * 32 + 16);
+            v1 = vq4_16(q + (b + 1) * 16, x + (b + 1) * 32, x + (b + 1) * 32 + 16);
+            sc = _mm256_set_m128(_mm_set1_ps(sh[b + 1] * sx[b + 1]),
+                                 _mm_set1_ps(sh[b] * sx[b]));
+        } else if (t->fmt == QF_Q5K) {
+            const uint8_t *q = t->q + (size_t)row * t->K;
+            v0 = vu8i8_32(q + b * 32, x + b * 32);
+            v1 = vu8i8_32(q + (b + 1) * 32, x + (b + 1) * 32);
+            sc = _mm256_set_m128(_mm_set1_ps(sh[b + 1] * sx[b + 1]),
+                                 _mm_set1_ps(sh[b] * sx[b]));
+        } else if (t->fmt == QF_Q6K) {
+            const int8_t *q = (const int8_t*)(t->q + (size_t)row * t->K);
+            v0 = vi8i8_16(q + b * 16, x + b * 16);
+            v1 = vi8i8_16(q + (b + 1) * 16, x + (b + 1) * 16);
+            sc = _mm256_set_m128(_mm_set1_ps(sh[b + 1] * sx[b / 2]),
+                                 _mm_set1_ps(sh[b] * sx[b / 2]));
+        } else { // QF_Q8
+            const int8_t *q = (const int8_t*)(t->q + (size_t)row * t->K);
+            v0 = vi8i8_32(q + b * 32, x + b * 32);
+            v1 = vi8i8_32(q + (b + 1) * 32, x + (b + 1) * 32);
+            sc = _mm256_set_m128(_mm_set1_ps(sh[b + 1] * sx[b + 1]),
+                                 _mm_set1_ps(sh[b] * sx[b]));
+        }
+        __m256 tacc = _mm256_mul_ps(
+            _mm256_cvtepi32_ps(_mm256_set_m128i(v1, v0)), sc);
+        if ((b / 2) & 1) acc1 = _mm256_add_ps(acc1, tacc);
+        else             acc0 = _mm256_add_ps(acc0, tacc);
+        if (t->fmt == QF_Q4)
+            accs0 -= 8.0f * sh[b] * fx[b],
+            accs1 -= 8.0f * sh[b + 1] * fx[b + 1];
+        else if (t->fmt == QF_Q4K || t->fmt == QF_Q5K)
+            accs0 += mh[b] * fx[b],
+            accs1 += mh[b + 1] * fx[b + 1];
+    }
+    if (b < nb) {
+        __m128i v;
+        if (t->fmt == QF_Q4 || t->fmt == QF_Q4K) {
+            const uint8_t *q = t->q + (size_t)row * nb * 16;
+            v = vq4_16(q + b * 16, x + b * 32, x + b * 32 + 16);
+        } else if (t->fmt == QF_Q5K) {
+            const uint8_t *q = t->q + (size_t)row * t->K;
+            v = vu8i8_32(q + b * 32, x + b * 32);
+        } else if (t->fmt == QF_Q6K) {
+            const int8_t *q = (const int8_t*)(t->q + (size_t)row * t->K);
+            v = vi8i8_16(q + b * 16, x + b * 16);
+        } else {
+            const int8_t *q = (const int8_t*)(t->q + (size_t)row * t->K);
+            v = vi8i8_32(q + b * 32, x + b * 32);
+        }
+        float s = (t->fmt == QF_Q6K) ? sh[b] * sx[b / 2]
+                                     : sh[b] * sx[b];
+        tail = _mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(s));
+        if (t->fmt == QF_Q4)          accs0 -= 8.0f * sh[b] * fx[b];
+        else if (t->fmt == QF_Q4K || t->fmt == QF_Q5K)
+            accs0 += mh[b] * fx[b];
+    }
+    return hsum_ps256a(_mm256_add_ps(acc0, acc1)) + hsum_ps(tail)
+         + accs0 + accs1;
+}
+
+// Batched twin with the same block pairing as the single-row kernel. B is a
+// compile-time constant at the wrappers below: a runtime B would index the
+// ymm accumulator array dynamically and spill it to the stack, which is
+// slower than the SSE batched kernel.
+static inline __attribute__((always_inline)) QF_AVX1
+void row_dot8_bn_avx_i(const QTensor *t, int row, const int B,
+                       const int8_t *X, const float *S, const float *FS,
+                       float *yrow) {
+    const int K = t->K, nb = t->nb, M = t->M;
+    const float *sh = t->scf ? t->scf + (size_t)row * nb : NULL;
+    const float *mh = t->mnf ? t->mnf + (size_t)row * nb : NULL;
+    const size_t xs = (size_t)(K + 16);
+    const int nbx = (K + 31) / 32;
+    __m256 A0[QF_MAXB], A1[QF_MAXB];
+    __m128 TT[QF_MAXB];
+    float C0[QF_MAXB], C1[QF_MAXB];
+    for (int j = 0; j < B; j++) {
+        A0[j] = A1[j] = _mm256_setzero_ps();
+        TT[j] = _mm_setzero_ps();
+        C0[j] = C1[j] = 0;
+    }
+    const __m128i ones = _mm_set1_epi16(1);
+    int b = 0;
+
+    if (t->fmt == QF_Q4 || t->fmt == QF_Q4K) {
+        const uint8_t *q = t->q + (size_t)row * nb * 16;
+        const __m128i nib = _mm_set1_epi8(0x0f);
+        for (; b + 1 < nb; b += 2) {
+            // Weight nibble planes are row-invariant: unpack once for all B.
+            __m128i qa = _mm_loadu_si128((const __m128i *)(q + b * 16));
+            __m128i qb = _mm_loadu_si128((const __m128i *)(q + (b + 1) * 16));
+            __m128i lo0 = _mm_and_si128(qa, nib);
+            __m128i hi0 = _mm_and_si128(_mm_srli_epi16(qa, 4), nib);
+            __m128i lo1 = _mm_and_si128(qb, nib);
+            __m128i hi1 = _mm_and_si128(_mm_srli_epi16(qb, 4), nib);
+            for (int j = 0; j < B; j++) {
+                const int8_t *x = X + (size_t)j * xs + b * 32;
+                __m128i v0 = _mm_add_epi32(
+                    _mm_madd_epi16(_mm_maddubs_epi16(
+                        lo0, _mm_loadu_si128((const __m128i *)x)), ones),
+                    _mm_madd_epi16(_mm_maddubs_epi16(
+                        hi0, _mm_loadu_si128((const __m128i *)(x + 16))), ones));
+                __m128i v1 = _mm_add_epi32(
+                    _mm_madd_epi16(_mm_maddubs_epi16(
+                        lo1, _mm_loadu_si128((const __m128i *)(x + 32))), ones),
+                    _mm_madd_epi16(_mm_maddubs_epi16(
+                        hi1, _mm_loadu_si128((const __m128i *)(x + 48))), ones));
+                float r0 = sh[b] * S[(size_t)j * nbx + b];
+                float r1 = sh[b + 1] * S[(size_t)j * nbx + b + 1];
+                __m256 sc = _mm256_set_m128(_mm_set1_ps(r1),
+                                            _mm_set1_ps(r0));
+                __m256 tacc = _mm256_mul_ps(
+                    _mm256_cvtepi32_ps(_mm256_set_m128i(v1, v0)), sc);
+                if ((b / 2) & 1) A1[j] = _mm256_add_ps(A1[j], tacc);
+                else             A0[j] = _mm256_add_ps(A0[j], tacc);
+                if (t->fmt == QF_Q4) {
+                    C0[j] -= 8.0f * sh[b] * FS[(size_t)j * nbx + b];
+                    C1[j] -= 8.0f * sh[b + 1] * FS[(size_t)j * nbx + b + 1];
+                } else {
+                    C0[j] += mh[b] * FS[(size_t)j * nbx + b];
+                    C1[j] += mh[b + 1] * FS[(size_t)j * nbx + b + 1];
+                }
+            }
+        }
+    } else if (t->fmt == QF_Q5K) {
+        const uint8_t *q = t->q + (size_t)row * K;
+        for (; b + 1 < nb; b += 2) {
+            __m128i w0 = _mm_loadu_si128((const __m128i *)(q + b * 32));
+            __m128i w1 = _mm_loadu_si128((const __m128i *)(q + b * 32 + 16));
+            __m128i w2 = _mm_loadu_si128((const __m128i *)(q + (b + 1) * 32));
+            __m128i w3 = _mm_loadu_si128((const __m128i *)(q + (b + 1) * 32 + 16));
+            for (int j = 0; j < B; j++) {
+                const int8_t *x = X + (size_t)j * xs + b * 32;
+                __m128i p0 = _mm_add_epi32(
+                    _mm_madd_epi16(_mm_maddubs_epi16(
+                        w0, _mm_loadu_si128((const __m128i *)x)), ones),
+                    _mm_madd_epi16(_mm_maddubs_epi16(
+                        w1, _mm_loadu_si128((const __m128i *)(x + 16))), ones));
+                __m128i p1 = _mm_add_epi32(
+                    _mm_madd_epi16(_mm_maddubs_epi16(
+                        w2, _mm_loadu_si128((const __m128i *)(x + 32))), ones),
+                    _mm_madd_epi16(_mm_maddubs_epi16(
+                        w3, _mm_loadu_si128((const __m128i *)(x + 48))), ones));
+                float r0 = sh[b] * S[(size_t)j * nbx + b];
+                float r1 = sh[b + 1] * S[(size_t)j * nbx + b + 1];
+                __m256 sc = _mm256_set_m128(_mm_set1_ps(r1),
+                                            _mm_set1_ps(r0));
+                __m256 tacc = _mm256_mul_ps(
+                    _mm256_cvtepi32_ps(_mm256_set_m128i(p1, p0)), sc);
+                if ((b / 2) & 1) A1[j] = _mm256_add_ps(A1[j], tacc);
+                else             A0[j] = _mm256_add_ps(A0[j], tacc);
+                C0[j] += mh[b] * FS[(size_t)j * nbx + b];
+                C1[j] += mh[b + 1] * FS[(size_t)j * nbx + b + 1];
+            }
+        }
+    } else if (t->fmt == QF_Q6K) {
+        const int8_t *q = (const int8_t*)(t->q + (size_t)row * K);
+        for (; b + 1 < nb; b += 2) {
+            __m128i a0 = _mm_abs_epi8(
+                _mm_loadu_si128((const __m128i *)(q + b * 16)));
+            __m128i a1 = _mm_abs_epi8(
+                _mm_loadu_si128((const __m128i *)(q + (b + 1) * 16)));
+            __m128i q0 = _mm_loadu_si128((const __m128i *)(q + b * 16));
+            __m128i q1 = _mm_loadu_si128((const __m128i *)(q + (b + 1) * 16));
+            for (int j = 0; j < B; j++) {
+                const int8_t *x = X + (size_t)j * xs + b * 16;
+                __m128i v0 = _mm_madd_epi16(_mm_maddubs_epi16(
+                    a0, _mm_sign_epi8(
+                        _mm_loadu_si128((const __m128i *)x), q0)), ones);
+                __m128i v1 = _mm_madd_epi16(_mm_maddubs_epi16(
+                    a1, _mm_sign_epi8(
+                        _mm_loadu_si128((const __m128i *)(x + 16)), q1)), ones);
+                float sx = S[(size_t)j * nbx + b / 2];
+                __m256 sc = _mm256_set_m128(_mm_set1_ps(sh[b + 1] * sx),
+                                            _mm_set1_ps(sh[b] * sx));
+                __m256 tacc = _mm256_mul_ps(
+                    _mm256_cvtepi32_ps(_mm256_set_m128i(v1, v0)), sc);
+                if ((b / 2) & 1) A1[j] = _mm256_add_ps(A1[j], tacc);
+                else             A0[j] = _mm256_add_ps(A0[j], tacc);
+            }
+        }
+    } else { // QF_Q8
+        const int8_t *q = (const int8_t*)(t->q + (size_t)row * K);
+        for (; b + 1 < nb; b += 2) {
+            __m128i a0 = _mm_abs_epi8(_mm_loadu_si128((const __m128i *)(q + b * 32)));
+            __m128i a1 = _mm_abs_epi8(_mm_loadu_si128((const __m128i *)(q + b * 32 + 16)));
+            __m128i a2 = _mm_abs_epi8(_mm_loadu_si128((const __m128i *)(q + (b + 1) * 32)));
+            __m128i a3 = _mm_abs_epi8(_mm_loadu_si128((const __m128i *)(q + (b + 1) * 32 + 16)));
+            __m128i q0 = _mm_loadu_si128((const __m128i *)(q + b * 32));
+            __m128i q1 = _mm_loadu_si128((const __m128i *)(q + b * 32 + 16));
+            __m128i q2 = _mm_loadu_si128((const __m128i *)(q + (b + 1) * 32));
+            __m128i q3 = _mm_loadu_si128((const __m128i *)(q + (b + 1) * 32 + 16));
+            for (int j = 0; j < B; j++) {
+                const int8_t *x = X + (size_t)j * xs + b * 32;
+                __m128i p0 = _mm_add_epi32(
+                    _mm_madd_epi16(_mm_maddubs_epi16(a0, _mm_sign_epi8(
+                        _mm_loadu_si128((const __m128i *)x), q0)), ones),
+                    _mm_madd_epi16(_mm_maddubs_epi16(a1, _mm_sign_epi8(
+                        _mm_loadu_si128((const __m128i *)(x + 16)), q1)), ones));
+                __m128i p1 = _mm_add_epi32(
+                    _mm_madd_epi16(_mm_maddubs_epi16(a2, _mm_sign_epi8(
+                        _mm_loadu_si128((const __m128i *)(x + 32)), q2)), ones),
+                    _mm_madd_epi16(_mm_maddubs_epi16(a3, _mm_sign_epi8(
+                        _mm_loadu_si128((const __m128i *)(x + 48)), q3)), ones));
+                float r0 = sh[b] * S[(size_t)j * nbx + b];
+                float r1 = sh[b + 1] * S[(size_t)j * nbx + b + 1];
+                __m256 sc = _mm256_set_m128(_mm_set1_ps(r1),
+                                            _mm_set1_ps(r0));
+                __m256 tacc = _mm256_mul_ps(
+                    _mm256_cvtepi32_ps(_mm256_set_m128i(p1, p0)), sc);
+                if ((b / 2) & 1) A1[j] = _mm256_add_ps(A1[j], tacc);
+                else             A0[j] = _mm256_add_ps(A0[j], tacc);
+            }
+        }
+    }
+
+    if (b < nb) {   // only for a K that is not a multiple of 64
+        for (int j = 0; j < B; j++) {
+            const int8_t *x = X + (size_t)j * xs;
+            __m128i v;
+            float s;
+            if (t->fmt == QF_Q4 || t->fmt == QF_Q4K) {
+                const uint8_t *q = t->q + (size_t)row * nb * 16;
+                v = vq4_16(q + b * 16, x + b * 32, x + b * 32 + 16);
+                s = sh[b] * S[(size_t)j * nbx + b];
+            } else if (t->fmt == QF_Q5K) {
+                const uint8_t *q = t->q + (size_t)row * K;
+                v = vu8i8_32(q + b * 32, x + b * 32);
+                s = sh[b] * S[(size_t)j * nbx + b];
+            } else if (t->fmt == QF_Q6K) {
+                const int8_t *q = (const int8_t*)(t->q + (size_t)row * K);
+                v = vi8i8_16(q + b * 16, x + b * 16);
+                s = sh[b] * S[(size_t)j * nbx + b / 2];
+            } else {
+                const int8_t *q = (const int8_t*)(t->q + (size_t)row * K);
+                v = vi8i8_32(q + b * 32, x + b * 32);
+                s = sh[b] * S[(size_t)j * nbx + b];
+            }
+            TT[j] = _mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(s));
+            if (t->fmt == QF_Q4)
+                C0[j] -= 8.0f * sh[b] * FS[(size_t)j * nbx + b];
+            else if (t->fmt == QF_Q4K || t->fmt == QF_Q5K)
+                C0[j] += mh[b] * FS[(size_t)j * nbx + b];
+        }
+    }
+    for (int j = 0; j < B; j++)
+        yrow[(size_t)j * M] =
+            hsum_ps256a(_mm256_add_ps(A0[j], A1[j])) + hsum_ps(TT[j])
+          + C0[j] + C1[j];
+}
+
+QF_AVX1 static void row_dot8_bn_avx(const QTensor *t, int row, const int B,
+                                    const int8_t *X, const float *S,
+                                    const float *FS, float *yrow) {
+    if (B == 2)      row_dot8_bn_avx_i(t, row, 2, X, S, FS, yrow);
+    else if (B == 3) row_dot8_bn_avx_i(t, row, 3, X, S, FS, yrow);
+    else             row_dot8_bn_avx_i(t, row, 4, X, S, FS, yrow);
+}
+#endif
+
 QF_SSE41 static void row_dot8_b2(const QTensor *t, int row,
                                  const int8_t *X, const float *S, const float *FS, float *y) {
     row_dot8_bn(t, row, 2, X, S, FS, y);
@@ -1390,18 +1704,25 @@ QF_SSE41 static void row_dot8_b4(const QTensor *t, int row,
 
 static void gemv_rows_b(const QTensor *t, int id, int nthr, int B,
                         float *y, const int8_t *X, const float *S,
-                        const int32_t *U, const float *FS, int avx2) {
+                        const int32_t *U, const float *FS, int isa) {
     (void)U;
     int lo = id * t->Mp / nthr;
     int hi = (id + 1) * t->Mp / nthr;
 #if QF_HAVE_SIMD && QF_HAVE_AVX2_KERNEL
-    if (avx2) {
+    if (isa == 2) {
         for (int r = lo; r < hi; r++)
             row_dot8_bn_avx2(t, r, B, X, S, FS, y + r);
         return;
     }
 #else
-    (void)avx2;
+    (void)isa;
+#endif
+#if QF_HAVE_SIMD && QF_HAVE_AVX1_KERNEL
+    if (isa == 1) {
+        for (int r = lo; r < hi; r++)
+            row_dot8_bn_avx(t, r, B, X, S, FS, y + r);
+        return;
+    }
 #endif
     for (int r = lo; r < hi; r++) {
         if (B == 2)      row_dot8_b2(t, r, X, S, FS, y + r);
@@ -1411,17 +1732,24 @@ static void gemv_rows_b(const QTensor *t, int id, int nthr, int B,
 }
 
 static void gemv_rows(const QTensor *t, const float *x, float *y, int id, int nthr,
-                      int avx2) {
+                      int isa) {
     int lo = id * t->Mp / nthr;
     int hi = (id + 1) * t->Mp / nthr;
     if (g_use8) {
 #if QF_HAVE_SIMD && QF_HAVE_AVX2_KERNEL
-        if (avx2) {
+        if (isa == 2) {
             for (int r = lo; r < hi; r++) y[r] = row_dot8_avx2(t, r);
             return;
         }
 #else
-        (void)avx2;
+        (void)isa;
+#endif
+#if QF_HAVE_SIMD && QF_HAVE_AVX1_KERNEL
+        if (isa == 1) {
+            for (int r = lo; r < hi; r++)
+                y[r] = row_dot8_avx_x(t, r, g_x8, g_x8s, g_xsum);
+            return;
+        }
 #endif
         for (int r = lo; r < hi; r++) y[r] = row_dot8(t, r);
     } else {
@@ -1443,10 +1771,10 @@ static void *gemv_worker(void *arg) {
         float *y = g_pool.y;
         int nthr = g_pool.nthr;
         int B = g_pool.B;
-        int avx2 = g_pool.avx2;
+        int isa = g_pool.isa;
         pthread_mutex_unlock(&g_pool.mu);
-        if (B > 1) gemv_rows_b(t, id, nthr, B, y, g_bx, g_bsc, g_bis, g_bfs, avx2);
-        else gemv_rows(t, x, y, id, nthr, avx2);
+        if (B > 1) gemv_rows_b(t, id, nthr, B, y, g_bx, g_bsc, g_bis, g_bfs, isa);
+        else gemv_rows(t, x, y, id, nthr, isa);
         pthread_mutex_lock(&g_pool.mu);
         if (++g_pool.done == g_pool.nthr - 1)
             pthread_cond_broadcast(&g_pool.cv);
@@ -1508,7 +1836,7 @@ void qf_build_scf(const QTensor *ct) {
 }
 
 static void gemv_run(const QTensor *t, const float *x, float *y, int use8) {
-    int avx2 = 0;
+    int isa = 0;
     pool_start();
 #if QF_HAVE_SIMD
     // Quantise x once for the whole GEMV; every row (and every worker) reuses
@@ -1520,24 +1848,26 @@ static void gemv_run(const QTensor *t, const float *x, float *y, int use8) {
     } else { g_xq_ok = 0; g_x8_ok = 0; }
     // KLLM_CPU_ACCURATE=1 forces the exact int16 reference path.
     g_use8 = use8 && simd && t->fmt != QF_F32 && g_x8_ok && !getenv("KLLM_CPU_ACCURATE");
-    avx2 = g_use8 && qf_host_avx2();
+    if (g_use8) {
+        isa = qf_host_avx2() ? 2 : (qf_host_avx1() ? 1 : 0);
+    }
 #else
     (void)use8;
     g_use8 = 0;
 #endif
     // Small matrices (and the single-thread case) stay on the caller.
     if (g_pool_n <= 1 || (long long)t->Mp * t->K < 262144) {
-        gemv_rows(t, x, y, 0, 1, avx2);
+        gemv_rows(t, x, y, 0, 1, isa);
         return;
     }
     pthread_mutex_lock(&g_pool.mu);
     g_pool.t = t; g_pool.x = x; g_pool.y = y; g_pool.nthr = g_pool_n;
-    g_pool.B = 1; g_pool.avx2 = avx2; g_pool.done = 0;
+    g_pool.B = 1; g_pool.isa = isa; g_pool.done = 0;
     g_pool.gen++;
     pthread_cond_broadcast(&g_pool.cv);
     pthread_mutex_unlock(&g_pool.mu);
 
-    gemv_rows(t, x, y, 0, g_pool_n, avx2);
+    gemv_rows(t, x, y, 0, g_pool_n, isa);
 
     pthread_mutex_lock(&g_pool.mu);
     while (g_pool.done < g_pool.nthr - 1)
@@ -1562,7 +1892,7 @@ void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y) {
         if (!t->scf) qf_build_scf(t);
         int nbx = (t->K + 31) / 32;
         if (batch_bufs(t->K, nbx, B) == 0) {
-            int avx2 = qf_host_avx2();
+            int isa = qf_host_avx2() ? 2 : (qf_host_avx1() ? 1 : 0);
             for (int j = 0; j < B; j++)
                 quant8_row(x + (size_t)j * t->K, t->K,
                            g_bx + (size_t)j * (t->K + 16),
@@ -1570,14 +1900,14 @@ void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y) {
                            g_bis + (size_t)j * nbx * 2,
                            g_bfs + (size_t)j * nbx);
             if (g_pool_n <= 1 || (long long)t->Mp * t->K < 262144) {
-                gemv_rows_b(t, 0, 1, B, y, g_bx, g_bsc, g_bis, g_bfs, avx2);
+                gemv_rows_b(t, 0, 1, B, y, g_bx, g_bsc, g_bis, g_bfs, isa);
             } else {
                 pthread_mutex_lock(&g_pool.mu);
                 g_pool.t = t; g_pool.x = x; g_pool.y = y; g_pool.nthr = g_pool_n;
-                g_pool.B = B; g_pool.avx2 = avx2; g_pool.done = 0; g_pool.gen++;
+                g_pool.B = B; g_pool.isa = isa; g_pool.done = 0; g_pool.gen++;
                 pthread_cond_broadcast(&g_pool.cv);
                 pthread_mutex_unlock(&g_pool.mu);
-                gemv_rows_b(t, 0, g_pool_n, B, y, g_bx, g_bsc, g_bis, g_bfs, avx2);
+                gemv_rows_b(t, 0, g_pool_n, B, y, g_bx, g_bsc, g_bis, g_bfs, isa);
                 pthread_mutex_lock(&g_pool.mu);
                 while (g_pool.done < g_pool.nthr - 1)
                     pthread_cond_wait(&g_pool.cv, &g_pool.mu);
