@@ -9,6 +9,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <immintrin.h>
 #include "clocksub.h"
 
 struct QwState {
@@ -98,25 +99,53 @@ static void rope_neox(float *x, int n_dims, int pos, float freq_base) {
 }
 
 // ggml_gated_delta_net for one head; state s[j*S+i] = S[i][j].
+//
+// The three scalar passes are fused into two: the decay scaling and the
+// state.k dot happen in one sweep over the row, and the rank-1 update and the
+// state.q dot in the next. The state rows are still written with the same
+// float operations in the same order, so they stay bit-identical; only the
+// dot products are grouped into SSE lanes. They still accumulate in double,
+// which keeps the reordered sum far below the noise of the float state.
 static void gdn_head(float *s, const float *q, const float *k, const float *v,
                      float scale, float beta, int S, float *out, int lda) {
+    const float inv = 1.0f / sqrtf((float)S);
+    const __m128 vscale = _mm_set1_ps(scale);
     for (int j = 0; j < S; j++) {
         float *row = s + (size_t)j * S;
-        for (int i = 0; i < S; i++) row[i] *= scale;
-    }
-    for (int j = 0; j < S; j++) {
-        float *row = s + (size_t)j * S;
-        double sum = 0;
-        for (int i = 0; i < S; i++) sum += (double)row[i] * k[i];
-        float d = (v[j] - (float)sum) * beta;
-        for (int i = 0; i < S; i++) row[i] += k[i] * d;
-    }
-    float inv = 1.0f / sqrtf((float)S);
-    for (int j = 0; j < S; j++) {
-        const float *row = s + (size_t)j * S;
-        double sum = 0;
-        for (int i = 0; i < S; i++) sum += (double)row[i] * q[i];
-        out[j] = (float)sum * inv;
+        __m128d d0 = _mm_setzero_pd(), d1 = _mm_setzero_pd();
+        int i = 0;
+        for (; i + 4 <= S; i += 4) {
+            __m128 r = _mm_mul_ps(_mm_loadu_ps(row + i), vscale);
+            __m128 kk = _mm_loadu_ps(k + i);
+            _mm_storeu_ps(row + i, r);
+            d0 = _mm_add_pd(d0, _mm_mul_pd(_mm_cvtps_pd(r), _mm_cvtps_pd(kk)));
+            d1 = _mm_add_pd(d1, _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(r, r)),
+                                           _mm_cvtps_pd(_mm_movehl_ps(kk, kk))));
+        }
+        double sum = _mm_cvtsd_f64(d0) + _mm_cvtsd_f64(_mm_unpackhi_pd(d0, d0))
+                   + _mm_cvtsd_f64(d1) + _mm_cvtsd_f64(_mm_unpackhi_pd(d1, d1));
+        for (; i < S; i++) { row[i] *= scale; sum += (double)row[i] * k[i]; }
+
+        const float d = (v[j] - (float)sum) * beta;
+        const __m128 vd = _mm_set1_ps(d);
+        __m128d e0 = _mm_setzero_pd(), e1 = _mm_setzero_pd();
+        i = 0;
+        for (; i + 4 <= S; i += 4) {
+            __m128 r = _mm_add_ps(_mm_loadu_ps(row + i),
+                                  _mm_mul_ps(_mm_loadu_ps(k + i), vd));
+            __m128 qq = _mm_loadu_ps(q + i);
+            _mm_storeu_ps(row + i, r);
+            e0 = _mm_add_pd(e0, _mm_mul_pd(_mm_cvtps_pd(r), _mm_cvtps_pd(qq)));
+            e1 = _mm_add_pd(e1, _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(r, r)),
+                                           _mm_cvtps_pd(_mm_movehl_ps(qq, qq))));
+        }
+        double sumq = _mm_cvtsd_f64(e0) + _mm_cvtsd_f64(_mm_unpackhi_pd(e0, e0))
+                    + _mm_cvtsd_f64(e1) + _mm_cvtsd_f64(_mm_unpackhi_pd(e1, e1));
+        for (; i < S; i++) {
+            row[i] += k[i] * d;
+            sumq += (double)row[i] * q[i];
+        }
+        out[j] = (float)sumq * inv;
     }
 }
 

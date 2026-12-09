@@ -6,6 +6,7 @@
 #include "forward.h"
 #include "gpu_model.h"
 #include "gpu.h"
+#include "qfmt.h"
 #include "tokenizer.h"
 #include "config.h"
 #include <stdio.h>
@@ -730,8 +731,11 @@ int rt_prefill(Runtime *rt, const int *ids, int n) {
         }
         rt->pos += m;
     } else if (m > 0) {
-        // Pure CPU: same chunking as the hybrid path.
-        int pb = 2;
+        // Pure CPU: same chunking as the hybrid path, but there is no GPU
+        // suffix to overlap, so use the full batch width the GEMV supports.
+        // B=4 serves each weight block once for four tokens (B=2 measured
+        // 8-9% slower on both 0.8B and 2B at prompt 512).
+        int pb = QF_GEMV_MAXB;
         { const char *e = getenv("KLLM_PREFILL_B");
           if (e) { int v = atoi(e); if (v >= 1 && v <= 4) pb = v; } }
         int done = 0;
