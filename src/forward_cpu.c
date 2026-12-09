@@ -224,7 +224,69 @@ QF_AVX_FN static void gdn_head_avx(float *s, const float *q, const float *k,
     }
     (void)lda;
 }
+
+// Attention helpers for the head worker. The score dot keeps the double
+// accumulation (now 4-wide) so softmax scores match the scalar path to the
+// last few ulps; the V accumulation is elementwise, so the AVX1 form is
+// bit-identical to `oh[i] += p * vt[i]`.
+QF_AVX_FN static double avx_dot_pd(const float *a, const float *b, int n) {
+    __m256d d0 = _mm256_setzero_pd(), d1 = _mm256_setzero_pd();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 pa = _mm256_loadu_ps(a + i), pb = _mm256_loadu_ps(b + i);
+        d0 = _mm256_add_pd(d0, _mm256_mul_pd(
+                 _mm256_cvtps_pd(_mm256_castps256_ps128(pa)),
+                 _mm256_cvtps_pd(_mm256_castps256_ps128(pb))));
+        d1 = _mm256_add_pd(d1, _mm256_mul_pd(
+                 _mm256_cvtps_pd(_mm256_extractf128_ps(pa, 1)),
+                 _mm256_cvtps_pd(_mm256_extractf128_ps(pb, 1))));
+    }
+    double s = hsum_pd256(d0) + hsum_pd256(d1);
+    for (; i < n; i++) s += (double)a[i] * b[i];
+    return s;
+}
+
+QF_AVX_FN static void avx_axpy_f(float *y, float p, const float *x, int n) {
+    __m256 pv = _mm256_set1_ps(p);
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(y + i, _mm256_add_ps(_mm256_loadu_ps(y + i),
+                                             _mm256_mul_ps(pv, _mm256_loadu_ps(x + i))));
+    for (; i < n; i++) y[i] += p * x[i];
+}
 #endif
+
+#if QF_HAVE_AVX_FN
+static int attn_simd_get(void) {
+    static int v = -2;
+    int a = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (a == -2) {
+        a = qf_isa_at_least(QF_ISA_AVX) && !getenv("KLLM_CPU_NO_SIMD");
+        __atomic_store_n(&v, a, __ATOMIC_RELAXED);
+    }
+    return a;
+}
+#else
+static int attn_simd_get(void) { return 0; }
+#endif
+
+static double attn_dot(const float *a, const float *b, int n, int simd) {
+#if QF_HAVE_AVX_FN
+    if (simd) return avx_dot_pd(a, b, n);
+#endif
+    (void)simd;
+    double s = 0;
+    for (int i = 0; i < n; i++) s += (double)a[i] * b[i];
+    return s;
+}
+
+static void attn_axpy(float *y, float p, const float *x, int n, int simd) {
+#if QF_HAVE_AVX_FN
+    if (simd) { avx_axpy_f(y, p, x, n); return; }
+#endif
+    (void)simd;
+    for (int i = 0; i < n; i++) y[i] += p * x[i];
+}
 
 static void gdn_head_call(float *s, const float *q, const float *k, const float *v,
                           float scale, float beta, int S, float *out, int lda) {
@@ -336,11 +398,11 @@ static void attn_head_worker(void *arg, int hh) {
     rope_neox(qrow, h->n_rot, pos, h->freq_base);
 
     int kvh = hh / a->rep;
+    const int simd = attn_simd_get();
     float maxs = -INFINITY;
     for (int t = 0; t <= pos; t++) {
         const float *kt = a->st->kcache[a->il] + (size_t)t * a->KVH * D + kvh * D;
-        double d = 0;
-        for (int i = 0; i < D; i++) d += (double)qrow[i] * kt[i];
+        double d = attn_dot(qrow, kt, D, simd);
         scores[t] = (float)d * a->kq_scale;
         if (scores[t] > maxs) maxs = scores[t];
     }
@@ -351,7 +413,7 @@ static void attn_head_worker(void *arg, int hh) {
     for (int t = 0; t <= pos; t++) {
         float p = scores[t] * invs;
         const float *vt = a->st->vcache[a->il] + (size_t)t * a->KVH * D + kvh * D;
-        for (int i = 0; i < D; i++) oh[i] += p * vt[i];
+        attn_axpy(oh, p, vt, D, simd);
     }
     for (int i = 0; i < D; i++) {
         float gv = a->qg[(size_t)a->H * D + (size_t)hh * D + i];
