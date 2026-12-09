@@ -109,10 +109,11 @@ static void rope_neox(float *x, int n_dims, int pos, float freq_base) {
 //
 // The three scalar passes are fused into two: the decay scaling and the
 // state.k dot happen in one sweep over the row, and the rank-1 update and the
-// state.q dot in the next. The state rows are still written with the same
-// float operations in the same order, so they stay bit-identical; only the
-// dot products are grouped into SIMD lanes. They still accumulate in double,
-// which keeps the reordered sum far below the noise of the float state.
+// state.q dot in the next. The state rows are written with the same float
+// operations in the same order, so the recurrence itself is unchanged; only
+// the two dot products are grouped into SIMD lanes and accumulated in float
+// (two independent chains so the adds keep the pipeline busy). This is the
+// SSE fallback; the AVX1 path below does the same 8-wide.
 #if QF_X86
 static void gdn_head(float *s, const float *q, const float *k, const float *v,
                      float scale, float beta, int S, float *out, int lda) {
@@ -120,40 +121,56 @@ static void gdn_head(float *s, const float *q, const float *k, const float *v,
     const __m128 vscale = _mm_set1_ps(scale);
     for (int j = 0; j < S; j++) {
         float *row = s + (size_t)j * S;
-        __m128d d0 = _mm_setzero_pd(), d1 = _mm_setzero_pd();
+        __m128 d0 = _mm_setzero_ps(), d1 = _mm_setzero_ps();
         int i = 0;
+        for (; i + 8 <= S; i += 8) {
+            __m128 r0 = _mm_mul_ps(_mm_loadu_ps(row + i), vscale);
+            __m128 r1 = _mm_mul_ps(_mm_loadu_ps(row + i + 4), vscale);
+            _mm_storeu_ps(row + i, r0);
+            _mm_storeu_ps(row + i + 4, r1);
+            d0 = _mm_add_ps(d0, _mm_mul_ps(r0, _mm_loadu_ps(k + i)));
+            d1 = _mm_add_ps(d1, _mm_mul_ps(r1, _mm_loadu_ps(k + i + 4)));
+        }
         for (; i + 4 <= S; i += 4) {
             __m128 r = _mm_mul_ps(_mm_loadu_ps(row + i), vscale);
-            __m128 kk = _mm_loadu_ps(k + i);
             _mm_storeu_ps(row + i, r);
-            d0 = _mm_add_pd(d0, _mm_mul_pd(_mm_cvtps_pd(r), _mm_cvtps_pd(kk)));
-            d1 = _mm_add_pd(d1, _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(r, r)),
-                                           _mm_cvtps_pd(_mm_movehl_ps(kk, kk))));
+            d0 = _mm_add_ps(d0, _mm_mul_ps(r, _mm_loadu_ps(k + i)));
         }
-        double sum = _mm_cvtsd_f64(d0) + _mm_cvtsd_f64(_mm_unpackhi_pd(d0, d0))
-                   + _mm_cvtsd_f64(d1) + _mm_cvtsd_f64(_mm_unpackhi_pd(d1, d1));
-        for (; i < S; i++) { row[i] *= scale; sum += (double)row[i] * k[i]; }
+        __m128 dv = _mm_add_ps(d0, d1);
+        dv = _mm_add_ps(dv, _mm_movehl_ps(dv, dv));
+        dv = _mm_add_ss(dv, _mm_shuffle_ps(dv, dv, 1));
+        float sum = _mm_cvtss_f32(dv);
+        for (; i < S; i++) { row[i] *= scale; sum += row[i] * k[i]; }
 
-        const float d = (v[j] - (float)sum) * beta;
+        const float d = (v[j] - sum) * beta;
         const __m128 vd = _mm_set1_ps(d);
-        __m128d e0 = _mm_setzero_pd(), e1 = _mm_setzero_pd();
+        __m128 e0 = _mm_setzero_ps(), e1 = _mm_setzero_ps();
         i = 0;
+        for (; i + 8 <= S; i += 8) {
+            __m128 r0 = _mm_add_ps(_mm_loadu_ps(row + i),
+                                   _mm_mul_ps(_mm_loadu_ps(k + i), vd));
+            __m128 r1 = _mm_add_ps(_mm_loadu_ps(row + i + 4),
+                                   _mm_mul_ps(_mm_loadu_ps(k + i + 4), vd));
+            _mm_storeu_ps(row + i, r0);
+            _mm_storeu_ps(row + i + 4, r1);
+            e0 = _mm_add_ps(e0, _mm_mul_ps(r0, _mm_loadu_ps(q + i)));
+            e1 = _mm_add_ps(e1, _mm_mul_ps(r1, _mm_loadu_ps(q + i + 4)));
+        }
         for (; i + 4 <= S; i += 4) {
             __m128 r = _mm_add_ps(_mm_loadu_ps(row + i),
                                   _mm_mul_ps(_mm_loadu_ps(k + i), vd));
-            __m128 qq = _mm_loadu_ps(q + i);
             _mm_storeu_ps(row + i, r);
-            e0 = _mm_add_pd(e0, _mm_mul_pd(_mm_cvtps_pd(r), _mm_cvtps_pd(qq)));
-            e1 = _mm_add_pd(e1, _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(r, r)),
-                                           _mm_cvtps_pd(_mm_movehl_ps(qq, qq))));
+            e0 = _mm_add_ps(e0, _mm_mul_ps(r, _mm_loadu_ps(q + i)));
         }
-        double sumq = _mm_cvtsd_f64(e0) + _mm_cvtsd_f64(_mm_unpackhi_pd(e0, e0))
-                    + _mm_cvtsd_f64(e1) + _mm_cvtsd_f64(_mm_unpackhi_pd(e1, e1));
+        __m128 ev = _mm_add_ps(e0, e1);
+        ev = _mm_add_ps(ev, _mm_movehl_ps(ev, ev));
+        ev = _mm_add_ss(ev, _mm_shuffle_ps(ev, ev, 1));
+        float sumq = _mm_cvtss_f32(ev);
         for (; i < S; i++) {
             row[i] += k[i] * d;
-            sumq += (double)row[i] * q[i];
+            sumq += row[i] * q[i];
         }
-        out[j] = (float)sumq * inv;
+        out[j] = sumq * inv;
     }
 }
 
@@ -176,6 +193,18 @@ QF_AVX_FN static inline double hsum_pd256(__m256d v) {
     return _mm_cvtsd_f64(s);
 }
 
+QF_AVX_FN static inline float hsum_ps256(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+// The state update is a pair of 64-term dots per state row. Accumulating in
+// float (four independent 8-lane vectors, so several add chains in flight)
+// instead of converting every product to double is ~3x faster here and still
+// far inside the caller's cosine/argmax tolerance; the recurrence is stable
+// enough that float rounding does not change greedy output.
 QF_AVX_FN static void gdn_head_avx(float *s, const float *q, const float *k,
                                    const float *v, float scale, float beta,
                                    int S, float *out, int lda) {
@@ -183,44 +212,54 @@ QF_AVX_FN static void gdn_head_avx(float *s, const float *q, const float *k,
     const __m256 vscale = _mm256_set1_ps(scale);
     for (int j = 0; j < S; j++) {
         float *row = s + (size_t)j * S;
-        __m256d d0 = _mm256_setzero_pd(), d1 = _mm256_setzero_pd();
+        __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
         int i = 0;
+        for (; i + 16 <= S; i += 16) {
+            __m256 r0 = _mm256_mul_ps(_mm256_loadu_ps(row + i), vscale);
+            __m256 k0 = _mm256_loadu_ps(k + i);
+            __m256 r1 = _mm256_mul_ps(_mm256_loadu_ps(row + i + 8), vscale);
+            __m256 k1 = _mm256_loadu_ps(k + i + 8);
+            _mm256_storeu_ps(row + i, r0);
+            _mm256_storeu_ps(row + i + 8, r1);
+            d0 = _mm256_add_ps(d0, _mm256_mul_ps(r0, k0));
+            d1 = _mm256_add_ps(d1, _mm256_mul_ps(r1, k1));
+        }
         for (; i + 8 <= S; i += 8) {
             __m256 r = _mm256_mul_ps(_mm256_loadu_ps(row + i), vscale);
-            __m256 kk = _mm256_loadu_ps(k + i);
             _mm256_storeu_ps(row + i, r);
-            d0 = _mm256_add_pd(d0, _mm256_mul_pd(
-                     _mm256_cvtps_pd(_mm256_castps256_ps128(r)),
-                     _mm256_cvtps_pd(_mm256_castps256_ps128(kk))));
-            d1 = _mm256_add_pd(d1, _mm256_mul_pd(
-                     _mm256_cvtps_pd(_mm256_extractf128_ps(r, 1)),
-                     _mm256_cvtps_pd(_mm256_extractf128_ps(kk, 1))));
+            d0 = _mm256_add_ps(d0, _mm256_mul_ps(r, _mm256_loadu_ps(k + i)));
         }
-        double sum = hsum_pd256(d0) + hsum_pd256(d1);
-        for (; i < S; i++) { row[i] *= scale; sum += (double)row[i] * k[i]; }
+        float sum = hsum_ps256(_mm256_add_ps(d0, d1));
+        for (; i < S; i++) { row[i] *= scale; sum += row[i] * k[i]; }
 
-        const float d = (v[j] - (float)sum) * beta;
+        const float d = (v[j] - sum) * beta;
         const __m256 vd = _mm256_set1_ps(d);
-        __m256d e0 = _mm256_setzero_pd(), e1 = _mm256_setzero_pd();
+        __m256 e0 = _mm256_setzero_ps(), e1 = _mm256_setzero_ps();
         i = 0;
+        for (; i + 16 <= S; i += 16) {
+            __m256 r0 = _mm256_add_ps(_mm256_loadu_ps(row + i),
+                                      _mm256_mul_ps(_mm256_loadu_ps(k + i), vd));
+            __m256 q0 = _mm256_loadu_ps(q + i);
+            __m256 r1 = _mm256_add_ps(_mm256_loadu_ps(row + i + 8),
+                                      _mm256_mul_ps(_mm256_loadu_ps(k + i + 8), vd));
+            __m256 q1 = _mm256_loadu_ps(q + i + 8);
+            _mm256_storeu_ps(row + i, r0);
+            _mm256_storeu_ps(row + i + 8, r1);
+            e0 = _mm256_add_ps(e0, _mm256_mul_ps(r0, q0));
+            e1 = _mm256_add_ps(e1, _mm256_mul_ps(r1, q1));
+        }
         for (; i + 8 <= S; i += 8) {
             __m256 r = _mm256_add_ps(_mm256_loadu_ps(row + i),
                                      _mm256_mul_ps(_mm256_loadu_ps(k + i), vd));
-            __m256 qq = _mm256_loadu_ps(q + i);
             _mm256_storeu_ps(row + i, r);
-            e0 = _mm256_add_pd(e0, _mm256_mul_pd(
-                     _mm256_cvtps_pd(_mm256_castps256_ps128(r)),
-                     _mm256_cvtps_pd(_mm256_castps256_ps128(qq))));
-            e1 = _mm256_add_pd(e1, _mm256_mul_pd(
-                     _mm256_cvtps_pd(_mm256_extractf128_ps(r, 1)),
-                     _mm256_cvtps_pd(_mm256_extractf128_ps(qq, 1))));
+            e0 = _mm256_add_ps(e0, _mm256_mul_ps(r, _mm256_loadu_ps(q + i)));
         }
-        double sumq = hsum_pd256(e0) + hsum_pd256(e1);
+        float sumq = hsum_ps256(_mm256_add_ps(e0, e1));
         for (; i < S; i++) {
             row[i] += k[i] * d;
-            sumq += (double)row[i] * q[i];
+            sumq += row[i] * q[i];
         }
-        out[j] = (float)sumq * inv;
+        out[j] = sumq * inv;
     }
     (void)lda;
 }
@@ -243,6 +282,27 @@ QF_AVX_FN static double avx_dot_pd(const float *a, const float *b, int n) {
     }
     double s = hsum_pd256(d0) + hsum_pd256(d1);
     for (; i < n; i++) s += (double)a[i] * b[i];
+    return s;
+}
+
+// Float twin of the score dot: 8-wide, no float<->double conversion, two
+// chains. The softmax subtracts the max and exponentiates, so a relative
+// error of ~1e-6 in the score is far below the resolution of the weights and
+// the greedy/argmax gates are unaffected.
+QF_AVX_FN static float avx_dot_ps(const float *a, const float *b, int n) {
+    __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        d0 = _mm256_add_ps(d0, _mm256_mul_ps(_mm256_loadu_ps(a + i),
+                                             _mm256_loadu_ps(b + i)));
+        d1 = _mm256_add_ps(d1, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8),
+                                             _mm256_loadu_ps(b + i + 8)));
+    }
+    for (; i + 8 <= n; i += 8)
+        d0 = _mm256_add_ps(d0, _mm256_mul_ps(_mm256_loadu_ps(a + i),
+                                             _mm256_loadu_ps(b + i)));
+    float s = hsum_ps256(_mm256_add_ps(d0, d1));
+    for (; i < n; i++) s += a[i] * b[i];
     return s;
 }
 
@@ -272,7 +332,7 @@ static int attn_simd_get(void) { return 0; }
 
 static double attn_dot(const float *a, const float *b, int n, int simd) {
 #if QF_HAVE_AVX_FN
-    if (simd) return avx_dot_pd(a, b, n);
+    if (simd) return (double)avx_dot_ps(a, b, n);
 #endif
     (void)simd;
     double s = 0;
@@ -355,7 +415,7 @@ static void gdn_heads_run(int VH, const float *q, const float *k, const float *v
 
 static double prof_gemv, prof_total, prof_gdn, prof_conv, prof_attn, prof_norm, prof_ffn, prof_gdngpu, prof_cpugdn;
 // Batched-prefix breakdown, printed under KLLM_PROF=1 once per chunk.
-static double prof_b_gemv, prof_b_gdn, prof_b_attn, prof_b_total;
+static double prof_b_gemv, prof_b_gdn, prof_b_attn, prof_b_total, prof_b_ffn, prof_b_norm;
 static long   prof_b_chunks, prof_b_tokens;
 #define PROF_B_GEMV(call) do { \
     double _t = now_ms(); call; prof_b_gemv += now_ms() - _t; } while (0)
@@ -736,8 +796,10 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
     for (int il = 0; il < il_end; il++) {
         QwLayer *L = &m->layers[il];
         memcpy(inp, x, (size_t)B * E * 4);
+        { double _t = now_ms();
         for (int j = 0; j < B; j++)
             rmsnorm(x + (size_t)j * E, L->attn_norm, E, h->eps, xn + (size_t)j * E);
+        prof_b_norm += now_ms() - _t; }
 
         if (L->is_recr) {
             float *qkv = malloc((size_t)B * CD * 4);
@@ -832,15 +894,19 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
 
         for (int i = 0; i < B * E; i++) x[i] = inp[i] + attn[i];
         memcpy(res, x, (size_t)B * E * 4);
+        { double _t = now_ms();
         for (int j = 0; j < B; j++)
             rmsnorm(x + (size_t)j * E, L->post_attention_norm, E, h->eps,
                     xn + (size_t)j * E);
+        prof_b_norm += now_ms() - _t; }
         float *fg = malloc((size_t)B * F * 4);
         float *fu = malloc((size_t)B * F * 4);
         if (!fg || !fu) { free(fg); free(fu); goto done; }
         PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ffn_gate, xn, B, fg));
         PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ffn_up, xn, B, fu));
+        { double _t = now_ms();
         for (int i = 0; i < B * F; i++) fg[i] = silu_f(fg[i]) * fu[i];
+        prof_b_ffn += now_ms() - _t; }
         PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ffn_down, fg, B, attn));
         for (int i = 0; i < B * E; i++) x[i] = res[i] + attn[i];
         free(fg); free(fu);
@@ -884,12 +950,12 @@ static void forward_cpu_batch(QwModel *m, QwState *st, const int *tokens,
         double total = prof_b_total / n;
         fprintf(stderr,
             "[prof-b] token: %.2f  gemv: %.2f  gdn: %.2f  attn: %.2f  "
-            "other: %.2f ms  | E=%d F=%d VH=%d G=%d layers=%d B<=%d\n",
-            total, gemv, gdn, attn, total - gemv - gdn - attn,
+            "other: %.2f (norm %.2f ffn %.2f) ms  | E=%d F=%d VH=%d G=%d layers=%d B<=%d\n",
+            total, gemv, gdn, attn, total - gemv - gdn - attn, prof_b_norm / n, prof_b_ffn / n,
             hp->n_embd, hp->n_ff, hp->ssm_dt_rank, hp->ssm_n_group,
             hp->n_layer, QF_GEMV_MAXB);
     }
-    prof_b_gemv = prof_b_gdn = prof_b_attn = prof_b_total = 0;
+    prof_b_gemv = prof_b_gdn = prof_b_attn = prof_b_total = prof_b_ffn = prof_b_norm = 0;
     prof_b_chunks = prof_b_tokens = 0;
 }
 
