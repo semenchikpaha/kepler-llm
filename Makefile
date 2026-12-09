@@ -341,6 +341,11 @@ baseline:
 avx:
 	$(MAKE) ARCHFLAGS="-msse4.1 -mavx" all
 
+# Default code generation for AVX2 hosts. The dispatchable AVX2 dot kernel is
+# part of every build; this only lets the rest of the code use AVX2/FMA too.
+avx2:
+	$(MAKE) ARCHFLAGS="-msse4.1 -mavx2" all
+
 lint: kernels $(BINS)
 	@./tools/lint_ptx kernels
 

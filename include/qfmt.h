@@ -69,6 +69,10 @@ int  qf_threads(void);
 // 1 when the SSE4.1/SSSE3 dot path is in use, 0 on a CPU (or build) where
 // qf_gemv_cpu falls back to scalar code. KLLM_CPU_NO_SIMD=1 forces 0.
 int  qf_simd_active(void);
+// 1 when the 256-bit AVX2 dot kernel is compiled in and the dispatcher will
+// use it on this host. Independent of qf_simd_active: a host without AVX2
+// still takes the SSE4.1 path.
+int  qf_avx2_active(void);
 
 float qf_half2float(uint16_t h);
 uint16_t qf_float2half(float f);
