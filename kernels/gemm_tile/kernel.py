@@ -124,27 +124,32 @@ def emit(fmt, out_path, sm):
 
 
 def _emit_x_load(e):
-    """Load BK x BN activations into xt, transposed to [k][col]."""
-    done = e.label("XD")
-    e("    mov.u32 %r26, %r1;")
-    e("XLOOP:")
-    e(f"    setp.ge.u32 %p1, %r26, {BK * BN};")
-    e(f"    @%p1 bra {done};")
-    e("    shr.u32 %r27, %r26, 5;")           # col
-    e("    and.b32 %r28, %r26, 31;")          # kk
-    e("    mad.lo.u32 %r29, %r27, %r7, %r14;")
+    """Load BK x BN activations into xt, transposed to [k][col].
+
+    BK*BN/THREADS is 8 for every tile we emit.  The old loop did one
+    ld.global followed by its dependent st.shared per iteration, so a stage
+    paid eight global-memory latencies in series while the FMA body is much
+    shorter.  Issue all eight loads into registers first, then store them:
+    one latency instead of eight.
+    """
+    n = BK * BN // THREADS
+    e("    shr.u32 %r27, %r1, 5;")            # col0 = tid / 32
+    e("    and.b32 %r28, %r1, 31;")           # kk   = tid % 32 (constant per thread)
+    e("    mad.lo.u32 %r29, %r27, %r7, %r14;")  # col0*K + k0
     e("    add.u32 %r29, %r29, %r28;")
     e("    shl.b32 %r29, %r29, 2;")
     e("    cvt.u64.u32 %rd5, %r29;")
     e("    add.s64 %rd5, %rd3, %rd5;")
-    e("    ld.global.f32 %f27, [%rd5];")
-    e(f"    mad.lo.u32 %r29, %r28, {XPAD}, %r27;")
+    e("    mul.wide.u32 %rd6, %r7, 32;")      # 8 columns * K * 4 bytes
+    for i in range(n):
+        e(f"    ld.global.f32 %f{40 + i}, [%rd5];")
+        if i + 1 < n:
+            e("    add.s64 %rd5, %rd5, %rd6;")
+    e(f"    mad.lo.u32 %r29, %r28, {XPAD}, %r27;")  # shared [k][col]
     e("    shl.b32 %r29, %r29, 2;")
     e("    add.u32 %r29, %r21, %r29;")
-    e("    st.shared.f32 [%r29], %f27;")
-    e(f"    add.u32 %r26, %r26, {THREADS};")
-    e("    bra XLOOP;")
-    e(f"{done}:")
+    for i in range(n):
+        e(f"    st.shared.f32 [%r29+{i * 32}], %f{40 + i};")
 
 
 def _emit_compute(e):
