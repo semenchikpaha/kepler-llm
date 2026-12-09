@@ -85,6 +85,27 @@ __attribute__((noinline)) static void mat_split(QTensor *src, QTensor *lower, QT
         memcpy(o->sc, src->sc + (size_t)r0 * nb, (size_t)rows * nb * 2);
         if (o->mn) memcpy(o->mn, src->mn + (size_t)r0 * nb, (size_t)rows * nb * 2);
         memcpy(o->q, src->q + (size_t)r0 * ssz, w);
+        if (src->ksc) {
+            const size_t nsb = (size_t)(K / 256);
+            const size_t kb = (size_t)o->Mp * nb;
+            const size_t kdsz = (size_t)o->Mp * nsb * 4;
+            const int has_min = src->kdmf != NULL;
+            const size_t ktotal = kb * (has_min ? 2 : 1) + kdsz * (has_min ? 2 : 1);
+            void *km = NULL;
+            if (posix_memalign(&km, 64, ktotal ? ktotal : 1)) { qf_free(o); continue; }
+            memset(km, 0, ktotal ? ktotal : 1);
+            o->kraw = km;
+            o->ksc  = (int8_t *)km;
+            o->km   = has_min ? (int8_t *)km + kb : NULL;
+            o->kdf  = (float *)((uint8_t *)km + kb * (has_min ? 2 : 1));
+            o->kdmf = has_min ? (float *)((uint8_t *)km + kb * 2 + kdsz) : NULL;
+            memcpy(o->ksc, src->ksc + (size_t)r0 * nb, (size_t)rows * nb);
+            if (o->km)
+                memcpy(o->km, src->km + (size_t)r0 * nb, (size_t)rows * nb);
+            memcpy(o->kdf, src->kdf + (size_t)r0 * nsb, (size_t)rows * nsb * 4);
+            if (o->kdmf)
+                memcpy(o->kdmf, src->kdmf + (size_t)r0 * nsb, (size_t)rows * nsb * 4);
+        }
     }
     qf_free(src);
     if (lower) { *lower = half[0]; } else qf_free(&half[0]);
@@ -350,11 +371,13 @@ static void qf_drop_data(QTensor *t) {
     if (!t) return;
     if (t->raw) free(t->raw);
     if (t->scf) free(t->scf);
+    if (t->kraw) free(t->kraw);
     if (t->f32 && t->f32 != t->raw) free(t->f32);
     if (t->f32_il) free(t->f32_il);
     if (t->raw_il) free(t->raw_il);
     t->raw = NULL; t->sc = NULL; t->mn = NULL; t->q = NULL;
     t->scf = NULL; t->mnf = NULL;
+    t->ksc = NULL; t->km = NULL; t->kdf = NULL; t->kdmf = NULL; t->kraw = NULL;
     t->f32 = NULL; t->f32_il = NULL; t->raw_il = NULL;
 }
 
@@ -363,6 +386,7 @@ static void qf_drop_data(QTensor *t) {
 static void qf_blank(QTensor *t) {
     t->raw = NULL; t->sc = NULL; t->mn = NULL; t->q = NULL;
     t->scf = NULL; t->mnf = NULL;
+    t->ksc = NULL; t->km = NULL; t->kdf = NULL; t->kdmf = NULL; t->kraw = NULL;
     t->f32 = NULL; t->f32_il = NULL; t->raw_il = NULL;
 }
 

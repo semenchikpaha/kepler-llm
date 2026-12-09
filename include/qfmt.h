@@ -30,6 +30,15 @@ typedef struct {
     void    *raw_il;    // optional interleaved packed block (quantized q|gate, GPU only)
     float   *scf;       // [Mp*nb] fp32 copy of sc for the CPU hot path
     float   *mnf;       // [Mp*nb] fp32 copy of mn (or NULL)
+    // CPU-only llama-style integer-scale tables (Q4_K/Q5_K/Q6_K). They keep
+    // the source integer subscales and the once-per-256 superblock scales so
+    // the CPU dot can accumulate in int32 and apply one float scale per 256
+    // instead of one per 32-value block. Never read by the GPU path.
+    int8_t  *ksc;       // [Mp*nb] integer subscale per 32 (K-quants) / 16 (Q6_K)
+    int8_t  *km;        // [Mp*nb] integer min subscale (Q4_K/Q5_K), else NULL
+    float   *kdf;       // [Mp*nsb] superblock d
+    float   *kdmf;      // [Mp*nsb] superblock dmin (Q4_K/Q5_K), else NULL
+    void    *kraw;      // base of the ksc/km/kdf/kdmf block (single allocation)
 } QTensor;
 
 int    qf_ggml_is_matrix_type(int t);
