@@ -306,6 +306,56 @@ QF_AVX_FN static float avx_dot_ps(const float *a, const float *b, int n) {
     return s;
 }
 
+// Vectorised silu for the elementwise hot loops. exp() is computed as
+// exp2(x*log2e) from a degree-5 minimax polynomial on the reduced range
+// |f|<=0.5 plus exponent-bit scaling, which is accurate to ~1e-7 relative --
+// well below the quantised weights, so the argmax/cosine gates are safe.
+QF_AVX_FN static inline __m256 exp_ps256(__m256 x) {
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    x = _mm256_min_ps(x, _mm256_set1_ps(88.0f));
+    x = _mm256_max_ps(x, _mm256_set1_ps(-88.0f));
+    __m256 t = _mm256_mul_ps(x, log2e);
+    __m256 n = _mm256_round_ps(t, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 f = _mm256_sub_ps(t, n);
+    __m256 p = _mm256_set1_ps(1.5403530e-4f);
+    p = _mm256_add_ps(_mm256_mul_ps(p, f), _mm256_set1_ps(1.3333558e-3f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, f), _mm256_set1_ps(9.6181291e-3f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, f), _mm256_set1_ps(5.5504109e-2f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, f), _mm256_set1_ps(2.4022651e-1f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, f), _mm256_set1_ps(6.9314718e-1f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, f), _mm256_set1_ps(1.0f));
+    // 2^n via the float exponent field. AVX1 has no 256-bit integer shifts,
+    // so the two 128-bit halves are scaled with SSE and recombined.
+    __m256i ni = _mm256_cvtps_epi32(n);
+    __m128i lo = _mm_slli_epi32(
+        _mm_add_epi32(_mm256_extractf128_si256(ni, 0), _mm_set1_epi32(127)), 23);
+    __m128i hi = _mm_slli_epi32(
+        _mm_add_epi32(_mm256_extractf128_si256(ni, 1), _mm_set1_epi32(127)), 23);
+    __m256 scale = _mm256_castsi256_ps(_mm256_set_m128i(hi, lo));
+    return _mm256_mul_ps(p, scale);
+}
+
+QF_AVX_FN static inline __m256 silu_ps256(__m256 x) {
+    // x / (1 + exp(-x)); the clamp keeps exp finite for large |x|.
+    __m256 e = exp_ps256(_mm256_sub_ps(_mm256_setzero_ps(), x));
+    return _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0f), e));
+}
+
+QF_AVX_FN static void avx_silu_f32(float *y, const float *x, int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(y + i, silu_ps256(_mm256_loadu_ps(x + i)));
+    for (; i < n; i++) y[i] = x[i] / (1.0f + expf(-x[i]));
+}
+
+QF_AVX_FN static void avx_silu_mul(float *y, const float *x, const float *u, int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(silu_ps256(_mm256_loadu_ps(x + i)),
+                                             _mm256_loadu_ps(u + i)));
+    for (; i < n; i++) y[i] = (x[i] / (1.0f + expf(-x[i]))) * u[i];
+}
+
 QF_AVX_FN static void avx_axpy_f(float *y, float p, const float *x, int n) {
     __m256 pv = _mm256_set1_ps(p);
     int i = 0;
@@ -346,6 +396,25 @@ static void attn_axpy(float *y, float p, const float *x, int n, int simd) {
 #endif
     (void)simd;
     for (int i = 0; i < n; i++) y[i] += p * x[i];
+}
+
+// silu over an array / silu-gate: vectorised on AVX hosts, scalar otherwise.
+static void silu_array(float *y, const float *x, int n) {
+#if QF_HAVE_AVX_FN
+    if (attn_simd_get()) { avx_silu_f32(y, x, n); return; }
+    if (y != x) { for (int i = 0; i < n; i++) y[i] = x[i]; }
+    for (int i = 0; i < n; i++) y[i] = silu_f(y[i]);
+#else
+    if (y != x) { for (int i = 0; i < n; i++) y[i] = x[i]; }
+    for (int i = 0; i < n; i++) y[i] = silu_f(y[i]);
+#endif
+}
+
+static void silu_mul(float *y, const float *x, const float *u, int n) {
+#if QF_HAVE_AVX_FN
+    if (attn_simd_get()) { avx_silu_mul(y, x, u, n); return; }
+#endif
+    for (int i = 0; i < n; i++) y[i] = silu_f(x[i]) * u[i];
 }
 
 static void gdn_head_call(float *s, const float *q, const float *k, const float *v,
@@ -415,7 +484,7 @@ static void gdn_heads_run(int VH, const float *q, const float *k, const float *v
 
 static double prof_gemv, prof_total, prof_gdn, prof_conv, prof_attn, prof_norm, prof_ffn, prof_gdngpu, prof_cpugdn;
 // Batched-prefix breakdown, printed under KLLM_PROF=1 once per chunk.
-static double prof_b_gemv, prof_b_gdn, prof_b_attn, prof_b_total, prof_b_ffn, prof_b_norm;
+static double prof_b_gemv, prof_b_gdn, prof_b_attn, prof_b_total, prof_b_ffn, prof_b_norm, prof_b_conv, prof_b_ssmn;
 static long   prof_b_chunks, prof_b_tokens;
 #define PROF_B_GEMV(call) do { \
     double _t = now_ms(); call; prof_b_gemv += now_ms() - _t; } while (0)
@@ -572,8 +641,9 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, 
                     float xv = (k < hist) ? cs[(size_t)k * CD + c] : qkv[c];
                     v += L->conv1d[(size_t)c * h->ssm_conv_kernel + k] * xv;
                 }
-                ctmp[c] = silu_f(v);
+                ctmp[c] = v;
             }
+            silu_array(ctmp, ctmp, CD);
             // shift history and store the raw current token
             for (int k = 0; k < hist - 1; k++)
                 memcpy(cs + (size_t)k * CD, cs + (size_t)(k + 1) * CD, CD * 4);
@@ -666,7 +736,7 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, 
         float *fg = malloc(F * 4), *fu = malloc(F * 4);
         GEMV(m, g, &L->w_ffn_gate, G ? &G->w_ffn_gate : NULL, xn, fg);
         GEMV(m, g, &L->w_ffn_up, G ? &G->w_ffn_up : NULL, xn, fu);
-        for (int i = 0; i < F; i++) fg[i] = silu_f(fg[i]) * fu[i];
+        silu_mul(fg, fg, fu, F);
         GEMV(m, g, &L->w_ffn_down, G ? &G->w_ffn_down : NULL, fg, attn);
         for (int i = 0; i < E; i++) x[i] = res[i] + attn[i];
         free(res); free(fg); free(fu);
@@ -817,6 +887,7 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
             PROF_B_GEMV(qf_gemv_cpu_b(&L->wgate, xn, B, z));
             PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ba, xn, B, ba));
             for (int j = 0; j < B; j++) {
+                double _tconv = now_ms();
                 float *qk = qkv + (size_t)j * CD;
                 float *zj = z + (size_t)j * INN;
                 const float *baj = ba + (size_t)j * BAM;
@@ -828,8 +899,9 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
                         float xv = (k < hist) ? cs[(size_t)k * CD + c] : qk[c];
                         v += L->conv1d[(size_t)c * h->ssm_conv_kernel + k] * xv;
                     }
-                    ctmp[c] = silu_f(v);
+                    ctmp[c] = v;
                 }
+                silu_array(ctmp, ctmp, CD);
                 for (int k = 0; k < hist - 1; k++)
                     memcpy(cs + (size_t)k * CD, cs + (size_t)(k + 1) * CD, CD * 4);
                 if (hist > 0) memcpy(cs + (size_t)(hist - 1) * CD, qk, CD * 4);
@@ -851,20 +923,24 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
                     l2norm(q + hh * KD, KD, h->eps);
                     l2norm(k + hh * KD, KD, h->eps);
                 }
+                prof_b_conv += now_ms() - _tconv;
                 const double _tgdn = now_ms();
                 gdn_heads_run(VH, q, k, v, decay, bt, KD, h->ssm_n_group,
                               st->gdn[il], gout);
                 prof_b_gdn += now_ms() - _tgdn;
+                double _tsn = now_ms();
                 memcpy(q, gout, (size_t)QD * 4);
                 for (int hh = 0; hh < VH; hh++) {
                     float *oh = q + hh * KD, *zh = zj + hh * KD;
                     double ss = 0;
                     for (int i = 0; i < KD; i++) ss += (double)oh[i] * oh[i];
                     float inv = 1.0f / sqrtf((float)(ss / KD) + h->eps);
+                    silu_array(ctmp, zh, KD);
                     for (int i = 0; i < KD; i++)
-                        oh[i] = oh[i] * inv * L->ssm_norm[i] * silu_f(zh[i]);
+                        oh[i] = oh[i] * inv * L->ssm_norm[i] * ctmp[i];
                 }
                 memcpy(qn + (size_t)j * QD, q, (size_t)QD * 4);
+                prof_b_ssmn += now_ms() - _tsn;
             }
             PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ssm_out, qn, B, attn));
             free(qkv); free(z); free(ba); free(qn); free(ctmp); free(gout);
@@ -905,7 +981,7 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
         PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ffn_gate, xn, B, fg));
         PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ffn_up, xn, B, fu));
         { double _t = now_ms();
-        for (int i = 0; i < B * F; i++) fg[i] = silu_f(fg[i]) * fu[i];
+        silu_mul(fg, fg, fu, B * F);
         prof_b_ffn += now_ms() - _t; }
         PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ffn_down, fg, B, attn));
         for (int i = 0; i < B * E; i++) x[i] = res[i] + attn[i];
@@ -950,12 +1026,12 @@ static void forward_cpu_batch(QwModel *m, QwState *st, const int *tokens,
         double total = prof_b_total / n;
         fprintf(stderr,
             "[prof-b] token: %.2f  gemv: %.2f  gdn: %.2f  attn: %.2f  "
-            "other: %.2f (norm %.2f ffn %.2f) ms  | E=%d F=%d VH=%d G=%d layers=%d B<=%d\n",
-            total, gemv, gdn, attn, total - gemv - gdn - attn, prof_b_norm / n, prof_b_ffn / n,
+            "other: %.2f (norm %.2f ffn %.2f conv %.2f ssm %.2f) ms  | E=%d F=%d VH=%d G=%d layers=%d B<=%d\n",
+            total, gemv, gdn, attn, total - gemv - gdn - attn, prof_b_norm / n, prof_b_ffn / n, prof_b_conv / n, prof_b_ssmn / n,
             hp->n_embd, hp->n_ff, hp->ssm_dt_rank, hp->ssm_n_group,
             hp->n_layer, QF_GEMV_MAXB);
     }
-    prof_b_gemv = prof_b_gdn = prof_b_attn = prof_b_total = prof_b_ffn = prof_b_norm = 0;
+    prof_b_gemv = prof_b_gdn = prof_b_attn = prof_b_total = prof_b_ffn = prof_b_norm = prof_b_conv = prof_b_ssmn = 0;
     prof_b_chunks = prof_b_tokens = 0;
 }
 
