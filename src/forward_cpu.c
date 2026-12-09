@@ -341,6 +341,29 @@ QF_AVX_FN static inline __m256 silu_ps256(__m256 x) {
     return _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0f), e));
 }
 
+// Softmax exponentiation over a score row, returning the normalising sum.
+QF_AVX_FN static void avx_softmax_exp(float *sc, int n, float maxs, double *sum) {
+    const __m256 vm = _mm256_set1_ps(maxs);
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 e0 = exp_ps256(_mm256_sub_ps(_mm256_loadu_ps(sc + i), vm));
+        __m256 e1 = exp_ps256(_mm256_sub_ps(_mm256_loadu_ps(sc + i + 8), vm));
+        _mm256_storeu_ps(sc + i, e0);
+        _mm256_storeu_ps(sc + i + 8, e1);
+        acc0 = _mm256_add_ps(acc0, e0);
+        acc1 = _mm256_add_ps(acc1, e1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 e = exp_ps256(_mm256_sub_ps(_mm256_loadu_ps(sc + i), vm));
+        _mm256_storeu_ps(sc + i, e);
+        acc0 = _mm256_add_ps(acc0, e);
+    }
+    float ssum = hsum_ps256(_mm256_add_ps(acc0, acc1));
+    for (; i < n; i++) { sc[i] = expf(sc[i] - maxs); ssum += sc[i]; }
+    *sum = (double)ssum;
+}
+
 QF_AVX_FN static void avx_silu_f32(float *y, const float *x, int n) {
     int i = 0;
     for (; i + 8 <= n; i += 8)
@@ -415,6 +438,35 @@ static void silu_mul(float *y, const float *x, const float *u, int n) {
     if (attn_simd_get()) { avx_silu_mul(y, x, u, n); return; }
 #endif
     for (int i = 0; i < n; i++) y[i] = silu_f(x[i]) * u[i];
+}
+
+// Short causal depthwise conv over the per-channel history, then silu. The
+// tap loop is split from the branchy (k<hist) form and specialised for the
+// small kernels Qwen uses, so the compiler unrolls it.
+static void conv1d_apply(float *dst, const float *cur, const float *cs,
+                         const float *w, int CD, int K, int hist) {
+    if (K == 4) {
+        const float *c0 = cs, *c1 = cs + CD, *c2 = cs + 2 * CD;
+        for (int c = 0; c < CD; c++) {
+            const float *wc = w + (size_t)c * 4;
+            dst[c] = wc[0] * c0[c] + wc[1] * c1[c] + wc[2] * c2[c]
+                   + wc[3] * cur[c];
+        }
+    } else if (K == 2) {
+        const float *c0 = cs;
+        for (int c = 0; c < CD; c++) {
+            const float *wc = w + (size_t)c * 2;
+            dst[c] = wc[0] * c0[c] + wc[1] * cur[c];
+        }
+    } else {
+        for (int c = 0; c < CD; c++) {
+            const float *wc = w + (size_t)c * K;
+            float v = wc[hist] * cur[c];
+            for (int k = 0; k < hist; k++) v += wc[k] * cs[(size_t)k * CD + c];
+            dst[c] = v;
+        }
+    }
+    silu_array(dst, dst, CD);
 }
 
 static void gdn_head_call(float *s, const float *q, const float *k, const float *v,
@@ -536,6 +588,10 @@ static void attn_head_worker(void *arg, int hh) {
         if (scores[t] > maxs) maxs = scores[t];
     }
     double sum = 0;
+#if QF_HAVE_AVX_FN
+    if (simd) avx_softmax_exp(scores, pos + 1, maxs, &sum);
+    else
+#endif
     for (int t = 0; t <= pos; t++) { scores[t] = expf(scores[t] - maxs); sum += scores[t]; }
     float invs = 1.0f / (float)sum;
     float *oh = a->out + (size_t)hh * D;
@@ -635,15 +691,8 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, 
             int hist = h->ssm_conv_kernel - 1;
             float *cout = qkv;  // reuse in place: compute into a temp first
             float *ctmp = malloc(CD * 4);
-            for (int c = 0; c < CD; c++) {
-                float v = 0;
-                for (int k = 0; k < h->ssm_conv_kernel; k++) {
-                    float xv = (k < hist) ? cs[(size_t)k * CD + c] : qkv[c];
-                    v += L->conv1d[(size_t)c * h->ssm_conv_kernel + k] * xv;
-                }
-                ctmp[c] = v;
-            }
-            silu_array(ctmp, ctmp, CD);
+            conv1d_apply(ctmp, qkv, cs, L->conv1d, CD,
+                         h->ssm_conv_kernel, hist);
             // shift history and store the raw current token
             for (int k = 0; k < hist - 1; k++)
                 memcpy(cs + (size_t)k * CD, cs + (size_t)(k + 1) * CD, CD * 4);
@@ -893,15 +942,8 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
                 const float *baj = ba + (size_t)j * BAM;
                 float *cs = st->conv[il];
                 int hist = h->ssm_conv_kernel - 1;
-                for (int c = 0; c < CD; c++) {
-                    float v = 0;
-                    for (int k = 0; k < h->ssm_conv_kernel; k++) {
-                        float xv = (k < hist) ? cs[(size_t)k * CD + c] : qk[c];
-                        v += L->conv1d[(size_t)c * h->ssm_conv_kernel + k] * xv;
-                    }
-                    ctmp[c] = v;
-                }
-                silu_array(ctmp, ctmp, CD);
+                conv1d_apply(ctmp, qk, cs, L->conv1d, CD,
+                             h->ssm_conv_kernel, hist);
                 for (int k = 0; k < hist - 1; k++)
                     memcpy(cs + (size_t)k * CD, cs + (size_t)(k + 1) * CD, CD * 4);
                 if (hist > 0) memcpy(cs + (size_t)(hist - 1) * CD, qk, CD * 4);
