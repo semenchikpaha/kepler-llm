@@ -9,8 +9,14 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
+#define QF_X86 1
+#else
+#define QF_X86 0
+#endif
 #include "clocksub.h"
+#include "cpu_isa.h"
 
 struct QwState {
     int max_t;
@@ -104,8 +110,9 @@ static void rope_neox(float *x, int n_dims, int pos, float freq_base) {
 // state.k dot happen in one sweep over the row, and the rank-1 update and the
 // state.q dot in the next. The state rows are still written with the same
 // float operations in the same order, so they stay bit-identical; only the
-// dot products are grouped into SSE lanes. They still accumulate in double,
+// dot products are grouped into SIMD lanes. They still accumulate in double,
 // which keeps the reordered sum far below the noise of the float state.
+#if QF_X86
 static void gdn_head(float *s, const float *q, const float *k, const float *v,
                      float scale, float beta, int S, float *out, int lda) {
     const float inv = 1.0f / sqrtf((float)S);
@@ -148,6 +155,108 @@ static void gdn_head(float *s, const float *q, const float *k, const float *v,
         out[j] = (float)sumq * inv;
     }
 }
+
+#if (defined(__GNUC__) || defined(__clang__))
+#define QF_AVX_FN __attribute__((target("avx")))
+#define QF_HAVE_AVX_FN 1
+#else
+#define QF_AVX_FN
+#define QF_HAVE_AVX_FN 0
+#endif
+
+#if QF_HAVE_AVX_FN
+// AVX1 has no 256-bit integer madd, so this only helps the float side of the
+// graph. Here the state row and both dot products fit in ymm registers: eight
+// floats per load, four doubles per accumulator. The state rows still get the
+// same float ops, so they stay bit-identical to the SSE path.
+QF_AVX_FN static inline double hsum_pd256(__m256d v) {
+    __m128d s = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
+    s = _mm_add_pd(s, _mm_unpackhi_pd(s, s));
+    return _mm_cvtsd_f64(s);
+}
+
+QF_AVX_FN static void gdn_head_avx(float *s, const float *q, const float *k,
+                                   const float *v, float scale, float beta,
+                                   int S, float *out, int lda) {
+    const float inv = 1.0f / sqrtf((float)S);
+    const __m256 vscale = _mm256_set1_ps(scale);
+    for (int j = 0; j < S; j++) {
+        float *row = s + (size_t)j * S;
+        __m256d d0 = _mm256_setzero_pd(), d1 = _mm256_setzero_pd();
+        int i = 0;
+        for (; i + 8 <= S; i += 8) {
+            __m256 r = _mm256_mul_ps(_mm256_loadu_ps(row + i), vscale);
+            __m256 kk = _mm256_loadu_ps(k + i);
+            _mm256_storeu_ps(row + i, r);
+            d0 = _mm256_add_pd(d0, _mm256_mul_pd(
+                     _mm256_cvtps_pd(_mm256_castps256_ps128(r)),
+                     _mm256_cvtps_pd(_mm256_castps256_ps128(kk))));
+            d1 = _mm256_add_pd(d1, _mm256_mul_pd(
+                     _mm256_cvtps_pd(_mm256_extractf128_ps(r, 1)),
+                     _mm256_cvtps_pd(_mm256_extractf128_ps(kk, 1))));
+        }
+        double sum = hsum_pd256(d0) + hsum_pd256(d1);
+        for (; i < S; i++) { row[i] *= scale; sum += (double)row[i] * k[i]; }
+
+        const float d = (v[j] - (float)sum) * beta;
+        const __m256 vd = _mm256_set1_ps(d);
+        __m256d e0 = _mm256_setzero_pd(), e1 = _mm256_setzero_pd();
+        i = 0;
+        for (; i + 8 <= S; i += 8) {
+            __m256 r = _mm256_add_ps(_mm256_loadu_ps(row + i),
+                                     _mm256_mul_ps(_mm256_loadu_ps(k + i), vd));
+            __m256 qq = _mm256_loadu_ps(q + i);
+            _mm256_storeu_ps(row + i, r);
+            e0 = _mm256_add_pd(e0, _mm256_mul_pd(
+                     _mm256_cvtps_pd(_mm256_castps256_ps128(r)),
+                     _mm256_cvtps_pd(_mm256_castps256_ps128(qq))));
+            e1 = _mm256_add_pd(e1, _mm256_mul_pd(
+                     _mm256_cvtps_pd(_mm256_extractf128_ps(r, 1)),
+                     _mm256_cvtps_pd(_mm256_extractf128_ps(qq, 1))));
+        }
+        double sumq = hsum_pd256(e0) + hsum_pd256(e1);
+        for (; i < S; i++) {
+            row[i] += k[i] * d;
+            sumq += (double)row[i] * q[i];
+        }
+        out[j] = (float)sumq * inv;
+    }
+    (void)lda;
+}
+#endif
+
+static void gdn_head_call(float *s, const float *q, const float *k, const float *v,
+                          float scale, float beta, int S, float *out, int lda) {
+#if QF_HAVE_AVX_FN
+    static int avx = -1;
+    if (avx < 0)
+        avx = qf_isa_at_least(QF_ISA_AVX) && !getenv("KLLM_CPU_NO_SIMD");
+    if (avx) {
+        gdn_head_avx(s, q, k, v, scale, beta, S, out, lda);
+        return;
+    }
+#endif
+    gdn_head(s, q, k, v, scale, beta, S, out, lda);
+}
+
+#else  // portable scalar fallback for non-x86 builds
+
+static void gdn_head_call(float *s, const float *q, const float *k, const float *v,
+                          float scale, float beta, int S, float *out, int lda) {
+    const float inv = 1.0f / sqrtf((float)S);
+    for (int j = 0; j < S; j++) {
+        float *row = s + (size_t)j * S;
+        double sum = 0;
+        for (int i = 0; i < S; i++) { row[i] *= scale; sum += (double)row[i] * k[i]; }
+        float d = (v[j] - (float)sum) * beta;
+        for (int i = 0; i < S; i++) row[i] += k[i] * d;
+        sum = 0;
+        for (int i = 0; i < S; i++) sum += (double)row[i] * q[i];
+        out[j] = (float)sum * inv;
+    }
+    (void)lda;
+}
+#endif
 
 static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec*1000.0 + ts.tv_nsec/1e6; }
 
@@ -328,7 +437,7 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, 
                     int kg = hh % h->ssm_n_group;
                     float *qh = q + kg * KD, *kh = k + kg * KD, *vh = v + hh * KD;
                     float *s = Sall + (size_t)hh * KD * KD;
-                    gdn_head(s, qh, kh, vh, decay[hh], bt[hh], KD, gout + hh * KD, 1);
+                    gdn_head_call(s, qh, kh, vh, decay[hh], bt[hh], KD, gout + hh * KD, 1);
                 }
             }
             memcpy(q, gout, (size_t)VH * KD * 4);
@@ -555,7 +664,7 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
                 for (int hh = 0; hh < VH; hh++) {
                     int kg = hh % h->ssm_n_group;
                     float *sv = st->gdn[il] + (size_t)hh * KD * KD;
-                    gdn_head(sv, q + kg * KD, k + kg * KD, v + hh * KD,
+                    gdn_head_call(sv, q + kg * KD, k + kg * KD, v + hh * KD,
                              decay[hh], bt[hh], KD, gout + hh * KD, 1);
                 }
                 memcpy(q, gout, (size_t)QD * 4);
