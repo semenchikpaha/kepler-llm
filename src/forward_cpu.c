@@ -1072,8 +1072,12 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, 
                 double ss = 0;
                 for (int i = 0; i < KD; i++) ss += (double)oh[i] * oh[i];
                 float inv = 1.0f / sqrtf((float)(ss / KD) + h->eps);
+                // Same vectorised silu as the batched chunk (z is dead after
+                // this loop), so the two prefix arms use identical elementwise
+                // maths instead of scalar expf vs the polynomial.
+                silu_array(zh, zh, KD);
                 for (int i = 0; i < KD; i++)
-                    oh[i] = oh[i] * inv * L->ssm_norm[i] * silu_f(zh[i]);
+                    oh[i] = oh[i] * inv * L->ssm_norm[i] * zh[i];
             }
             GEMV(m, g, &L->w_ssm_out, G ? &G->w_ssm_out : NULL, q, attn);
 

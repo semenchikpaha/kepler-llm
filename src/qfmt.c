@@ -2333,7 +2333,10 @@ static void gemv_b_dispatch(const QTensor *t, int B, float *y,
 // input (q/k/v, ffn gate/up) can reuse them. Returns 0 when the int8 path is
 // unavailable, in which case callers must keep using qf_gemv_cpu_b.
 int qf_act_prep(const float *x, int K, int B, int k8) {
-    if (!x || K <= 0 || B < 1 || B > QF_PREFILL_CHUNK) return 0;
+    // B==1 has no reuse to amortise and the single-row path already reads the
+    // float input directly. Keeping it out of the prepared set also avoids
+    // sending B=1 through the batched dispatch, whose worker path expects X.
+    if (!x || K <= 0 || B < 2 || B > QF_PREFILL_CHUNK) return 0;
     if (k8 ? ((K % 256) != 0) : ((K % 32) != 0)) return 0;
 #if QF_HAVE_SIMD
     if (!qf_host_simd() || getenv("KLLM_CPU_ACCURATE")) return 0;
@@ -2365,7 +2368,7 @@ int qf_act_prep(const float *x, int K, int B, int k8) {
 // Batched GEMV over the rows prepared by qf_act_prep. Returns 0 (and writes
 // nothing) when `t` cannot use the prepared int8 activations.
 int qf_gemv_cpu_b_pre(const QTensor *t, int B, float *y) {
-    if (!t || !y || B < 1 || B > QF_PREFILL_CHUNK) return 0;
+    if (!t || !y || B < 2 || B > QF_PREFILL_CHUNK) return 0;
     if (g_actStamp != g_actGen) return 0;
     if (g_actK != t->K || g_actB != B) return 0;
     // The prepared rows are either the q8_K (int8/256) or the per-32 layout,
@@ -2381,10 +2384,15 @@ int qf_gemv_cpu_b_pre(const QTensor *t, int B, float *y) {
     const int isa = qf_host_avx2() ? 2 : (qf_host_avx1() ? 1 : 0);
     for (int off = 0; off < B; off += QF_GEMV_MAXB) {
         int nb = B - off > QF_GEMV_MAXB ? QF_GEMV_MAXB : B - off;
-        gemv_b_dispatch(t, nb, y,
+        // U is int32_t* for the per-32 layout but int16_t* for q8_K (one
+        // integer sum per 32 values), so the per-row stride differs.
+        const int32_t *U = is_k8
+            ? (const int32_t *)((const int16_t *)g_bis + (size_t)off * nbx)
+            : g_bis + (size_t)off * nbx * 2;
+        gemv_b_dispatch(t, nb, y + (size_t)off * t->M,
                         g_bx + (size_t)off * (t->K + 16),
                         g_bsc + (size_t)off * (is_k8 ? nsb : nbx),
-                        g_bis + (size_t)off * (is_k8 ? nbx : nbx * 2),
+                        U,
                         g_bfs + (size_t)off * nbx, isa);
     }
     return 1;
