@@ -1035,6 +1035,114 @@ e("")
 # Separate-array KV layout (kc/ks/vc/vs) with a split-K decode. This is a
 # direct port of the kernels that passed tests/test_attn_q8 in the snapshot;
 # see docs/state.md 1.1 for the layout and the three split-K bugs fixed here.
+# q6 K/V share the same quantise (one scale per 32 values) and pack layout;
+# emit it once so K and V cannot drift apart.
+_Q6_SCALE_HINT = "   // d = absmax/31"
+_Q6_PACK_HINT = ("    // Pack without divergent shuffles: every lane builds both candidate\n"
+                 "    // bytes (safe indices below 32), then only the right lanes store.\n")
+_Q6_WRITE_BODY = r"""    abs.f32 %f30, %f29;
+    mov.b32 %r52, %f30;
+    shfl.sync.bfly.b32 %r53, %r52, 16, 0x1f, 0xffffffff;
+    mov.b32 %f34, %r53;
+    max.f32 %f30, %f30, %f34;
+    mov.b32 %r52, %f30;
+    shfl.sync.bfly.b32 %r53, %r52, 8, 0x1f, 0xffffffff;
+    mov.b32 %f34, %r53;
+    max.f32 %f30, %f30, %f34;
+    mov.b32 %r52, %f30;
+    shfl.sync.bfly.b32 %r53, %r52, 4, 0x1f, 0xffffffff;
+    mov.b32 %f34, %r53;
+    max.f32 %f30, %f30, %f34;
+    mov.b32 %r52, %f30;
+    shfl.sync.bfly.b32 %r53, %r52, 2, 0x1f, 0xffffffff;
+    mov.b32 %f34, %r53;
+    max.f32 %f30, %f30, %f34;
+    mov.b32 %r52, %f30;
+    shfl.sync.bfly.b32 %r53, %r52, 1, 0x1f, 0xffffffff;
+    mov.b32 %f34, %r53;
+    max.f32 %f30, %f30, %f34;
+    div.rn.f32 %f31, %f30, 0f41F80000;SCALEHINT
+    mul.wide.u32 %rd40, %r48, 4;
+    ld.param.u64 %rd41, [SPTR];
+    add.s64 %rd42, %rd41, %rd40;
+    setp.eq.u32 %p16, %r8, 0;
+    @%p16 st.global.f32 [%rd42], %f31;
+    mov.f32 %f33, 0f3F800000;
+    setp.eq.f32 %p17, %f31, 0f00000000;
+    div.rn.f32 %f33, 0f3F800000, %f31;
+    @%p17 mov.f32 %f33, 0f3F800000;
+    mul.f32 %f27, %f29, %f33;
+    cvt.rni.s32.f32 %s1, %f27;
+    max.s32 %s1, %s1, -31;
+    min.s32 %s1, %s1, 31;
+    add.s32 %s1, %s1, 32;
+    mov.u32 %r54, %s1;
+PACKCOMMENT
+    and.b32 %r55, %r8, 15;
+    shl.b32 %r55, %r55, 1;
+    shfl.sync.idx.b32 %r56, %r54, %r55, 0x1f, 0xffffffff;
+    add.u32 %r57, %r55, 1;
+    shfl.sync.idx.b32 %r58, %r54, %r57, 0x1f, 0xffffffff;
+    and.b32 %r56, %r56, 15;
+    and.b32 %r58, %r58, 15;
+    shl.b32 %r58, %r58, 4;
+    or.b32 %r56, %r56, %r58;
+    and.b32 %r60, %r8, 7;
+    shl.b32 %r55, %r60, 2;
+    shfl.sync.idx.b32 %r61, %r54, %r55, 0x1f, 0xffffffff;
+    add.u32 %r57, %r55, 1;
+    shfl.sync.idx.b32 %r58, %r54, %r57, 0x1f, 0xffffffff;
+    add.u32 %r57, %r55, 2;
+    shfl.sync.idx.b32 %r62, %r54, %r57, 0x1f, 0xffffffff;
+    add.u32 %r57, %r55, 3;
+    shfl.sync.idx.b32 %r63, %r54, %r57, 0x1f, 0xffffffff;
+    shr.u32 %r61, %r61, 4;
+    and.b32 %r61, %r61, 3;
+    shr.u32 %r58, %r58, 4;
+    and.b32 %r58, %r58, 3;
+    shl.b32 %r58, %r58, 2;
+    or.b32 %r61, %r61, %r58;
+    shr.u32 %r62, %r62, 4;
+    and.b32 %r62, %r62, 3;
+    shl.b32 %r62, %r62, 4;
+    or.b32 %r61, %r61, %r62;
+    shr.u32 %r63, %r63, 4;
+    and.b32 %r63, %r63, 3;
+    shl.b32 %r63, %r63, 6;
+    or.b32 %r61, %r61, %r63;
+    setp.lt.u32 %p18, %r8, 16;
+    @!%p18 bra TAG_HI;
+    shl.b32 %r59, %r7, 4;
+    add.u32 %r59, %r59, %r8;
+    add.u32 %r59, %r59, %r47;
+    mul.wide.u32 %rd43, %r59, 1;
+    ld.param.u64 %rd41, [PTR];
+    add.s64 %rd43, %rd41, %rd43;
+    st.global.u8 [%rd43], %r56;
+    bra TAG_DONE;
+TAG_HI:
+    setp.ge.u32 %p19, %r8, 16;
+    setp.lt.u32 %p2, %r8, 24;
+    and.pred %p19, %p19, %p2;
+    @!%p19 bra TAG_DONE;
+    add.u32 %r60, %r8, -16;
+    shl.b32 %r59, %r7, 3;
+    add.u32 %r59, %r59, %r60;
+    shr.u32 %r60, %r0, 1;
+    add.u32 %r59, %r59, %r60;
+    add.u32 %r59, %r59, %r47;
+    mul.wide.u32 %rd43, %r59, 1;
+    ld.param.u64 %rd41, [PTR];
+    add.s64 %rd43, %rd41, %rd43;
+    st.global.u8 [%rd43], %r61;
+TAG_DONE:
+"""
+def _q6_write(sptr, tag, ptr, scale_hint, pack_hint):
+    b = (_Q6_WRITE_BODY.replace("SPTR", sptr).replace("TAG", tag)
+                           .replace("PTR", ptr).replace("SCALEHINT", scale_hint)
+                           .replace("PACKCOMMENT\n", pack_hint))
+    return b.rstrip("\n")
+
 _Q8_SRC = r"""
 // ---- q8 KV cache entries -------------------------------------------------
 // K is always int8 with one f32 scale per (position, kv head). V is int8
@@ -1595,103 +1703,7 @@ PQ8_Q6:
     mov.u32 %r50, sh;
     mad.lo.u32 %r51, %r49, 4, %r50;
     ld.shared.f32 %f29, [%r51];
-    abs.f32 %f30, %f29;
-    mov.b32 %r52, %f30;
-    shfl.sync.bfly.b32 %r53, %r52, 16, 0x1f, 0xffffffff;
-    mov.b32 %f34, %r53;
-    max.f32 %f30, %f30, %f34;
-    mov.b32 %r52, %f30;
-    shfl.sync.bfly.b32 %r53, %r52, 8, 0x1f, 0xffffffff;
-    mov.b32 %f34, %r53;
-    max.f32 %f30, %f30, %f34;
-    mov.b32 %r52, %f30;
-    shfl.sync.bfly.b32 %r53, %r52, 4, 0x1f, 0xffffffff;
-    mov.b32 %f34, %r53;
-    max.f32 %f30, %f30, %f34;
-    mov.b32 %r52, %f30;
-    shfl.sync.bfly.b32 %r53, %r52, 2, 0x1f, 0xffffffff;
-    mov.b32 %f34, %r53;
-    max.f32 %f30, %f30, %f34;
-    mov.b32 %r52, %f30;
-    shfl.sync.bfly.b32 %r53, %r52, 1, 0x1f, 0xffffffff;
-    mov.b32 %f34, %r53;
-    max.f32 %f30, %f30, %f34;
-    div.rn.f32 %f31, %f30, 0f41F80000;   // d = absmax/31
-    mul.wide.u32 %rd40, %r48, 4;
-    ld.param.u64 %rd41, [ks_ptr];
-    add.s64 %rd42, %rd41, %rd40;
-    setp.eq.u32 %p16, %r8, 0;
-    @%p16 st.global.f32 [%rd42], %f31;
-    mov.f32 %f33, 0f3F800000;
-    setp.eq.f32 %p17, %f31, 0f00000000;
-    div.rn.f32 %f33, 0f3F800000, %f31;
-    @%p17 mov.f32 %f33, 0f3F800000;
-    mul.f32 %f27, %f29, %f33;
-    cvt.rni.s32.f32 %s1, %f27;
-    max.s32 %s1, %s1, -31;
-    min.s32 %s1, %s1, 31;
-    add.s32 %s1, %s1, 32;
-    mov.u32 %r54, %s1;
-    // Pack without divergent shuffles: every lane builds both candidate
-    // bytes (safe indices below 32), then only the right lanes store.
-    and.b32 %r55, %r8, 15;
-    shl.b32 %r55, %r55, 1;
-    shfl.sync.idx.b32 %r56, %r54, %r55, 0x1f, 0xffffffff;
-    add.u32 %r57, %r55, 1;
-    shfl.sync.idx.b32 %r58, %r54, %r57, 0x1f, 0xffffffff;
-    and.b32 %r56, %r56, 15;
-    and.b32 %r58, %r58, 15;
-    shl.b32 %r58, %r58, 4;
-    or.b32 %r56, %r56, %r58;
-    and.b32 %r60, %r8, 7;
-    shl.b32 %r55, %r60, 2;
-    shfl.sync.idx.b32 %r61, %r54, %r55, 0x1f, 0xffffffff;
-    add.u32 %r57, %r55, 1;
-    shfl.sync.idx.b32 %r58, %r54, %r57, 0x1f, 0xffffffff;
-    add.u32 %r57, %r55, 2;
-    shfl.sync.idx.b32 %r62, %r54, %r57, 0x1f, 0xffffffff;
-    add.u32 %r57, %r55, 3;
-    shfl.sync.idx.b32 %r63, %r54, %r57, 0x1f, 0xffffffff;
-    shr.u32 %r61, %r61, 4;
-    and.b32 %r61, %r61, 3;
-    shr.u32 %r58, %r58, 4;
-    and.b32 %r58, %r58, 3;
-    shl.b32 %r58, %r58, 2;
-    or.b32 %r61, %r61, %r58;
-    shr.u32 %r62, %r62, 4;
-    and.b32 %r62, %r62, 3;
-    shl.b32 %r62, %r62, 4;
-    or.b32 %r61, %r61, %r62;
-    shr.u32 %r63, %r63, 4;
-    and.b32 %r63, %r63, 3;
-    shl.b32 %r63, %r63, 6;
-    or.b32 %r61, %r61, %r63;
-    setp.lt.u32 %p18, %r8, 16;
-    @!%p18 bra PQ6K_HI;
-    shl.b32 %r59, %r7, 4;
-    add.u32 %r59, %r59, %r8;
-    add.u32 %r59, %r59, %r47;
-    mul.wide.u32 %rd43, %r59, 1;
-    ld.param.u64 %rd41, [kc_ptr];
-    add.s64 %rd43, %rd41, %rd43;
-    st.global.u8 [%rd43], %r56;
-    bra PQ6K_DONE;
-PQ6K_HI:
-    setp.ge.u32 %p19, %r8, 16;
-    setp.lt.u32 %p2, %r8, 24;
-    and.pred %p19, %p19, %p2;
-    @!%p19 bra PQ6K_DONE;
-    add.u32 %r60, %r8, -16;
-    shl.b32 %r59, %r7, 3;
-    add.u32 %r59, %r59, %r60;
-    shr.u32 %r60, %r0, 1;
-    add.u32 %r59, %r59, %r60;
-    add.u32 %r59, %r59, %r47;
-    mul.wide.u32 %rd43, %r59, 1;
-    ld.param.u64 %rd41, [kc_ptr];
-    add.s64 %rd43, %rd41, %rd43;
-    st.global.u8 [%rd43], %r61;
-PQ6K_DONE:
+""" + _q6_write("ks_ptr", "PQ6K", "kc_ptr", _Q6_SCALE_HINT, _Q6_PACK_HINT) + r"""
 
     // V: read the projected row straight from global
     ld.param.u64 %rd15, [v_ptr];
@@ -1701,101 +1713,7 @@ PQ6K_DONE:
     mul.wide.u32 %rd18, %r49, 4;
     add.s64 %rd19, %rd17, %rd18;
     ld.global.f32 %f29, [%rd19];
-    abs.f32 %f30, %f29;
-    mov.b32 %r52, %f30;
-    shfl.sync.bfly.b32 %r53, %r52, 16, 0x1f, 0xffffffff;
-    mov.b32 %f34, %r53;
-    max.f32 %f30, %f30, %f34;
-    mov.b32 %r52, %f30;
-    shfl.sync.bfly.b32 %r53, %r52, 8, 0x1f, 0xffffffff;
-    mov.b32 %f34, %r53;
-    max.f32 %f30, %f30, %f34;
-    mov.b32 %r52, %f30;
-    shfl.sync.bfly.b32 %r53, %r52, 4, 0x1f, 0xffffffff;
-    mov.b32 %f34, %r53;
-    max.f32 %f30, %f30, %f34;
-    mov.b32 %r52, %f30;
-    shfl.sync.bfly.b32 %r53, %r52, 2, 0x1f, 0xffffffff;
-    mov.b32 %f34, %r53;
-    max.f32 %f30, %f30, %f34;
-    mov.b32 %r52, %f30;
-    shfl.sync.bfly.b32 %r53, %r52, 1, 0x1f, 0xffffffff;
-    mov.b32 %f34, %r53;
-    max.f32 %f30, %f30, %f34;
-    div.rn.f32 %f31, %f30, 0f41F80000;
-    mul.wide.u32 %rd40, %r48, 4;
-    ld.param.u64 %rd41, [vs_ptr];
-    add.s64 %rd42, %rd41, %rd40;
-    setp.eq.u32 %p16, %r8, 0;
-    @%p16 st.global.f32 [%rd42], %f31;
-    mov.f32 %f33, 0f3F800000;
-    setp.eq.f32 %p17, %f31, 0f00000000;
-    div.rn.f32 %f33, 0f3F800000, %f31;
-    @%p17 mov.f32 %f33, 0f3F800000;
-    mul.f32 %f27, %f29, %f33;
-    cvt.rni.s32.f32 %s1, %f27;
-    max.s32 %s1, %s1, -31;
-    min.s32 %s1, %s1, 31;
-    add.s32 %s1, %s1, 32;
-    mov.u32 %r54, %s1;
-    and.b32 %r55, %r8, 15;
-    shl.b32 %r55, %r55, 1;
-    shfl.sync.idx.b32 %r56, %r54, %r55, 0x1f, 0xffffffff;
-    add.u32 %r57, %r55, 1;
-    shfl.sync.idx.b32 %r58, %r54, %r57, 0x1f, 0xffffffff;
-    and.b32 %r56, %r56, 15;
-    and.b32 %r58, %r58, 15;
-    shl.b32 %r58, %r58, 4;
-    or.b32 %r56, %r56, %r58;
-    and.b32 %r60, %r8, 7;
-    shl.b32 %r55, %r60, 2;
-    shfl.sync.idx.b32 %r61, %r54, %r55, 0x1f, 0xffffffff;
-    add.u32 %r57, %r55, 1;
-    shfl.sync.idx.b32 %r58, %r54, %r57, 0x1f, 0xffffffff;
-    add.u32 %r57, %r55, 2;
-    shfl.sync.idx.b32 %r62, %r54, %r57, 0x1f, 0xffffffff;
-    add.u32 %r57, %r55, 3;
-    shfl.sync.idx.b32 %r63, %r54, %r57, 0x1f, 0xffffffff;
-    shr.u32 %r61, %r61, 4;
-    and.b32 %r61, %r61, 3;
-    shr.u32 %r58, %r58, 4;
-    and.b32 %r58, %r58, 3;
-    shl.b32 %r58, %r58, 2;
-    or.b32 %r61, %r61, %r58;
-    shr.u32 %r62, %r62, 4;
-    and.b32 %r62, %r62, 3;
-    shl.b32 %r62, %r62, 4;
-    or.b32 %r61, %r61, %r62;
-    shr.u32 %r63, %r63, 4;
-    and.b32 %r63, %r63, 3;
-    shl.b32 %r63, %r63, 6;
-    or.b32 %r61, %r61, %r63;
-    setp.lt.u32 %p18, %r8, 16;
-    @!%p18 bra PQ6V_HI;
-    shl.b32 %r59, %r7, 4;
-    add.u32 %r59, %r59, %r8;
-    add.u32 %r59, %r59, %r47;
-    mul.wide.u32 %rd43, %r59, 1;
-    ld.param.u64 %rd41, [vc_ptr];
-    add.s64 %rd43, %rd41, %rd43;
-    st.global.u8 [%rd43], %r56;
-    bra PQ6V_DONE;
-PQ6V_HI:
-    setp.ge.u32 %p19, %r8, 16;
-    setp.lt.u32 %p2, %r8, 24;
-    and.pred %p19, %p19, %p2;
-    @!%p19 bra PQ6V_DONE;
-    add.u32 %r60, %r8, -16;
-    shl.b32 %r59, %r7, 3;
-    add.u32 %r59, %r59, %r60;
-    shr.u32 %r60, %r0, 1;
-    add.u32 %r59, %r59, %r60;
-    add.u32 %r59, %r59, %r47;
-    mul.wide.u32 %rd43, %r59, 1;
-    ld.param.u64 %rd41, [vc_ptr];
-    add.s64 %rd43, %rd41, %rd43;
-    st.global.u8 [%rd43], %r61;
-PQ6V_DONE:
+""" + _q6_write("vs_ptr", "PQ6V", "vc_ptr", "", "") + r"""
 
 PQ8_END:
     ret;
