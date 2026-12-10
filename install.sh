@@ -103,8 +103,28 @@ need_build_tools() {
     fi
 }
 
+# Source builds run on the target machine, so tune the non-dispatched code to
+# its CPU. The AVX2/AVX-512 hot kernels are selected at runtime regardless;
+# this only affects the baseline the rest of the engine is compiled with.
+# Never used for the redistributable prebuilt archive. KEPLER_NATIVE=0 opts out.
+pick_archflags() {
+    [ "${KEPLER_NATIVE:-1}" = 1 ] || return 0
+    cc_=${CC:-}
+    if [ -z "$cc_" ]; then
+        if command -v cc >/dev/null 2>&1; then cc_=cc
+        elif command -v gcc >/dev/null 2>&1; then cc_=gcc
+        else return 0; fi
+    fi
+    if "$cc_" -march=native -E -x c /dev/null >/dev/null 2>&1; then
+        ARCHFLAGS="-march=native"
+        export ARCHFLAGS
+        say "Tuning code generation for this CPU (-march=native; KEPLER_NATIVE=0 disables)"
+    fi
+}
+
 install_source() {
     need_build_tools
+    pick_archflags
     if command -v git >/dev/null 2>&1; then
         say "Cloning https://github.com/$REPO.git ($REF)"
         git clone --depth 1 --branch "$REF" "https://github.com/$REPO.git" "$tmp/src" \
@@ -135,6 +155,7 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)
 if [ -n "$script_dir" ] && [ -f "$script_dir/Makefile" ] && [ -f "$script_dir/src/qfmt.c" ]; then
     say "Building kepler-llm from $script_dir"
     need_build_tools
+    pick_archflags
     make -C "$script_dir" -j"$JOBS"
     say "Installing into $PREFIX"
     make -C "$script_dir" install PREFIX="$PREFIX"

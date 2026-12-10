@@ -54,6 +54,12 @@ build:
 | `~/.local/lib/kepler-llm/bin/` | the real binaries |
 | `~/.local/lib/kepler-llm/kernels/` | generated PTX kernels |
 
+Source builds run on the target machine, so they tune the engine to it: the
+C runtime is compiled with `-march=native` (set `KEPLER_NATIVE=0` to keep the
+portable baseline) and the PTX kernels are generated for the detected GPU.
+The published prebuilt archive stays generic (baseline CPU plus runtime ISA
+dispatch) and still needs no compiler.
+
 Force a source build with `KEPLER_PREBUILT=0`, or install a local archive
 without network:
 

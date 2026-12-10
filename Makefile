@@ -346,6 +346,14 @@ avx:
 avx2:
 	$(MAKE) ARCHFLAGS="-msse4.1 -mavx2" all
 
+# Tune code generation to the machine that is building. Safe only when the
+# binary will run on the same host (source install); never use it for a
+# redistributable archive. Install.sh picks this automatically in that case.
+# The runtime-dispatched AVX2/AVX-512 kernels are still part of the build, so
+# a binary built here keeps working if moved only when the baseline matches.
+native:
+	$(MAKE) ARCHFLAGS="-march=native" all
+
 lint: kernels $(BINS)
 	@./tools/lint_ptx kernels
 
