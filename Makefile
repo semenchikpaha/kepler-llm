@@ -57,7 +57,7 @@ OBJ_MODEL := $(SRC_MODEL:.c=.o)
 LIB_OBJ := $(SRC_MODEL:.c=.pic.o) $(SRC_CORE:.c=.pic.o) src/kepler.pic.o
 LIB_SO  := lib/libkepler.so
 LIB_A   := lib/libkepler.a
-LIB_VERSION := 0.1.2
+LIB_VERSION := 0.1.3
 KEPLER_PC   := lib/pkgconfig/kepler.pc
 
 FMTS    := q4 q4k q5k q6k q8
@@ -289,6 +289,9 @@ src/%.o: src/%.c $(wildcard include/*.h)
 src/%.pic.o: src/%.c $(wildcard include/*.h)
 	$(CC) $(CFLAGS) -fPIC -c -o $@ $<
 
+# kepler_version() must match the release, not the hard-coded fallback.
+src/kepler.o src/kepler.pic.o: CFLAGS += -DKEPLER_VERSION='"$(LIB_VERSION)"'
+
 $(LIB_SO): $(LIB_OBJ)
 	@mkdir -p lib
 	$(CC) -shared -Wl,-soname,libkepler.so -o $@ $^ $(LDLIBS)
@@ -436,7 +439,7 @@ dist: all
 	    test -d "$$d" || continue; \
 	    mkdir -p "$(DIST)/$$d"; cp "$$d"/*.ptx "$(DIST)/$$d/"; \
 	done
-	cp README.md CONTRIBUTORS.md $(DIST)/
+	cp README.md README.en.md README.ru.md CONTRIBUTORS.md $(DIST)/
 	cp -r docs $(DIST)/docs
 	cp -r contrib $(DIST)/contrib
 	cp -r python $(DIST)/python
@@ -457,7 +460,7 @@ install: all lib
 	cp include/kepler.h include/kepler.hpp include/runtime.h include/sampler.h $(LIBDIR)/include/
 	cp $(LIB_SO) $(LIB_A) $(LIBDIR)/lib/
 	cp $(KEPLER_PC) $(LIBDIR)/lib/pkgconfig/
-	cp README.md README.ru.md INSTALL.md CONTRIBUTING.md CONTRIBUTORS.md LICENSE $(LIBDIR)/
+	cp README.md README.en.md README.ru.md INSTALL.md CONTRIBUTING.md CONTRIBUTORS.md LICENSE $(LIBDIR)/
 	cp -r docs $(LIBDIR)/
 	cp -r contrib $(LIBDIR)/
 	cp -r python $(LIBDIR)/python

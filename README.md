@@ -1,6 +1,6 @@
 # kepler-llm
 
-[English](README.md) · **Русский**
+**Русский** · [English](README.en.md)
 
 **Инференс LLM на NVIDIA Kepler (sm_30) — без CUDA toolkit, без nvcc, без Vulkan.**
 
@@ -8,9 +8,9 @@
 драйвер JIT-компилирует при старте. Это небольшой читаемый C-движок для старых
 GPU, которые современные стеки уже плохо поддерживают.
 
-> Этот README есть на русском (этот файл) и английском ([README.md](README.md)).
+> Этот README есть на русском (этот файл) и английском ([README.en.md](README.en.md)).
 >
-> **English version:** [README.md](README.md).
+> **English version:** [README.en.md](README.en.md).
 >
 > **Впервые запускаете LLM?** Пошаговая инструкция для новичков, без опыта
 > Linux и программирования: [docs/beginner.ru.md](docs/beginner.ru.md).
@@ -107,7 +107,11 @@ LM-голова (248320×1024) идёт на 22.1 ГБ/с — около 90% и�
 | `/api/generate` (raw) | 0.8B Q4_K_M | 43.9 tok/s | 20.1 tok/s |
 | `kepler chat` | 2B Q4_0 | 16.0 tok/s | 10.5 tok/s |
 | `/api/generate` (raw) | 2B Q4_0 | 14.4 tok/s | 10.4 tok/s |
-| `kepler chat` (CPU) | 0.8B Q4_K_M | 5.1 tok/s | 6.7 tok/s |
+| `kepler chat` (CPU, 4 потока) | 0.8B Q4_K_M | ~28 tok/s | ~10 tok/s |
+
+CPU-префилл на этой машине на паритете с llama.cpp, CPU-decode примерно в
+1.3× быстрее. Отдельные CPU-замеры — в заметках к релизу и
+[docs/history.md](docs/history.md).
 
 CLI и API выдают одинаковый текст при том же промпте, seed и температуре
 (сверено побайтово на жадных промптах). Если клиент закрывает streaming-ответ,
@@ -123,7 +127,11 @@ CLI и API выдают одинаковый текст при том же пр�
 Сборка хоста по умолчанию использует SSE4.1 (любой x86-64 с Nehalem, 2008).
 `make baseline` целится в SSE2 и на CPU без SSE4.1 сам переключается на
 скалярный путь; `make avx` — сборка под AVX (на эталонном Ivy Bridge
-выигрыша нет). PTX по умолчанию целится в локальную карту:
+выигрыша нет). При установке из исходников код, не входящий в
+runtime-dispatch, собирается с `-march=native`: бинарник всё равно
+запускается на той же машине. `KEPLER_NATIVE=0` это отключает. Готовый
+архив из релиза остаётся на базовой SSE4.1-сборке и компилятор не требует.
+PTX по умолчанию целится в локальную карту:
 Makefile спрашивает compute capability устройства `KLLM_DEVICE` (по
 умолчанию 0) через `libcuda` и откатывается на `sm_30`. Для новой карты можно явно указать `make SM=61`
 (или `KLLM_SM=61 make`).
@@ -339,7 +347,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 | `KLLM_SM_PACK=N` | форсировать `kernels/sm_<N>` вместо SM карты |
 | `KLLM_KERNELS=DIR` | явный каталог ядер (отключает выбор SM-пакета) |
 | `KLLM_GPU_LAYERS=N` | сколько слоёв держать на GPU (`0` = только CPU) |
-| `KLLM_PREFILL_B=N` | размер CPU-чанка prefill (1..4) |
+| `KLLM_PREFILL_B=N` | размер CPU-чанка prefill (1..16) |
 | `KLLM_GBATCH_B=N` | ширина GPU-батча prefill, по умолчанию 64 (1..64) |
 | `KLLM_GBATCH=1/0` | форс GPU-батча prefill |
 | `KLLM_CPU_ACCURATE=1` | точный int16-путь CPU GEMV |

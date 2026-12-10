@@ -264,6 +264,7 @@ rm -f ~/.local/bin/{kepler,chat,serve,engine,tokenize}
 
 ---
 
-Русская версия README: [README.ru.md](README.ru.md). Кратко: `./install.sh`
+Русский README (основной): [README.md](README.md). English:
+[README.en.md](README.en.md). Кратко: `./install.sh`
 или `make && make install`, модели кладутся в `~/models`, запуск —
 `kepler chat <model.gguf>`.

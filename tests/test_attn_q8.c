@@ -79,6 +79,21 @@ static double cosine(const float *a, const float *b, int n) {
     for (int i = 0; i < n; i++) { ab += (double)a[i] * b[i]; aa += (double)a[i] * a[i]; bb += (double)b[i] * b[i]; }
     return ab / (sqrt(aa) * sqrt(bb) + 1e-30);
 }
+// 5-bit per-32 quantizer, simulation only: d = absmax/15, round, clamp +-15.
+// There is no q5 kernel yet; this measures whether the format is worth one.
+static void q5ref(float *x, size_t n) {
+    for (size_t base = 0; base < n; base += 32) {
+        float mx = 0;
+        for (int i = 0; i < 32; i++) { float a = fabsf(x[base + i]); if (a > mx) mx = a; }
+        float d = mx / 15.0f, mul = d > 0 ? 1.0f / d : 0.0f;
+        for (int i = 0; i < 32; i++) {
+            int q = (int)lrintf(x[base + i] * mul);
+            if (q < -15) q = -15;
+            if (q > 15) q = 15;
+            x[base + i] = q * d;
+        }
+    }
+}
 // 6-bit per-32 quantizer matching the PTX: d = absmax/31, round, clamp +-31.
 static void q6ref(float *x, size_t n) {
     for (size_t base = 0; base < n; base += 32) {
@@ -356,6 +371,40 @@ int main(int argc, char **argv) {
         double c6lim = cosine(refq6, ref, H * HD);
         double c6kern = cosine(out_q6, refq6, H * HD);
         free(kq6); free(vq6); free(refq6);
+        // q5 simulation: same attention reference, but K/V quantised to 5 bits
+        // per 32 values. No kernel and no packing error, so this is the best
+        // case q5 could reach; used only to decide whether q5 is worth building.
+        float *kq5 = malloc((size_t)T * KVH * HD * 4);
+        float *vq5 = malloc((size_t)T * KVH * HD * 4);
+        memcpy(kq5, kref, (size_t)T * KVH * HD * 4);
+        memcpy(vq5, vref, (size_t)T * KVH * HD * 4);
+        for (int t = 0; t < T; t++)
+            for (int hh = 0; hh < KVH; hh++) {
+                q5ref(kq5 + ((size_t)t * KVH + hh) * HD, HD);
+                q5ref(vq5 + ((size_t)t * KVH + hh) * HD, HD);
+            }
+        float *refq5 = calloc((size_t)H * HD, 4);
+        for (int hh = 0; hh < H; hh++) {
+            int kvh = hh / (H / KVH);
+            float *qh = qg + (size_t)hh * HD * 2;
+            float sc[SMAX], mx = -INFINITY;
+            for (int t = 0; t < T; t++) {
+                double d = 0;
+                for (int i = 0; i < HD; i++) d += (double)qh[i] * kq5[((size_t)t * KVH + kvh) * HD + i];
+                sc[t] = (float)d / sqrtf((float)HD);
+                if (sc[t] > mx) mx = sc[t];
+            }
+            double sum = 0;
+            for (int t = 0; t < T; t++) { sc[t] = expf(sc[t] - mx); sum += sc[t]; }
+            for (int t = 0; t < T; t++) {
+                float pp = (float)(sc[t] / sum);
+                for (int i = 0; i < HD; i++) refq5[(size_t)hh * HD + i] += pp * vq5[((size_t)t * KVH + kvh) * HD + i];
+            }
+            for (int i = 0; i < HD; i++) refq5[(size_t)hh * HD + i] *= 1.0f / (1.0f + expf(-qh[HD + i]));
+        }
+        double c5lim = cosine(refq5, ref, H * HD);
+        double c5f16 = cosine(refq5, out_f16, H * HD);
+        free(kq5); free(vq5); free(refq5);
         double c8 = cosine(out_q8, out_f16, H * HD);
         double c4 = cosine(out_q4, out_f16, H * HD);
         double c6 = cosine(out_q6, out_f16, H * HD);
@@ -368,6 +417,7 @@ int main(int argc, char **argv) {
         printf("        q8/ref=%.6f q4/ref=%.6f q6/ref=%.6f\n", cr8, cr4, cr6);
         printf("        q4 4-bit limit/ref=%.6f  kernel/q4-limit=%.6f\n", cq4lim, c4kern);
         printf("        q6 6-bit limit/ref=%.6f  kernel/q6-limit=%.6f\n", c6lim, c6kern);
+        printf("        q5 5-bit limit/ref=%.6f  q5/f16-out=%.6f (simulation)\n", c5lim, c5f16);
         // split-K exponentiates twice (per chunk, then in the merge). Measured
         // 0.99985-0.99989 from 511 to 40960 keys, so 0.9998 is a tight bar.
         if (cf < 0.999 || c8 < 0.999 || c4kern < 0.9998 || c6kern < 0.9998) fails++;

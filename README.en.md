@@ -1,6 +1,6 @@
 # kepler-llm
 
-**English** · [Русский](README.ru.md)
+[Русский](README.md) · **English**
 
 **LLM inference for NVIDIA Kepler (sm_30) — no CUDA toolkit, no nvcc, no Vulkan.**
 
@@ -9,9 +9,9 @@ driver JIT-compiles at startup. It is a small, readable C engine built for old
 GPUs that modern stacks no longer support well.
 
 > This README is available in English (this file) and Russian
-> ([README.ru.md](README.ru.md)).
+> ([README.md](README.md)).
 >
-> **Русская версия:** [README.ru.md](README.ru.md).
+> **Русская версия:** [README.md](README.md).
 >
 > New to Linux or LLMs? Step-by-step beginner guide (in Russian):
 > [docs/beginner.ru.md](docs/beginner.ru.md).
@@ -109,7 +109,11 @@ Chat and HTTP API, greedy, short prompts, context 2048:
 | `/api/generate` (raw) | 0.8B Q4_K_M | 43.9 tok/s | 20.1 tok/s |
 | `kepler chat` | 2B Q4_0 | 16.0 tok/s | 10.5 tok/s |
 | `/api/generate` (raw) | 2B Q4_0 | 14.4 tok/s | 10.4 tok/s |
-| `kepler chat` (CPU) | 0.8B Q4_K_M | 5.1 tok/s | 6.7 tok/s |
+| `kepler chat` (CPU, 4 threads) | 0.8B Q4_K_M | ~28 tok/s | ~10 tok/s |
+
+CPU prefill is at parity with llama.cpp on this host; CPU decode is about
+1.3× faster. The CPU path is benchmarked separately in the release notes and
+in [docs/history.md](docs/history.md).
 
 The CLI and the API return the same text for the same prompt, seed and
 temperature (checked byte-for-byte on greedy prompts). A client that closes a
@@ -125,8 +129,11 @@ source, which additionally needs `gcc`, `make` and `python3`.
 The default host build uses SSE4.1 (every x86-64 CPU since Nehalem, 2008).
 `make baseline` targets SSE2 and falls back to the scalar dot path at
 runtime on CPUs without SSE4.1; `make avx` builds for AVX hosts (no
-measurable gain on the reference Ivy Bridge). PTX targets the local GPU by
-default: the
+measurable gain on the reference Ivy Bridge). A source install tunes the
+non-dispatched code with `-march=native` automatically, since it runs on the
+machine that built it; `KEPLER_NATIVE=0` opts out. The redistributed prebuilt
+archive stays on the SSE4.1 baseline and needs no compiler. PTX targets the
+local GPU by default: the
 Makefile asks `libcuda` for its compute capability (device `KLLM_DEVICE`,
 default 0) and falls back to `sm_30`.
 Override with `make SM=61` (or `KLLM_SM=61 make`) for a newer card.
@@ -346,7 +353,7 @@ its own port and model.
 | `KLLM_SM_PACK=N` | force `kernels/sm_<N>` instead of the card's own SM |
 | `KLLM_KERNELS=DIR` | explicit kernel directory (disables SM pack selection) |
 | `KLLM_GPU_LAYERS=N` | layers kept on the GPU (`0` = CPU only) |
-| `KLLM_PREFILL_B=N` | CPU prefill chunk size (1..4) |
+| `KLLM_PREFILL_B=N` | CPU prefill chunk size (1..16) |
 | `KLLM_GBATCH_B=N` | GPU prefill batch width, default 64 (1..64) |
 | `KLLM_GBATCH=1/0` | force GPU batched prefill on/off |
 | `KLLM_CPU_ACCURATE=1` | use the exact int16 CPU GEMV path |
