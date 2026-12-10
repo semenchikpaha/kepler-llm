@@ -17,9 +17,15 @@
 #define C_DIM    "\x1b[2m"
 #define C_BOLD   "\x1b[1m"
 #define C_ACCENT "\x1b[38;5;75m"
+#define C_ACC2   "\x1b[38;5;111m"
+#define C_ACC3   "\x1b[38;5;147m"
 #define C_GREEN  "\x1b[38;5;114m"
 #define C_RED    "\x1b[38;5;203m"
 #define C_GRAY   "\x1b[38;5;245m"
+#define C_BORDER "\x1b[38;5;240m"
+#define C_BG1    "\x1b[48;5;235m"
+#define C_BG2    "\x1b[48;5;237m"
+#define C_SEL    "\x1b[48;5;238m\x1b[38;5;231m\x1b[1m"
 #define C_REV    "\x1b[7m"
 
 typedef struct {
@@ -66,6 +72,7 @@ struct ChatUI {
     int npcmd, pcapcmd;
     int pal_open, pal_sel, pal_n;
     int pal_vis, pal_off, pal_top;
+    char pal_title[48];
 
     int set_x0, set_x1;
     int cur_row, cur_col;
@@ -411,6 +418,15 @@ static const char *const g_logo[] = {
     "██║  ██╗ ███████╗ ██║      ███████╗ ███████╗ ██║  ██║",
     "╚═╝  ╚═╝ ╚══════╝ ╚═╝      ╚══════╝ ╚══════╝ ╚═╝  ╚═╝",
 };
+static const char *const g_logo_color[] = {
+    C_ACCENT, C_ACCENT, C_ACC2, C_ACC2, C_ACC3, C_ACC3,
+};
+
+static void short_ctx(int ctx, char *out, size_t cap) {
+    if (ctx >= 1024 && ctx % 1024 == 0) snprintf(out, cap, "%dk", ctx / 1024);
+    else if (ctx >= 1000) snprintf(out, cap, "%.1fk", ctx / 1000.0);
+    else snprintf(out, cap, "%d", ctx);
+}
 
 // actual centering needs the terminal width; kept separate for clarity
 static void draw_center_row(Out *o, int row, int term_w, const char *s, const char *color) {
@@ -452,21 +468,27 @@ static void render_locked(ChatUI *u) {
     Out o = {0};
     o_puts(&o, "\x1b[?25l");
 
-    // Title row: name on the left, working directory on the right.
+    // Title row: a thin tinted strip, name on the left, working directory on
+    // the right. Filling first gives the bar a little depth without a border.
     {
         row_begin(&o, 1);
-        o_puts(&o, "  " C_BOLD C_ACCENT "kepler" C_RESET C_DIM " chat" C_RESET);
+        o_puts(&o, C_BG1);
+        o_spaces(&o, w);
+        o_printf(&o, "\x1b[1;1H");
+        o_puts(&o, "  " C_BOLD C_ACCENT "\xe2\x97\x86 kepler" C_RESET C_BG1
+                    C_DIM " chat" C_RESET C_BG1);
         if (u->cwd[0]) {
             int rc = text_cols(u->cwd, strlen(u->cwd));
-            int maxc = w - 22;
+            int maxc = w - 24;
             if (rc > maxc) rc = maxc > 0 ? maxc : 0;
             int x = w - rc - 1;
             if (rc > 0 && x > 18) {
                 o_printf(&o, "\x1b[1;%dH" C_DIM, x + 1);
                 o_text(&o, u->cwd, strlen(u->cwd), rc);
-                o_puts(&o, C_RESET);
+                o_puts(&o, C_RESET C_BG1);
             }
         }
+        o_puts(&o, C_RESET);
     }
 
     // Transcript viewport.
@@ -481,80 +503,158 @@ static void render_locked(ChatUI *u) {
     if (u->nblk == 0 && !u->pal_open) {
         int logo_w = text_cols(g_logo[0], strlen(g_logo[0]));
         int logo_n = (int)(sizeof g_logo / sizeof g_logo[0]);
-        int need = logo_n + 4;
+        int need = logo_n + 6;
         if (w >= logo_w + 2 && view_h >= need) {
             int top = view_top + (view_h - need) / 2;
             for (int i = 0; i < logo_n; i++)
-                draw_center_row(&o, top + i, w, g_logo[i], C_ACCENT);
-            draw_center_row(&o, top + logo_n + 1, w, "chat with a local model", C_DIM);
-            char meta[256];
-            snprintf(meta, sizeof meta, "%s \xc2\xb7 %s \xc2\xb7 ctx %d",
+                draw_center_row(&o, top + i, w, g_logo[i], g_logo_color[i]);
+            draw_center_row(&o, top + logo_n + 1, w,
+                            "local inference \xc2\xb7 private by default", C_DIM);
+            char ctx[16], meta[256];
+            short_ctx(u->ctx, ctx, sizeof ctx);
+            snprintf(meta, sizeof meta, "%s  \xc2\xb7  %s  \xc2\xb7  %s ctx",
                      u->model[0] ? u->model : "model",
-                     u->backend[0] ? u->backend : "cpu", u->ctx);
-            draw_center_row(&o, top + logo_n + 2, w, meta, C_DIM);
+                     u->backend[0] ? u->backend : "cpu", ctx);
+            draw_center_row(&o, top + logo_n + 2, w, meta, C_ACCENT);
+            draw_center_row(&o, top + logo_n + 4, w,
+                            "type a message  \xc2\xb7  ctrl+p commands  \xc2\xb7  shift+tab modes",
+                            C_GRAY);
         } else {
             draw_center_row(&o, view_top + view_h / 2, w, "kepler", C_BOLD C_ACCENT);
         }
     }
 
-    // Palette overlay above the input rule.
+    // Palette/picker overlay: a small bordered panel docked above the input.
+    // Rows carry only short labels; the description of the selected row sits
+    // in a dedicated footer line, so the list never becomes a wall of text.
     u->pal_top = 0;
     u->pal_vis = 0;
     u->pal_off = 0;
     if (u->pal_open) {
-        int vis = u->npcmd < view_h - 1 ? u->npcmd : view_h - 1;
-        if (vis < 1) vis = 1;
+        int chrome = 4;                 // title, rule, detail, bottom
+        int vis = u->npcmd < view_h - chrome ? u->npcmd : view_h - chrome;
+        int bare = 0;
+        if (vis < 1) { vis = view_h; chrome = 0; bare = 1; }
         int off = 0;
         if (u->npcmd > vis) {
             off = u->pal_sel - vis / 2;
             if (off < 0) off = 0;
             if (off > u->npcmd - vis) off = u->npcmd - vis;
         }
-        int top = view_top + view_h - vis;
-        u->pal_top = top;
+        int top = view_top + view_h - (vis + chrome);
+        int item_top = top + (bare ? 0 : 1);
+        u->pal_top = item_top;
         u->pal_vis = vis;
         u->pal_off = off;
+
+        int namew = 0;
         for (int i = 0; i < vis; i++) {
-            row_begin(&o, top + i);
             int idx = off + i;
-            o_puts(&o, idx == u->pal_sel ? C_REV : "");
+            if (idx >= u->npcmd) break;
+            int n = text_cols(u->pcmd[idx].name, strlen(u->pcmd[idx].name));
+            if (n > namew) namew = n;
+        }
+        if (namew > 30) namew = 30;
+
+        if (!bare) {
+            row_begin(&o, top);
+            o_puts(&o, C_BG2 C_BORDER "\xe2\x95\xad\xe2\x94\x80 " C_RESET C_BG2
+                       C_BOLD C_ACCENT);
+            const char *title = u->pal_title[0] ? u->pal_title : "Commands";
+            o_text(&o, title, strlen(title), w - 8);
+            int used = 5 + text_cols(title, strlen(title));
+            o_puts(&o, C_RESET C_BG2 C_BORDER " ");
+            int fill = w - used;
+            while (fill-- > 0) o_puts(&o, "\xe2\x94\x80");
+            o_puts(&o, "\xe2\x95\xae" C_RESET);
+        }
+
+        for (int i = 0; i < vis; i++) {
+            int idx = off + i;
+            int row = item_top + i;
+            row_begin(&o, row);
+            o_puts(&o, C_BG2);
+            if (!bare) o_puts(&o, C_BORDER "\xe2\x94\x82" C_RESET C_BG2);
+            int used = 1 + 2 + namew;
             if (idx < u->npcmd) {
                 const CuiCmd *c = &u->pcmd[idx];
-                int namecols = text_cols(c->name, strlen(c->name));
-                o_puts(&o, "  ");
-                o_printf(&o, "%s", c->name);
-                o_spaces(&o, 16 > namecols ? 16 - namecols : 1);
-                o_puts(&o, C_DIM);
-                o_text(&o, c->desc ? c->desc : "", c->desc ? strlen(c->desc) : 0,
-                       w - 20);
+                int sel = idx == u->pal_sel;
+                o_puts(&o, sel ? C_SEL "\xe2\x96\x8c " : "  ");
+                o_text(&o, c->name, strlen(c->name), namew);
+                int nc = text_cols(c->name, strlen(c->name));
+                o_spaces(&o, namew > nc ? namew - nc : 0);
+                if (sel) o_puts(&o, C_RESET C_BG2);
+                int room = w - 8 - namew;
+                if (c->desc && *c->desc && room > 6) {
+                    int dc = text_cols(c->desc, strlen(c->desc));
+                    int lim = room - 2;
+                    if (dc > lim) dc = lim;
+                    o_puts(&o, "  " C_DIM);
+                    o_text(&o, c->desc, strlen(c->desc), lim);
+                    o_puts(&o, C_RESET C_BG2);
+                    used += 2 + dc;
+                }
+            } else {
+                o_puts(&o, C_DIM "  no matches" C_RESET C_BG2);
+                used += 12;
+            }
+            if (bare) {
                 o_puts(&o, C_RESET);
             } else {
-                o_puts(&o, C_DIM "  no matching commands" C_RESET);
+                int fill = w - used - 1;
+                while (fill-- > 0) o_puts(&o, " ");
+                o_puts(&o, C_BORDER "\xe2\x94\x82" C_RESET);
             }
-            if (idx == u->pal_sel) {
-                o_spaces(&o, 1);
-                o_puts(&o, C_RESET);
-            }
+        }
+
+        if (!bare) {
+            row_begin(&o, top + 1 + vis);
+            o_puts(&o, C_BG2 C_BORDER "\xe2\x94\x9c");
+            int n = w - 2;
+            while (n-- > 0) o_puts(&o, "\xe2\x94\x80");
+            o_puts(&o, "\xe2\x94\xa4" C_RESET);
+
+            row_begin(&o, top + 2 + vis);
+            o_puts(&o, C_BG2 C_BORDER "\xe2\x94\x82 " C_RESET C_BG2 C_DIM);
+            const CuiCmd *selc = u->pal_sel >= 0 && u->pal_sel < u->npcmd
+                                 ? &u->pcmd[u->pal_sel] : NULL;
+            const char *det = selc ? (selc->detail && *selc->detail
+                                        ? selc->detail
+                                        : (selc->desc ? selc->desc : "")) : "";
+            o_text(&o, det, strlen(det), w - 4);
+            int dc = text_cols(det, strlen(det));
+            if (dc > w - 4) dc = w - 4;
+            int fill = w - 3 - dc;
+            while (fill-- > 0) o_puts(&o, " ");
+            o_puts(&o, C_RESET C_BG2 C_BORDER "\xe2\x94\x82" C_RESET);
+
+            row_begin(&o, top + 3 + vis);
+            o_puts(&o, C_BG2 C_BORDER "\xe2\x95\xb0");
+            n = w - 2;
+            while (n-- > 0) o_puts(&o, "\xe2\x94\x80");
+            o_puts(&o, "\xe2\x95\xaf" C_RESET);
         }
     }
 
-    // Separator, input, build/status line, hints, bottom bar.
+    // A framed input box gives the chat a little depth: top rule, text row,
+    // and a bottom rule that doubles as the build/model line.
     int row_rule = h - 4, row_in = h - 3, row_build = h - 2, row_hint = h - 1, row_bar = h;
 
     row_begin(&o, row_rule);
-    o_puts(&o, C_DIM);
+    o_puts(&o, "  " C_BORDER "\xe2\x95\xad\xe2\x94\x80 " C_RESET C_DIM "message"
+                C_RESET C_BORDER " ");
     {
-        int n = w - 1;
-        static const char dash[] = "\xe2\x94\x80";
-        while (n-- > 0) o_puts(&o, dash);
+        int used = 13;                       // "  ╭─ message "
+        int n = w - used - 1;
+        while (n-- > 0) o_puts(&o, "\xe2\x94\x80");
+        o_puts(&o, "\xe2\x95\xae" C_RESET);
     }
-    o_puts(&o, C_RESET);
 
     // Input line: single-row editor, horizontally scrolled around the cursor.
     row_begin(&o, row_in);
-    o_puts(&o, "  " C_ACCENT "\xe2\x9d\xaf " C_RESET);
-    u->in_x0 = 4;
-    int avail = w - 5;
+    o_puts(&o, "  " C_BORDER "\xe2\x94\x82" C_RESET " " C_ACCENT "\xe2\x9d\xaf " C_RESET);
+    u->in_x0 = 6;
+    int avail = w - 7;                       // room between the two borders
     if (avail < 4) avail = 4;
     int cur_col = 0;
     {
@@ -595,15 +695,23 @@ static void render_locked(ChatUI *u) {
         u->cur_col = u->in_x0 + (cur_col - (int)s0) + 1;
     }
     u->cur_row = row_in;
+    o_printf(&o, "\x1b[%d;%dH" C_BORDER "\xe2\x94\x82" C_RESET, row_in, w);
 
-    // Build/model line with a right-aligned progress indicator or question.
+    // Bottom rule with short labels on the left and progress on the right.
     row_begin(&o, row_build);
+    o_puts(&o, "  " C_BORDER "\xe2\x95\xb0");
     {
-        char left[512];
-        snprintf(left, sizeof left, "\xc2\xb7 %s \xc2\xb7 %s \xc2\xb7 ctx %d \xc2\xb7 %s",
+        int n = w - 4;
+        while (n-- > 0) o_puts(&o, "\xe2\x94\x80");
+        o_puts(&o, "\xe2\x95\xaf" C_RESET);
+    }
+    o_printf(&o, "\x1b[%d;5H ", row_build);   // breathing room after ╰─
+    {
+        char ctx[16], left[512], right[320] = "";
+        short_ctx(u->ctx, ctx, sizeof ctx);
+        snprintf(left, sizeof left, "%s \xc2\xb7 %s \xc2\xb7 %s ctx \xc2\xb7 %s",
                  u->model[0] ? u->model : "model",
-                 u->backend[0] ? u->backend : "cpu", u->ctx, u->mode);
-        char right[320] = "";
+                 u->backend[0] ? u->backend : "cpu", ctx, u->mode);
         if (u->ask[0]) {
             snprintf(right, sizeof right, "%s", u->ask);
         } else if (u->busy) {
@@ -615,7 +723,7 @@ static void render_locked(ChatUI *u) {
             double el = (now_ms() - u->busy_t0) / 1000.0;
             const char *sp = fr[(int)(el * 12) % 10];
             if (u->gen > 0)
-                snprintf(right, sizeof right, "%s %ld tok \xc2\xb7 %.1f tok/s", sp,
+                snprintf(right, sizeof right, "%s %ld tok \xc2\xb7 %.1f t/s", sp,
                          u->gen, u->tps);
             else
                 snprintf(right, sizeof right, "%s thinking\xe2\x80\xa6 %.1fs", sp, el);
@@ -623,14 +731,14 @@ static void render_locked(ChatUI *u) {
         int rx = 0;
         if (right[0]) {
             int rc = text_cols(right, strlen(right));
-            rx = w - rc - 1;
+            rx = w - rc - 2;
             if (rx < 14) { right[0] = 0; rx = 0; }
         }
-        int limit = rx > 0 ? rx - 2 : w - 2;
-        int lavail = limit - 8;               // "  Build "
+        int lavail = (rx > 0 ? rx - 6 : w - 7);
         if (lavail < 0) lavail = 0;
-        o_puts(&o, "  " C_DIM "Build" C_RESET " ");
+        o_printf(&o, "\x1b[%d;6H" C_DIM, row_build);
         o_text(&o, left, strlen(left), lavail);
+        o_puts(&o, C_RESET);
         if (right[0]) {
             o_printf(&o, "\x1b[%d;%dH", row_build, rx + 1);
             o_puts(&o, u->ask[0] ? C_ACCENT : C_DIM);
@@ -644,9 +752,9 @@ static void render_locked(ChatUI *u) {
     if (u->scroll > 0)
         o_printf(&o, C_DIM "  \xe2\x86\x91 %d lines" C_RESET, u->scroll);
     {
-        const char *hint = u->pal_open ? "\xe2\x86\x91\xe2\x86\x93 navigate   enter select   esc close"
+        const char *hint = u->pal_open ? "\xe2\x86\x91\xe2\x86\x93 move   enter select   esc close"
                           : u->hint[0] ? u->hint
-                          : "shift+tab modes   ctrl+p commands";
+                          : "shift+tab modes   ctrl+p commands   ctrl+o mouse";
         int hc = text_cols(hint, strlen(hint));
         int x = w - hc - 1;
         if (x < 1) x = 1;
@@ -655,18 +763,22 @@ static void render_locked(ChatUI *u) {
         o_puts(&o, C_RESET);
     }
 
-    // Bottom bar: the settings button and version.
+    // Bottom bar: a tinted strip with the settings button and the version.
     row_begin(&o, row_bar);
+    o_puts(&o, C_BG1);
+    o_spaces(&o, w);
+    o_printf(&o, "\x1b[%d;1H", row_bar);
     if (w >= 30) {
-        o_puts(&o, "  " C_ACCENT "\xe2\x8a\x99 " C_RESET "settings" C_DIM "  /settings" C_RESET);
+        o_puts(&o, "  " C_ACCENT "\xe2\x8a\x99 " C_BG1 C_BOLD "settings" C_RESET C_BG1
+                    C_DIM "  /settings" C_RESET C_BG1);
         u->set_x0 = 3;
         u->set_x1 = 22;
     } else if (w >= 14) {
-        o_puts(&o, "  " C_ACCENT "\xe2\x8a\x99 " C_RESET "settings");
+        o_puts(&o, "  " C_ACCENT "\xe2\x8a\x99 " C_BG1 C_BOLD "settings" C_RESET C_BG1);
         u->set_x0 = 3;
         u->set_x1 = 12;
     } else {
-        o_puts(&o, "  " C_ACCENT "\xe2\x8a\x99" C_RESET);
+        o_puts(&o, "  " C_ACCENT "\xe2\x8a\x99" C_RESET C_BG1);
         u->set_x0 = 3;
         u->set_x1 = 4;
     }
@@ -676,8 +788,9 @@ static void render_locked(ChatUI *u) {
         snprintf(ver, sizeof ver, "v%s", u->version[0] ? u->version : "0");
         int vc = text_cols(ver, strlen(ver));
         int x = w - vc - 1;
-        if (x > 20) o_printf(&o, "\x1b[%d;%dH" C_DIM "%s" C_RESET, row_bar, x + 1, ver);
+        if (x > 20) o_printf(&o, "\x1b[%d;%dH" C_DIM "%s" C_RESET C_BG1, row_bar, x + 1, ver);
     }
+    o_puts(&o, C_RESET);
 
     u->show_cursor = !u->busy && !u->ask[0];
     if (u->show_cursor) {
@@ -865,6 +978,10 @@ void cui_set_ask(ChatUI *u, const char *question) {
 }
 
 void cui_set_palette(ChatUI *u, const CuiCmd *cmds, int n, int sel) {
+    cui_set_menu(u, "Commands", cmds, n, sel);
+}
+
+void cui_set_menu(ChatUI *u, const char *title, const CuiCmd *cmds, int n, int sel) {
     if (!u) return;
     pthread_mutex_lock(&u->mtx);
     if (n > u->pcapcmd) {
@@ -875,6 +992,7 @@ void cui_set_palette(ChatUI *u, const CuiCmd *cmds, int n, int sel) {
     }
     if (n > u->pcapcmd) n = u->pcapcmd;
     for (int i = 0; i < n; i++) u->pcmd[i] = cmds[i];
+    snprintf(u->pal_title, sizeof u->pal_title, "%s", title ? title : "Commands");
     u->npcmd = n;
     u->pal_open = 1;
     u->pal_sel = sel < 0 ? 0 : (sel >= n ? (n ? n - 1 : 0) : sel);
@@ -950,6 +1068,15 @@ void cui_scroll(ChatUI *u, int lines) {
     if (!u) return;
     pthread_mutex_lock(&u->mtx);
     u->scroll += lines;
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_page(ChatUI *u, int dir) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    int page = u->view_h > 2 ? u->view_h - 2 : 1;
+    u->scroll += dir < 0 ? page : -page;
     render_locked(u);
     pthread_mutex_unlock(&u->mtx);
 }

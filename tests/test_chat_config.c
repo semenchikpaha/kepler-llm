@@ -62,8 +62,8 @@ int main(void) {
 
     ChatConfig c;
     chatc_defaults(&c);
-    check(!strcmp(c.mode, "chat") && c.mouse == 1 && c.stats == 1 && c.max_steps == 8,
-          "defaults: chat, mouse on, stats on, 8 steps");
+    check(!strcmp(c.mode, "chat") && c.mouse == 0 && c.stats == 1 && c.max_steps == 8,
+          "defaults: chat, mouse off, stats on, 8 steps");
     check(c.top_k == 40 && c.temp > 0.6f && c.temp < 0.8f, "defaults: sampling");
     check(c.n_predict == 1024, "defaults: max new tokens");
 

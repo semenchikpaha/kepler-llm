@@ -21,7 +21,9 @@
 #include <errno.h>
 #include <termios.h>
 #include <poll.h>
+#include <dirent.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <pthread.h>
 
 #ifndef KEPLER_VERSION
@@ -92,6 +94,8 @@ typedef struct {
     int greedy, raw_greedy, think, raw, stats_on, show_all, npred, ctx;
     char *sys, *model;
     int started;                 // KV already holds the base + at least one turn
+    int mode_dirty;              // next turn must announce the new tool set
+    char model_dir[512];         // where the model picker looks for *.gguf
 
     // agent state
     int mode;                    // MODE_CHAT / MODE_AGENT / MODE_PLAN
@@ -134,6 +138,20 @@ static void mode_bind(Chat *c) {
 static void hist_clear(Chat *c);
 static void mouse_set(int on);
 
+// Mode changes keep the running conversation: the KV cache and the history
+// stay as they are, and the next prompt announces the new tool set. Resetting
+// here used to make plan/build switching feel like starting over.
+static void mode_switch(Chat *c, int m) {
+    if (m == c->mode) return;
+    c->mode = m;
+    snprintf(c->cfg.mode, sizeof c->cfg.mode, "%s", mode_name(m));
+    mode_bind(c);
+    if (c->started && c->n_hist > 0) c->mode_dirty = 1;
+    printf("[mode=%s; conversation kept]\n", mode_name(m));
+    if (c->raw)
+        printf("[note: /raw off is required for tool calls]\n");
+}
+
 // Mirror the live session into the settings struct, so the panel shows what
 // the session actually uses (including command-line overrides).
 static void cfg_from_chat(Chat *c) {
@@ -172,14 +190,7 @@ static void chat_apply_cfg(Chat *c) {
     c->max_steps = g->max_steps;
     int m = !strcmp(g->mode, "agent") ? MODE_AGENT
           : !strcmp(g->mode, "plan") ? MODE_PLAN : MODE_CHAT;
-    if (m != c->mode) {
-        c->mode = m;
-        mode_bind(c);
-        rt_reset(c->rt);
-        c->started = 0;
-        hist_clear(c);
-        printf("[mode=%s; context reset]\n", mode_name(m));
-    }
+    mode_switch(c, m);
     mouse_set(g->mouse);
 }
 
@@ -216,6 +227,9 @@ static char *read_message(Chat *c, const char *prompt, int tty);
 static void cfg_from_chat(Chat *c);
 static void chat_apply_cfg(Chat *c);
 static int settings_panel(ChatConfig *c, int *saved);
+static int model_picker(Chat *c, char *out, size_t cap);
+static int model_picker_startup(const char *dir, const char *current,
+                                char *out, size_t cap);
 
 static void help(void) {
     printf(
@@ -234,16 +248,17 @@ static void help(void) {
       "  /greedy on|off   greedy decoding with sampling penalties\n"
       "  /raw on|off      send the line without the chat template\n"
       "  /sys <text>      set system prompt (resets context)\n"
-      "  /model <path>    reload another GGUF\n"
+      "  /model [path]    pick a model, or reload this path\n"
       "  /ctx <int>       reload with a different context size\n"
       "  /save [path]     write the conversation as JSON\n"
       "  /session         show cumulative session stats\n"
       "  /settings        open the settings panel (s saves)\n"
       "  /set key value   change one setting and save it\n"
-      "  /mode chat|agent|plan  switch mode (resets context)\n"
+      "  /mode chat|agent|plan  switch mode (keeps the conversation)\n"
       "  /reset /clear    drop the conversation (keeps settings)\n"
       "  /stats on|off    toggle the per-turn stats line\n"
       "  Shift+Tab cycles chat/agent/plan; Ctrl+P opens the command palette.\n"
+      "  Ctrl+O toggles mouse capture for text selection; PgUp/PgDn scroll.\n"
       "  Enter sends; Ctrl+J, Shift+Enter or Alt+Enter add a line break;\n"
       "  a multi-line paste stays one message. Up/Down recall history.\n");
 }
@@ -276,15 +291,16 @@ static void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, dou
     int pos = rt_pos(c->rt), ctx = rt_n_ctx(c->rt);
     char msg[1024];
     int n = snprintf(msg, sizeof msg,
-        "[stats] read: %d tok / %.0f ms (%.1f tok/s) | decode: %d tok / %.0f ms (%.1f tok/s)"
-        " | cache: %d/%d tok (%.1f%%, %.1f MB) | total %.2f s",
-        ptok, pms, pms > 0 ? 1000.0 * ptok / pms : 0.0,
-        gtok, gms, gms > 0 ? 1000.0 * gtok / gms : 0.0,
-        pos, ctx, ctx ? 100.0 * pos / ctx : 0.0, per * (size_t)pos / 1048576.0,
+        "[stats] \xe2\x86\x91%d tok \xc2\xb7 %.1f t/s \xc2\xb7 "
+        "\xe2\x86\x93%d tok \xc2\xb7 %.1f t/s \xc2\xb7 "
+        "ctx %d/%d \xc2\xb7 %.1f MB \xc2\xb7 %.2f s",
+        ptok, pms > 0 ? 1000.0 * ptok / pms : 0.0,
+        gtok, gms > 0 ? 1000.0 * gtok / gms : 0.0,
+        pos, ctx, per * (size_t)pos / 1048576.0,
         (pms + gms) / 1000.0);
     if (ttfb >= 0 && n > 0 && (size_t)n < sizeof msg)
         snprintf(msg + n, sizeof msg - (size_t)n,
-                 "\nfirst token: %.0f ms (incl. prefill); backend: %s",
+                 "\nfirst token %.0f ms \xc2\xb7 %s",
                  ttfb, rt_gpu_active(c->rt) ? "gpu" : "cpu");
     if (ui_on()) cui_note(g_cui, CUI_STATS, "%s", msg);
     else fprintf(stderr, "%s\n", msg);
@@ -434,7 +450,7 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
 
 static char *make_turn_prompt(Chat *c, const char *user, int first) {
     size_t cap = strlen(user) + (c->sys ? strlen(c->sys) : 0) + 32768;
-    if (first)
+    if (first || c->mode_dirty)
         for (int i = 0; i < c->ntools; i++)
             cap += strlen(c->tools[i].name ? c->tools[i].name : "") +
                    strlen(c->tools[i].description ? c->tools[i].description : "") +
@@ -443,6 +459,7 @@ static char *make_turn_prompt(Chat *c, const char *user, int first) {
     if (!out) return NULL;
     if (c->raw) {
         snprintf(out, cap, "%s", user);
+        c->mode_dirty = 0;
         return out;
     }
     if (first) {
@@ -453,6 +470,30 @@ static char *make_turn_prompt(Chat *c, const char *user, int first) {
         if (chat_prompt_mode(msgs, nm, c->tools, c->ntools, m, c->think, out, cap) < 0) {
             free(out); return NULL;
         }
+        c->mode_dirty = 0;
+    } else if (c->mode_dirty) {
+        // A mode change in the middle of a conversation gets one short
+        // system turn. It keeps the history and tells the model which tools
+        // are available now; the tool schemas go into the same turn.
+        char note[512];
+        snprintf(note, sizeof note,
+                 "The user switched to %s mode. Continue the same conversation. "
+                 "Use the tools described below only when they help.",
+                 mode_name(c->mode));
+        ChatMsg msgs[2] = {
+            { "system", note },
+            { "user", user },
+        };
+        if (chat_prompt_mode(msgs, 2, c->tools, c->ntools,
+                             c->cmode ? c->cmode : CHAT_MODE_QWEN,
+                             c->think, out, cap) < 0) {
+            free(out); return NULL;
+        }
+        size_t n = strlen(out);
+        if (n + 2 > cap) { free(out); return NULL; }
+        memmove(out + 1, out, n + 1);
+        out[0] = '\n';
+        c->mode_dirty = 0;
     } else {
         ChatMsg m = { "user", user };
         if (chat_prompt_mode(&m, 1, NULL, 0, c->cmode ? c->cmode : CHAT_MODE_QWEN,
@@ -494,11 +535,18 @@ static void term_restore(void);   // defined with the raw-mode editor below
 // in-process CUDA init corrupts the GPU path, so /model and /ctx re-exec.
 static void reexec_self(Chat *c, const char *model, int ctx) {
     static char nb[16], cb[16], tb[32], kb[16], pb[16], mb[16], rb[16], lb[16], sb[24];
+    static char ms[16];
     const char *av[64]; int n = 0;
     av[n++] = g_exe;
     av[n++] = "--model"; av[n++] = model;
     av[n++] = "--ctx"; snprintf(cb, sizeof cb, "%d", ctx); av[n++] = cb;
     av[n++] = "--repl";
+    av[n++] = "--mode"; av[n++] = mode_name(c->mode);
+    if (c->allow_tools) av[n++] = "--allow-tools";
+    if (c->max_steps > 0) {
+        snprintf(ms, sizeof ms, "%d", c->max_steps);
+        av[n++] = "--max-steps"; av[n++] = ms;
+    }
     if (c->sys) { av[n++] = "--sys"; av[n++] = c->sys; }
     if (c->think) av[n++] = "--think";
     if (c->greedy) av[n++] = "--greedy";
@@ -593,14 +641,25 @@ static int handle_cmd(Chat *c, char *line) {
     if (!strcmp(cmd, "exit") || !strcmp(cmd, "quit")) return 1;
     else if (!strcmp(cmd, "help")) help();
     else if (!strcmp(cmd, "reset") || !strcmp(cmd, "clear")) {
-        rt_reset(c->rt); c->started = 0; hist_clear(c); printf("[context reset]\n");
+        rt_reset(c->rt); c->started = 0; c->mode_dirty = 0; hist_clear(c);
+        printf("[context reset]\n");
     } else if (!strcmp(cmd, "sys")) {
         free(c->sys); c->sys = *arg ? strdup(arg) : NULL;
-        rt_reset(c->rt); c->started = 0; hist_clear(c);
+        rt_reset(c->rt); c->started = 0; c->mode_dirty = 0; hist_clear(c);
         printf("[system %s; context reset]\n", c->sys ? "set" : "cleared");
     } else if (!strcmp(cmd, "model")) {
-        if (!*arg) { printf("[model: %s]\n", c->model ? c->model : ""); }
-        else { printf("[reloading with %s ...]\n", arg); reexec_self(c, arg, c->ctx); }
+        if (!*arg) {
+            char chosen[1024];
+            if (model_picker(c, chosen, sizeof chosen)) {
+                snprintf(c->cfg.model, sizeof c->cfg.model, "%s", chosen);
+                chatc_save(&c->cfg);
+                printf("[reloading with %s ...]\n", chosen);
+                reexec_self(c, chosen, c->ctx);
+            }
+        } else {
+            printf("[reloading with %s ...]\n", arg);
+            reexec_self(c, arg, c->ctx);
+        }
     } else if (!strcmp(cmd, "ctx")) {
         int v = atoi(arg);
         if (v > 1) { printf("[reloading with ctx %d ...]\n", v); reexec_self(c, c->model, v); }
@@ -655,13 +714,7 @@ static int handle_cmd(Chat *c, char *line) {
         } else if (m == c->mode) {
             printf("[mode=%s]\n", mode_name(m));
         } else {
-            c->mode = m;
-            snprintf(c->cfg.mode, sizeof c->cfg.mode, "%s", mode_name(m));
-            mode_bind(c);
-            rt_reset(c->rt); c->started = 0; hist_clear(c);
-            printf("[mode=%s; context reset]\n", mode_name(m));
-            if (c->raw)
-                printf("[note: /raw off is required for tool calls]\n");
+            mode_switch(c, m);
         }
     } else if (!strcmp(cmd, "n")) {
         c->npred = atoi(arg); printf("[num_predict=%d]\n", c->npred);
@@ -817,6 +870,8 @@ static size_t g_in_n, g_in_i;
 #define KEY_MOUSE (-3)
 #define KEY_SHIFT_TAB (-4)
 #define KEY_CTRL_P (-5)
+#define KEY_PGUP (-6)
+#define KEY_PGDN (-7)
 static int g_mouse_on, g_mouse_b, g_mouse_x, g_mouse_y, g_mouse_release;
 
 static void mouse_set(int on) {
@@ -853,6 +908,10 @@ static int csi_key(const unsigned char *p, size_t n, char final) {
         if (p[i] >= '0' && p[i] <= '9') v[vi] = v[vi] * 10 + (p[i] - '0');
         else if (p[i] == ';') { if (++vi > 2) return 0; }
         else return 0;
+    }
+    if (final == '~' && vi == 0) {
+        if (v[0] == 5) return KEY_PGUP;
+        if (v[0] == 6) return KEY_PGDN;
     }
     if (final == '~' && vi == 2 && v[0] == 27) {
         if (v[2] == 112 && (v[1] == 5 || v[1] == 6)) return KEY_CTRL_P;
@@ -953,31 +1012,31 @@ static int key_timeout(unsigned char *c, int ms);   // defined with the panel
 // ---- command palette ------------------------------------------------------
 
 static const CuiCmd g_cmds[] = {
-    { "/help",     "show every command" },
-    { "/settings", "open the settings panel" },
-    { "/mode",     "switch chat / agent / plan" },
-    { "/session",  "session totals" },
-    { "/clear",    "drop the conversation" },
-    { "/reset",    "drop the conversation and the cache" },
-    { "/save",     "write the conversation as JSON" },
-    { "/model",    "reload another GGUF" },
-    { "/ctx",      "reload with a different context size" },
-    { "/set",      "change one setting and save it" },
-    { "/n",        "max new tokens" },
-    { "/temp",     "temperature" },
-    { "/topk",     "top-k" },
-    { "/topp",     "top-p" },
-    { "/minp",     "min-p" },
-    { "/repeat",   "repetition penalty" },
-    { "/repeat-n", "penalty window" },
-    { "/seed",     "random seed" },
-    { "/think",    "thinking prefix on / off" },
-    { "/greedy",   "greedy decoding on / off" },
-    { "/raw",      "send the line without the chat template" },
-    { "/stats",    "stats line on / off" },
-    { "/sys",      "system prompt" },
-    { "/exit",     "leave" },
-    { "/quit",     "leave" },
+    { "/help",     "show every command", NULL },
+    { "/settings", "open the settings panel", NULL },
+    { "/mode",     "switch chat / agent / plan", NULL },
+    { "/session",  "session totals", NULL },
+    { "/clear",    "drop the conversation", NULL },
+    { "/reset",    "drop the conversation and the cache", NULL },
+    { "/save",     "write the conversation as JSON", NULL },
+    { "/model",    "pick a model or reload a path", NULL },
+    { "/ctx",      "reload with a different context size", NULL },
+    { "/set",      "change one setting and save it", NULL },
+    { "/n",        "max new tokens", NULL },
+    { "/temp",     "temperature", NULL },
+    { "/topk",     "top-k", NULL },
+    { "/topp",     "top-p", NULL },
+    { "/minp",     "min-p", NULL },
+    { "/repeat",   "repetition penalty", NULL },
+    { "/repeat-n", "penalty window", NULL },
+    { "/seed",     "random seed", NULL },
+    { "/think",    "thinking prefix on / off", NULL },
+    { "/greedy",   "greedy decoding on / off", NULL },
+    { "/raw",      "send the line without the chat template", NULL },
+    { "/stats",    "stats line on / off", NULL },
+    { "/sys",      "system prompt", NULL },
+    { "/exit",     "leave", NULL },
+    { "/quit",     "leave", NULL },
 };
 #define NCMDS ((int)(sizeof g_cmds / sizeof g_cmds[0]))
 
@@ -987,7 +1046,7 @@ static int g_pal_open;
 
 static int cmd_needs_arg(const char *name) {
     static const char *const a[] = {
-        "/mode", "/model", "/ctx", "/set", "/n", "/temp", "/topk", "/topp",
+        "/mode", "/ctx", "/set", "/n", "/temp", "/topk", "/topp",
         "/minp", "/repeat", "/repeat-n", "/seed", "/think", "/greedy",
         "/raw", "/stats", "/sys", NULL
     };
@@ -1046,15 +1105,7 @@ static int pal_exec(LineEdit *e, int sel, char **cmd) {
 }
 
 static void cycle_mode(Chat *c) {
-    c->mode = (c->mode + 1) % 3;
-    snprintf(c->cfg.mode, sizeof c->cfg.mode, "%s", mode_name(c->mode));
-    mode_bind(c);
-    rt_reset(c->rt);
-    c->started = 0;
-    hist_clear(c);
-    printf("[mode=%s; context reset]\n", mode_name(c->mode));
-    if (c->raw)
-        printf("[note: /raw off is required for tool calls]\n");
+    mode_switch(c, (c->mode + 1) % 3);
 }
 
 static char *read_message_tty(Chat *c, const char *prompt) {
@@ -1107,6 +1158,10 @@ static char *read_message_tty(Chat *c, const char *prompt) {
             else if (ui_on()) cui_clear_palette(g_cui);
             continue;
         }
+        if (r == KEY_PGUP || r == KEY_PGDN) {
+            if (ui_on()) cui_page(g_cui, r == KEY_PGUP ? -1 : 1);
+            continue;
+        }
         if (r == -2) {                       // Ctrl-C while editing: drop line
             g_intr = 0;
             le_clear(&e);
@@ -1121,6 +1176,18 @@ static char *read_message_tty(Chat *c, const char *prompt) {
             continue;
         }
         if (r <= 0) { le_free(&e); return NULL; }
+
+        if (ch == 0x0f) {                    // Ctrl+O: mouse capture on/off
+            c->cfg.mouse = !c->cfg.mouse;
+            mouse_set(c->cfg.mouse);
+            if (c->cfg.mouse)
+                printf("[mouse on: wheel scrolls, click moves the cursor; "
+                       "Shift+drag selects text]\n");
+            else
+                printf("[mouse off: drag selects text; Ctrl+O turns it back on; "
+                       "/set mouse off keeps this]\n");
+            continue;
+        }
 
         // Arrows move the palette selection; Esc closes it.
         if (pal && ch == 0x1b) {
@@ -1350,6 +1417,184 @@ static int key_timeout(unsigned char *c, int ms) {
     int pr = poll(&p, 1, ms);
     if (pr <= 0) return pr;
     return read_key(c);
+}
+
+// ---- model picker ---------------------------------------------------------
+// The chat window has its own model list: `kepler chat` with no model opens
+// it before loading anything, and `/model` opens it over the transcript.
+
+#define MAX_PICK_MODELS 128
+
+typedef struct {
+    char name[256];
+    char path[1024];
+    unsigned long long size;
+} PickModel;
+
+static PickModel g_pick[MAX_PICK_MODELS];
+static CuiCmd g_pick_cmd[MAX_PICK_MODELS];
+static char g_pick_detail[MAX_PICK_MODELS][640];
+static int g_pick_n;
+
+static int cmp_pick(const void *a, const void *b) {
+    return strcmp(((const PickModel *)a)->name, ((const PickModel *)b)->name);
+}
+
+// Fill g_pick from `dir`; keep a current model that lives outside the model
+// directory available at the top of the list.
+static int pick_scan(const char *dir, const char *current) {
+    g_pick_n = 0;
+    if (dir && *dir) {
+        DIR *d = opendir(dir);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d)) && g_pick_n < MAX_PICK_MODELS) {
+                size_t n = strlen(e->d_name);
+                if (n < 6 || strcmp(e->d_name + n - 5, ".gguf")) continue;
+                PickModel *m = &g_pick[g_pick_n];
+                snprintf(m->name, sizeof m->name, "%s", e->d_name);
+                m->name[n - 5] = 0;
+                snprintf(m->path, sizeof m->path, "%s/%s", dir, e->d_name);
+                struct stat st;
+                m->size = stat(m->path, &st) == 0 ? (unsigned long long)st.st_size : 0;
+                g_pick_n++;
+            }
+            closedir(d);
+        }
+    }
+    qsort(g_pick, (size_t)g_pick_n, sizeof g_pick[0], cmp_pick);
+    if (current && *current) {
+        int found = 0;
+        for (int i = 0; i < g_pick_n; i++)
+            if (!strcmp(g_pick[i].path, current)) { found = 1; break; }
+        if (!found && g_pick_n < MAX_PICK_MODELS) {
+            memmove(&g_pick[1], &g_pick[0], sizeof g_pick[0] * (size_t)g_pick_n);
+            snprintf(g_pick[0].path, sizeof g_pick[0].path, "%s", current);
+            const char *b = strrchr(current, '/');
+            snprintf(g_pick[0].name, sizeof g_pick[0].name, "%s", b ? b + 1 : current);
+            char *dot = strrchr(g_pick[0].name, '.');
+            if (dot && dot != g_pick[0].name) *dot = 0;
+            struct stat st;
+            g_pick[0].size = stat(current, &st) == 0 ? (unsigned long long)st.st_size : 0;
+            g_pick_n++;
+        }
+    }
+    for (int i = 0; i < g_pick_n; i++) {
+        const PickModel *m = &g_pick[i];
+        g_pick_cmd[i].name = m->name;
+        g_pick_cmd[i].desc = NULL;
+        snprintf(g_pick_detail[i], sizeof g_pick_detail[i], "%s \xc2\xb7 %.1f GB",
+                 m->path, m->size / 1000000000.0);
+        g_pick_cmd[i].detail = g_pick_detail[i];
+    }
+    return g_pick_n;
+}
+
+// 1 = chose a model, 0 = cancelled. Assumes raw mode is on.
+static int pick_menu(int allow_mouse, char *out, size_t cap) {
+    if (!g_cui || g_pick_n < 1) return 0;
+    int sel = 0;
+    if (allow_mouse) mouse_set(1);
+    cui_set_menu(g_cui, "Select model", g_pick_cmd, g_pick_n, sel);
+    for (;;) {
+        unsigned char k = 0;
+        int r = read_key(&k);
+        if (r == KEY_MOUSE) {
+            if (g_mouse_b & 64) {           // wheel moves the selection
+                int d = (g_mouse_b & 3) == 0 ? -1 : 1;
+                int ns = sel + d;
+                if (ns >= 0 && ns < g_pick_n) sel = ns;
+                cui_set_menu(g_cui, "Select model", g_pick_cmd, g_pick_n, sel);
+            } else if (!g_mouse_release && (g_mouse_b & 3) == 0) {
+                int item = -1;
+                CuiHit hit = cui_hit(g_cui, g_mouse_x, g_mouse_y, g_mouse_b,
+                                     g_mouse_release, &item);
+                if (hit == CUI_HIT_PALETTE && item >= 0 && item < g_pick_n) {
+                    sel = item;
+                    snprintf(out, cap, "%s", g_pick[sel].path);
+                    cui_clear_palette(g_cui);
+                    if (allow_mouse) mouse_set(0);
+                    return 1;
+                }
+            }
+            continue;
+        }
+        if (r == -2) break;
+        if (r <= 0) break;
+        if (k == 0x1b) {
+            unsigned char k2 = 0, k3 = 0;
+            if (key_timeout(&k2, 25) == 1 && k2 == '[' &&
+                key_timeout(&k3, 25) == 1) {
+                if (k3 == 'A') sel = sel > 0 ? sel - 1 : sel;
+                else if (k3 == 'B') sel = sel + 1 < g_pick_n ? sel + 1 : sel;
+                else if (k3 == 'H') sel = 0;
+                else if (k3 == 'F') sel = g_pick_n - 1;
+                cui_set_menu(g_cui, "Select model", g_pick_cmd, g_pick_n, sel);
+                continue;
+            }
+            break;                          // lone Esc cancels
+        }
+        if (k == '\r' || k == '\n' || k == ' ') {
+            snprintf(out, cap, "%s", g_pick[sel].path);
+            cui_clear_palette(g_cui);
+            if (allow_mouse) mouse_set(0);
+            return 1;
+        }
+        if (k == 'q' || k == 'Q' || k == 3) break;
+        if (k == 'j') sel = sel + 1 < g_pick_n ? sel + 1 : sel;
+        else if (k == 'k') sel = sel > 0 ? sel - 1 : sel;
+        else if (k == 'g') sel = 0;
+        else if (k == 'G') sel = g_pick_n - 1;
+        else continue;
+        cui_set_menu(g_cui, "Select model", g_pick_cmd, g_pick_n, sel);
+    }
+    cui_clear_palette(g_cui);
+    if (allow_mouse) mouse_set(0);
+    return 0;
+}
+
+static int model_picker(Chat *c, char *out, size_t cap) {
+    int n = pick_scan(c->model_dir, c->model);
+    if (n < 1) {
+        printf("[no *.gguf in %s; use `kepler pull` or /model PATH]\n",
+               c->model_dir[0] ? c->model_dir : "~/models");
+        return 0;
+    }
+    if (!ui_on() || !g_raw_on) {
+        printf("[models in %s]\n", c->model_dir[0] ? c->model_dir : "~/models");
+        for (int i = 0; i < n; i++)
+            printf("  %2d) %s\n", i + 1, g_pick[i].name);
+        printf("[use /model PATH to choose one]\n");
+        return 0;
+    }
+    int ok = pick_menu(c->cfg.mouse, out, cap);
+    mouse_set(c->cfg.mouse);
+    return ok;
+}
+
+static int model_picker_startup(const char *dir, const char *current,
+                                char *out, size_t cap) {
+    int n = pick_scan(dir, current);
+    if (n < 1) {
+        fprintf(stderr, "chat: no model selected and no *.gguf in %s\n"
+                        "      run `kepler pull qwen3.5-0.8b` or pass -m PATH\n",
+                dir && *dir ? dir : "~/models");
+        return 0;
+    }
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 0;
+    term_raw();
+    atexit(term_restore);
+    g_cui = cui_new();
+    if (!g_cui ||
+        !cui_start(g_cui, KEPLER_VERSION, "select a model", "cpu", "chat", 0)) {
+        if (g_cui) { cui_free(g_cui); g_cui = NULL; }
+        term_restore();
+        return 0;
+    }
+    int ok = pick_menu(0, out, cap);
+    term_restore();
+    if (g_cui) { cui_free(g_cui); g_cui = NULL; }
+    return ok;
 }
 
 // Returns 1 when a value changed. `saved` tells whether 's' wrote the file.
@@ -1722,6 +1967,7 @@ int main(int argc, char **argv) {
 
     Chat c; memset(&c, 0, sizeof c);
     setvbuf(stdin, NULL, _IONBF, 0);   // exec must not lose buffered input
+    snprintf(c.model_dir, sizeof c.model_dir, "%s", kc.model_dir);
     sp_defaults(&c.sp);
     c.mode = MODE_CHAT;
     c.max_steps = 8;
@@ -1818,10 +2064,16 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    char picked[1024] = "";
     if (!model) {
-        fprintf(stderr, "chat: no model selected\n"
-                        "      use -m PATH, set KLLM_MODEL, or run `kepler chat <model>`\n");
-        return 1;
+        if (!model_picker_startup(kc.model_dir, NULL, picked, sizeof picked)) {
+            fprintf(stderr, "chat: no model selected\n"
+                            "      use -m PATH, set KLLM_MODEL, or run `kepler chat <model>`\n");
+            return 1;
+        }
+        model = picked;
+        snprintf(c.cfg.model, sizeof c.cfg.model, "%s", picked);
+        chatc_save(&c.cfg);            // remember the choice for the next start
     }
     if (ctx <= 0) {
         const char *gl = getenv("KLLM_GPU_LAYERS");

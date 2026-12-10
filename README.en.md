@@ -240,13 +240,23 @@ kepler chat model.gguf --ctx auto
 give the model local tools (`read_file`, `list_dir`, `write_file`,
 `run_command`); writes and commands ask `[y]es/[n]o/[a]lways` first. Switch
 with `--mode agent` or `/mode agent`; the mode is shown in the status line.
+Switching modes mid-conversation keeps the context: history and the KV cache
+stay, and the next turn receives a short system note plus the current tool
+schemas.
+
+With no model argument and no configured default, `kepler chat` opens the
+model picker right away; the chosen model is saved to
+`~/.config/kepler/chat.conf`. Switch models inside the chat with `/model`
+(no argument opens the picker) or `/model path/to/model.gguf`.
 
 Chat settings live in their own file, `~/.config/kepler/chat.conf` (system
 layer: `/etc/kepler/chat.conf`). Change and save one value with
 `/set temp 0.6`; open the panel with `/settings`, the `settings` button
 in the bottom bar, or `kepler chat --settings` with no model loaded.
-`Ctrl+P` opens a command palette with descriptions, `Shift+Tab` cycles the
-modes, and the mouse scrolls the transcript and clicks buttons.
+`Ctrl+P` opens a command palette with descriptions and `Shift+Tab` cycles the
+modes. Mouse capture is off by default, so text selects and copies with a
+normal drag; `Ctrl+O` toggles capture for the session, and `PgUp`/`PgDn`
+scroll the transcript.
 See [docs/kepler-cli.md](docs/kepler-cli.md).
 
 ### systemd user service

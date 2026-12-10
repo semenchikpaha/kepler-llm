@@ -551,19 +551,26 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
         }
     }
 
-    char *path = resolve_model(c, arg, 1);
-    if (!path) return 1;
-    if (ctx <= 0) {
-        c->ctx = 0;
-        kc_ctx_auto(path, c);
-        ctx = c->ctx;
-        fprintf(stderr, "kepler: ctx auto -> %d tokens (5%% margin, reserve %d MB)\n",
-                ctx, c->reserve_mb);
+    // `kepler chat` without a model lets the chat window pick one. Resolving
+    // here would print a line-based list before the alternate screen starts.
+    int pick_in_chat = chat && (!arg || !*arg) && !c->model[0];
+    char *path = NULL;
+    if (!pick_in_chat) {
+        path = resolve_model(c, arg, 1);
+        if (!path) return 1;
+        if (ctx <= 0) {
+            c->ctx = 0;
+            kc_ctx_auto(path, c);
+            ctx = c->ctx;
+            fprintf(stderr, "kepler: ctx auto -> %d tokens (5%% margin, reserve %d MB)\n",
+                    ctx, c->reserve_mb);
+        }
     }
     c->ctx = ctx;
 
     KcPlan pl;
-    int have_plan = kc_plan(path, c, &pl) == 0;
+    memset(&pl, 0, sizeof pl);
+    int have_plan = path && kc_plan(path, c, &pl) == 0;
     if (have_plan) kc_plan_print(stdout, &pl, c);
     if (have_plan && !pl.supported) {
         fprintf(stderr, "kepler: %s is not a qwen35 hybrid model; this engine cannot run it\n", pl.arch);
@@ -573,7 +580,7 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
 
     const char *why_cpu = kc_backend_cpu(c);
     int auto_fit = 0;
-    if (!why_cpu && !pl.fits && pl.ctx_max_fit > 0 && pl.ctx_max_fit >= 512) {
+    if (have_plan && !why_cpu && !pl.fits && pl.ctx_max_fit > 0 && pl.ctx_max_fit >= 512) {
         int fit = pl.ctx_max_fit;
         if (fit > 512) fit -= fit / 20;      // leave a small fragmentation margin
         fprintf(stderr, "kepler: ctx %d exceeds VRAM; using %d on GPU instead\n", ctx, fit);
@@ -618,7 +625,9 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
         char *args[80];
         int na = 0;
         args[na++] = (char *)binpath;
-        args[na++] = "--model"; args[na++] = path;
+        if (path) {
+            args[na++] = "--model"; args[na++] = path;
+        }
         args[na++] = "--ctx"; args[na++] = ctx_s;
         args[na++] = "--repl";
         for (int i = 0; i < npass && na < 78; i++) args[na++] = (char *)pass[i];

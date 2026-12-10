@@ -50,7 +50,9 @@ void chatc_defaults(ChatConfig *c) {
     c->n_predict = 1024;
     c->max_steps = 8;
     c->stats = 1;
-    c->mouse = 1;
+    // Native text selection is more important than click/wheel for most
+    // terminals; Ctrl+O turns mouse capture on for this session.
+    c->mouse = 0;
 }
 
 // ---- values ---------------------------------------------------------------

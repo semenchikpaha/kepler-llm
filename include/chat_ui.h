@@ -26,8 +26,9 @@ typedef enum {
 } CuiStyle;
 
 typedef struct {
-    const char *name;        // "/mode"
-    const char *desc;        // "switch chat / agent / plan"
+    const char *name;        // "/mode" or a model name
+    const char *desc;        // short row hint, may be NULL
+    const char *detail;      // extra text for the selected row, may be NULL
 } CuiCmd;
 
 typedef enum {
@@ -60,8 +61,10 @@ void cui_set_busy(ChatUI *u, int busy);
 void cui_set_progress(ChatUI *u, long gen, double tps);
 void cui_set_ask(ChatUI *u, const char *question);   // NULL clears it
 
-// Command palette, shown above the input box.
+// Command palette / picker, shown above the input box. Rows are deliberately
+// short; `detail` is rendered under the list for the selected item.
 void cui_set_palette(ChatUI *u, const CuiCmd *cmds, int n, int sel);
+void cui_set_menu(ChatUI *u, const char *title, const CuiCmd *cmds, int n, int sel);
 void cui_clear_palette(ChatUI *u);
 
 // Transcript.
@@ -70,6 +73,7 @@ void cui_note(ChatUI *u, CuiStyle st, const char *fmt, ...);
 void cui_append(ChatUI *u, CuiStyle st, const char *s, size_t n);
 void cui_break(ChatUI *u);                           // next append starts a block
 void cui_scroll(ChatUI *u, int lines);
+void cui_page(ChatUI *u, int dir);                   // -1 older, +1 newer
 
 // Rendering and mouse hit-testing. CUI_HIT_PALETTE stores the visible item
 // index in *item; CUI_HIT_INPUT stores the visual column of the click.
