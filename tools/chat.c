@@ -4,6 +4,7 @@
 // stdin, unless --repl) it runs a single turn and exits.
 #include "clocksub.h"
 #include "chat.h"
+#include "lineedit.h"
 #include "runtime.h"
 #include "think.h"
 #include "config.h"
@@ -13,6 +14,10 @@
 #include <time.h>
 #include <unistd.h>
 #include <signal.h>
+#include <errno.h>
+#include <termios.h>
+#include <sys/ioctl.h>
+#include <pthread.h>
 
 static double now_ms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -22,6 +27,30 @@ static double now_ms(void) {
 static volatile sig_atomic_t g_intr;
 
 static void on_sigint(int s) { (void)s; g_intr = 1; }
+
+// ---- terminal UI -----------------------------------------------------------
+// The footer lives on the last row (a scroll region keeps it there) and the
+// spinner updates it from a small thread during prefill. Anything that can
+// race with that thread writes under g_out_mtx.
+static int g_ui;
+static volatile int g_thinking;
+static volatile int g_spin_run;
+static int g_spin_started;
+static pthread_t g_spin_tid;
+static pthread_mutex_t g_out_mtx = PTHREAD_MUTEX_INITIALIZER;
+static double g_spin_t0;
+static char g_ui_model[128] = "model";
+static const char *g_ui_backend = "cpu";
+static int g_ui_ctx;
+static long g_ui_gen;
+static double g_ui_tps;
+static char g_ui_hint[512];
+
+static void ui_thinking_start(void);
+static void ui_thinking_stop(void);
+static void ui_footer_update(long gen, double tps);
+static void ui_write_out(const char *s, size_t n);
+static void ui_done(void);
 
 typedef struct {
     Runtime *rt;
@@ -86,10 +115,11 @@ static void help(void) {
       "  /ctx <int>       reload with a different context size\n"
       "  /save [path]     write the conversation as JSON\n"
       "  /session         show cumulative session stats\n"
+      "  /settings        show the current settings\n"
       "  /reset /clear    drop the conversation (keeps settings)\n"
       "  /stats on|off    toggle the per-turn stats line\n"
-      "  (a line ending with \\ continues on the next line; a multi-line\n"
-      "   paste stays one message and Enter sends it)\n");
+      "  Enter sends; Ctrl+J, Shift+Enter or Alt+Enter add a line break;\n"
+      "  a multi-line paste stays one message. Up/Down recall history.\n");
 }
 
 static void hist_clear(Chat *c) {
@@ -121,7 +151,7 @@ static void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, dou
         (pms + gms) / 1000.0);
     if (ttfb >= 0) {
         fflush(stdout);   // do not let the stats line overtake pending text
-        fprintf(stderr, "        first token: %.0f ms; backend: %s\n",
+        fprintf(stderr, "        first token: %.0f ms (incl. prefill); backend: %s\n",
                 ttfb, rt_gpu_active(c->rt) ? "gpu" : "cpu");
     }
 
@@ -151,11 +181,12 @@ static int feed_text(Runtime *rt, const char *text, int *ntok, double *ms) {
 // `asst` returns the generated text (caller frees).
 static int generate(Chat *c, const char *pre, int close_msg, char **asst,
                     int *ptok, double *pms, int *gtok, double *gms, double *ttfb) {
-    if (feed_text(c->rt, pre, ptok, pms)) return -1;
+    double t_all = now_ms();             // Enter -> first token, includes prefill
+    if (feed_text(c->rt, pre, ptok, pms)) { ui_thinking_stop(); return -1; }
 
     char *as = NULL; size_t an = 0, ac = 0;
     int gen = 0;
-    double t0 = now_ms(), first = -1;
+    double t0 = now_ms(), first = -1, last_foot = 0;
     int tok;
     int in_think = c->think;  // при think=true открывающий тег уже в промпте
     while (c->npred <= 0 || gen < c->npred) {   // <=0: until EOS/context
@@ -168,16 +199,25 @@ static int generate(Chat *c, const char *pre, int close_msg, char **asst,
         char piece[512];
         if (rt_is_eog(c->rt, tok)) break;
         int pn = rt_piece(c->rt, tok, piece, (int)sizeof piece);
-        if (first < 0) first = kllm_dt_ms(t0);
+        if (first < 0) {
+            first = kllm_dt_ms(t_all);
+            ui_thinking_stop();          // prefill is over, tokens start now
+            if (g_ui) { const char *h = "\x1b[?25l"; ssize_t w = write(STDOUT_FILENO, h, 6); (void)w; }
+        }
         if (pn > 0) {
             if (think_is_open(piece, pn)) {
                 in_think = 1;
             } else if (think_is_close(piece, pn)) {
                 in_think = 0;
             } else if (in_think && !c->show_all) {
-                if (c->think) { fwrite(piece, 1, (size_t)pn, stderr); fflush(stderr); }
+                if (c->think) {
+                    pthread_mutex_lock(&g_out_mtx);
+                    fwrite(piece, 1, (size_t)pn, stderr);
+                    fflush(stderr);
+                    pthread_mutex_unlock(&g_out_mtx);
+                }
             } else {
-                fwrite(piece, 1, (size_t)pn, stdout); fflush(stdout);
+                ui_write_out(piece, (size_t)pn);
                 if (an + (size_t)pn + 1 > ac) {
                     ac = (an + (size_t)pn + 1) * 2;
                     as = realloc(as, ac);
@@ -186,11 +226,25 @@ static int generate(Chat *c, const char *pre, int close_msg, char **asst,
             }
         }
         gen++;
+        if (g_ui && first >= 0) {
+            double now = now_ms();
+            if (now - last_foot >= 120) {
+                ui_footer_update(gen, gen > 0 ? 1000.0 * gen / (now - t0) : 0.0);
+                last_foot = now;
+            }
+        }
         if (rt_feed(c->rt, tok)) break;
     }
     *gms = kllm_dt_ms(t0);
     *gtok = gen;
     *ttfb = first;
+    ui_thinking_stop();
+    if (g_ui) {
+        const char *h = "\x1b[?25h";
+        ssize_t w = write(STDOUT_FILENO, h, 6);
+        (void)w;
+        ui_footer_update(gen, *gms > 0 ? 1000.0 * gen / *gms : 0.0);
+    }
     if (g_intr) fprintf(stderr, "\n[interrupted]\n");
     if (!as) { as = malloc(1); if (as) as[0] = 0; }
     *asst = as;
@@ -234,6 +288,8 @@ static void install_sigint(void) {
 
 static const char *g_exe;
 
+static void term_restore(void);   // defined with the raw-mode editor below
+
 // Replace the process with a fresh one carrying the current settings. A second
 // in-process CUDA init corrupts the GPU path, so /model and /ctx re-exec.
 static void reexec_self(Chat *c, const char *model, int ctx) {
@@ -259,6 +315,7 @@ static void reexec_self(Chat *c, const char *model, int ctx) {
     snprintf(lb, sizeof lb, "%d", c->sp.repeat_last); av[n++] = "--repeat-last"; av[n++] = lb;
     snprintf(sb, sizeof sb, "%llu", (unsigned long long)c->sp.seed); av[n++] = "--seed"; av[n++] = sb;
     av[n] = NULL;
+    term_restore();
     fflush(stdout); fflush(stderr);
     execv(g_exe, (char *const *)av);
     perror(g_exe);
@@ -334,6 +391,16 @@ static int handle_cmd(Chat *c, char *line) {
         save_chat(c, arg);
     } else if (!strcmp(cmd, "session")) {
         session_stats(c);
+    } else if (!strcmp(cmd, "settings")) {
+        printf("[settings] model=%s backend=%s ctx=%d n_predict=%d\n"
+               "           temp=%.2f top_k=%d top_p=%.2f min_p=%.2f repeat=%.2f/%d seed=%llu\n"
+               "           think=%s raw=%s greedy=%s stats=%s\n",
+               c->model ? c->model : "", rt_gpu_active(c->rt) ? "gpu" : "cpu", c->ctx,
+               c->npred, c->sp.temp, c->sp.top_k, c->sp.top_p, c->sp.min_p,
+               c->sp.repeat_penalty, c->sp.repeat_last,
+               (unsigned long long)c->sp.seed,
+               c->think ? "on" : "off", c->raw ? "on" : "off",
+               c->greedy ? "on" : "off", c->stats_on ? "on" : "off");
     } else if (!strcmp(cmd, "n")) {
         c->npred = atoi(arg); printf("[num_predict=%d]\n", c->npred);
     } else if (!strcmp(cmd, "temp")) {
@@ -378,40 +445,322 @@ static int handle_cmd(Chat *c, char *line) {
     return 0;
 }
 
-// Read one message; the core reader understands bracketed-paste blocks, so a
-// pasted multi-line article is a single turn.
-static char *read_message(void) {
-    return chat_read_message(stdin);
+// ---- terminal line editing -------------------------------------------------
+// The REPL needs a raw line editor: in canonical mode the kernel echoes arrow
+// keys as ESC[.. and turns every newline inside a paste into a submitted line.
+// Here we read bytes ourselves, draw the line, and understand arrows, Home/End,
+// Delete and bracketed paste. ISIG stays on, so Ctrl-C still interrupts both
+// editing and generation through the normal signal handler.
+
+static struct termios g_saved_tio;
+static int g_raw_on;
+
+static void term_restore(void) {
+    ui_done();
+    if (!g_raw_on) return;
+    static const char off[] = "\x1b[?2004l\x1b[>4m";
+    ssize_t w = write(STDOUT_FILENO, off, sizeof off - 1);
+    (void)w;
+    tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_tio);
+    g_raw_on = 0;
 }
 
-// Ask the terminal to wrap paste in ESC[200~ ... ESC[201~. Without this a
-// paste is indistinguishable from typing, and the line discipline submits every
-// pasted line on its own newline.
-static int g_paste_tty;
+static int term_raw(void) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 0;
+    if (tcgetattr(STDIN_FILENO, &g_saved_tio) < 0) return 0;
+    struct termios t = g_saved_tio;
+    t.c_lflag &= ~(ICANON | ECHO | IEXTEN);   // keep ISIG for Ctrl-C
+    t.c_iflag &= ~(IXON | ICRNL);             // let CR/LF arrive unchanged
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &t) < 0) return 0;
+    // Bracketed paste keeps a pasted article one message; modifyOtherKeys
+    // makes Shift/Ctrl+Enter distinguishable from plain Enter on terminals
+    // that support it (others simply keep Ctrl+J as the line break).
+    static const char on[] = "\x1b[?2004h\x1b[>4;2m";
+    ssize_t w = write(STDOUT_FILENO, on, sizeof on - 1);
+    (void)w;
+    g_raw_on = 1;
+    return 1;
+}
 
-static void paste_mode(int on) {
-    if (on && !(isatty(fileno(stdin)) && isatty(fileno(stdout)))) return;
-    g_paste_tty = on;
-    fputs(on ? "\x1b[?2004h" : "\x1b[?2004l", stdout);
+static int term_width(void) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
+    const char *c = getenv("COLUMNS");
+    int v = c ? atoi(c) : 0;
+    return v > 0 ? v : 80;
+}
+
+static int term_rows(void) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) return ws.ws_row;
+    const char *l = getenv("LINES");
+    int v = l ? atoi(l) : 0;
+    return v > 0 ? v : 24;
+}
+
+static void footer_draw_locked(void) {
+    if (!g_ui) return;
+    int rows = term_rows(), cols = term_width();
+    if (rows < 6 || cols < 20) return;
+
+    char body[640];
+    if (g_ui_hint[0]) {
+        snprintf(body, sizeof body, "%s", g_ui_hint);
+    } else if (g_thinking) {
+        static const char *fr[] = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+        double el = now_ms() - g_spin_t0;
+        int idx = (int)(el / 80.0) % 10;
+        snprintf(body, sizeof body, "%s thinking… %.1fs  |  %s  |  %s  |  ctx %d",
+                 fr[idx], el / 1000.0, g_ui_model, g_ui_backend, g_ui_ctx);
+    } else {
+        snprintf(body, sizeof body, "%s  |  %s  |  ctx %d  |  gen %ld tok  |  %.1f tok/s",
+                 g_ui_model, g_ui_backend, g_ui_ctx, g_ui_gen, g_ui_tps);
+    }
+    if ((int)strlen(body) > cols - 1) body[cols - 1] = 0;
+
+    char out[768];
+    int n = snprintf(out, sizeof out, "\x1b" "7\x1b[%d;1H\x1b[K%s\x1b" "8", rows, body);
+    if (n > 0) { ssize_t w = write(STDOUT_FILENO, out, (size_t)n); (void)w; }
+}
+
+static void footer_draw(void) {
+    pthread_mutex_lock(&g_out_mtx);
+    footer_draw_locked();
+    pthread_mutex_unlock(&g_out_mtx);
+}
+
+static void *spinner_fn(void *arg) {
+    (void)arg;
+    while (g_spin_run) {
+        footer_draw();
+        struct timespec ts = { 0, 80 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+static void ui_thinking_start(void) {
+    if (!g_ui) return;
+    g_thinking = 1;
+    g_spin_t0 = now_ms();
+    g_spin_run = 1;
+    g_spin_started = pthread_create(&g_spin_tid, NULL, spinner_fn, NULL) == 0;
+    if (!g_spin_started) g_spin_run = 0;
+    footer_draw();
+}
+
+static void ui_thinking_stop(void) {
+    if (!g_thinking && !g_spin_run) return;
+    g_thinking = 0;
+    g_spin_run = 0;
+    if (g_spin_started) { pthread_join(g_spin_tid, NULL); g_spin_started = 0; }
+    footer_draw();
+}
+
+static void ui_footer_update(long gen, double tps) {
+    if (!g_ui) return;
+    g_ui_gen = gen;
+    g_ui_tps = tps;
+    footer_draw();
+}
+
+static void ui_write_out(const char *s, size_t n) {
+    pthread_mutex_lock(&g_out_mtx);
+    fwrite(s, 1, n, stdout);
     fflush(stdout);
+    pthread_mutex_unlock(&g_out_mtx);
 }
 
-static void paste_mode_off(void) {
-    if (g_paste_tty) {
-        fputs("\x1b[?2004l", stdout);
-        fflush(stdout);
-        g_paste_tty = 0;
+// While the line starts with "/", turn the footer into a command palette.
+static void ui_hint(const char *buf, size_t len) {
+    if (!g_ui) return;
+    char hint[512] = "";
+    if (len > 0 && buf[0] == '/' &&
+        !memchr(buf, ' ', len) && !memchr(buf, '\n', len)) {
+        static const char *cmds[] = {
+            "/help", "/settings", "/session", "/clear", "/reset",
+            "/save", "/model", "/ctx", "/n", "/temp", "/topk", "/topp",
+            "/minp", "/repeat", "/repeat-n", "/seed", "/think", "/greedy",
+            "/raw", "/stats", "/sys", "/exit", "/quit", NULL
+        };
+        size_t o = 0;
+        o += (size_t)snprintf(hint + o, sizeof hint - o, "commands");
+        for (int i = 0; cmds[i] && o + 40 < sizeof hint; i++)
+            if (!strncmp(cmds[i], buf, len))
+                o += (size_t)snprintf(hint + o, sizeof hint - o, "  %s", cmds[i]);
+        if (o == 8) hint[0] = 0;   // no match: fall back to the status line
+    }
+    pthread_mutex_lock(&g_out_mtx);
+    memcpy(g_ui_hint, hint, sizeof g_ui_hint);
+    footer_draw_locked();
+    pthread_mutex_unlock(&g_out_mtx);
+}
+
+static void ui_init(Chat *c) {
+    if (!isatty(STDOUT_FILENO) || !isatty(STDIN_FILENO)) return;
+    g_ui_ctx = rt_n_ctx(c->rt);
+    g_ui_backend = rt_gpu_active(c->rt) ? "gpu" : "cpu";
+    const char *b = c->model ? strrchr(c->model, '/') : NULL;
+    b = b ? b + 1 : (c->model ? c->model : "model");
+    snprintf(g_ui_model, sizeof g_ui_model, "%s", b);
+    char *dot = strrchr(g_ui_model, '.');
+    if (dot && dot != g_ui_model) *dot = 0;
+    int rows = term_rows();
+    if (rows < 6) return;
+    char seq[64];
+    int n = snprintf(seq, sizeof seq, "\x1b[1;%dr\x1b[H", rows - 1);
+    ssize_t w = write(STDOUT_FILENO, seq, (size_t)n);
+    (void)w;
+    g_ui = 1;
+    footer_draw();
+}
+
+static void ui_done(void) {
+    if (!g_ui) return;
+    ui_thinking_stop();
+    pthread_mutex_lock(&g_out_mtx);
+    int rows = term_rows();
+    char seq[96];
+    int n = snprintf(seq, sizeof seq, "\x1b[?25h\x1b" "7\x1b[%d;1H\x1b[K\x1b" "8\x1b[r", rows);
+    ssize_t w = write(STDOUT_FILENO, seq, (size_t)n);
+    (void)w;
+    g_ui_hint[0] = 0;
+    g_ui = 0;
+    pthread_mutex_unlock(&g_out_mtx);
+}
+
+static unsigned char g_in[4096];
+static size_t g_in_n, g_in_i;
+
+// 1 = byte, 0 = EOF, -1 = error, -2 = interrupted by Ctrl-C.
+static int read_key(unsigned char *c) {
+    if (g_in_i < g_in_n) { *c = g_in[g_in_i++]; return 1; }
+    for (;;) {
+        ssize_t n = read(STDIN_FILENO, g_in, sizeof g_in);
+        if (n > 0) { g_in_i = 1; g_in_n = (size_t)n; *c = g_in[0]; return 1; }
+        if (n == 0) return 0;
+        if (errno == EINTR) {
+            if (g_intr) return -2;
+            continue;
+        }
+        return -1;
     }
 }
 
+// One-row, horizontally scrolling render. Keeping the editor on a single row
+// avoids fragile wrap arithmetic; a long paste scrolls around the cursor.
+static void draw_line(const LineEdit *e, const char *prompt) {
+    int w = term_width();
+    if (w < 16) w = 16;
+    size_t pw = le_visual_cols(prompt, strlen(prompt));
+    size_t avail = (size_t)w > pw + 1 ? (size_t)w - pw - 1 : 8;
+    size_t cur = le_visual_cols(e->buf, e->pos);
+    size_t start = cur >= avail ? cur - avail + 1 : 0;
+    size_t end = start + avail;
+
+    size_t i = 0, col = 0;
+    while (i < e->len && col < start) {
+        unsigned char b = (unsigned char)e->buf[i];
+        if (b == '\n' || (b & 0xC0) != 0x80) col++;
+        i++;
+        while (i < e->len && ((unsigned char)e->buf[i] & 0xC0) == 0x80) i++;
+    }
+
+    char *out = malloc((avail + 1) * 3 + 1);
+    if (!out) return;
+    size_t o = 0;
+    col = start;
+    while (i < e->len && col < end) {
+        unsigned char b = (unsigned char)e->buf[i];
+        if (b == '\n') {
+            out[o++] = (char)0xE2; out[o++] = (char)0x86; out[o++] = (char)0xB5;
+            i++; col++;
+        } else if ((b & 0xC0) == 0x80) {
+            i++;
+        } else {
+            size_t n = 1;
+            while (i + n < e->len && ((unsigned char)e->buf[i + n] & 0xC0) == 0x80) n++;
+            memcpy(out + o, e->buf + i, n);
+            o += n; i += n; col++;
+        }
+    }
+    out[o] = 0;
+
+    fputs("\r\x1b[K", stdout);
+    fputs(prompt, stdout);
+    fputs(out, stdout);
+    free(out);
+
+    size_t ccol = pw + (cur - start);
+    fputs("\r", stdout);
+    if (ccol) printf("\x1b[%zuC", ccol);
+    fflush(stdout);
+}
+
+static char *read_message_tty(const char *prompt) {
+    LineEdit e;
+    le_init(&e);
+    ui_hint("", 0);
+    draw_line(&e, prompt);
+    for (;;) {
+        unsigned char c;
+        int r = read_key(&c);
+        if (r == -2) {                       // Ctrl-C while editing: drop line
+            g_intr = 0;
+            fputs("^C\n", stdout);
+            le_reset(&e);
+            ui_hint("", 0);
+            draw_line(&e, prompt);
+            continue;
+        }
+        if (r <= 0) { le_free(&e); return NULL; }
+
+        if (le_feed(&e, c)) {
+            if (e.submit) {
+                fputc('\n', stdout);
+                fflush(stdout);
+                ui_hint("", 0);
+                char *line = le_take_line(&e);
+                le_free(&e);
+                return line;
+            }
+            if (e.eof) { fputc('\n', stdout); fflush(stdout); ui_hint("", 0); le_free(&e); return NULL; }
+            if (e.cancel) {
+                fputs("^C\n", stdout);
+                le_clear(&e);
+                le_reset(&e);
+                ui_hint("", 0);
+                draw_line(&e, prompt);
+                continue;
+            }
+        }
+        if (e.clear) { e.clear = 0; fputs("\x1b[2J\x1b[H", stdout); }
+        // A paste arrives in chunks; don't repaint for every byte inside it.
+        if (g_in_i >= g_in_n || !e.paste) {
+            ui_hint(e.buf ? e.buf : "", e.len);
+            draw_line(&e, prompt);
+        }
+    }
+}
+
+static char *read_message(const char *prompt, int tty) {
+    if (tty) return read_message_tty(prompt);
+    fputs(prompt, stdout);
+    fflush(stdout);
+    return chat_read_message(stdin);
+}
+
 static void repl(Chat *c) {
-    paste_mode(1);
-    atexit(paste_mode_off);
+    int tty = term_raw();
+    atexit(term_restore);
+    if (tty) ui_init(c);
     printf("kepler-llm chat (%s, ctx %d). /help for commands, /exit to quit.\n",
            rt_gpu_active(c->rt) ? "gpu" : "cpu", rt_n_ctx(c->rt));
     for (;;) {
-        printf("\n> "); fflush(stdout);
-        char *line = read_message();
+        printf("\n");
+        char *line = read_message("> ", tty);
         if (!line) {
             if (g_intr) { g_intr = 0; printf("\n"); continue; }
             break;
@@ -425,6 +774,7 @@ static void repl(Chat *c) {
         int pt = 0, gt = 0; double pms = 0, gms = 0, ttfb = -1;
         char *asst = NULL;
         printf("\nassistant: "); fflush(stdout);
+        ui_thinking_start();
         if (generate(c, pre, !c->raw, &asst, &pt, &pms, &gt, &gms, &ttfb)) {
             printf("\n[error: context full? use /reset]\n");
         } else {
@@ -437,6 +787,7 @@ static void repl(Chat *c) {
         g_intr = 0;
         free(asst); free(pre); free(line);
     }
+    term_restore();
 }
 
 static char *read_all_stdin(void) {
