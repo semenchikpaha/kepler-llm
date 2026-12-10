@@ -1,0 +1,51 @@
+// chat_config.h — persistent settings for tools/chat.
+//
+// Layered, read once at startup: built-in defaults, then the system file
+// (/etc/kepler/chat.conf or $KLLM_CHAT_SYS_CONFIG), then the user file
+// ($XDG_CONFIG_HOME/kepler/chat.conf or ~/.config/kepler/chat.conf, or
+// $KLLM_CHAT_CONFIG). Command-line flags still win. Writes go only to the
+// user file, atomically, so a system-wide file stays untouched.
+#ifndef KLLM_CHAT_CONFIG_H
+#define KLLM_CHAT_CONFIG_H
+#include <stdio.h>
+
+typedef struct {
+    char mode[16];        // chat | agent | plan
+    char model[512];      // default model; empty means "not set"
+    int  ctx;             // 0 = let the CLI/runtime decide
+
+    float temp, top_p, min_p, repeat_penalty;
+    int   top_k, repeat_last, n_predict;
+    int   seed_set;       // 1 when seed came from a file
+    unsigned long long seed;
+
+    int  think, stats, greedy, allow_tools;
+    int  max_steps;
+    int  mouse;           // click/wheel support at the prompt
+} ChatConfig;
+
+void chatc_defaults(ChatConfig *c);
+
+// builtin <- system <- user. Returns 0 always; missing files are not errors.
+int chatc_load(ChatConfig *c);
+
+// Same, but `base` supplies values below the files (the CLI fills it from
+// kepler.conf, so the engine config stays a fallback rather than being
+// shadowed by built-in chat defaults).
+int chatc_load_from(ChatConfig *c, const ChatConfig *base);
+
+// Resolved paths. Return 0 when the path fits, -1 when it is too long.
+int chatc_user_path(char *out, size_t cap);
+int chatc_sys_path(char *out, size_t cap);
+
+// Write the user file (creating directories). -1 on error.
+int chatc_save(const ChatConfig *c);
+
+// "key value" in place. Returns 0 when applied, 1 on an unknown key or a
+// value that the key does not accept (the struct is left unchanged).
+int chatc_set(ChatConfig *c, const char *key, const char *val);
+
+// Print every key and its current value as "key value" lines.
+void chatc_print(FILE *f, const ChatConfig *c);
+
+#endif

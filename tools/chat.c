@@ -5,6 +5,7 @@
 #include "clocksub.h"
 #include "chat.h"
 #include "agent_tools.h"
+#include "chat_config.h"
 #include "lineedit.h"
 #include "runtime.h"
 #include "think.h"
@@ -17,6 +18,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <termios.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <pthread.h>
 
@@ -26,6 +28,7 @@ static double now_ms(void) {
 }
 
 static volatile sig_atomic_t g_intr;
+static int g_raw_on;   // raw terminal mode is on (defined with the editor)
 
 static void on_sigint(int s) { (void)s; g_intr = 1; }
 
@@ -69,6 +72,7 @@ typedef struct {
     int allow_tools;             // --allow-tools: no approval prompt
     int max_steps;               // tool rounds per user turn
     unsigned approved;           // tools the user allowed for this session
+    ChatConfig cfg;              // settings file values (system + user)
 
     // conversation history (for /save)
     char **h_role, **h_text;
@@ -98,6 +102,58 @@ static void mode_bind(Chat *c) {
     snprintf(g_ui_mode, sizeof g_ui_mode, "%s", mode_name(c->mode));
 }
 
+static void hist_clear(Chat *c);
+static void mouse_set(int on);
+
+// Mirror the live session into the settings struct, so the panel shows what
+// the session actually uses (including command-line overrides).
+static void cfg_from_chat(Chat *c) {
+    ChatConfig *g = &c->cfg;
+    snprintf(g->mode, sizeof g->mode, "%s", mode_name(c->mode));
+    if (!c->greedy) g->temp = c->sp.temp;
+    g->top_k = c->sp.top_k;
+    g->top_p = c->sp.top_p;
+    g->min_p = c->sp.min_p;
+    g->repeat_penalty = c->sp.repeat_penalty;
+    g->repeat_last = c->sp.repeat_last;
+    g->n_predict = c->npred;
+    g->think = c->think;
+    g->stats = c->stats_on;
+    g->greedy = c->greedy;
+    g->allow_tools = c->allow_tools;
+    g->max_steps = c->max_steps;
+}
+
+// Apply the settings struct to the live session. A mode change resets the
+// context, exactly like /mode.
+static void chat_apply_cfg(Chat *c) {
+    ChatConfig *g = &c->cfg;
+    c->sp.temp = g->greedy ? 0.0f : g->temp;
+    c->sp.top_k = g->top_k;
+    c->sp.top_p = g->top_p;
+    c->sp.min_p = g->min_p;
+    c->sp.repeat_penalty = g->repeat_penalty;
+    c->sp.repeat_last = g->repeat_last;
+    if (g->seed_set) { c->sp.seed = g->seed; rt_seed(c->rt, g->seed); }
+    c->npred = g->n_predict;
+    c->think = g->think;
+    c->stats_on = g->stats;
+    c->greedy = g->greedy;
+    c->allow_tools = g->allow_tools;
+    c->max_steps = g->max_steps;
+    int m = !strcmp(g->mode, "agent") ? MODE_AGENT
+          : !strcmp(g->mode, "plan") ? MODE_PLAN : MODE_CHAT;
+    if (m != c->mode) {
+        c->mode = m;
+        mode_bind(c);
+        rt_reset(c->rt);
+        c->started = 0;
+        hist_clear(c);
+        printf("[mode=%s; context reset]\n", mode_name(m));
+    }
+    mouse_set(g->mouse);
+}
+
 static void usage(const char *a0) {
     fprintf(stderr,
         "usage: %s [options]        (no -p on a TTY -> interactive chat)\n"
@@ -122,9 +178,17 @@ static void usage(const char *a0) {
         "      --mode M         chat | agent | plan (default chat)\n"
         "      --allow-tools    run tools without asking (agent mode; scripts)\n"
         "      --max-steps N    tool rounds per turn (default 8)\n"
+        "      --settings       open the settings panel and exit (no model needed)\n"
         "      --repl           force the interactive loop even without a TTY\n"
         "      --no-stats       hide the per-turn stats line\n", a0);
 }
+
+static char *read_message(const char *prompt, int tty);
+static void cfg_from_chat(Chat *c);
+static void chat_apply_cfg(Chat *c);
+static int settings_panel(ChatConfig *c, int *saved);
+static void ui_done(void);
+static void ui_init(Chat *c);
 
 static void help(void) {
     printf(
@@ -147,7 +211,8 @@ static void help(void) {
       "  /ctx <int>       reload with a different context size\n"
       "  /save [path]     write the conversation as JSON\n"
       "  /session         show cumulative session stats\n"
-      "  /settings        show the current settings\n"
+      "  /settings        open the settings panel (s saves)\n"
+      "  /set key value   change one setting and save it\n"
       "  /mode chat|agent|plan  switch mode (resets context)\n"
       "  /reset /clear    drop the conversation (keeps settings)\n"
       "  /stats on|off    toggle the per-turn stats line\n"
@@ -506,17 +571,57 @@ static int handle_cmd(Chat *c, char *line) {
     } else if (!strcmp(cmd, "session")) {
         session_stats(c);
     } else if (!strcmp(cmd, "settings")) {
-        printf("[settings] model=%s backend=%s ctx=%d n_predict=%d mode=%s tools=%d\n"
-               "           temp=%.2f top_k=%d top_p=%.2f min_p=%.2f repeat=%.2f/%d seed=%llu\n"
-               "           think=%s raw=%s greedy=%s stats=%s allow_tools=%s\n",
-               c->model ? c->model : "", rt_gpu_active(c->rt) ? "gpu" : "cpu", c->ctx,
-               c->npred, mode_name(c->mode), c->ntools,
-               c->sp.temp, c->sp.top_k, c->sp.top_p, c->sp.min_p,
-               c->sp.repeat_penalty, c->sp.repeat_last,
-               (unsigned long long)c->sp.seed,
-               c->think ? "on" : "off", c->raw ? "on" : "off",
-               c->greedy ? "on" : "off", c->stats_on ? "on" : "off",
-               c->allow_tools ? "on" : "off");
+        char path[1024] = "";
+        chatc_user_path(path, sizeof path);
+        if (!g_raw_on) {
+            chatc_print(stdout, &c->cfg);
+            printf("[config: %s]\n", path);
+            return 0;
+        }
+        cfg_from_chat(c);
+        int saved = 0, was_ui = g_ui;
+        if (was_ui) ui_done();
+        int changed = settings_panel(&c->cfg, &saved);
+        chat_apply_cfg(c);
+        if (changed && !saved) saved = chatc_save(&c->cfg) == 0;
+        if (was_ui) ui_init(c);
+        printf("[settings %s%s; %s]\n", changed ? "updated" : "unchanged",
+               saved ? ", saved" : "", path);
+    } else if (!strcmp(cmd, "set")) {
+        char key[64] = "", val[512] = "";
+        if (*arg) {
+            char *sp = strchr(arg, ' ');
+            if (sp) {
+                *sp = 0;
+                snprintf(key, sizeof key, "%s", arg);
+                snprintf(val, sizeof val, "%s", sp + 1);
+            } else {
+                snprintf(key, sizeof key, "%s", arg);
+            }
+        }
+        char path[1024] = "";
+        chatc_user_path(path, sizeof path);
+        if (!key[0]) {
+            printf("[usage: /set key value]  keys: mode temp top_k top_p min_p "
+                   "repeat repeat_last n_predict think greedy stats allow_tools "
+                   "max_steps mouse model ctx seed\n");
+            return 0;
+        }
+        // Pull live /temp, /mode, ... values into the struct first, so applying
+        // the one key just changed does not revert them.
+        cfg_from_chat(c);
+        if (chatc_set(&c->cfg, key, val) != 0) {
+            printf("[unknown key or bad value: %s]\n", key);
+        } else {
+            if (!strcmp(key, "model") || !strcmp(key, "ctx")) {
+                printf("[%s=%s; takes effect on the next start]\n", key, val);
+            } else {
+                chat_apply_cfg(c);
+                printf("[%s=%s]\n", key, val);
+            }
+            if (chatc_save(&c->cfg) == 0) printf("[saved to %s]\n", path);
+            else printf("[could not write %s]\n", path);
+        }
     } else if (!strcmp(cmd, "mode")) {
         int m = !strcmp(arg, "agent") ? MODE_AGENT
               : !strcmp(arg, "plan") ? MODE_PLAN
@@ -527,6 +632,7 @@ static int handle_cmd(Chat *c, char *line) {
             printf("[mode=%s]\n", mode_name(m));
         } else {
             c->mode = m;
+            snprintf(c->cfg.mode, sizeof c->cfg.mode, "%s", mode_name(m));
             mode_bind(c);
             rt_reset(c->rt); c->started = 0; hist_clear(c);
             printf("[mode=%s; context reset]\n", mode_name(m));
@@ -587,9 +693,12 @@ static int handle_cmd(Chat *c, char *line) {
 static struct termios g_saved_tio;
 static int g_raw_on;
 
+static void mouse_set(int on);   // defined with the key reader below
+
 static void term_restore(void) {
     ui_done();
     if (!g_raw_on) return;
+    mouse_set(0);
     static const char off[] = "\x1b[?2004l\x1b[>4m";
     ssize_t w = write(STDOUT_FILENO, off, sizeof off - 1);
     (void)w;
@@ -706,9 +815,14 @@ static void ui_write_out(const char *s, size_t n) {
 }
 
 // While the line starts with "/", turn the footer into a command palette.
+// The rendered spans are kept so a click on the footer can pick one.
+static const char *g_hint_cmd[24];
+static int g_hint_col[24], g_hint_len[24], g_nhints;
+
 static void ui_hint(const char *buf, size_t len) {
     if (!g_ui) return;
     char hint[512] = "";
+    g_nhints = 0;
     if (len > 0 && buf[0] == '/' &&
         !memchr(buf, ' ', len) && !memchr(buf, '\n', len)) {
         static const char *cmds[] = {
@@ -719,10 +833,17 @@ static void ui_hint(const char *buf, size_t len) {
         };
         size_t o = 0;
         o += (size_t)snprintf(hint + o, sizeof hint - o, "commands");
-        for (int i = 0; cmds[i] && o + 40 < sizeof hint; i++)
-            if (!strncmp(cmds[i], buf, len))
-                o += (size_t)snprintf(hint + o, sizeof hint - o, "  %s", cmds[i]);
-        if (o == 8) hint[0] = 0;   // no match: fall back to the status line
+        for (int i = 0; cmds[i] && o + 40 < sizeof hint; i++) {
+            if (strncmp(cmds[i], buf, len)) continue;
+            o += (size_t)snprintf(hint + o, sizeof hint - o, "  %s", cmds[i]);
+            if (g_nhints < (int)(sizeof g_hint_cmd / sizeof g_hint_cmd[0])) {
+                g_hint_col[g_nhints] = (int)o - (int)strlen(cmds[i]);
+                g_hint_len[g_nhints] = (int)strlen(cmds[i]);
+                g_hint_cmd[g_nhints] = cmds[i];
+                g_nhints++;
+            }
+        }
+        if (!strcmp(hint, "commands")) { hint[0] = 0; g_nhints = 0; }
     }
     pthread_mutex_lock(&g_out_mtx);
     memcpy(g_ui_hint, hint, sizeof g_ui_hint);
@@ -773,23 +894,76 @@ static void ui_done(void) {
 static unsigned char g_in[4096];
 static size_t g_in_n, g_in_i;
 
-// 1 = byte, 0 = EOF, -1 = error, -2 = interrupted by Ctrl-C.
-static int read_key(unsigned char *c) {
-    if (g_in_i < g_in_n) { *c = g_in[g_in_i++]; return 1; }
+// SGR mouse reporting (ESC[?1000h + 1006h). Enabled only in raw mode and only
+// while the config asks for it; a click or wheel event is returned as
+// KEY_MOUSE with the button/x/y globals filled in.
+#define KEY_MOUSE (-3)
+static int g_mouse_on, g_mouse_b, g_mouse_x, g_mouse_y, g_mouse_release;
+
+static void mouse_set(int on) {
+    if (!g_raw_on || g_mouse_on == on) return;
+    const char *seq = on ? "\x1b[?1000h\x1b[?1006h" : "\x1b[?1000l\x1b[?1006l";
+    ssize_t w = write(STDOUT_FILENO, seq, strlen(seq));
+    (void)w;
+    g_mouse_on = on;
+}
+
+// 1 = data, 0 = EOF, -1 = error, -2 = interrupted by Ctrl-C.
+static int refill_keys(void) {
     for (;;) {
+        if (g_in_i < g_in_n) return 1;
         ssize_t n = read(STDIN_FILENO, g_in, sizeof g_in);
-        if (n > 0) { g_in_i = 1; g_in_n = (size_t)n; *c = g_in[0]; return 1; }
+        if (n > 0) { g_in_i = 0; g_in_n = (size_t)n; return 1; }
         if (n == 0) return 0;
-        if (errno == EINTR) {
-            if (g_intr) return -2;
-            continue;
-        }
+        if (errno == EINTR) { if (g_intr) return -2; continue; }
         return -1;
     }
 }
 
+// 1 = byte, 0 = EOF, -1 = error, -2 = interrupted by Ctrl-C, KEY_MOUSE.
+static int read_key(unsigned char *c) {
+    int r = refill_keys();
+    if (r <= 0) return r;
+    if (g_in[g_in_i] == 0x1b && g_in_i + 2 < g_in_n &&
+        g_in[g_in_i + 1] == '[' && g_in[g_in_i + 2] == '<') {
+        size_t j = g_in_i + 3;
+        int vals[3] = { 0, 0, 0 }, vi = 0, ok = 1;
+        while (j < g_in_n && g_in[j] != 'M' && g_in[j] != 'm') {
+            unsigned char ch = g_in[j];
+            if (ch == ';') { if (++vi > 2) { ok = 0; break; } }
+            else if (ch >= '0' && ch <= '9') vals[vi] = vals[vi] * 10 + (ch - '0');
+            else { ok = 0; break; }
+            j++;
+        }
+        if (ok && j < g_in_n) {
+            g_mouse_b = vals[0];
+            g_mouse_x = vals[1];
+            g_mouse_y = vals[2];
+            g_mouse_release = g_in[j] == 'm';
+            g_in_i = j + 1;
+            return KEY_MOUSE;
+        }
+        if (ok && j >= g_in_n) {
+            // A report split across reads: keep the prefix and read the rest.
+            size_t have = g_in_n - g_in_i;
+            memmove(g_in, g_in + g_in_i, have);
+            g_in_i = 0;
+            g_in_n = have;
+            ssize_t n = read(STDIN_FILENO, g_in + g_in_n, sizeof g_in - g_in_n);
+            if (n > 0) { g_in_n += (size_t)n; return read_key(c); }
+            if (n < 0 && errno == EINTR && !g_intr) return read_key(c);
+        }
+    }
+    *c = g_in[g_in_i++];
+    return 1;
+}
+
 // One-row, horizontally scrolling render. Keeping the editor on a single row
 // avoids fragile wrap arithmetic; a long paste scrolls around the cursor.
+// Geometry of the last prompt render, for click-to-cursor and palette clicks.
+static const char *g_draw_prompt;
+static size_t g_draw_pw, g_draw_start, g_draw_avail;
+
 static void draw_line(const LineEdit *e, const char *prompt) {
     int w = term_width();
     if (w < 16) w = 16;
@@ -798,6 +972,10 @@ static void draw_line(const LineEdit *e, const char *prompt) {
     size_t cur = le_visual_cols(e->buf, e->pos);
     size_t start = cur >= avail ? cur - avail + 1 : 0;
     size_t end = start + avail;
+    g_draw_prompt = prompt;
+    g_draw_pw = pw;
+    g_draw_start = start;
+    g_draw_avail = avail;
 
     size_t i = 0, col = 0;
     while (i < e->len && col < start) {
@@ -838,6 +1016,59 @@ static void draw_line(const LineEdit *e, const char *prompt) {
     fflush(stdout);
 }
 
+// Byte offset for a visual column in the line buffer (UTF-8 aware).
+static size_t pos_for_visual(const char *buf, size_t len, size_t vc) {
+    size_t i = 0, col = 0;
+    while (i < len && col < vc) {
+        unsigned char b = (unsigned char)buf[i];
+        if (b == '\n') { i++; col++; continue; }
+        i++;
+        while (i < len && ((unsigned char)buf[i] & 0xC0) == 0x80) i++;
+        col++;
+    }
+    return i;
+}
+
+// Replace the line contents as if typed; used by palette clicks.
+static void line_set(LineEdit *e, const char *s) {
+    e->len = 0;
+    e->pos = 0;
+    if (e->cap) e->buf[0] = 0;
+    for (const char *p = s; *p; p++) le_feed(e, (unsigned char)*p);
+}
+
+// Mouse at the prompt: footer picks a palette command, the input row moves the
+// cursor by click, and the wheel walks the input history.
+static int handle_mouse(LineEdit *e) {
+    if (!g_ui || !g_mouse_on) return 0;
+    int rows = term_rows();
+    int wheel = (g_mouse_b & 64) != 0;
+    if (wheel) {
+        const char *seq = (g_mouse_b & 3) == 0 ? "\x1b[A" : "\x1b[B";
+        for (; *seq; seq++) le_feed(e, (unsigned char)*seq);
+        return 1;
+    }
+    if (g_mouse_release || (g_mouse_b & 3) != 0) return 0;
+    if (g_mouse_y == rows && g_nhints > 0) {
+        int x = g_mouse_x - 1;
+        for (int i = 0; i < g_nhints; i++) {
+            if (x >= g_hint_col[i] && x < g_hint_col[i] + g_hint_len[i]) {
+                line_set(e, g_hint_cmd[i]);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (g_mouse_y == rows - 1) {
+        int x = g_mouse_x - 1;
+        if (x < 0 || (size_t)x < g_draw_pw) return 0;
+        size_t vc = g_draw_start + ((size_t)x - g_draw_pw);
+        e->pos = pos_for_visual(e->buf, e->len, vc);
+        return 1;
+    }
+    return 0;
+}
+
 static char *read_message_tty(const char *prompt) {
     LineEdit e;
     le_init(&e);
@@ -846,6 +1077,10 @@ static char *read_message_tty(const char *prompt) {
     for (;;) {
         unsigned char c;
         int r = read_key(&c);
+        if (r == KEY_MOUSE) {
+            if (handle_mouse(&e)) { ui_hint(e.buf, e.len); draw_line(&e, prompt); }
+            continue;
+        }
         if (r == -2) {                       // Ctrl-C while editing: drop line
             g_intr = 0;
             fputs("^C\n", stdout);
@@ -882,6 +1117,230 @@ static char *read_message_tty(const char *prompt) {
             draw_line(&e, prompt);
         }
     }
+}
+
+// ---- settings panel --------------------------------------------------------
+// A floating list drawn over the bottom rows (the transcript above stays
+// visible). Written in the same spirit as the command palette: arrows move,
+// Enter toggles, the wheel changes the selected value, clicks select a row.
+
+typedef struct {
+    const char *key;
+    const char *label;
+    int kind;                    // 0 mode, 1 float, 2 int, 3 bool
+    float fmin, fmax, fstep;
+    int imin, imax, istep;
+} SRow;
+
+static const SRow g_srows[] = {
+    { "mode",        "mode",                0, 0, 0, 0, 0, 0, 0 },
+    { "temp",        "temperature",         1, 0.0f, 2.0f, 0.05f, 0, 0, 0 },
+    { "top_k",       "top_k",               2, 0, 0, 0, 0, 1000, 1 },
+    { "top_p",       "top_p",               1, 0.0f, 1.0f, 0.05f, 0, 0, 0 },
+    { "min_p",       "min_p",               1, 0.0f, 1.0f, 0.01f, 0, 0, 0 },
+    { "repeat",      "repeat penalty",      1, 0.0f, 4.0f, 0.01f, 0, 0, 0 },
+    { "repeat_last", "repeat last N",       2, 0, 0, 0, 0, 4096, 8 },
+    { "n_predict",   "max new tokens",      2, 0, 0, 0, 0, 32768, 16 },
+    { "think",       "show thinking",       3, 0, 0, 0, 0, 0, 0 },
+    { "greedy",      "greedy sampling",     3, 0, 0, 0, 0, 0, 0 },
+    { "stats",       "stats line",          3, 0, 0, 0, 0, 0, 0 },
+    { "allow_tools", "tools without asking",3, 0, 0, 0, 0, 0, 0 },
+    { "max_steps",   "tool rounds per turn",2, 0, 0, 0, 1, 64, 1 },
+    { "mouse",       "mouse",               3, 0, 0, 0, 0, 0, 0 },
+};
+
+#define SROW_N ((int)(sizeof g_srows / sizeof g_srows[0]))
+
+static float *sfloat(ChatConfig *c, const char *k) {
+    if (!strcmp(k, "temp")) return &c->temp;
+    if (!strcmp(k, "top_p")) return &c->top_p;
+    if (!strcmp(k, "min_p")) return &c->min_p;
+    if (!strcmp(k, "repeat")) return &c->repeat_penalty;
+    return NULL;
+}
+
+static int *sint(ChatConfig *c, const char *k) {
+    if (!strcmp(k, "top_k")) return &c->top_k;
+    if (!strcmp(k, "repeat_last")) return &c->repeat_last;
+    if (!strcmp(k, "n_predict")) return &c->n_predict;
+    if (!strcmp(k, "max_steps")) return &c->max_steps;
+    return NULL;
+}
+
+static int *sbool(ChatConfig *c, const char *k) {
+    if (!strcmp(k, "think")) return &c->think;
+    if (!strcmp(k, "greedy")) return &c->greedy;
+    if (!strcmp(k, "stats")) return &c->stats;
+    if (!strcmp(k, "allow_tools")) return &c->allow_tools;
+    if (!strcmp(k, "mouse")) return &c->mouse;
+    return NULL;
+}
+
+static void srow_text(const ChatConfig *c, int row, char *out, size_t cap) {
+    const SRow *r = &g_srows[row];
+    if (r->kind == 0) {
+        snprintf(out, cap, "%s", c->mode);
+    } else if (r->kind == 1) {
+        float *p = sfloat((ChatConfig *)c, r->key);
+        snprintf(out, cap, "%.2f", p ? *p : 0.0f);
+    } else if (r->kind == 2) {
+        int *p = sint((ChatConfig *)c, r->key);
+        if (!strcmp(r->key, "n_predict") && p && *p == 0) snprintf(out, cap, "unlimited");
+        else snprintf(out, cap, "%d", p ? *p : 0);
+    } else {
+        int *p = sbool((ChatConfig *)c, r->key);
+        snprintf(out, cap, "%s", p && *p ? "on" : "off");
+    }
+}
+
+static void srow_step(ChatConfig *c, int row, int dir) {
+    const SRow *r = &g_srows[row];
+    if (r->kind == 0) {
+        const char *order[3] = { "chat", "agent", "plan" };
+        int at = 0;
+        for (int i = 0; i < 3; i++) if (!strcmp(c->mode, order[i])) at = i;
+        at = (at + dir + 3) % 3;
+        snprintf(c->mode, sizeof c->mode, "%s", order[at]);
+    } else if (r->kind == 1) {
+        float *p = sfloat(c, r->key);
+        if (!p) return;
+        *p += (float)dir * r->fstep;
+        if (*p < r->fmin) *p = r->fmin;
+        if (*p > r->fmax) *p = r->fmax;
+    } else if (r->kind == 2) {
+        int *p = sint(c, r->key);
+        if (!p) return;
+        *p += dir * r->istep;
+        if (*p < r->imin) *p = r->imin;
+        if (*p > r->imax) *p = r->imax;
+    }
+}
+
+static void srow_toggle(ChatConfig *c, int row) {
+    const SRow *r = &g_srows[row];
+    if (r->kind == 0) srow_step(c, row, 1);
+    else if (r->kind == 3) {
+        int *p = sbool(c, r->key);
+        if (p) *p = !*p;
+    }
+}
+
+static int panel_height(void) { return SROW_N + 5; }
+
+static void panel_draw(const ChatConfig *c, int sel, const char *path,
+                       const char *status) {
+    int rows = term_rows();
+    int h = panel_height();
+    int top = rows - h + 1;
+    if (top < 1) top = 1;
+    printf("\x1b[?25l");
+    for (int i = 0; i < h; i++) {
+        printf("\x1b[%d;1H\x1b[K", top + i);
+        if (i == 0) {
+            printf(" Settings  \x1b[2m%s\x1b[0m", path);
+        } else if (i == 1 || i == 2 + SROW_N) {
+            printf("\x1b[2m");
+            for (int k = 0; k < term_width() - 1; k++) putchar('-');
+            printf("\x1b[0m");
+        } else if (i >= 2 && i < 2 + SROW_N) {
+            int row = i - 2;
+            char val[64];
+            srow_text(c, row, val, sizeof val);
+            if (row == sel) printf("\x1b[7m > ");
+            else printf("   ");
+            printf("%-22s %-16s", g_srows[row].label, val);
+            if (row == sel) printf("\x1b[0m");
+        } else if (i == 3 + SROW_N) {
+            printf("\x1b[2m arrows: move/change   enter: toggle   "
+                   "s: save   esc: close (saves)\x1b[0m");
+        } else {
+            printf("\x1b[2m %s\x1b[0m", status);
+        }
+    }
+    fflush(stdout);
+}
+
+// Short follow-up read for escape sequences; a lone Esc must not block.
+static int key_timeout(unsigned char *c, int ms) {
+    if (g_in_i < g_in_n) { *c = g_in[g_in_i++]; return 1; }
+    struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
+    int pr = poll(&p, 1, ms);
+    if (pr <= 0) return pr;
+    return read_key(c);
+}
+
+// Returns 1 when a value changed. `saved` tells whether 's' wrote the file.
+static int settings_panel(ChatConfig *c, int *saved) {
+    if (!g_raw_on) return 0;
+    int rows = term_rows();
+    if (rows < panel_height() + 2) {
+        printf("[terminal too small for the settings panel; use /settings in a "
+               "larger window]\n");
+        return 0;
+    }
+    char path[1024] = "";
+    chatc_user_path(path, sizeof path);
+    int sel = 0, changed = 0;
+    char status[256];
+    snprintf(status, sizeof status,
+             "changes apply on close and are saved (s saves now)");
+    *saved = 0;
+    mouse_set(1);
+
+    for (;;) {
+        panel_draw(c, sel, path, status);
+        unsigned char k;
+        int r = read_key(&k);
+        if (r == KEY_MOUSE) {
+            int top = term_rows() - panel_height() + 1;
+            if (g_mouse_b & 64) {
+                srow_step(c, sel, (g_mouse_b & 3) == 0 ? 1 : -1);
+                changed = 1;
+            } else if (!g_mouse_release && (g_mouse_b & 3) == 0) {
+                int idx = g_mouse_y - (top + 2);
+                if (idx >= 0 && idx < SROW_N) {
+                    if (idx == sel) { srow_toggle(c, idx); changed = 1; }
+                    else sel = idx;
+                }
+            }
+            continue;
+        }
+        if (r <= 0) break;
+        if (k == 0x1b) {
+            unsigned char k2 = 0, k3 = 0;
+            if (key_timeout(&k2, 30) == 1 && k2 == '[' && key_timeout(&k3, 30) == 1) {
+                if (k3 == 'A' && sel > 0) sel--;
+                else if (k3 == 'B' && sel < SROW_N - 1) sel++;
+                else if (k3 == 'C') { srow_step(c, sel, 1); changed = 1; }
+                else if (k3 == 'D') { srow_step(c, sel, -1); changed = 1; }
+                continue;
+            }
+            break;                       // lone Esc closes
+        }
+        if (k == 'q' || k == 'Q') break;
+        if (k == 's' || k == 'S') {
+            if (chatc_save(c) == 0) {
+                *saved = 1;
+                snprintf(status, sizeof status, "saved to %s", path);
+            } else {
+                snprintf(status, sizeof status, "error: could not write %s", path);
+            }
+            continue;
+        }
+        if (k == 'j' && sel < SROW_N - 1) { sel++; continue; }
+        if (k == 'k' && sel > 0) { sel--; continue; }
+        if (k == 'h') { srow_step(c, sel, -1); changed = 1; continue; }
+        if (k == 'l') { srow_step(c, sel, 1); changed = 1; continue; }
+        if (k == '\t') { sel = (sel + 1) % SROW_N; continue; }
+        if (k == '\r' || k == '\n' || k == ' ') { srow_toggle(c, sel); changed = 1; continue; }
+    }
+
+    int top = term_rows() - panel_height() + 1;
+    printf("\x1b[?25h");
+    for (int i = 0; i < panel_height(); i++) printf("\x1b[%d;1H\x1b[K", top + i);
+    printf("\x1b[%d;1H", term_rows());
+    fflush(stdout);
+    return changed;
 }
 
 static char *read_message(const char *prompt, int tty) {
@@ -949,6 +1408,9 @@ static void run_turn(Chat *c, const char *line) {
         // Agent replies stream too, but hold back tool-call markup so a call
         // turns into a card instead of leaking <tool_call> into the terminal.
         int hold_markup = c->mode != MODE_CHAT && !c->raw;
+        // Release the mouse while tokens stream: the terminal's own wheel
+        // scrollback keeps working and no reports pile up in the input buffer.
+        mouse_set(0);
         if (generate(c, pre, !c->raw, 1, hold_markup, &asst, &shown,
                      &pt, &pms, &gt, &gms, &tf)) {
             printf("\n[error: context full? use /reset]\n");
@@ -1066,12 +1528,14 @@ static void run_turn(Chat *c, const char *line) {
     printf("\n");
     print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
     free(pre);
+    mouse_set(c->cfg.mouse);
 }
 
 static void repl(Chat *c) {
     int tty = term_raw();
     atexit(term_restore);
     if (tty) ui_init(c);
+    if (tty) mouse_set(c->cfg.mouse);
     printf("kepler-llm chat (%s, ctx %d, mode %s). /help for commands, /exit to quit.\n",
            rt_gpu_active(c->rt) ? "gpu" : "cpu", rt_n_ctx(c->rt), mode_name(c->mode));
     for (;;) {
@@ -1122,10 +1586,25 @@ int main(int argc, char **argv) {
         setenv("KLLM_THREADS", tb, 1);
     }
 
+    ChatConfig base;
+    chatc_defaults(&base);
+    snprintf(base.model, sizeof base.model, "%s", kc.model);
+    base.ctx = kc.ctx;
+    base.temp = kc.temp;
+    base.top_k = kc.top_k;
+    base.top_p = kc.top_p;
+    base.min_p = kc.min_p;
+    base.repeat_penalty = kc.repeat_penalty;
+    base.repeat_last = kc.repeat_last;
+    base.n_predict = kc.n_predict;
+    ChatConfig cfg;
+    chatc_load_from(&cfg, &base);
+
     const char *model = getenv("KLLM_MODEL");
+    if (!model && cfg.model[0]) model = cfg.model;
     if (!model && kc.model[0]) model = kc.model;
     const char *prompt = NULL, *sys = NULL;
-    int repl_forced = 0, ctx = kc.ctx;
+    int repl_forced = 0, ctx = kc.ctx, settings_only = 0;
 
     Chat c; memset(&c, 0, sizeof c);
     setvbuf(stdin, NULL, _IONBF, 0);   // exec must not lose buffered input
@@ -1133,6 +1612,7 @@ int main(int argc, char **argv) {
     c.mode = MODE_CHAT;
     c.max_steps = 8;
     c.cmode = CHAT_MODE_QWEN;
+    c.cfg = cfg;
     c.sp.temp = kc.temp;
     c.sp.top_k = kc.top_k;
     c.sp.top_p = kc.top_p;
@@ -1142,6 +1622,25 @@ int main(int argc, char **argv) {
     c.sp.seed = kc.seed;
     c.npred = kc.n_predict;
     c.stats_on = 1;
+
+    // chat.conf sits between kepler.conf and the command line.
+    c.sp.temp = cfg.temp;
+    c.sp.top_k = cfg.top_k;
+    c.sp.top_p = cfg.top_p;
+    c.sp.min_p = cfg.min_p;
+    c.sp.repeat_penalty = cfg.repeat_penalty;
+    c.sp.repeat_last = cfg.repeat_last;
+    if (cfg.seed_set) c.sp.seed = cfg.seed;
+    c.npred = cfg.n_predict;
+    c.think = cfg.think;
+    c.greedy = cfg.greedy;
+    if (c.greedy) c.sp.temp = 0.0f;
+    c.stats_on = cfg.stats;
+    c.allow_tools = cfg.allow_tools;
+    c.max_steps = cfg.max_steps;
+    if (!strcmp(cfg.mode, "agent")) c.mode = MODE_AGENT;
+    else if (!strcmp(cfg.mode, "plan")) c.mode = MODE_PLAN;
+    if (cfg.ctx > 0) ctx = cfg.ctx;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -1174,10 +1673,35 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--allow-tools"))                   { c.allow_tools = 1; }
         else if (!strcmp(a, "--max-steps"))                     { c.max_steps = atoi(v); if (c.max_steps < 1) c.max_steps = 8; i++; }
         else if (!strcmp(a, "--repl"))                          { repl_forced = 1; }
+        else if (!strcmp(a, "--settings"))                      { settings_only = 1; }
         else if (!strcmp(a, "--no-stats"))                      { c.stats_on = 0; }
         else if (!strcmp(a, "--config") && i + 1 < argc)        { i++; }
         else if (!strcmp(a, "-h") || !strcmp(a, "--help"))      { usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown argument: %s\n", a); usage(argv[0]); return 1; }
+    }
+
+    // Reflect command-line overrides in the settings struct, so the panel
+    // shows what this session actually uses.
+    cfg_from_chat(&c);
+
+    if (settings_only) {
+        ChatConfig g;
+        chatc_load_from(&g, &base);
+        char path[1024] = "";
+        chatc_user_path(path, sizeof path);
+        if (!term_raw()) {
+            chatc_print(stdout, &g);
+            printf("[config: %s]\n", path);
+            return 0;
+        }
+        printf("kepler-llm settings\n");
+        int saved = 0;
+        int changed = settings_panel(&g, &saved);
+        if (changed && !saved) saved = chatc_save(&g) == 0;
+        term_restore();
+        printf("[settings %s%s; %s]\n", changed ? "updated" : "unchanged",
+               saved ? ", saved" : "", path);
+        return 0;
     }
 
     if (!model) {

@@ -55,6 +55,8 @@ OBJ_MODEL := $(SRC_MODEL:.c=.o)
 LINEEDIT_OBJ := src/lineedit.o
 # Local agent tools (filesystem and shell) for tools/chat; also frontend-only.
 AGENT_OBJ := src/agent_tools.o
+# Chat settings (system + user files); also frontend-only.
+CHATCFG_OBJ := src/chat_config.o
 
 # ---- libkepler (stage 0) -----------------------------------------------
 # A shared/static library around the current Runtime. PIC objects are built
@@ -83,7 +85,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools tests/test_chat_config
 
 OPS_PTX := kernels/ops.ptx
 
@@ -199,6 +201,9 @@ tests/test_lineedit: tests/test_lineedit.c src/lineedit.o
 tests/test_agent_tools: tests/test_agent_tools.c $(AGENT_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+tests/test_chat_config: tests/test_chat_config.c $(CHATCFG_OBJ)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 tests/test_repack_band: tests/test_repack_band.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $< $(OBJ_MODEL) $(OBJ_CORE) $(LDLIBS)
 
@@ -268,7 +273,7 @@ tools/sweep_model: tools/sweep_model.c $(OBJ_MODEL) $(OBJ_CORE)
 tools/tokenize: tools/tokenize.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/chat: tools/chat.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ)
+tools/chat: tools/chat.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/serve: tools/serve.c $(OBJ_MODEL) $(OBJ_CORE)
@@ -409,6 +414,7 @@ test: all tests/test_kepler_cpp
 	./tests/test_chat
 	./tests/test_lineedit
 	./tests/test_agent_tools
+	./tests/test_chat_config
 	./tests/test_sampler
 	./tests/test_embed "$(MODEL)"
 	./tests/test_snapshot "$(MODEL)"
@@ -482,7 +488,15 @@ install: all lib
 	@for t in kepler chat serve engine tokenize; do \
 	    ln -sfn "$$(realpath -m --relative-to=$(PREFIX)/bin $(LIBDIR)/bin/$$t)" "$(PREFIX)/bin/$$t"; \
 	done
+	@mkdir -p $(PREFIX)/share/applications $(PREFIX)/share/icons/hicolor/scalable/apps
+	cp contrib/kepler-chat.desktop contrib/kepler-settings.desktop $(PREFIX)/share/applications/
+	cp contrib/kepler.svg $(PREFIX)/share/icons/hicolor/scalable/apps/kepler.svg
+	@command -v update-desktop-database >/dev/null 2>&1 && \
+	    update-desktop-database $(PREFIX)/share/applications >/dev/null 2>&1 || true
+	@command -v gtk-update-icon-cache >/dev/null 2>&1 && \
+	    gtk-update-icon-cache -q -t $(PREFIX)/share/icons/hicolor >/dev/null 2>&1 || true
 	@echo "installed into $(LIBDIR); binaries linked from $(PREFIX)/bin"
+	@echo "desktop entries in $(PREFIX)/share/applications"
 	@echo "libkepler: pkg-config --define-prefix --cflags --libs $(LIBDIR)/lib/pkgconfig/kepler.pc"
 
 # Relocatable prebuilt archive for the release workflow and install.sh.
@@ -502,6 +516,9 @@ release-tarball: all lib
 uninstall:
 	rm -f $(PREFIX)/bin/kepler $(PREFIX)/bin/chat $(PREFIX)/bin/serve \
 	      $(PREFIX)/bin/engine $(PREFIX)/bin/tokenize
+	rm -f $(PREFIX)/share/applications/kepler-chat.desktop \
+	      $(PREFIX)/share/applications/kepler-settings.desktop \
+	      $(PREFIX)/share/icons/hicolor/scalable/apps/kepler.svg
 	rm -rf $(LIBDIR)
 
 .PHONY: dist release-tarball

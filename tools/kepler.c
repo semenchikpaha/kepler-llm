@@ -63,6 +63,7 @@ static void help(FILE *f) {
 "\n"
 "chat options (after `kepler chat`):\n"
 "  --mode chat|agent|plan   --allow-tools   --max-steps N   -n N   --greedy\n"
+"  --settings (edit ~/.config/kepler/chat.conf; no model needed)\n"
 "\n"
 "start options:\n"
 "  --port N   --ctx N   --idle SEC   --foreground, -f\n"
@@ -532,6 +533,24 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
         else if (npass < (int)(sizeof pass / sizeof pass[0])) pass[npass++] = argv[i];
     }
     c->ctx = ctx;
+
+    // `kepler chat --settings` edits the settings file and needs no model.
+    if (chat) {
+        int settings_only = 0;
+        for (int i = 0; i < npass; i++)
+            if (!strcmp(pass[i], "--settings")) settings_only = 1;
+        if (settings_only) {
+            char binpath[4200];
+            const char *slash = strrchr(g_exe, '/');
+            if (slash) snprintf(binpath, sizeof binpath, "%.*s/chat", (int)(slash - g_exe), g_exe);
+            else snprintf(binpath, sizeof binpath, "./tools/chat");
+            char *args[3] = { binpath, "--settings", NULL };
+            execv(binpath, args);
+            perror(binpath);
+            return 1;
+        }
+    }
+
     char *path = resolve_model(c, arg, 1);
     if (!path) return 1;
     if (ctx <= 0) {

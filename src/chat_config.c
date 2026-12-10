@@ -1,0 +1,259 @@
+// chat_config.c — layered settings for the terminal chat (frontend code).
+#include "chat_config.h"
+#include <ctype.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CFG_MAX_BYTES (64 * 1024)
+
+static const char *home_dir(void) {
+    const char *h = getenv("HOME");
+    return h && *h ? h : "";
+}
+
+static void expand_tilde(const char *in, char *out, size_t cap) {
+    if (in[0] == '~' && (in[1] == 0 || in[1] == '/'))
+        snprintf(out, cap, "%s%s", home_dir(), in + 1);
+    else
+        snprintf(out, cap, "%s", in);
+}
+
+int chatc_user_path(char *out, size_t cap) {
+    const char *e = getenv("KLLM_CHAT_CONFIG");
+    if (e && *e) return snprintf(out, cap, "%s", e) < (int)cap - 1 ? 0 : -1;
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    int n;
+    if (xdg && *xdg) n = snprintf(out, cap, "%s/kepler/chat.conf", xdg);
+    else n = snprintf(out, cap, "%s/.config/kepler/chat.conf", home_dir());
+    return n > 0 && (size_t)n < cap - 1 ? 0 : -1;
+}
+
+int chatc_sys_path(char *out, size_t cap) {
+    const char *e = getenv("KLLM_CHAT_SYS_CONFIG");
+    int n = snprintf(out, cap, "%s", e && *e ? e : "/etc/kepler/chat.conf");
+    return n > 0 && (size_t)n < cap - 1 ? 0 : -1;
+}
+
+void chatc_defaults(ChatConfig *c) {
+    memset(c, 0, sizeof *c);
+    snprintf(c->mode, sizeof c->mode, "chat");
+    c->temp = 0.70f;
+    c->top_k = 40;
+    c->top_p = 0.95f;
+    c->min_p = 0.05f;
+    c->repeat_penalty = 1.05f;
+    c->repeat_last = 64;
+    c->n_predict = 1024;
+    c->max_steps = 8;
+    c->stats = 1;
+    c->mouse = 1;
+}
+
+// ---- values ---------------------------------------------------------------
+
+static char *trim(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
+                     s[n - 1] == '\r' || s[n - 1] == '\n')) s[--n] = 0;
+    return s;
+}
+
+static int parse_bool(const char *v, int *out) {
+    if (!strcmp(v, "on") || !strcmp(v, "1") || !strcmp(v, "yes") || !strcmp(v, "true")) { *out = 1; return 0; }
+    if (!strcmp(v, "off") || !strcmp(v, "0") || !strcmp(v, "no") || !strcmp(v, "false")) { *out = 0; return 0; }
+    return -1;
+}
+
+static int parse_int(const char *v, int min, int *out) {
+    char buf[64];
+    snprintf(buf, sizeof buf, "%s", v);
+    char *s = trim(buf);
+    if (!*s) return -1;
+    char *end = NULL;
+    errno = 0;
+    long n = strtol(s, &end, 10);
+    if (errno || !end || end == s || *end || n < min || n > INT32_MAX) return -1;
+    *out = (int)n;
+    return 0;
+}
+
+static int parse_float(const char *v, float min, float max, float *out) {
+    char buf[64];
+    snprintf(buf, sizeof buf, "%s", v);
+    char *s = trim(buf);
+    if (!*s) return -1;
+    char *end = NULL;
+    errno = 0;
+    double d = strtod(s, &end);
+    if (errno || !end || end == s || *end || d < min || d > max) return -1;
+    *out = (float)d;
+    return 0;
+}
+
+// Returns 0 when applied, 1 on unknown key or bad value.
+static int set_kv(ChatConfig *c, const char *key, const char *val) {
+    if (!strcmp(key, "mode")) {
+        if (strcmp(val, "chat") && strcmp(val, "agent") && strcmp(val, "plan")) return 1;
+        snprintf(c->mode, sizeof c->mode, "%s", val);
+    } else if (!strcmp(key, "model")) {
+        expand_tilde(val, c->model, sizeof c->model);
+    } else if (!strcmp(key, "ctx")) {
+        return parse_int(val, 0, &c->ctx);
+    } else if (!strcmp(key, "temp")) {
+        return parse_float(val, 0.0f, 100.0f, &c->temp);
+    } else if (!strcmp(key, "top_k")) {
+        return parse_int(val, 0, &c->top_k);
+    } else if (!strcmp(key, "top_p")) {
+        return parse_float(val, 0.0f, 1.0f, &c->top_p);
+    } else if (!strcmp(key, "min_p")) {
+        return parse_float(val, 0.0f, 1.0f, &c->min_p);
+    } else if (!strcmp(key, "repeat")) {
+        return parse_float(val, 0.0f, 100.0f, &c->repeat_penalty);
+    } else if (!strcmp(key, "repeat_last")) {
+        return parse_int(val, 0, &c->repeat_last);
+    } else if (!strcmp(key, "n_predict")) {
+        return parse_int(val, 0, &c->n_predict);
+    } else if (!strcmp(key, "seed")) {
+        char buf[64];
+        snprintf(buf, sizeof buf, "%s", val);
+        char *s = trim(buf);
+        char *end = NULL;
+        errno = 0;
+        unsigned long long n = strtoull(s, &end, 10);
+        if (!*s || *s == '-' || errno || !end || end == s || *end) return 1;
+        c->seed = n;
+        c->seed_set = 1;
+    } else if (!strcmp(key, "think")) {
+        return parse_bool(val, &c->think);
+    } else if (!strcmp(key, "stats")) {
+        return parse_bool(val, &c->stats);
+    } else if (!strcmp(key, "greedy")) {
+        return parse_bool(val, &c->greedy);
+    } else if (!strcmp(key, "allow_tools")) {
+        return parse_bool(val, &c->allow_tools);
+    } else if (!strcmp(key, "max_steps")) {
+        return parse_int(val, 1, &c->max_steps);
+    } else if (!strcmp(key, "mouse")) {
+        return parse_bool(val, &c->mouse);
+    } else {
+        return 1;
+    }
+    return 0;
+}
+
+int chatc_set(ChatConfig *c, const char *key, const char *val) {
+    if (!c || !key || !val) return 1;
+    return set_kv(c, key, val) == 0 ? 0 : 1;
+}
+
+// ---- files ----------------------------------------------------------------
+
+static int load_file(ChatConfig *c, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 1;
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    long total = 0;
+    while ((n = getline(&line, &cap, f)) >= 0) {
+        total += n;
+        if (total > CFG_MAX_BYTES) break;
+        char *s = trim(line);
+        if (!*s || *s == '#' || *s == ';') continue;
+        char *sep = s;
+        while (*sep && *sep != ' ' && *sep != '\t' && *sep != '=') sep++;
+        char key[64];
+        size_t kl = (size_t)(sep - s);
+        if (kl == 0 || kl >= sizeof key) continue;
+        memcpy(key, s, kl);
+        key[kl] = 0;
+        char *val = sep;
+        while (*val == ' ' || *val == '\t') val++;
+        if (*val == '=') val++;
+        val = trim(val);
+        set_kv(c, key, val);       // unknown keys are ignored on load
+    }
+    free(line);
+    fclose(f);
+    return 0;
+}
+
+int chatc_load(ChatConfig *c) {
+    return chatc_load_from(c, NULL);
+}
+
+int chatc_load_from(ChatConfig *c, const ChatConfig *base) {
+    if (!c) return -1;
+    if (base) *c = *base;
+    else chatc_defaults(c);
+    char path[1024];
+    if (chatc_sys_path(path, sizeof path) == 0) load_file(c, path);
+    if (chatc_user_path(path, sizeof path) == 0) load_file(c, path);
+    return 0;
+}
+
+static int mkparents(const char *path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(tmp, 0755) && errno != EEXIST) return -1;
+        *p = '/';
+    }
+    return 0;
+}
+
+int chatc_save(const ChatConfig *c) {
+    char path[1024];
+    if (!c || chatc_user_path(path, sizeof path)) return -1;
+    if (mkparents(path)) return -1;
+
+    char tmp[1100];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return -1;
+    int bad = 0;
+    bad |= fprintf(f, "# kepler chat settings — written by /settings and /set\n") < 0;
+    if (c->model[0]) bad |= fprintf(f, "model %s\n", c->model) < 0;
+    bad |= fprintf(f, "mode %s\n", c->mode) < 0;
+    bad |= fprintf(f, "ctx %d\n", c->ctx) < 0;
+    bad |= fprintf(f, "temp %g\n", c->temp) < 0;
+    bad |= fprintf(f, "top_k %d\n", c->top_k) < 0;
+    bad |= fprintf(f, "top_p %g\n", c->top_p) < 0;
+    bad |= fprintf(f, "min_p %g\n", c->min_p) < 0;
+    bad |= fprintf(f, "repeat %g\n", c->repeat_penalty) < 0;
+    bad |= fprintf(f, "repeat_last %d\n", c->repeat_last) < 0;
+    bad |= fprintf(f, "n_predict %d\n", c->n_predict) < 0;
+    if (c->seed_set) bad |= fprintf(f, "seed %llu\n", c->seed) < 0;
+    bad |= fprintf(f, "think %s\n", c->think ? "on" : "off") < 0;
+    bad |= fprintf(f, "stats %s\n", c->stats ? "on" : "off") < 0;
+    bad |= fprintf(f, "greedy %s\n", c->greedy ? "on" : "off") < 0;
+    bad |= fprintf(f, "allow_tools %s\n", c->allow_tools ? "on" : "off") < 0;
+    bad |= fprintf(f, "max_steps %d\n", c->max_steps) < 0;
+    bad |= fprintf(f, "mouse %s\n", c->mouse ? "on" : "off") < 0;
+    if (fflush(f) || ferror(f)) bad = 1;
+    if (fclose(f)) bad = 1;
+    if (bad) { unlink(tmp); return -1; }
+    if (rename(tmp, path)) { unlink(tmp); return -1; }
+    return 0;
+}
+
+void chatc_print(FILE *f, const ChatConfig *c) {
+    if (!f || !c) return;
+    if (c->model[0]) fprintf(f, "model %s\n", c->model);
+    fprintf(f, "mode %s\nctx %d\ntemp %g\ntop_k %d\ntop_p %g\nmin_p %g\n"
+               "repeat %g\nrepeat_last %d\nn_predict %d\n",
+            c->mode, c->ctx, c->temp, c->top_k, c->top_p, c->min_p,
+            c->repeat_penalty, c->repeat_last, c->n_predict);
+    if (c->seed_set) fprintf(f, "seed %llu\n", c->seed);
+    fprintf(f, "think %s\nstats %s\ngreedy %s\nallow_tools %s\nmax_steps %d\nmouse %s\n",
+            c->think ? "on" : "off", c->stats ? "on" : "off",
+            c->greedy ? "on" : "off", c->allow_tools ? "on" : "off",
+            c->max_steps, c->mouse ? "on" : "off");
+}

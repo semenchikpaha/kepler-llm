@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Kepler Chat
+Comment=Chat with a local model (chat mode)
+Exec=kepler chat
+Icon=kepler
+Terminal=true
+Categories=Utility;Development;
+Keywords=llm;chat;ai;local;kepler;
+StartupNotify=false

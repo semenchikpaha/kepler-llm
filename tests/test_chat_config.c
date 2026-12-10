@@ -1,0 +1,161 @@
+// test_chat_config — layered chat settings, no model and no terminal needed.
+#include "chat_config.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int failures = 0;
+
+static void check(int cond, const char *what) {
+    printf("%-62s %s\n", what, cond ? "OK" : "FAIL");
+    if (!cond) failures++;
+}
+
+static void mkparents(const char *path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        mkdir(tmp, 0755);
+        *p = '/';
+    }
+}
+
+static void put(const char *path, const char *text) {
+    mkparents(path);
+    FILE *f = fopen(path, "wb");
+    if (!f) { perror(path); exit(1); }
+    fputs(text, f);
+    fclose(f);
+}
+
+static char *slurp(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    static char buf[8192];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    buf[n] = 0;
+    fclose(f);
+    return buf;
+}
+
+int main(void) {
+    char dir[] = "/tmp/kepler-chatcfg-XXXXXX";
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
+
+    char cfgdir[512], user[512], sys[512], tmp[560];
+    snprintf(cfgdir, sizeof cfgdir, "%s/xdg", dir);
+    snprintf(user, sizeof user, "%s/kepler/chat.conf", cfgdir);
+    snprintf(sys, sizeof sys, "%s/system.conf", dir);
+    setenv("XDG_CONFIG_HOME", cfgdir, 1);
+    setenv("KLLM_CHAT_SYS_CONFIG", sys, 1);
+    unsetenv("KLLM_CHAT_CONFIG");
+
+    char path[1024];
+    check(chatc_user_path(path, sizeof path) == 0 && !strcmp(path, user),
+          "paths: user follows XDG_CONFIG_HOME");
+    check(chatc_sys_path(path, sizeof path) == 0 && !strcmp(path, sys),
+          "paths: system override env");
+
+    ChatConfig c;
+    chatc_defaults(&c);
+    check(!strcmp(c.mode, "chat") && c.mouse == 1 && c.stats == 1 && c.max_steps == 8,
+          "defaults: chat, mouse on, stats on, 8 steps");
+    check(c.top_k == 40 && c.temp > 0.6f && c.temp < 0.8f, "defaults: sampling");
+    check(c.n_predict == 1024, "defaults: max new tokens");
+
+    // Missing files are fine.
+    check(chatc_load(&c) == 0 && !strcmp(c.mode, "chat"), "load: missing files keep defaults");
+
+    // The caller can pass a base (kepler.conf) below the chat files.
+    ChatConfig b, cb;
+    chatc_defaults(&b);
+    b.temp = 0.42f; b.top_k = 7;
+    check(chatc_load_from(&cb, &b) == 0 && cb.temp > 0.41f && cb.temp < 0.43f &&
+          cb.top_k == 7, "load: base values survive missing files");
+
+    put(sys, "temp 0.30\nmode agent\nmax_steps 3\nmouse off\nunknown_key x\n");
+    put(user, "temp 0.90\nmode plan\n");
+    check(chatc_load(&c) == 0, "load: system + user");
+    check(c.temp > 0.89f && c.temp < 0.91f, "load: user overrides system");
+    check(!strcmp(c.mode, "plan"), "load: user mode wins");
+    check(c.max_steps == 3, "load: system value survives when user omits it");
+    check(c.mouse == 0, "load: booleans from the system file");
+
+    check(chatc_set(&c, "temp", "0.55") == 0 && c.temp > 0.54f && c.temp < 0.56f,
+          "set: float");
+    check(chatc_set(&c, "mode", "agent") == 0 && !strcmp(c.mode, "agent"), "set: mode");
+    check(chatc_set(&c, "mode", "bogus") == 1 && !strcmp(c.mode, "agent"),
+          "set: bad mode rejected without changes");
+    check(chatc_set(&c, "top_k", "-5") == 1, "set: negative integer rejected");
+    check(chatc_set(&c, "seed", "-3") == 1, "set: negative seed rejected");
+    check(chatc_set(&c, "seed", "42") == 0 && c.seed == 42 && c.seed_set,
+          "set: seed accepted");
+    setenv("HOME", dir, 1);
+    check(chatc_set(&c, "model", "~/models/m.gguf") == 0,
+          "set: model with ~");
+    char tilde[1024];
+    snprintf(tilde, sizeof tilde, "%s/models/m.gguf", dir);
+    check(!strcmp(c.model, tilde), "set: ~ expands to $HOME");
+    check(chatc_set(&c, "temp", "abc") == 1, "set: junk float rejected");
+    check(chatc_set(&c, "top_p", "1.5") == 1, "set: out-of-range float rejected");
+    check(chatc_set(&c, "mouse", "on") == 0 && c.mouse == 1, "set: boolean on");
+    check(chatc_set(&c, "nope", "1") == 1, "set: unknown key rejected");
+
+    snprintf(c.model, sizeof c.model, "%s/my model.gguf", dir);
+    c.seed = 123456789u;
+    c.seed_set = 1;
+    check(chatc_save(&c) == 0, "save: writes the user file");
+    struct stat st;
+    check(stat(user, &st) == 0 && S_ISREG(st.st_mode), "save: file exists");
+
+    ChatConfig d;
+    chatc_defaults(&d);
+    check(chatc_load(&d) == 0, "reload: after save");
+    check(d.temp > 0.54f && d.temp < 0.56f && !strcmp(d.mode, "agent") &&
+          d.seed_set && d.seed == 123456789u && !strcmp(d.model, c.model),
+          "reload: values round-trip (path with a space, seed, mode)");
+
+    // The system file must not be touched by a save.
+    char syscopy[512];
+    snprintf(syscopy, sizeof syscopy, "%s/system.copy", dir);
+    put(syscopy, slurp(sys));
+    check(!strcmp(slurp(syscopy), "temp 0.30\nmode agent\nmax_steps 3\nmouse off\nunknown_key x\n"),
+          "save: system file unchanged");
+
+    // A user file with '=' and comments parses too.
+    put(user, "# comment\nmode = plan\n  temp 0.2  \n");
+    chatc_load(&d);
+    check(!strcmp(d.mode, "plan") && d.temp > 0.19f && d.temp < 0.21f,
+          "load: '=' separator, comments and padding");
+
+    // Print lists every value in key/value form.
+    char buf[2048];
+    FILE *mf = fmemopen(buf, sizeof buf, "w");
+    chatc_print(mf, &d);
+    fclose(mf);
+    check(strstr(buf, "mode plan") && strstr(buf, "mouse off") && strstr(buf, "temp 0.2"),
+          "print: key value lines");
+
+    // Two saves in a row leave no temp file behind.
+    put(user, "temp 0.4\n");
+    chatc_load(&d);
+    chatc_save(&d);
+    chatc_save(&d);
+    snprintf(tmp, sizeof tmp, "%s.tmp", user);
+    check(access(tmp, F_OK) != 0, "save: no temporary file left behind");
+
+    unlink(user);
+    unlink(sys);
+    unlink(syscopy);
+    char cook[512];
+    snprintf(cook, sizeof cook, "%s/kepler", cfgdir);
+    rmdir(cook);
+    rmdir(cfgdir);
+    rmdir(dir);
+    printf("\nchat config: %s (%d failures)\n", failures ? "FAILED" : "all checks passed", failures);
+    return failures ? 1 : 0;
+}
