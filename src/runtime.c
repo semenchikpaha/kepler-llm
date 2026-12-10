@@ -352,7 +352,7 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
         if (!rt->st) { why = "host KV state"; goto fail; }
         // Room for one CPU prefill chunk: the CPU fills B hidden states, then
         // either the GPU suffix or the LM head consumes them.
-        rt->hx = malloc((size_t)r->m.hp.n_embd * 4 * 4);
+        rt->hx = malloc((size_t)r->m.hp.n_embd * QF_GEMV_MAXB * 4);
         if (!rt->hx) { why = "host prefill handoff buffer"; goto fail; }
     }
 
@@ -715,10 +715,10 @@ int rt_prefill(Runtime *rt, const int *ids, int n) {
         // is batched. Overlapping the two measured slower on this Ivy Bridge +
         // GT 740M pair (host DRAM and GPU both bandwidth-bound), so keep the
         // simple serial chunks: CPU produces B hidden states, GPU runs them in
-        // one weight pass. KLLM_PREFILL_B tunes the chunk (1..4).
+        // one weight pass. KLLM_PREFILL_B tunes the chunk (1..QF_GEMV_MAXB).
         int pb = 2;
         { const char *e = getenv("KLLM_PREFILL_B");
-          if (e) { int v = atoi(e); if (v >= 1 && v <= 4) pb = v; } }
+          if (e) { int v = atoi(e); if (v >= 1 && v <= QF_GEMV_MAXB) pb = v; } }
         int done = 0;
         while (done < m) {
             int nb = m - done; if (nb > pb) nb = pb;
@@ -733,11 +733,11 @@ int rt_prefill(Runtime *rt, const int *ids, int n) {
     } else if (m > 0) {
         // Pure CPU: same chunking as the hybrid path, but there is no GPU
         // suffix to overlap, so use the full batch width the GEMV supports.
-        // B=4 serves each weight block once for four tokens (B=2 measured
-        // 8-9% slower on both 0.8B and 2B at prompt 512).
+        // B=8 serves each weight block once for eight tokens; measured
+        // ~7% faster than B=4 at prompt 512 on 0.8B (B=16 spills registers).
         int pb = QF_GEMV_MAXB;
         { const char *e = getenv("KLLM_PREFILL_B");
-          if (e) { int v = atoi(e); if (v >= 1 && v <= 4) pb = v; } }
+          if (e) { int v = atoi(e); if (v >= 1 && v <= QF_GEMV_MAXB) pb = v; } }
         int done = 0;
         while (done < m) {
             int nb = m - done; if (nb > pb) nb = pb;

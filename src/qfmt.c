@@ -1962,7 +1962,11 @@ QF_AVX1 static void row_dot8_bn_avx(const QTensor *t, int row, const int B,
                                     const float *FS, float *yrow) {
     if (B == 2)      row_dot8_bn_avx_i(t, row, 2, X, S, FS, yrow);
     else if (B == 3) row_dot8_bn_avx_i(t, row, 3, X, S, FS, yrow);
-    else             row_dot8_bn_avx_i(t, row, 4, X, S, FS, yrow);
+    else if (B == 4) row_dot8_bn_avx_i(t, row, 4, X, S, FS, yrow);
+    else if (B == 5) row_dot8_bn_avx_i(t, row, 5, X, S, FS, yrow);
+    else if (B == 6) row_dot8_bn_avx_i(t, row, 6, X, S, FS, yrow);
+    else if (B == 7) row_dot8_bn_avx_i(t, row, 7, X, S, FS, yrow);
+    else             row_dot8_bn_avx_i(t, row, 8, X, S, FS, yrow);
 }
 #endif
 
@@ -1978,6 +1982,23 @@ QF_SSE41 static void row_dot8_b4(const QTensor *t, int row,
                                  const int8_t *X, const float *S, const float *FS, float *y) {
     row_dot8_bn(t, row, 4, X, S, FS, y);
 }
+QF_SSE41 static void row_dot8_b5(const QTensor *t, int row,
+                                 const int8_t *X, const float *S, const float *FS, float *y) {
+    row_dot8_bn(t, row, 5, X, S, FS, y);
+}
+QF_SSE41 static void row_dot8_b6(const QTensor *t, int row,
+                                 const int8_t *X, const float *S, const float *FS, float *y) {
+    row_dot8_bn(t, row, 6, X, S, FS, y);
+}
+QF_SSE41 static void row_dot8_b7(const QTensor *t, int row,
+                                 const int8_t *X, const float *S, const float *FS, float *y) {
+    row_dot8_bn(t, row, 7, X, S, FS, y);
+}
+QF_SSE41 static void row_dot8_b8(const QTensor *t, int row,
+                                 const int8_t *X, const float *S, const float *FS, float *y) {
+    row_dot8_bn(t, row, 8, X, S, FS, y);
+}
+
 
 QF_SSE41 static void row_dot8k_b2(const QTensor *t, int row,
                                   const int8_t *X, const float *S, const int16_t *B32, float *y) {
@@ -1991,6 +2012,23 @@ QF_SSE41 static void row_dot8k_b4(const QTensor *t, int row,
                                   const int8_t *X, const float *S, const int16_t *B32, float *y) {
     row_dot8k_bn(t, row, 4, X, S, B32, y);
 }
+QF_SSE41 static void row_dot8k_b5(const QTensor *t, int row,
+                                  const int8_t *X, const float *S, const int16_t *B32, float *y) {
+    row_dot8k_bn(t, row, 5, X, S, B32, y);
+}
+QF_SSE41 static void row_dot8k_b6(const QTensor *t, int row,
+                                  const int8_t *X, const float *S, const int16_t *B32, float *y) {
+    row_dot8k_bn(t, row, 6, X, S, B32, y);
+}
+QF_SSE41 static void row_dot8k_b7(const QTensor *t, int row,
+                                  const int8_t *X, const float *S, const int16_t *B32, float *y) {
+    row_dot8k_bn(t, row, 7, X, S, B32, y);
+}
+QF_SSE41 static void row_dot8k_b8(const QTensor *t, int row,
+                                  const int8_t *X, const float *S, const int16_t *B32, float *y) {
+    row_dot8k_bn(t, row, 8, X, S, B32, y);
+}
+
 
 static void gemv_rows_b(const QTensor *t, int id, int nthr, int B,
                         float *y, const int8_t *X, const float *S,
@@ -2002,7 +2040,11 @@ static void gemv_rows_b(const QTensor *t, int id, int nthr, int B,
         const int16_t *b32 = (const int16_t *)U;
         if (B == 2)      { for (int r = lo; r < hi; r++) row_dot8k_b2(t, r, X, S, b32, y + r); }
         else if (B == 3) { for (int r = lo; r < hi; r++) row_dot8k_b3(t, r, X, S, b32, y + r); }
-        else             { for (int r = lo; r < hi; r++) row_dot8k_b4(t, r, X, S, b32, y + r); }
+        else if (B == 4) { for (int r = lo; r < hi; r++) row_dot8k_b4(t, r, X, S, b32, y + r); }
+        else if (B == 5) { for (int r = lo; r < hi; r++) row_dot8k_b5(t, r, X, S, b32, y + r); }
+        else if (B == 6) { for (int r = lo; r < hi; r++) row_dot8k_b6(t, r, X, S, b32, y + r); }
+        else if (B == 7) { for (int r = lo; r < hi; r++) row_dot8k_b7(t, r, X, S, b32, y + r); }
+        else             { for (int r = lo; r < hi; r++) row_dot8k_b8(t, r, X, S, b32, y + r); }
         return;
     }
 #if QF_HAVE_SIMD && QF_HAVE_AVX2_KERNEL
@@ -2024,7 +2066,11 @@ static void gemv_rows_b(const QTensor *t, int id, int nthr, int B,
     for (int r = lo; r < hi; r++) {
         if (B == 2)      row_dot8_b2(t, r, X, S, FS, y + r);
         else if (B == 3) row_dot8_b3(t, r, X, S, FS, y + r);
-        else             row_dot8_b4(t, r, X, S, FS, y + r);
+        else if (B == 4) row_dot8_b4(t, r, X, S, FS, y + r);
+        else if (B == 5) row_dot8_b5(t, r, X, S, FS, y + r);
+        else if (B == 6) row_dot8_b6(t, r, X, S, FS, y + r);
+        else if (B == 7) row_dot8_b7(t, r, X, S, FS, y + r);
+        else             row_dot8_b8(t, r, X, S, FS, y + r);
     }
 }
 

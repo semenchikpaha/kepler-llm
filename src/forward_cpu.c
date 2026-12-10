@@ -1052,13 +1052,16 @@ static void forward_cpu_batch(QwModel *m, QwState *st, const int *tokens,
                               int B, int pos0, float *out_x, int il_end,
                               QwPart2Out *o2) {
     const int E = m->hp.n_embd;
-    for (int off = 0; off < B; off += QF_GEMV_MAXB) {
-        int nb = B - off;
-        if (nb > QF_GEMV_MAXB) nb = QF_GEMV_MAXB;
+    // The bulk uses the widest kernel; a tail of 9..15 is split into <=8 so it
+    // lands on a specialised kernel instead of a hardcoded width.
+    for (int off = 0; off < B; ) {
+        int rem = B - off;
+        int nb = rem >= QF_GEMV_MAXB ? QF_GEMV_MAXB : (rem > 8 ? 8 : rem);
         float *dst = out_x ? out_x + (size_t)off * E : NULL;
         QwPart2Out *last = (off + nb == B) ? o2 : NULL;
         forward_cpu_batch_chunk(m, st, tokens + off, nb, pos0 + off,
                                 dst, il_end, last);
+        off += nb;
     }
     if (getenv("KLLM_PROF") && prof_b_tokens > 0) {
         const QwHparams *hp = &m->hp;
