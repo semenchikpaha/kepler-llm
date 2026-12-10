@@ -45,9 +45,20 @@ jobs:
             echo "missing release notes: $notes" >&2
             exit 1
           fi
+          # Stable tags become the repository's Latest release; only explicit
+          # pre-release tags keep the prerelease flag. gh release create marks
+          # a non-prerelease as Latest by default.
+          prerelease=""
+          title="$TAG"
+          case "$TAG" in
+            *-rc*|*-pre*|*-alpha*|*-beta*)
+              prerelease="--prerelease"
+              title="$TAG — pre-release"
+              ;;
+          esac
           gh release create "$TAG" \
-            --title "$TAG — experimental preview" \
+            --title "$title" \
             --notes-file "$notes" \
-            --prerelease \
+            $prerelease \
             --verify-tag \
             kepler-llm-linux-*.tar.gz SHA256SUMS
