@@ -1235,10 +1235,11 @@ void row_dot8k_bn(const QTensor *t, int row, const int B,
             const int8_t *sc = ksc + (size_t)s * 16;
             for (int g = 0; g < 16; g++) {
                 __m128i qv = _mm_loadu_si128((const __m128i *)(qb + g * 16));
+                __m128i aqv = _mm_abs_epi8(qv);          // loop-invariant in j
                 __m128i isc = _mm_set1_epi16(sc[g]);
                 for (int j = 0; j < B; j++) {
                     __m128i xv = _mm_loadu_si128((const __m128i *)(X + (size_t)j * xs + (size_t)s * 256 + g * 16));
-                    __m128i p = _mm_maddubs_epi16(_mm_abs_epi8(qv), _mm_sign_epi8(xv, qv));
+                    __m128i p = _mm_maddubs_epi16(aqv, _mm_sign_epi8(xv, qv));
                     ia[j] = _mm_add_epi32(ia[j], _mm_madd_epi16(p, isc));
                 }
             }
