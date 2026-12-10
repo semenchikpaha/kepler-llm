@@ -516,8 +516,12 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
     // kv head) for q8. `per` is per token for one cache (K or V).
     {
         unsigned long long row = (unsigned long long)head_dim;
-        int k6 = !strcmp(c->kv_k, "q6_0");
-        int v6 = !strcmp(c->kv_v, "q6_0");
+        // The q6 kernels pack one warp per 32-value block and are only built
+        // for head_dim=256; gpu_kv_types falls back to q8 otherwise, so the
+        // plan must use the same effective format.
+        int q6ok = head_dim == 256;
+        int k6 = q6ok && !strcmp(c->kv_k, "q6_0");
+        int v6 = q6ok && !strcmp(c->kv_v, "q6_0");
         int v4 = !strcmp(c->kv_v, "q4_0");
         unsigned long long kb = !kq ? row * 2 : (k6 ? row * 3 / 4 : row);
         unsigned long long vb = !vq ? row * 2 : (v6 ? row * 3 / 4 : (v4 ? (row + 1) / 2 : row));

@@ -52,12 +52,15 @@ struct Runtime {
     int         owns_model;
 };
 
-// Fill the planner's KV format from the environment (0=f16, 1=q8, 2=q4).
+// Fill the planner's KV format from the environment (0=f16, 1=q8, 2=q4, 3=q6).
 static void plan_cfg_kv(KeplerConfig *kc) {
     const char *ek = getenv("KLLM_KV_K"), *ev = getenv("KLLM_KV_V");
-    if (ek) snprintf(kc->kv_k, sizeof kc->kv_k, "%s", atoi(ek) == 0 ? "f16" : "q8_0");
+    if (ek) { int k = atoi(ek);
+              snprintf(kc->kv_k, sizeof kc->kv_k, "%s",
+                       k == 0 ? "f16" : k == 3 ? "q6_0" : "q8_0"); }
     if (ev) { int v = atoi(ev);
-              snprintf(kc->kv_v, sizeof kc->kv_v, "%s", v == 0 ? "f16" : v == 2 ? "q4_0" : "q8_0"); }
+              snprintf(kc->kv_v, sizeof kc->kv_v, "%s",
+                       v == 0 ? "f16" : v == 2 ? "q4_0" : v == 3 ? "q6_0" : "q8_0"); }
 }
 
 // Pick the smallest GPU-resident suffix (largest il0) that fits free VRAM.
