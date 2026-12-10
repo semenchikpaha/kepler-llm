@@ -674,6 +674,10 @@ typedef struct {
     const QTensor *t;
     const float *x;
     float *y;
+    const int8_t *X;    // quantised activation rows for the batched kernel
+    const float *S;     // per-row int8 scales
+    const int32_t *U;   // per-row block sums
+    const float *FS;    // per-row float sums
     int nthr;
     int B;              // >1 while a batched GEMV is running
     int isa;            // 0 = SSE, 1 = AVX1 float pairing, 2 = AVX2
@@ -819,6 +823,9 @@ static float   *g_k8d;
 static int16_t *g_k8b32;       // per-32 group sums (Q4_K/Q5_K min term)
 static int      g_k8_cap, g_k8d_cap, g_k8b32_cap, g_k8_ok;
 static int      g_use_k8;
+static int      g_actK, g_actB;   // set by qf_act_prep
+// Prepares are only valid until any plain GEMV rewrites the shared buffers.
+static unsigned g_actGen, g_actStamp;
 
 // fp16 -> fp32 lookup used on the hot per-block scale path; qf_half2float has
 // branches, and a GEMV calls it tens of millions of times per token.
@@ -1430,9 +1437,67 @@ static void quant8_row(const float *x, int K, int8_t *out, float *sc,
     memset(out + K, 0, 16);
 }
 
+#if QF_HAVE_SIMD
+// Vectorised q8_K quantiser. Every integer it produces is identical to the
+// scalar loop below: the same amax, the same round-half-away-from-zero
+// (truncation of u +/- 0.5) and the same per-32 sums, so the batched GEMV
+// stays bitwise with the B=1 path.
+QF_SSE41 static void quant8k_row_sse(const float *x, int K, int8_t *out,
+                                     float *d, int16_t *b32) {
+    const int nsb = K / 256;
+    const __m128 absmask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    const __m128 signmask = _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u));
+    const __m128 half = _mm_set1_ps(0.5f);
+    const __m128i imax = _mm_set1_epi32(127), imin = _mm_set1_epi32(-127);
+    for (int s = 0; s < nsb; s++) {
+        const float *xb = x + (size_t)s * 256;
+        __m128 am = _mm_setzero_ps();
+        for (int i = 0; i < 256; i += 4)
+            am = _mm_max_ps(am, _mm_and_ps(_mm_loadu_ps(xb + i), absmask));
+        am = _mm_max_ps(am, _mm_movehl_ps(am, am));
+        am = _mm_max_ss(am, _mm_shuffle_ps(am, am, 1));
+        float amax = _mm_cvtss_f32(am);
+        float dd = amax / 127.0f;
+        if (!(dd > 0)) dd = 1.0f;
+        const __m128 vinv = _mm_set1_ps(1.0f / dd);
+        int8_t *o = out + (size_t)s * 256;
+        for (int g = 0; g < 8; g++) {
+            __m128i q[8];
+            for (int t = 0; t < 8; t++) {
+                __m128 u = _mm_mul_ps(_mm_loadu_ps(xb + g * 32 + t * 4), vinv);
+                // copysign(0.5, u) keeps the scalar rule u>=0 ? +0.5 : -0.5
+                // (a -0.0 x still rounds to 0 both ways).
+                __m128 h = _mm_or_ps(_mm_and_ps(u, signmask), half);
+                __m128i qi = _mm_cvttps_epi32(_mm_add_ps(u, h));
+                q[t] = _mm_min_epi32(_mm_max_epi32(qi, imin), imax);
+            }
+            __m128i sum = _mm_add_epi32(
+                _mm_add_epi32(_mm_add_epi32(q[0], q[1]), _mm_add_epi32(q[2], q[3])),
+                _mm_add_epi32(_mm_add_epi32(q[4], q[5]), _mm_add_epi32(q[6], q[7])));
+            sum = _mm_hadd_epi32(sum, sum);
+            sum = _mm_hadd_epi32(sum, sum);
+            b32[(size_t)s * 8 + g] = (int16_t)_mm_cvtsi128_si32(sum);
+            _mm_storeu_si128((__m128i *)(o + g * 32),
+                             _mm_packs_epi16(_mm_packs_epi32(q[0], q[1]),
+                                             _mm_packs_epi32(q[2], q[3])));
+            _mm_storeu_si128((__m128i *)(o + g * 32 + 16),
+                             _mm_packs_epi16(_mm_packs_epi32(q[4], q[5]),
+                                             _mm_packs_epi32(q[6], q[7])));
+        }
+        d[s] = dd;
+    }
+    memset(out + K, 0, 16);
+}
+#endif
+
 // Batched counterpart of kq_build: q8_K per row with bsums per 16.
 static void quant8k_row(const float *x, int K, int8_t *out, float *d, int16_t *b32) {
     const int nsb = K / 256;
+#if QF_HAVE_SIMD
+    static int qsimd = -1;
+    if (qsimd < 0) { const char *e = getenv("KLLM_CPU_QSIMD"); qsimd = e ? atoi(e) : 1; }
+    if (qsimd && qf_host_simd()) { quant8k_row_sse(x, K, out, d, b32); return; }
+#endif
     for (int s = 0; s < nsb; s++) {
         const float *xb = x + (size_t)s * 256;
         float amax = 0;
@@ -2121,7 +2186,8 @@ static void *gemv_worker(void *arg) {
         int B = g_pool.B;
         int isa = g_pool.isa;
         pthread_mutex_unlock(&g_pool.mu);
-        if (B > 1) gemv_rows_b(t, id, nthr, B, y, g_bx, g_bsc, g_bis, g_bfs, isa);
+        if (B > 1) gemv_rows_b(t, id, nthr, B, y, g_pool.X, g_pool.S,
+                               g_pool.U, g_pool.FS, isa);
         else gemv_rows(t, x, y, id, nthr, isa);
         pthread_mutex_lock(&g_pool.mu);
         if (++g_pool.done == g_pool.nthr - 1)
@@ -2236,9 +2302,83 @@ static void gemv_run(const QTensor *t, const float *x, float *y, int use8) {
 // swapped: the accumulators for all B rows live side by side and every weight
 // block is decoded once, which is where the prefill win comes from. Rows of
 // one output band run in parallel across the worker pool.
+// Run the batched row kernel over already-quantised activations. `X/S/U/FS`
+// use the layout quant8k_row/quant8_row fill.
+static void gemv_b_dispatch(const QTensor *t, int B, float *y,
+                            const int8_t *X, const float *S,
+                            const int32_t *U, const float *FS, int isa) {
+#if QF_HAVE_SIMD
+    if (g_pool_n <= 1 || (long long)t->Mp * t->K < 262144) {
+        gemv_rows_b(t, 0, 1, B, y, X, S, U, FS, isa);
+    } else {
+        pthread_mutex_lock(&g_pool.mu);
+        g_pool.t = t; g_pool.x = NULL; g_pool.y = y; g_pool.nthr = g_pool_n;
+        g_pool.X = X; g_pool.S = S; g_pool.U = U; g_pool.FS = FS;
+        g_pool.B = B; g_pool.isa = isa; g_pool.done = 0; g_pool.gen++;
+        pthread_cond_broadcast(&g_pool.cv);
+        pthread_mutex_unlock(&g_pool.mu);
+        gemv_rows_b(t, 0, g_pool_n, B, y, X, S, U, FS, isa);
+        pthread_mutex_lock(&g_pool.mu);
+        while (g_pool.done < g_pool.nthr - 1)
+            pthread_cond_wait(&g_pool.cv, &g_pool.mu);
+        pthread_mutex_unlock(&g_pool.mu);
+    }
+#else
+    (void)X; (void)S; (void)U; (void)FS; (void)isa;
+    gemv_rows_b(t, 0, 1, B, y, X, S, U, FS, isa);
+#endif
+}
+
+// Quantise B activation rows once so several projections that read the same
+// input (q/k/v, ffn gate/up) can reuse them. Returns 0 when the int8 path is
+// unavailable, in which case callers must keep using qf_gemv_cpu_b.
+int qf_act_prep(const float *x, int K, int B) {
+    if (!x || K <= 0 || (K % 256) != 0 || B < 1 || B > QF_PREFILL_CHUNK) return 0;
+#if QF_HAVE_SIMD
+    if (!qf_host_simd() || getenv("KLLM_CPU_ACCURATE")) return 0;
+    if (!(getenv("KLLM_CPU_INT8K") ? atoi(getenv("KLLM_CPU_INT8K")) : 1)) return 0;
+    const int nbx = K / 32, nsb = K / 256;
+    if (batch_bufs(K, nbx, B) != 0) return 0;
+    for (int j = 0; j < B; j++)
+        quant8k_row(x + (size_t)j * K, K,
+                    g_bx + (size_t)j * (K + 16),
+                    g_bsc + (size_t)j * nsb,
+                    (int16_t *)g_bis + (size_t)j * nbx);
+    g_actK = K; g_actB = B;
+    g_actStamp = ++g_actGen;
+    return 1;
+#else
+    (void)x; (void)K; (void)B;
+    return 0;
+#endif
+}
+
+// Batched GEMV over the rows prepared by qf_act_prep. Returns 0 (and writes
+// nothing) when `t` cannot use the prepared int8 activations.
+int qf_gemv_cpu_b_pre(const QTensor *t, int B, float *y) {
+    if (!t || !y || B < 1 || B > QF_PREFILL_CHUNK) return 0;
+    if (g_actStamp != g_actGen) return 0;
+    if (g_actK != t->K || g_actB != B || !t->ksc || (t->K % 256) != 0) return 0;
+    if (t->fmt != QF_Q4K && t->fmt != QF_Q5K && t->fmt != QF_Q6K) return 0;
+    const int nsb = t->K / 256, nbx = t->K / 32;
+    g_use_k8 = 1;
+    pool_start();
+    const int isa = qf_host_avx2() ? 2 : (qf_host_avx1() ? 1 : 0);
+    for (int off = 0; off < B; off += QF_GEMV_MAXB) {
+        int nb = B - off > QF_GEMV_MAXB ? QF_GEMV_MAXB : B - off;
+        gemv_b_dispatch(t, nb, y,
+                        g_bx + (size_t)off * (t->K + 16),
+                        g_bsc + (size_t)off * nsb,
+                        g_bis + (size_t)off * nbx,
+                        g_bfs + (size_t)off * nbx, isa);
+    }
+    return 1;
+}
+
 void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y) {
     if (!t || !x || !y || B <= 0) return;
     if (B > QF_MAXB) B = QF_MAXB;
+    g_actGen++;
     pool_start();
 #if QF_HAVE_SIMD
     if (B > 1 && qf_host_simd() && t->fmt != QF_F32 && !getenv("KLLM_CPU_ACCURATE")) {
@@ -2264,20 +2404,7 @@ void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y) {
                                g_bis + (size_t)j * nbx * 2,
                                g_bfs + (size_t)j * nbx);
             }
-            if (g_pool_n <= 1 || (long long)t->Mp * t->K < 262144) {
-                gemv_rows_b(t, 0, 1, B, y, g_bx, g_bsc, g_bis, g_bfs, isa);
-            } else {
-                pthread_mutex_lock(&g_pool.mu);
-                g_pool.t = t; g_pool.x = x; g_pool.y = y; g_pool.nthr = g_pool_n;
-                g_pool.B = B; g_pool.isa = isa; g_pool.done = 0; g_pool.gen++;
-                pthread_cond_broadcast(&g_pool.cv);
-                pthread_mutex_unlock(&g_pool.mu);
-                gemv_rows_b(t, 0, g_pool_n, B, y, g_bx, g_bsc, g_bis, g_bfs, isa);
-                pthread_mutex_lock(&g_pool.mu);
-                while (g_pool.done < g_pool.nthr - 1)
-                    pthread_cond_wait(&g_pool.cv, &g_pool.mu);
-                pthread_mutex_unlock(&g_pool.mu);
-            }
+            gemv_b_dispatch(t, B, y, g_bx, g_bsc, g_bis, g_bfs, isa);
             return;
         }
     }
@@ -2288,6 +2415,7 @@ void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y) {
 }
 
 void qf_gemv_cpu(const QTensor *t, const float *x, float *y) {
+    g_actGen++;
     gemv_run(t, x, y, 1);
 }
 

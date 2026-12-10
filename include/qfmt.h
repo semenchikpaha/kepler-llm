@@ -72,6 +72,13 @@ void qf_gemv_cpu(const QTensor *t, const float *x, float *y);
 #define QF_PREFILL_CHUNK 16
 // B rows at once: one weight pass for the whole batch (CPU prefill).
 void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y);
+// Several projections often read the same activation rows (q/k/v, ffn
+// gate/up). qf_act_prep quantises those rows once; qf_gemv_cpu_b_pre then
+// runs a projection from them. Both return 0 when unsupported, and the caller
+// must fall back to qf_gemv_cpu_b. Prep supports up to QF_PREFILL_CHUNK rows
+// and pre() splits them into QF_GEMV_MAXB-row groups internally.
+int  qf_act_prep(const float *x, int K, int B);
+int  qf_gemv_cpu_b_pre(const QTensor *t, int B, float *y);
 // Exact int16 reference (no int8 activation quantisation); used by tests and
 // by KLLM_CPU_ACCURATE=1.
 void qf_gemv_cpu_ref(const QTensor *t, const float *x, float *y);
