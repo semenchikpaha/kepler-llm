@@ -352,7 +352,7 @@ static Runtime *session_new(RtModel *r, int owns, int n_ctx) {
         if (!rt->st) { why = "host KV state"; goto fail; }
         // Room for one CPU prefill chunk: the CPU fills B hidden states, then
         // either the GPU suffix or the LM head consumes them.
-        rt->hx = malloc((size_t)r->m.hp.n_embd * QF_GEMV_MAXB * 4);
+        rt->hx = malloc((size_t)r->m.hp.n_embd * QF_PREFILL_CHUNK * 4);
         if (!rt->hx) { why = "host prefill handoff buffer"; goto fail; }
     }
 
@@ -731,13 +731,13 @@ int rt_prefill(Runtime *rt, const int *ids, int n) {
         }
         rt->pos += m;
     } else if (m > 0) {
-        // Pure CPU: same chunking as the hybrid path, but there is no GPU
-        // suffix to overlap, so use the full batch width the GEMV supports.
-        // B=8 serves each weight block once for eight tokens; measured
-        // ~7% faster than B=4 at prompt 512 on 0.8B (B=16 spills registers).
-        int pb = QF_GEMV_MAXB;
+        // Pure CPU: no GPU suffix to overlap, so use the widest layer chunk.
+        // A QF_PREFILL_CHUNK-wide chunk amortises attention KV reads, GDN state
+        // and conv over more tokens; the projections inside still run at
+        // QF_GEMV_MAXB rows (see gemv_b), so B=16 does not spill registers.
+        int pb = QF_PREFILL_CHUNK;
         { const char *e = getenv("KLLM_PREFILL_B");
-          if (e) { int v = atoi(e); if (v >= 1 && v <= QF_GEMV_MAXB) pb = v; } }
+          if (e) { int v = atoi(e); if (v >= 1 && v <= QF_PREFILL_CHUNK) pb = v; } }
         int done = 0;
         while (done < m) {
             int nb = m - done; if (nb > pb) nb = pb;

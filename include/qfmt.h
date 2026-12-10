@@ -66,6 +66,10 @@ void qf_gemv_cpu(const QTensor *t, const float *x, float *y);
 // Largest B qf_gemv_cpu_b handles in one weight pass. Callers that may hand
 // over a larger batch (e.g. prompt chunks) must split it.
 #define QF_GEMV_MAXB 8
+// Layer-chunk width for CPU prompt prefill. Projections are still split into
+// QF_GEMV_MAXB-row groups, so a wider chunk only amortises the attention KV
+// reads, the GDN state and the conv history over more tokens.
+#define QF_PREFILL_CHUNK 16
 // B rows at once: one weight pass for the whole batch (CPU prefill).
 void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y);
 // Exact int16 reference (no int8 activation quantisation); used by tests and

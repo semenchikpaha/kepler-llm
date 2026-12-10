@@ -1203,6 +1203,19 @@ void qw_forward_cpu_part2(QwModel *m, QwState *st, int token, int pos,
 // token order inside the layer, which keeps the recurrent scan bit-identical
 // to the token-sequential path. The batched GEMV mirrors the single-row dot
 // operation for operation, so each row matches B=1 exactly.
+// Batched projection over a layer chunk. The int8 kernel's widest row batch
+// is QF_GEMV_MAXB; when the layer chunk is wider (QF_PREFILL_CHUNK) split the
+// rows into groups of at most QF_GEMV_MAXB. The extra KV/GDN/conv amortisation
+// from the wider chunk then comes for free, without the register spills that a
+// B=16 GEMV kernel suffers.
+static void gemv_b(const QTensor *w, const float *x, int B, float *y) {
+    const int step = QF_GEMV_MAXB;
+    for (int off = 0; off < B; off += step) {
+        int nb = B - off > step ? step : B - off;
+        qf_gemv_cpu_b(w, x + (size_t)off * w->K, nb, y + (size_t)off * w->M);
+    }
+}
+
 static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
                                     int B, int pos0, float *out_x, int il_end,
                                     QwPart2Out *o2) {
@@ -1252,9 +1265,9 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
                 free(decay_b); free(bt_b);
                 goto done;
             }
-            PROF_B_GEMV(qf_gemv_cpu_b(&L->wqkv, xn, B, qkv));
-            PROF_B_GEMV(qf_gemv_cpu_b(&L->wgate, xn, B, z));
-            PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ba, xn, B, ba));
+            PROF_B_GEMV(gemv_b(&L->wqkv, xn, B, qkv));
+            PROF_B_GEMV(gemv_b(&L->wgate, xn, B, z));
+            PROF_B_GEMV(gemv_b(&L->w_ba, xn, B, ba));
             // Pass 1: per-token conv (its state is sequential), decay/beta and
             // the q/k l2 norms, all stored for the head-outer recurrence.
             for (int j = 0; j < B; j++) {
@@ -1315,7 +1328,7 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
                 }
                 prof_b_ssmn += now_ms() - _tsn;
             }
-            PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ssm_out, qn, B, attn));
+            PROF_B_GEMV(gemv_b(&L->w_ssm_out, qn, B, attn));
             free(qkv); free(z); free(ba); free(qn); free(ctmp); free(gout);
             free(decay_b); free(bt_b);
         } else {
@@ -1327,13 +1340,13 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
                 free(qg); free(kk); free(vv); free(out);
                 goto done;
             }
-            PROF_B_GEMV(qf_gemv_cpu_b(&L->wq, xn, B, qg));
-            PROF_B_GEMV(qf_gemv_cpu_b(&L->wk, xn, B, kk));
-            PROF_B_GEMV(qf_gemv_cpu_b(&L->wv, xn, B, vv));
+            PROF_B_GEMV(gemv_b(&L->wq, xn, B, qg));
+            PROF_B_GEMV(gemv_b(&L->wk, xn, B, kk));
+            PROF_B_GEMV(gemv_b(&L->wv, xn, B, vv));
             const double _tattn = now_ms();
             qw_attn_decode_b(m, st, il, pos0, B, qg, kk, vv, out);
             prof_b_attn += now_ms() - _tattn;
-            PROF_B_GEMV(qf_gemv_cpu_b(&L->wo, out, B, attn));
+            PROF_B_GEMV(gemv_b(&L->wo, out, B, attn));
             free(qg); free(kk); free(vv); free(out);
         }
 
@@ -1347,12 +1360,12 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
         float *fg = malloc((size_t)B * F * 4);
         float *fu = malloc((size_t)B * F * 4);
         if (!fg || !fu) { free(fg); free(fu); goto done; }
-        PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ffn_gate, xn, B, fg));
-        PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ffn_up, xn, B, fu));
+        PROF_B_GEMV(gemv_b(&L->w_ffn_gate, xn, B, fg));
+        PROF_B_GEMV(gemv_b(&L->w_ffn_up, xn, B, fu));
         { double _t = now_ms();
         silu_mul(fg, fg, fu, B * F);
         prof_b_ffn += now_ms() - _t; }
-        PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ffn_down, fg, B, attn));
+        PROF_B_GEMV(gemv_b(&L->w_ffn_down, fg, B, attn));
         for (int i = 0; i < B * E; i++) x[i] = res[i] + attn[i];
         free(fg); free(fu);
     }
@@ -1379,11 +1392,11 @@ static void forward_cpu_batch(QwModel *m, QwState *st, const int *tokens,
                               int B, int pos0, float *out_x, int il_end,
                               QwPart2Out *o2) {
     const int E = m->hp.n_embd;
-    // The bulk uses the widest kernel; a tail of 9..15 is split into <=8 so it
-    // lands on a specialised kernel instead of a hardcoded width.
+    // The layer chunk is QF_PREFILL_CHUNK wide; gemv_b splits the projection
+    // rows into QF_GEMV_MAXB groups, so any tail width is safe.
     for (int off = 0; off < B; ) {
         int rem = B - off;
-        int nb = rem >= QF_GEMV_MAXB ? QF_GEMV_MAXB : (rem > 8 ? 8 : rem);
+        int nb = rem >= QF_PREFILL_CHUNK ? QF_PREFILL_CHUNK : rem;
         float *dst = out_x ? out_x + (size_t)off * E : NULL;
         QwPart2Out *last = (off + nb == B) ? o2 : NULL;
         forward_cpu_batch_chunk(m, st, tokens + off, nb, pos0 + off,
@@ -1401,7 +1414,7 @@ static void forward_cpu_batch(QwModel *m, QwState *st, const int *tokens,
             "other: %.2f (norm %.2f ffn %.2f conv %.2f ssm %.2f) ms  | E=%d F=%d VH=%d G=%d layers=%d B<=%d\n",
             total, gemv, gdn, attn, total - gemv - gdn - attn, prof_b_norm / n, prof_b_ffn / n, prof_b_conv / n, prof_b_ssmn / n,
             hp->n_embd, hp->n_ff, hp->ssm_dt_rank, hp->ssm_n_group,
-            hp->n_layer, QF_GEMV_MAXB);
+            hp->n_layer, QF_PREFILL_CHUNK);
     }
     prof_b_gemv = prof_b_gdn = prof_b_attn = prof_b_total = prof_b_ffn = prof_b_norm = prof_b_conv = prof_b_ssmn = 0;
     prof_b_chunks = prof_b_tokens = 0;
