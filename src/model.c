@@ -157,6 +157,35 @@ static void mat_deinterleave_qgate(QTensor *t, int H, int D) {
             memcpy(q + dq * rb, t->q + so * rb, (size_t)D * rb);
         }
     }
+    // The CPU int8/256 dot keeps its own integer subscale tables, and they are
+    // indexed by row just like sc/q. Reorder them with the same per-head
+    // permutation, otherwise attn_q would pair row r's quants with another
+    // row's subscale after deinterleaving.
+    if (t->ksc) {
+        const size_t nsb = (size_t)(K / 256);
+        const size_t kb = (size_t)t->Mp * nb;
+        const size_t kdsz = (size_t)t->Mp * nsb * 4;
+        const int has_min = t->kdmf != NULL;
+        const size_t ktotal = kb * (has_min ? 2 : 1) + kdsz * (has_min ? 2 : 1);
+        void *km = NULL;
+        if (posix_memalign(&km, 64, ktotal ? ktotal : 1)) { free(blk); return; }
+        memset(km, 0, ktotal ? ktotal : 1);
+        int8_t *ksc = (int8_t *)km;
+        int8_t *kmn  = has_min ? (int8_t *)km + kb : NULL;
+        float  *kdf  = (float *)((uint8_t *)km + kb * (has_min ? 2 : 1));
+        float  *kdmf = has_min ? (float *)((uint8_t *)km + kb * 2 + kdsz) : NULL;
+        for (int h = 0; h < H; h++) {
+            for (int g = 0; g < 2; g++) {
+                size_t so = (size_t)(2 * h + g) * D, dq = (size_t)(g * nq + h * D);
+                memcpy(ksc + dq * nb, t->ksc + so * nb, (size_t)D * nb);
+                if (kmn) memcpy(kmn + dq * nb, t->km + so * nb, (size_t)D * nb);
+                memcpy(kdf + dq * nsb, t->kdf + so * nsb, (size_t)D * nsb * 4);
+                if (kdmf) memcpy(kdmf + dq * nsb, t->kdmf + so * nsb, (size_t)D * nsb * 4);
+            }
+        }
+        free(t->kraw);
+        t->kraw = km; t->ksc = ksc; t->km = kmn; t->kdf = kdf; t->kdmf = kdmf;
+    }
     // The GPU attention kernel consumes q|gate interleaved per head, so keep
     // the original packed block as `raw_il` for upload; the CPU keeps the
     // deinterleaved one.

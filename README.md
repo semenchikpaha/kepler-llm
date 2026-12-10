@@ -1,108 +1,106 @@
 # kepler-llm
 
-**English** · [Русский](README.ru.md)
+[English](README.md) · **Русский**
 
-**LLM inference for NVIDIA Kepler (sm_30) — no CUDA toolkit, no nvcc, no Vulkan.**
+**Инференс LLM на NVIDIA Kepler (sm_30) — без CUDA toolkit, без nvcc, без Vulkan.**
 
-kepler-llm talks to `libcuda` directly and ships its own PTX kernels, which the
-driver JIT-compiles at startup. It is a small, readable C engine built for old
-GPUs that modern stacks no longer support well.
+Движок работает с `libcuda` напрямую и несёт собственные PTX-ядра, которые
+драйвер JIT-компилирует при старте. Это небольшой читаемый C-движок для старых
+GPU, которые современные стеки уже плохо поддерживают.
 
-> This README is available in English (this file) and Russian
-> ([README.ru.md](README.ru.md)).
+> Этот README есть на русском (этот файл) и английском ([README.md](README.md)).
 >
-> **Русская версия:** [README.ru.md](README.ru.md).
+> **English version:** [README.md](README.md).
 >
-> New to Linux or LLMs? Step-by-step beginner guide (in Russian):
-> [docs/beginner.ru.md](docs/beginner.ru.md).
+> **Впервые запускаете LLM?** Пошаговая инструкция для новичков, без опыта
+> Linux и программирования: [docs/beginner.ru.md](docs/beginner.ru.md).
 
-> **Status: experimental.** This is a working engine, not a product. The
-> forward pass is checked against llama.cpp and the test suite is green on the
-> reference machine, but the API and model support may change, and only one GPU
-> family has been tested in depth. Treat it as a serious experiment: keep
-> backups and verify important output.
+> **Статус: эксперимент.** Это рабочий движок, а не готовый продукт. Forward
+> pass сверен с llama.cpp, тесты на эталонной машине зелёные, но API и
+> поддержка моделей могут меняться, а в глубину проверено только одно
+> семейство GPU. Относитесь к проекту как к серьёзному эксперименту: делайте
+> бэкапы и проверяйте важные ответы.
 
-## Why
+## Зачем
 
-Old Kepler cards (GT 640/740M, K80, …) still have useful memory bandwidth, but
-new CUDA toolkits dropped `sm_30` and many inference engines now require
-Vulkan/Metal/CUDA 12. This project keeps those cards usable with a plain C
-runtime, hand-written PTX and a GGUF loader — and leaves the door open for
-other legacy GPUs.
+У старых Kepler-карт (GT 640/740M, K80, …) всё ещё есть полезная пропускная
+способность памяти, но новые CUDA toolkit'ы выкинули `sm_30`, а многие движки
+требуют Vulkan/Metal/CUDA 12. Этот проект оставляет такие карты рабочими:
+чистый C, ручной PTX и загрузчик GGUF — с заделом под другие legacy-GPU.
 
-It started with an old laptop and a stubborn question: why should a 2 GB
-GT 740M be useless for local LLMs? Modern stacks either did not see the card
-or crawled through Vulkan, so the runtime was rebuilt from `libcuda`, PTX and
-measurements. It was built by a human and an AI agent in a tight loop: every
-kernel was checked against a reference, not against a feeling that it looked
-right.
+Всё началось со старого ноутбука и упрямого вопроса: почему GT 740M с 2 ГБ
+должна быть бесполезна для локальных LLM? Современные стеки либо не видели
+карту, либо еле ползли через Vulkan — поэтому runtime пришлось собирать заново
+поверх `libcuda`, PTX и замеров. Движок сделан человеком вместе с ИИ-агентом:
+каждое ядро сверялось с эталоном, а не с ощущением «вроде работает».
 
-It also runs models that are larger than VRAM. If the whole model does not
-fit, the engine picks between the largest layer suffix that does fit and a
-priority split that keeps every layer's attention/GDN on the GPU while placing
-FFNs in the remaining VRAM (the rest of the FFNs run on the CPU). The GPU still
-owns the LM head, so a token crosses PCIe only a few times.
+Движок умеет запускать модели **больше VRAM**. Если модель не влезает целиком,
+он выбирает между максимальным суффиксом слоёв, который помещается, и
+приоритетной раскладкой: attention/GDN всех слоёв остаются на GPU, FFN
+кладутся в оставшуюся VRAM, а не поместившиеся FFN считает CPU. LM-голова
+тоже остаётся на GPU, поэтому hidden state едет через PCIe несколько раз за
+токен, а не на каждый слой.
 
-The reference machine is a 2012 laptop: Intel Core i3-3217U (Ivy Bridge,
-2C/4T, SSE4.1 + AVX, **no AVX2/FMA**), 8 GB RAM, and GeForce GT 740M (GK107,
-2 GB). It runs Ubuntu 26.04.1 LTS on the mainline `7.2.6-070206-generic` kernel
-with a custom DKMS build of the NVIDIA `470.256.02` driver (the stock 470
-package predates that kernel), and GCC 15.2. The default build targets that
-baseline — SSE4.1 on the host and autodetected PTX on the GPU. AVX2 and
-`sm_35` are not required; the Makefile probes the local card and `KLLM_SM`
-still overrides the target.
+Эталонная машина — ноутбук 2012 года: Intel Core i3-3217U (Ivy Bridge,
+2 физ. ядра / 4 HT, SSE4.1 + AVX, **без AVX2/FMA**), 8 ГБ RAM и GeForce
+GT 740M (GK107, 2 ГБ). На ней стоят Ubuntu 26.04.1 LTS, mainline-ядро
+`7.2.6-070206-generic` и кастомная DKMS-сборка драйвера NVIDIA `470.256.02`
+(штатный пакет 470 это ядро уже не знает), GCC 15.2. Сборка по умолчанию
+рассчитана ровно на эту базу: SSE4.1 на хосте и автоопределение PTX под
+локальную GPU. AVX2 и `sm_35` не требуются; Makefile сам запрашивает
+compute capability у `libcuda`, а `KLLM_SM` по-прежнему переопределяет цель.
 
-Verified on that machine with Qwen3.5-0.8B Q4_K_M:
+Проверено на этой машине с Qwen3.5-0.8B Q4_K_M:
 
-| metric | kepler-llm | llama.cpp Vulkan, default | llama.cpp Vulkan, `-b 128 -ub 64` | llama.cpp CPU (4 threads) |
+| метрика | kepler-llm | llama.cpp Vulkan, из коробки | llama.cpp Vulkan, `-b 128 -ub 64` | llama.cpp CPU (4 потока) |
 |---|---:|---:|---:|---:|
-| decode (ctx≈0, graph) | **21.4 tok/s** (46.8 ms/tok) | 9.5 tok/s | 9.4–9.6 tok/s | 8.12 tok/s |
-| prefill, ~1k tokens | **95.3 tok/s** (93.6 at 529) | ~7 tok/s | 61.4 tok/s | — |
+| decode (ctx≈0, граф) | **21.4 tok/s** (46.8 мс/ток) | 9.5 tok/s | 9.4–9.6 tok/s | 8.12 tok/s |
+| prefill, ~1k токенов | **95.3 tok/s** (93.6 на 529) | ~7 tok/s | 61.4 tok/s | — |
 
-21.4 tok/s is the forward-only decode ceiling at near-zero context with the
-CUDA graph enabled (`tests/test_logits`, no sampler or CLI overhead). A real
-chat at context 2048 measures 19.3–20.1 tok/s depending on run and clocks; see
-the table below.
+21.4 tok/s — это потолок forward-прохода на почти нулевом контексте с
+включённым CUDA-графом (`tests/test_logits`, без сэмплера и накладных расходов
+CLI). Реальный чат на контексте 2048 даёт 19.3–20.1 tok/s в зависимости от
+прогона и тактов, см. таблицу ниже.
 
-Prefill by prompt length (same Q4_K_M model, q8 KV). 529 and 925 tokens run at
-ctx 2048, 1509 and 5686 at ctx 16384: a longer cache does not change the rate,
-prompt length does.
+Prefill по длине промпта (та же модель, Q4_K_M, KV q8). 529 и 925 токенов —
+ctx 2048, 1509 и 5686 — ctx 16384: длиннее контекст здесь не меняет скорость,
+важна длина самого промпта.
 
-| tokens | tok/s | |
+| токенов | tok/s | |
 |---:|---:|---|
 | 529 | 93.6 | |
-| 925 | 95.2 | peak at medium chunks |
+| 925 | 95.2 | пик на средних чанках |
 | 1509 | 89.7 | |
-| 5686 | 77.1 | long context |
+| 5686 | 77.1 | длинный контекст |
 
-`kepler benchmark model.gguf` prints this table (prefill and decode at
-128/512/2048/4096 tokens) for any model, so a new GPU can be compared without
-hand-running the test binaries.
+`kepler benchmark model.gguf` печатает такую таблицу (prefill и decode на
+128/512/2048/4096 токенах) для любой модели, так что новую карту можно
+сравнить без ручного запуска тестовых бинарей.
 
-The two Vulkan columns are two different scenarios. "Default" means the stock
-`ubatch 512`, which collapses on Kepler: prefill drops to ~7 tok/s at 1k (and
-to 3.8 at pp256) — that is what most users see when they just run Ollama or
-llama.cpp without flags. Setting `-ub 64` by hand makes the same llama.cpp read
-much faster — 61 tok/s at 1k. Generation is independent of `ubatch` and stays
-around 9.5 tok/s either way.
 
-So the honest picture is: **kepler-llm is roughly 2× faster at generation in
-any configuration**, beats stock Vulkan at reading by more than 10×, and at
-~1k tokens is also about 1.5× faster at reading than hand-tuned llama.cpp
-(`-ub 64`). The reason is architectural: dense prefill projections run in
-64-token tiles, while llama.cpp's Vulkan path is weak on this Kepler card; the
-GDN scan inside a chunk is one launch but still walks tokens in order, and the
-KV append runs one token at a time. These are the parts that still limit
-prefill, not the absence of a working batched path.
+Две колонки Vulkan — это два разных сценария. «Из коробки» — дефолтный
+`ubatch 512`, на котором Vulkan на Kepler схлопывается: prefill падает до
+~7 tok/s на 1k (а на pp256 — до 3.8), и именно так его видит большинство
+пользователей, которые просто запускают Ollama или llama.cpp без флагов. Если вручную
+поставить `-ub 64`, тот же llama.cpp читает заметно быстрее — 61 tok/s на 1k.
+Генерация от `ubatch` не зависит и остаётся ~9.5 tok/s в обоих случаях.
 
-A Qwen3.5-2B Q4_0 model also fits entirely in the same 2 GB and decodes at
-**10.4–10.5 tok/s**. The LM head (248320×1024) runs at 22.1 GB/s, ~90% of the
-measured 24.6 GB/s memory ceiling. Full profile:
-[docs/architecture.md](docs/architecture.md).
+Поэтому честная картина такая: **kepler-llm примерно вдвое быстрее в
+генерации при любом конфиге**, в чтении выигрывает у Vulkan «из коробки»
+больше чем в 10 раз, а на ~1k токенов ещё и примерно в 1.5 раза быстрее
+вручную настроенного llama.cpp (`-ub 64`). Причина архитектурная: плотные
+проекции prefill идут плитками по 64 токена, а Vulkan-путь llama.cpp на этой
+Kepler-карте слаб; GDN-скан внутри чанка теперь один запуск, но всё ещё идёт
+по токенам по порядку, а добавление в KV — по одному токену. Именно это
+ограничивает prefill, а не отсутствие рабочего батчевого пути.
 
-Chat and HTTP API, greedy, short prompts, context 2048:
+Qwen3.5-2B Q4_0 целиком влезает в те же 2 ГБ и выдаёт **10.4–10.5 tok/s**.
+LM-голова (248320×1024) идёт на 22.1 ГБ/с — около 90% измеренного потолка
+24.6 ГБ/с. Полный профиль: [docs/architecture.md](docs/architecture.md).
 
-| path | model | prefill | decode |
+Чат и HTTP API, жадная генерация, короткие промпты, контекст 2048:
+
+| путь | модель | prefill | decode |
 |---|---|---:|---:|
 | `kepler chat` | 0.8B Q4_K_M | 61.6 tok/s | 20.0 tok/s |
 | `/api/chat` | 0.8B Q4_K_M | 59.6 tok/s | 19.9 tok/s |
@@ -111,114 +109,110 @@ Chat and HTTP API, greedy, short prompts, context 2048:
 | `/api/generate` (raw) | 2B Q4_0 | 14.4 tok/s | 10.4 tok/s |
 | `kepler chat` (CPU) | 0.8B Q4_K_M | 5.1 tok/s | 6.7 tok/s |
 
-The CLI and the API return the same text for the same prompt, seed and
-temperature (checked byte-for-byte on greedy prompts). A client that closes a
-streaming response stops generation instead of blocking the next request.
+CLI и API выдают одинаковый текст при том же промпте, seed и температуре
+(сверено побайтово на жадных промптах). Если клиент закрывает streaming-ответ,
+генерация останавливается и не блокирует следующий запрос.
 
-## Install
+## Установка
 
-Requirements: Linux x86-64, an NVIDIA driver with `libcuda` (Kepler or
-newer). **The CUDA toolkit is not required.** The one-command installer uses
-a prebuilt archive when the release publishes one; otherwise it builds from
-source, which additionally needs `gcc`, `make` and `python3`.
+Требуется: Linux x86-64 и драйвер NVIDIA с `libcuda` (Kepler или новее).
+**CUDA toolkit не нужен.** Установщик одной командой берёт готовый архив,
+если он опубликован в релизе; иначе собирает из исходников — тогда нужны
+ещё `gcc`, `make` и `python3`.
 
-The default host build uses SSE4.1 (every x86-64 CPU since Nehalem, 2008).
-`make baseline` targets SSE2 and falls back to the scalar dot path at
-runtime on CPUs without SSE4.1; `make avx` builds for AVX hosts (no
-measurable gain on the reference Ivy Bridge). PTX targets the local GPU by
-default: the
-Makefile asks `libcuda` for its compute capability (device `KLLM_DEVICE`,
-default 0) and falls back to `sm_30`.
-Override with `make SM=61` (or `KLLM_SM=61 make`) for a newer card.
+Сборка хоста по умолчанию использует SSE4.1 (любой x86-64 с Nehalem, 2008).
+`make baseline` целится в SSE2 и на CPU без SSE4.1 сам переключается на
+скалярный путь; `make avx` — сборка под AVX (на эталонном Ivy Bridge
+выигрыша нет). PTX по умолчанию целится в локальную карту:
+Makefile спрашивает compute capability устройства `KLLM_DEVICE` (по
+умолчанию 0) через `libcuda` и откатывается на `sm_30`. Для новой карты можно явно указать `make SM=61`
+(или `KLLM_SM=61 make`).
 
-### One command (prebuilt or source)
+### Одной командой (готовый архив или сборка)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | sh
 ```
 
-It installs the Linux x86-64 archive attached to the latest release when one
-is available, or builds from source otherwise. Set `KEPLER_PREBUILT=0` to
-force a source build, or `KEPLER_TARBALL=./archive.tar.gz` for an offline
-install.
+Скрипт ставит архив для Linux x86-64 из последнего релиза, если он там есть,
+а иначе собирает из исходников. `KEPLER_PREBUILT=0` форсирует сборку,
+`KEPLER_TARBALL=./archive.tar.gz` ставит из локального архива (без сети).
 
-Installs into `~/.local` by default. Use `PREFIX=/usr/local` for a system-wide
-install:
+По умолчанию ставится в `~/.local`. Для системной установки:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/semenchikpaha/kepler-llm/main/install.sh | PREFIX=/usr/local sh
 ```
 
-### Manual
+### Вручную
 
 ```sh
 git clone https://github.com/semenchikpaha/kepler-llm.git
 cd kepler-llm
-make -j"$(nproc)"          # generate PTX + build
-make install               # PREFIX=~/.local by default
+make -j"$(nproc)"          # сгенерировать PTX + собрать
+make install               # PREFIX=~/.local по умолчанию
 ```
 
-`make install` copies the binaries and PTX kernels into
-`$PREFIX/lib/kepler-llm/` and links `kepler`, `chat`, `serve`, `engine` and
-`tokenize` into `$PREFIX/bin`.
+`make install` кладёт бинари и PTX-ядра в `$PREFIX/lib/kepler-llm/` и
+симлинкует `kepler`, `chat`, `serve`, `engine`, `tokenize` в `$PREFIX/bin`.
 
-More options and troubleshooting: [INSTALL.md](INSTALL.md).
+Подробности и диагностика: [INSTALL.md](INSTALL.md).
 
-## Get a model
+## Модель
 
-The engine reads standard GGUF files with `general.architecture = qwen35`.
-Models are not bundled. The fastest way to get one:
+Движок читает обычные GGUF с `general.architecture = qwen35`. Модели в
+репозиторий не входят. Быстрее всего:
 
 ```sh
-kepler pull qwen3.5-0.8b      # ~533 MB, good default for a 2 GB card
-kepler pull --list            # the built-in list
+kepler pull qwen3.5-0.8b      # ~533 МБ, хороший дефолт для карты на 2 ГБ
+kepler pull --list            # встроенный список
 ```
 
-`kepler pull` downloads from Hugging Face, resumes an interrupted download,
-checks the GGUF signature, and saves into `[model].dir` (default `~/models`).
-It also accepts any file: `kepler pull hf:owner/repo/file.gguf` or a direct
-`https://` URL.
+`kepler pull` качает с Hugging Face, докачивает после обрыва, проверяет
+сигнатуру GGUF и кладёт файл в `[model].dir` (по умолчанию `~/models`).
+Можно указать любой файл: `kepler pull hf:owner/repo/file.gguf` или прямую
+ссылку `https://`.
 
-The same file can be fetched with the Hugging Face CLI:
+Тот же файл можно скачать через Hugging Face CLI:
 
 ```sh
 pip install -U "huggingface_hub[cli]"
 
-# change the include pattern for Q5_K_M / Q6_K / Q8_0 if you prefer
+# шаблон include можно поменять на Q5_K_M / Q6_K / Q8_0
 huggingface-cli download unsloth/Qwen3.5-0.8B-GGUF \
     --include "*Q4_K_M.gguf" --local-dir models
 ```
 
-A 0.8B Q4_K_M file needs roughly 0.7 GB of VRAM for weights; CPU-only mode
-works too (`--n-gpu-layers 0`).
+Для 0.8B Q4_K_M нужно примерно 0.7 ГБ VRAM под веса; есть и чисто CPU-режим
+(`--n-gpu-layers 0`).
 
-## Run
+## Запуск
 
 ```sh
-# interactive chat
+# интерактивный чат
 kepler chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 
-# one-shot, raw prompt (no chat template)
+# один запрос, сырой промпт (без chat-шаблона)
 chat -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --raw --greedy \
      -p "The capital of France is" -n 32
 
-# OpenAI/Ollama-compatible HTTP server (stream and tools)
+# HTTP-сервер, совместимый с Ollama/OpenAI (stream и tools)
 serve -m ~/models/Qwen3.5-0.8B-Q4_K_M.gguf --ctx 4096
 ```
 
-Check the host and the chosen backend:
+Проверить хост и выбранный backend:
 
 ```sh
 kepler doctor ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 kepler info   ~/models/Qwen3.5-0.8B-Q4_K_M.gguf
 ```
 
-Context defaults to **8192 tokens**, with `q8_0` K/V cache and tiled prefill
-attention enabled. On a 2 GB card that leaves plenty of headroom. If you prefer to use
-the free VRAM instead, `--ctx auto` (or `ctx = auto` in the config) picks the
-largest context that fits after weights, state and the reserve (by default
-5% of VRAM, clamped to 64..512 MB), then keeps an extra 5% margin for
-allocation fragmentation:
+Контекст по умолчанию — **8192 токена**, KV-кэш `q8_0`, плиточный prefill
+attention включён. На 2 ГБ это оставляет большой запас. Если хочется занять под контекст
+всю свободную VRAM, есть `--ctx auto` (или `ctx = auto` в конфиге): движок
+берёт максимальный контекст, который влезает после весов, state и резерва
+(по умолчанию 5% VRAM в пределах 64..512 MB), и оставляет ещё 5% на
+фрагментацию аллокатора:
 
 ```sh
 kepler chat model.gguf --ctx auto
@@ -226,10 +220,12 @@ kepler chat model.gguf --ctx auto
 
 ### systemd user service
 
-The optional [`contrib/kepler-serve.service`](contrib/kepler-serve.service)
-starts the installed `serve` binary at login and restarts it after a failure.
-Copy it into your user units directory, replace `CHANGE_ME.gguf` with the model
-path, and adjust `--port` (and optionally `--ctx`) in `ExecStart` if needed:
+Необязательный юнит
+[`contrib/kepler-serve.service`](contrib/kepler-serve.service) запускает
+установленный бинарь `serve` при входе и перезапускает его после сбоя.
+Скопируйте юнит в каталог пользовательских юнитов, замените `CHANGE_ME.gguf`
+на путь к модели и при необходимости поменяйте `--port` (и `--ctx`) в
+`ExecStart`:
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -239,148 +235,145 @@ systemctl --user daemon-reload
 systemctl --user enable --now kepler-serve
 ```
 
-To start the service after a reboot even when you are not logged in, enable
-lingering once for your account:
+Чтобы сервис поднимался после перезагрузки, даже когда вы не вошли в систему,
+один раз включите lingering:
 
 ```sh
 loginctl enable-linger "$USER"
 ```
 
-With the example `--port 11434`, the API is available at
-`http://127.0.0.1:11434`. If Ollama already listens on 11434, change `--port`
-to something else (for example 11435, the kepler default) or stop Ollama
-first. Check its status and logs with
-`systemctl --user status kepler-serve` and
+В примере используется `--port 11434`, поэтому API доступен по
+`http://127.0.0.1:11434`. Если на этой машине уже слушает Ollama, выберите
+другой порт (например, `11435` — дефолт kepler) или сначала остановите
+Ollama. Статус и логи:
+`systemctl --user status kepler-serve`,
 `journalctl --user -u kepler-serve -f`.
 
-`serve` binds `127.0.0.1` by default. To expose it on the LAN, set
-`host = 0.0.0.0` in `kepler.conf` or pass `--host 0.0.0.0`; only do that on a
-trusted network and restrict the port with a firewall.
+`serve` по умолчанию слушает `127.0.0.1`. Чтобы открыть его в локальной сети,
+задайте `host = 0.0.0.0` в `kepler.conf` или `--host 0.0.0.0`; делайте это
+только в доверенной сети и ограничивайте порт файрволом.
 
-## Bigger models than VRAM
+## Модели больше VRAM
 
-When the model fits, the whole forward pass stays on the GPU. When it does
-not, kepler-llm switches automatically between the largest layer suffix that
-fits and a priority split: attention/GDN of every layer stays on the GPU, FFNs
-are placed in the remaining VRAM, and any FFN that does not fit runs on the
-CPU — no flags needed:
+Если модель влезает, весь forward идёт на GPU. Если нет — движок сам выбирает
+между максимальным суффиксом слоёв и приоритетной раскладкой: attention/GDN
+всех слоёв остаются на GPU, FFN кладутся в оставшуюся VRAM, а остальные FFN
+считает CPU. Флаги не нужны:
 
 ```sh
 kepler run model.gguf
 
-# or pin the split explicitly: keep the last N layers on the GPU
+# или зафиксировать разрез: последние N слоёв на GPU
 kepler run model.gguf --n-gpu-layers 20
 ```
 
-The GPU still holds the LM head, so only the hidden state (plus the FFNs that
-stayed on the host) crosses PCIe per token. On the 2 GB GT 740M a 2.2 GB f32
-model runs with 20/24 layers on the GPU at 6.9 tok/s (Ollama: 5.5 tok/s on the
-same machine).
+LM-голова остаётся на GPU, поэтому через PCIe за токен едет hidden state и
+FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f32 на 2.2 ГБ идёт с
+20/24 слоями на GPU со скоростью 6.9 tok/s (Ollama на этой же машине —
+5.5 tok/s).
 
-## Features
+## Возможности
 
-- Hybrid Qwen3.5 forward: full attention + gated delta-net (GDN) layers.
-- Quantization: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0 for matrices, F16/F32 for norms
-  and other small tensors; GGUF tensor types are repacked into GPU-native
-  layouts at load time.
-- Whole model on GPU, CPU-only, or an automatic GPU+CPU layer split for
-  models larger than VRAM (`--n-gpu-layers N` to pin it).
-- Batched prefill, CUDA graphs per token, argmax LM head on device.
-- KV cache in f16, Q8_0, Q6_0 (K+V) or Q4_0 (V); prefix snapshots for fast
-  follow-up prompts. Q6_0 stores both K and V as 6-bit with one scale per 32
-  values: ~14% fewer KV bytes than Q8_0, at a small prefill/decode cost and
-  only on the GPU path (hd=256).
-- Tokenizer, sampler, JSON grammar, embeddings.
-- OpenAI-compatible HTTP endpoints: `GET /v1/models`, and
-  `POST /v1/chat/completions` with stream and `tools` (function calling in
-  the model's own chat template).
-- Embeddings (`/api/embed`, `/v1/embeddings`) and generation APIs
-  (`/api/generate`, `/api/chat`).
-- No CUDA toolkit, no nvcc: PTX is generated by Python scripts and JIT-compiled
-  by the installed driver.
+- Гибридный forward Qwen3.5: full attention + gated delta-net (GDN).
+- Кванты: Q4_0, Q4_K, Q5_K, Q6_K, Q8_0 для матриц, F16/F32 для норм и
+  мелких тензоров; типы GGUF перепаковываются в GPU-нативные раскладки при
+  загрузке.
+- Вся модель на GPU, только CPU или автоматический разрез GPU+CPU для моделей
+  больше VRAM (`--n-gpu-layers N` фиксирует разрез).
+- Батчевый prefill, CUDA-граф на токен, argmax LM head на устройстве.
+- KV-кэш f16 / Q8_0 / Q6_0 (K+V) / Q4_0 (V); снапшоты префикса для быстрых
+  повторных запросов. Q6_0 хранит и K, и V в 6 битах со скейлом на 32
+  значения: ~14% меньше байт KV, чем Q8_0, ценой небольшого замедления
+  prefill/decode и только на GPU-пути (hd=256).
+- Токенизатор, сэмплер, JSON-грамматика, эмбеддинги.
+- HTTP: `/api/generate`, `/api/chat`, `/v1/chat/completions` (stream и
+  `tools` — вызов функций в родном шаблоне модели), `/api/embed`,
+  `/v1/embeddings` (стиль Ollama/OpenAI).
+- Без CUDA toolkit и nvcc: PTX генерируется Python-скриптами и JIT-компилируется
+  установленным драйвером.
 
-## Status
+## Статус
 
-**Experimental.** The numbers below are real, but they come from one machine
-(and one GPU architecture). Expect rough edges, keep backups, and do not use it
-where a wrong answer is expensive.
+**Эксперимент.** Цифры ниже настоящие, но получены на одной машине (и одном
+семействе GPU). Возможны шероховатости: делайте бэкапы и не полагайтесь на
+движок там, где ошибка дорого стоит.
 
-Validated against llama.cpp tensor dumps on the same GGUF and prompt:
+Сверено с llama.cpp на том же GGUF и промпте:
 
-| model | CPU logits cosine | GPU logits cosine | greedy continuation |
+| модель | CPU cosine логитов | GPU cosine логитов | жадное продолжение |
 |---|---:|---:|---|
 | Qwen3.5-0.8B Q4_K_M | 0.99944 (int16: 0.99972) | 0.99970 | ` Paris.` |
 | Qwen3.5-2B Q4_0 | 0.99867 | 0.99962 | ` Paris. The capital…` |
 
-`test_matrix` 40/40, `test_fmt` all tensors OK. See
-[docs/history.md](docs/history.md) and [docs/open-issues.md](docs/open-issues.md).
+`test_matrix` 40/40, `test_fmt` — все тензоры OK. Подробности:
+[docs/history.md](docs/history.md), [docs/open-issues.md](docs/open-issues.md).
 
-## Hardware compatibility
+## Совместимость с железом
 
-The reference target is a GT 740M (GK107, `sm_30`, driver 470). The engine is
-not tied to that chip: the build probes the local GPU through `libcuda` and
-targets its compute capability, without changing the C code. `KLLM_SM`
-overrides the probe. Use `35` for Tesla K80, `50` for GTX 750 Ti, `52` for
-GTX 960, `61` for GTX 1060 / 1080 Ti / P102-100 / P106, and `75`/`86` for
-newer cards (with a matching newer driver). Only `sm_30` is validated on real
-hardware here; reports from other cards are very welcome.
+Эталон — GT 740M (GK107, `sm_30`, драйвер 470). Движок не привязан к этому
+чипу: сборка сама определяет compute capability локальной карты через
+`libcuda` и целится в неё, без изменения C-кода; `KLLM_SM` переопределяет
+автоопределение. `35` — Tesla K80, `50` — GTX 750 Ti, `52` — GTX 960,
+`61` — GTX 1060 / 1080 Ti / P102-100 / P106, `75`/`86` — более новые карты
+(с более новым драйвером). На реальном железе здесь регулярно проверяется
+только `sm_30`; отчёты с других карт очень приветствуются.
 
-On a multi-GPU host `kepler doctor` lists every CUDA device and marks the one
-`KLLM_DEVICE` selects. One process drives one card (`--device N` or
-`KLLM_DEVICE=N`); run one server per card to use several at once, each with
-its own port and model.
+На машине с несколькими GPU `kepler doctor` перечисляет все CUDA-устройства
+и отмечает выбранное через `KLLM_DEVICE`. Один процесс ведёт одну карту
+(`--device N` или `KLLM_DEVICE=N`); чтобы занять несколько, запустите по
+серверу на карту, каждому свой порт и модель.
 
-## Environment variables
+## Переменные окружения
 
-| variable | meaning |
+| переменная | смысл |
 |---|---|
-| `KLLM_CFG="Q6_K=2:4,Q4_K=4:4"` | per-format launch config (R:W) |
-| `KLLM_CFG_SHAPE=off` | ignore the per-shape launch table |
-| `KLLM_LAUNCH_PLAN=on` | use the Kepler (sm_30) launch table on another card |
-| `KLLM_UNROLL=2` | k-unroll depth for generated PTX |
-| `KLLM_QMOD=lu` | weight load cache modifier (`.lu`/`cg`/`cs`) |
-| `KLLM_NOGRAPH=1` | disable the CUDA graph |
-| `KLLM_PROF=1` / `2` | token time / per-stage profile |
-| `KLLM_SM=30` | override the probed PTX target (`35`/`50`/`52`/`61`/`75`/`86`) |
-| `KLLM_DEVICE=N` | CUDA device index to use (default 0) |
-| `KLLM_SM_PACK=N` | force `kernels/sm_<N>` instead of the card's own SM |
-| `KLLM_KERNELS=DIR` | explicit kernel directory (disables SM pack selection) |
-| `KLLM_GPU_LAYERS=N` | layers kept on the GPU (`0` = CPU only) |
-| `KLLM_PREFILL_B=N` | CPU prefill chunk size (1..4) |
-| `KLLM_GBATCH_B=N` | GPU prefill batch width, default 64 (1..64) |
-| `KLLM_GBATCH=1/0` | force GPU batched prefill on/off |
-| `KLLM_CPU_ACCURATE=1` | use the exact int16 CPU GEMV path |
-| `KLLM_CPU_NO_SIMD=1` | force the scalar CPU dot path (no SSE4.1/SSSE3) |
-| `KLLM_HEADER_TIMEOUT=N` | total seconds allowed to read HTTP headers (default 30) |
-| `KLLM_BODY_TIMEOUT=N` | total seconds allowed to read an HTTP body (default 120) |
-| `KLLM_HEAD_Q4=1` | Q4_0 copy of the tied LM head (opt-in, −137 MB VRAM) |
-| `KLLM_DIET_Q4=ffn_down,...` | Q4_0 for the listed tensors on the GPU only (off by default) |
+| `KLLM_CFG="Q6_K=2:4,Q4_K=4:4"` | launch-конфиг по формату (R:W) |
+| `KLLM_CFG_SHAPE=off` | не применять таблицу по форме тензора |
+| `KLLM_LAUNCH_PLAN=on` | применить Kepler-таблицу (sm_30) на другой карте |
+| `KLLM_UNROLL=2` | глубина unroll по k при генерации PTX |
+| `KLLM_QMOD=lu` | кэш-модификатор загрузки весов (`.lu`/`cg`/`cs`) |
+| `KLLM_NOGRAPH=1` | выключить CUDA-граф |
+| `KLLM_PROF=1` / `2` | время токена / послойный профиль |
+| `KLLM_SM=30` | переопределить автоопределённую цель PTX (`35`/`50`/`52`/`61`/`75`/`86`) |
+| `KLLM_DEVICE=N` | индекс CUDA-устройства (по умолчанию 0) |
+| `KLLM_SM_PACK=N` | форсировать `kernels/sm_<N>` вместо SM карты |
+| `KLLM_KERNELS=DIR` | явный каталог ядер (отключает выбор SM-пакета) |
+| `KLLM_GPU_LAYERS=N` | сколько слоёв держать на GPU (`0` = только CPU) |
+| `KLLM_PREFILL_B=N` | размер CPU-чанка prefill (1..4) |
+| `KLLM_GBATCH_B=N` | ширина GPU-батча prefill, по умолчанию 64 (1..64) |
+| `KLLM_GBATCH=1/0` | форс GPU-батча prefill |
+| `KLLM_CPU_ACCURATE=1` | точный int16-путь CPU GEMV |
+| `KLLM_CPU_NO_SIMD=1` | скалярный путь CPU dot (без SSE4.1/SSSE3) |
+| `KLLM_HEADER_TIMEOUT=N` | сколько всего секунд даётся на чтение HTTP-заголовков (30) |
+| `KLLM_BODY_TIMEOUT=N` | сколько всего секунд даётся на чтение тела HTTP (120) |
+| `KLLM_HEAD_Q4=1` | Q4_0-копия tied LM-головы (opt-in, −137 МБ VRAM) |
+| `KLLM_DIET_Q4=ffn_down,...` | Q4_0 для перечисленных тензоров только на GPU (по умолчанию выкл.) |
 
 ## Python
 
-`python/kepler` is a ctypes wrapper over the same `libkepler.so` (no
-extension module, no build step):
+`python/kepler` — обёртка на ctypes над той же `libkepler.so` (без
+extension-модуля и отдельной сборки):
 
 ```python
 import sys; sys.path.insert(0, "python")
 from kepler import Model, device_info
 
-print(device_info())                # card 0: name, SM, VRAM
+print(device_info())                # карта 0: имя, SM, VRAM
 with Model("model.gguf", n_ctx=4096) as m:
     with m.session(n_ctx=2048) as s:
         print(s.generate("The capital of France is", max_tokens=16))
 ```
 
-Set `KEPLER_LIB` to an installed `libkepler.so`; in a build tree it is found
-automatically. After `make install`, add `$(PREFIX)/lib/kepler-llm/python` to
-`PYTHONPATH` (and `$(PREFIX)/lib/kepler-llm/lib` to `LD_LIBRARY_PATH` if the
-prefix is not a system one). `make python-test` runs the CPU-only checks.
+`KEPLER_LIB` указывает на установленную `libkepler.so`; в дереве сборки
+она находится сама. После `make install` добавьте
+`$(PREFIX)/lib/kepler-llm/python` в `PYTHONPATH` (и
+`$(PREFIX)/lib/kepler-llm/lib` в `LD_LIBRARY_PATH`, если префикс не
+системный). `make python-test` гоняет CPU-only проверки.
 
 ## C++
 
-`include/kepler.hpp` is a header-only C++17 wrapper over the same C API. The
-handles are move-only and errors throw `kepler::Error` carrying the
-`kl_status` code:
+`include/kepler.hpp` — header-only обёртка C++17 над тем же C API. Хэндлы
+move-only, ошибки бросаются как `kepler::Error` с кодом `kl_status`:
 
 ```cpp
 #include <kepler.hpp>
@@ -391,33 +384,32 @@ auto ids = s.encode("The capital of France is");
 std::string out = s.generate(ids, kepler::sample_params(0.0f), 16);
 ```
 
-`make test` runs `tests/test_kepler_cpp` (no GPU or model required), and
-`make install` ships the header next to `kepler.h`.
+`make test` запускает `tests/test_kepler_cpp` (без GPU и модели), а
+`make install` кладёт заголовок рядом с `kepler.h`.
 
-## Documentation
+## Документация
 
-| file | contents |
+| файл | о чём |
 |---|---|
-| [docs/architecture.md](docs/architecture.md) | decode step, memory, graph, profile |
-| [docs/formats.md](docs/formats.md) | quant formats, internal layouts, byte budget |
-| [docs/target-model.md](docs/target-model.md) | what the engine reads from GGUF |
-| [docs/acceptance.md](docs/acceptance.md) | correctness gates before any tok/s claim |
-| [docs/ptx-kepler.md](docs/ptx-kepler.md) | sm_30 / PTX / driver 470 pitfalls |
-| [docs/open-issues.md](docs/open-issues.md) | known defects and roadmap |
+| [docs/architecture.md](docs/architecture.md) | шаг декода, память, граф, профиль |
+| [docs/formats.md](docs/formats.md) | форматы квантов, раскладки, бюджет байт |
+| [docs/target-model.md](docs/target-model.md) | что движок берёт из GGUF |
+| [docs/acceptance.md](docs/acceptance.md) | гейты корректности до замеров tok/s |
+| [docs/ptx-kepler.md](docs/ptx-kepler.md) | ловушки sm_30 / PTX / драйвера 470 |
+| [docs/open-issues.md](docs/open-issues.md) | известные дефекты и план |
 
-## Contributors
+## Участники
 
-Fixes, tests, benchmarks and hardware reports come from the community; the
-list is in [CONTRIBUTORS.md](CONTRIBUTORS.md).
+Исправления, тесты, замеры и отчёты о железе приходят от сообщества; список —
+в [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
-## Contributing
+## Участие
 
-Contributions are welcome — especially support for other legacy GPUs, new
-quantization formats and old-driver workarounds. Please read
-[CONTRIBUTING.md](CONTRIBUTING.md) first: correctness gates come before
-performance numbers.
+PR и issue приветствуются — особенно поддержка других старых GPU, новых
+форматов квантования и обходов старых драйверов. Перед PR прочитайте
+[CONTRIBUTING.md](CONTRIBUTING.md): корректность важнее цифр скорости.
 
-## License
+## Лицензия
 
-MIT — see [LICENSE](LICENSE). Same spirit as llama.cpp: use it,
-embed it, fork it, ship it, and send improvements back.
+MIT — см. [LICENSE](LICENSE). Тот же дух, что у llama.cpp:
+используйте, встраивайте, форкайте, поставляйте — и присылайте улучшения назад.

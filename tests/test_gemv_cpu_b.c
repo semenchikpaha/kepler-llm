@@ -10,6 +10,11 @@
 #include <unistd.h>
 #include <time.h>
 static double now_ms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000.0+t.tv_nsec/1e6;}
+static double cosine(const float *a, const float *b, int n) {
+    double ab = 0, aa = 0, bb = 0;
+    for (int i = 0; i < n; i++) { ab += (double)a[i]*b[i]; aa += (double)a[i]*a[i]; bb += (double)b[i]*b[i]; }
+    return ab / (sqrt(aa) * sqrt(bb) + 1e-30);
+}
 
 static int check(const char *name, const QTensor *t) {
     const int K = t->K, M = t->M, B = 4;
@@ -32,6 +37,15 @@ static int check(const char *name, const QTensor *t) {
             if (d / s > worst) worst = d / s;
         }
     }
+    // The batched and single-row paths share the int8/256 kernel, so they can
+    // agree with each other while both are wrong. Compare one row against the
+    // exact int16 reference too; this catches subscale tables that are not
+    // reordered with the weights (attn_q is deinterleaved per head).
+    setenv("KLLM_CPU_ACCURATE", "1", 1);
+    qf_gemv_cpu(t, x, ys);
+    unsetenv("KLLM_CPU_ACCURATE");
+    double cexact = cosine(yb, ys, M);
+    int exact_ok = cexact >= 0.9999;
     // The contract is exact: the batched dot decodes each weight block once but
     // keeps the single-row accumulation order, so every row must memcmp equal.
     // An AVX2/AVX-512 build of the same kernel has to pass this same gate.
@@ -46,11 +60,12 @@ static int check(const char *name, const QTensor *t) {
         qf_gemv_cpu_b(t, x, B, yb);
         dt = now_ms() - t0; if (dt < tbat) tbat = dt;
     }
-    printf("  %-18s %-5s M=%-6d K=%-5d rel=%.1e bitwise=%s  single=%.2fms batch=%.2fms speedup=%.2fx %s\n",
+    printf("  %-18s %-5s M=%-6d K=%-5d rel=%.1e bitwise=%s exact_cos=%.8f%s  single=%.2fms batch=%.2fms speedup=%.2fx %s\n",
            name, qf_name(t->fmt), M, K, worst, bitwise ? "yes" : "NO",
-           tsin, tbat, tsin / tbat, bitwise ? "OK" : "FAIL");
+           cexact, exact_ok ? "" : " (BAD)",
+           tsin, tbat, tsin / tbat, (bitwise && exact_ok) ? "OK" : "FAIL");
     free(x); free(yb); free(ys);
-    return bitwise ? 0 : 1;
+    return (bitwise && exact_ok) ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
