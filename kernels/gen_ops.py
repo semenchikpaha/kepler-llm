@@ -1037,6 +1037,90 @@ e("")
 # see docs/state.md 1.1 for the layout and the three split-K bugs fixed here.
 # q6 K/V share the same quantise (one scale per 32 values) and pack layout;
 # emit it once so K and V cannot drift apart.
+# Shared PTX fragments: the 5-shuffle warp reduction and the q8/q6 V
+# softmax/normalise/store tail were copied verbatim between kernels. Emitting
+# them once keeps those paths from drifting.
+_BF_SUM5 = r"""    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;
+    mov.b32 %r40, %f0;
+    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
+    mov.b32 %f2, %r41;
+    add.f32 %f0, %f0, %f2;"""
+_BF_MAX5 = r"""    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;
+    mov.b32 %r40, %f20;
+    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
+    mov.b32 %f21, %r41;
+    max.f32 %f20, %f20, %f21;"""
+_ATTN_V4_TAIL = r"""    add.u32 %r27, %r24, %r0;
+    mul.wide.u32 %rd42, %r27, 4;
+    add.s64 %rd43, %rd2, %rd42;
+    ld.global.v4.f32 {%f3, %f6, %f19, %f20}, [%rd43];
+    neg.f32 %f3, %f3;
+    mul.f32 %f3, %f3, 0f3FB8AA3B;
+    ex2.approx.f32 %f3, %f3;
+    add.f32 %f3, %f3, 0f3F800000;
+    div.rn.f32 %f3, 0f3F800000, %f3;
+    neg.f32 %f6, %f6;
+    mul.f32 %f6, %f6, 0f3FB8AA3B;
+    ex2.approx.f32 %f6, %f6;
+    add.f32 %f6, %f6, 0f3F800000;
+    div.rn.f32 %f6, 0f3F800000, %f6;
+    neg.f32 %f19, %f19;
+    mul.f32 %f19, %f19, 0f3FB8AA3B;
+    ex2.approx.f32 %f19, %f19;
+    add.f32 %f19, %f19, 0f3F800000;
+    div.rn.f32 %f19, 0f3F800000, %f19;
+    neg.f32 %f20, %f20;
+    mul.f32 %f20, %f20, 0f3FB8AA3B;
+    ex2.approx.f32 %f20, %f20;
+    add.f32 %f20, %f20, 0f3F800000;
+    div.rn.f32 %f20, 0f3F800000, %f20;
+    mul.f32 %f10, %f10, %f3;
+    mul.f32 %f15, %f15, %f6;
+    mul.f32 %f17, %f17, %f19;
+    mul.f32 %f18, %f18, %f20;
+    ld.param.u64 %rd44, [out_ptr];
+    add.s64 %rd44, %rd44, %rd52;
+    mul.lo.u32 %r28, %r10, %r0;
+    add.u32 %r28, %r28, %r24;
+    mul.wide.u32 %rd45, %r28, 4;
+    add.s64 %rd46, %rd44, %rd45;
+    st.global.v4.f32 [%rd46], {%f10, %f15, %f17, %f18};
+    add.u32 %r24, %r24, 128;
+    bra LOOP;
+"""
+def _attn_v4_tail(loop_labels):
+    return _ATTN_V4_TAIL.replace("LOOP", loop_labels).rstrip("\n")
+
 _Q6_SCALE_HINT = "   // d = absmax/31"
 _Q6_PACK_HINT = ("    // Pack without divergent shuffles: every lane builds both candidate\n"
                  "    // bytes (safe indices below 32), then only the right lanes store.\n")
@@ -1232,26 +1316,7 @@ PQ8_L:
     add.u32 %r13, %r13, 256;
     bra PQ8_L;
 PQ8_D:
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
+""" + _BF_SUM5 + r"""
     setp.eq.u32 %p2, %r8, 0;
     mov.u32 %r14, red;
     mad.lo.u32 %r15, %r7, 4, %r14;
@@ -1388,26 +1453,7 @@ PQ8_MAX:
     add.u32 %r21, %r21, 256;
     bra PQ8_MAX;
 PQ8_MAXD:
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
+""" + _BF_MAX5 + r"""
     setp.eq.u32 %p2, %r8, 0;
     mov.u32 %r14, red;
     mad.lo.u32 %r15, %r7, 4, %r14;
@@ -1419,26 +1465,7 @@ PQ8_MAXD:
     mad.lo.u32 %r15, %r8, 4, %r14;
     setp.lt.u32 %p4, %r8, 8;
     @%p4 ld.shared.f32 %f20, [%r15];
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
+""" + _BF_MAX5 + r"""
     setp.eq.u32 %p5, %r8, 0;
     @%p5 st.shared.f32 [%r14], %f20;
 PQ8_KSCALE:
@@ -1502,26 +1529,7 @@ PQ8_VMAX:
     add.u32 %r21, %r21, 256;
     bra PQ8_VMAX;
 PQ8_VMAXD:
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
+""" + _BF_MAX5 + r"""
     setp.eq.u32 %p2, %r8, 0;
     mov.u32 %r14, red;
     mad.lo.u32 %r15, %r7, 4, %r14;
@@ -1533,26 +1541,7 @@ PQ8_VMAXD:
     mad.lo.u32 %r15, %r8, 4, %r14;
     setp.lt.u32 %p4, %r8, 8;
     @%p4 ld.shared.f32 %f20, [%r15];
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
-    mov.b32 %r40, %f20;
-    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
-    mov.b32 %f21, %r41;
-    max.f32 %f20, %f20, %f21;
+""" + _BF_MAX5 + r"""
     setp.eq.u32 %p5, %r8, 0;
     @%p5 st.shared.f32 [%r14], %f20;
 PQ8_VSCALE:
@@ -1911,26 +1900,7 @@ DQ8_K6L:
     add.u32 %r55, %r55, 64;
     bra DQ8_K6L;
 DQ8_KD:
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
+""" + _BF_SUM5 + r"""
     @%p15 bra DQ8_KSCD;
     mul.lo.u32 %r22, %r18, %r1;
     add.u32 %r22, %r22, %r11;
@@ -2063,43 +2033,7 @@ DQ8_VV2:
     add.u32 %r25, %r25, 1;
     bra DQ8_VV2;
 DQ8_VV2D:
-    add.u32 %r27, %r24, %r0;
-    mul.wide.u32 %rd42, %r27, 4;
-    add.s64 %rd43, %rd2, %rd42;
-    ld.global.v4.f32 {%f3, %f6, %f19, %f20}, [%rd43];
-    neg.f32 %f3, %f3;
-    mul.f32 %f3, %f3, 0f3FB8AA3B;
-    ex2.approx.f32 %f3, %f3;
-    add.f32 %f3, %f3, 0f3F800000;
-    div.rn.f32 %f3, 0f3F800000, %f3;
-    neg.f32 %f6, %f6;
-    mul.f32 %f6, %f6, 0f3FB8AA3B;
-    ex2.approx.f32 %f6, %f6;
-    add.f32 %f6, %f6, 0f3F800000;
-    div.rn.f32 %f6, 0f3F800000, %f6;
-    neg.f32 %f19, %f19;
-    mul.f32 %f19, %f19, 0f3FB8AA3B;
-    ex2.approx.f32 %f19, %f19;
-    add.f32 %f19, %f19, 0f3F800000;
-    div.rn.f32 %f19, 0f3F800000, %f19;
-    neg.f32 %f20, %f20;
-    mul.f32 %f20, %f20, 0f3FB8AA3B;
-    ex2.approx.f32 %f20, %f20;
-    add.f32 %f20, %f20, 0f3F800000;
-    div.rn.f32 %f20, 0f3F800000, %f20;
-    mul.f32 %f10, %f10, %f3;
-    mul.f32 %f15, %f15, %f6;
-    mul.f32 %f17, %f17, %f19;
-    mul.f32 %f18, %f18, %f20;
-    ld.param.u64 %rd44, [out_ptr];
-    add.s64 %rd44, %rd44, %rd52;
-    mul.lo.u32 %r28, %r10, %r0;
-    add.u32 %r28, %r28, %r24;
-    mul.wide.u32 %rd45, %r28, 4;
-    add.s64 %rd46, %rd44, %rd45;
-    st.global.v4.f32 [%rd46], {%f10, %f15, %f17, %f18};
-    add.u32 %r24, %r24, 128;
-    bra DQ8_VV1;
+""" + _attn_v4_tail("DQ8_VV1") + r"""
 DQ8_VSC:
     mov.u32 %r24, %r9;
 DQ8_V1:
@@ -2292,43 +2226,7 @@ DQ6_VV2:
     add.u32 %r25, %r25, 1;
     bra DQ6_VV2;
 DQ6_VV2D:
-    add.u32 %r27, %r24, %r0;
-    mul.wide.u32 %rd42, %r27, 4;
-    add.s64 %rd43, %rd2, %rd42;
-    ld.global.v4.f32 {%f3, %f6, %f19, %f20}, [%rd43];
-    neg.f32 %f3, %f3;
-    mul.f32 %f3, %f3, 0f3FB8AA3B;
-    ex2.approx.f32 %f3, %f3;
-    add.f32 %f3, %f3, 0f3F800000;
-    div.rn.f32 %f3, 0f3F800000, %f3;
-    neg.f32 %f6, %f6;
-    mul.f32 %f6, %f6, 0f3FB8AA3B;
-    ex2.approx.f32 %f6, %f6;
-    add.f32 %f6, %f6, 0f3F800000;
-    div.rn.f32 %f6, 0f3F800000, %f6;
-    neg.f32 %f19, %f19;
-    mul.f32 %f19, %f19, 0f3FB8AA3B;
-    ex2.approx.f32 %f19, %f19;
-    add.f32 %f19, %f19, 0f3F800000;
-    div.rn.f32 %f19, 0f3F800000, %f19;
-    neg.f32 %f20, %f20;
-    mul.f32 %f20, %f20, 0f3FB8AA3B;
-    ex2.approx.f32 %f20, %f20;
-    add.f32 %f20, %f20, 0f3F800000;
-    div.rn.f32 %f20, 0f3F800000, %f20;
-    mul.f32 %f10, %f10, %f3;
-    mul.f32 %f15, %f15, %f6;
-    mul.f32 %f17, %f17, %f19;
-    mul.f32 %f18, %f18, %f20;
-    ld.param.u64 %rd44, [out_ptr];
-    add.s64 %rd44, %rd44, %rd52;
-    mul.lo.u32 %r28, %r10, %r0;
-    add.u32 %r28, %r28, %r24;
-    mul.wide.u32 %rd45, %r28, 4;
-    add.s64 %rd46, %rd44, %rd45;
-    st.global.v4.f32 [%rd46], {%f10, %f15, %f17, %f18};
-    add.u32 %r24, %r24, 128;
-    bra DQ6_VV1;
+""" + _attn_v4_tail("DQ6_VV1") + r"""
 DQ8_V1D:
     ret;
 }
@@ -2517,26 +2415,7 @@ DQ8P_K6L:
     add.u32 %r55, %r55, 64;
     bra DQ8P_K6L;
 DQ8P_KD:
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 16, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 8, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 4, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 2, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
-    mov.b32 %r40, %f0;
-    shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
-    mov.b32 %f2, %r41;
-    add.f32 %f0, %f0, %f2;
+""" + _BF_SUM5 + r"""
     @%p21 bra DQ8P_KSCD;
     mul.lo.u32 %r22, %r18, %r1;
     add.u32 %r22, %r22, %r11;
