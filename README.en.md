@@ -167,7 +167,9 @@ make install               # PREFIX=~/.local by default
 
 `make install` copies the binaries and PTX kernels into
 `$PREFIX/lib/kepler-llm/` and links `kepler`, `chat`, `serve`, `engine` and
-`tokenize` into `$PREFIX/bin`.
+`tokenize` into `$PREFIX/bin`. It also adds **Kepler Chat** (plain
+`kepler chat`) and **Kepler Settings** (`kepler chat --settings`) to the
+application menu, with the `kepler` icon.
 
 More options and troubleshooting: [INSTALL.md](INSTALL.md).
 
@@ -230,6 +232,20 @@ allocation fragmentation:
 ```sh
 kepler chat model.gguf --ctx auto
 ```
+
+### Chat: modes and settings
+
+`kepler chat` starts as a plain conversation. The `agent` and `plan` modes
+give the model local tools (`read_file`, `list_dir`, `write_file`,
+`run_command`); writes and commands ask `[y]es/[n]o/[a]lways` first. Switch
+with `--mode agent` or `/mode agent`; the mode is shown in the status line.
+
+Chat settings live in their own file, `~/.config/kepler/chat.conf` (system
+layer: `/etc/kepler/chat.conf`). Change and save one value with
+`/set temp 0.6`; open the panel with `/settings` or
+`kepler chat --settings` (no model is loaded). Mouse support is on by
+default: click a suggestion, click the input line, wheel through history.
+See [docs/kepler-cli.md](docs/kepler-cli.md).
 
 ### systemd user service
 
@@ -298,6 +314,8 @@ same machine).
   values: ~14% fewer KV bytes than Q8_0, at a small prefill/decode cost and
   only on the GPU path (hd=256).
 - Tokenizer, sampler, JSON grammar, embeddings.
+- Interactive chat with `chat`/`agent`/`plan` modes, local tools, a separate
+  settings file, mouse support and desktop launchers.
 - OpenAI-compatible HTTP endpoints: `GET /v1/models`, and
   `POST /v1/chat/completions` with stream and `tools` (function calling in
   the model's own chat template).

@@ -163,6 +163,9 @@ make install               # PREFIX=~/.local по умолчанию
 
 `make install` кладёт бинари и PTX-ядра в `$PREFIX/lib/kepler-llm/` и
 симлинкует `kepler`, `chat`, `serve`, `engine`, `tokenize` в `$PREFIX/bin`.
+Заодно в меню приложений появляются ярлыки «Kepler Chat» (обычный
+`kepler chat`) и «Kepler Settings» (`kepler chat --settings`) с иконкой
+`kepler`.
 
 Подробности и диагностика: [INSTALL.md](INSTALL.md).
 
@@ -225,6 +228,21 @@ attention включён. На 2 ГБ это оставляет большой �
 ```sh
 kepler chat model.gguf --ctx auto
 ```
+
+### Чат: режимы и настройки
+
+`kepler chat` по умолчанию — обычный диалог. Режимы `agent` и `plan` дают
+модели локальные инструменты (`read_file`, `list_dir`, `write_file`,
+`run_command`); запись и команды сначала спрашивают `[y]es/[n]o/[a]lways`.
+Переключение — `--mode agent` или `/mode agent`; режим виден в строке
+состояния.
+
+Параметры чата хранятся отдельно от `kepler.conf`, в
+`~/.config/kepler/chat.conf` (системный слой — `/etc/kepler/chat.conf`).
+Изменить и сохранить: `/set temp 0.6`; открыть панель: `/settings` или
+`kepler chat --settings` (модель не загружается). Мышь включена по
+умолчанию: клик по подсказке, клик по строке ввода, колесо — история.
+Подробности: [docs/kepler-cli.md](docs/kepler-cli.md).
 
 ### systemd user service
 
@@ -294,6 +312,9 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   значения: ~14% меньше байт KV, чем Q8_0, ценой небольшого замедления
   prefill/decode и только на GPU-пути (hd=256).
 - Токенизатор, сэмплер, JSON-грамматика, эмбеддинги.
+- Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными
+  инструментами, отдельным файлом настроек, мышью и ярлыками в меню
+  приложений.
 - HTTP: `/api/generate`, `/api/chat`, `/v1/chat/completions` (stream и
   `tools` — вызов функций в родном шаблоне модели), `/api/embed`,
   `/v1/embeddings` (стиль Ollama/OpenAI).

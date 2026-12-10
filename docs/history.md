@@ -658,6 +658,10 @@ PTY-прогоны на Qwen3.5-0.8B: agent — `list_dir` карточкой и
 курсор, подсказка `/settings` подставляется кликом, `/set` сохраняет.
 `test_chat`, `test_agent_tools`, `test_lineedit`, `test_think` — 0 сбоев.
 
+Релиз: **v0.1.4**, заметки — `docs/release-v0.1.4.md`, `LIB_VERSION`
+поднят до 0.1.4; движок, кванты и ядра не менялись. Полный `make test`
+перед тегом — exit 0.
+
 ---
 
 ## Как ведётся журнал
