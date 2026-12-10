@@ -823,7 +823,7 @@ static float   *g_k8d;
 static int16_t *g_k8b32;       // per-32 group sums (Q4_K/Q5_K min term)
 static int      g_k8_cap, g_k8d_cap, g_k8b32_cap, g_k8_ok;
 static int      g_use_k8;
-static int      g_actK, g_actB;   // set by qf_act_prep
+static int      g_actK, g_actB, g_actK8;   // set by qf_act_prep
 // Prepares are only valid until any plain GEMV rewrites the shared buffers.
 static unsigned g_actGen, g_actStamp;
 
@@ -2332,23 +2332,32 @@ static void gemv_b_dispatch(const QTensor *t, int B, float *y,
 // Quantise B activation rows once so several projections that read the same
 // input (q/k/v, ffn gate/up) can reuse them. Returns 0 when the int8 path is
 // unavailable, in which case callers must keep using qf_gemv_cpu_b.
-int qf_act_prep(const float *x, int K, int B) {
-    if (!x || K <= 0 || (K % 256) != 0 || B < 1 || B > QF_PREFILL_CHUNK) return 0;
+int qf_act_prep(const float *x, int K, int B, int k8) {
+    if (!x || K <= 0 || B < 1 || B > QF_PREFILL_CHUNK) return 0;
+    if (k8 ? ((K % 256) != 0) : ((K % 32) != 0)) return 0;
 #if QF_HAVE_SIMD
     if (!qf_host_simd() || getenv("KLLM_CPU_ACCURATE")) return 0;
     if (!(getenv("KLLM_CPU_INT8K") ? atoi(getenv("KLLM_CPU_INT8K")) : 1)) return 0;
     const int nbx = K / 32, nsb = K / 256;
     if (batch_bufs(K, nbx, B) != 0) return 0;
-    for (int j = 0; j < B; j++)
-        quant8k_row(x + (size_t)j * K, K,
-                    g_bx + (size_t)j * (K + 16),
-                    g_bsc + (size_t)j * nsb,
-                    (int16_t *)g_bis + (size_t)j * nbx);
-    g_actK = K; g_actB = B;
+    for (int j = 0; j < B; j++) {
+        if (k8)
+            quant8k_row(x + (size_t)j * K, K,
+                        g_bx + (size_t)j * (K + 16),
+                        g_bsc + (size_t)j * nsb,
+                        (int16_t *)g_bis + (size_t)j * nbx);
+        else
+            quant8_row(x + (size_t)j * K, K,
+                       g_bx + (size_t)j * (K + 16),
+                       g_bsc + (size_t)j * nbx,
+                       g_bis + (size_t)j * nbx * 2,
+                       g_bfs + (size_t)j * nbx);
+    }
+    g_actK = K; g_actB = B; g_actK8 = k8;
     g_actStamp = ++g_actGen;
     return 1;
 #else
-    (void)x; (void)K; (void)B;
+    (void)x; (void)K; (void)B; (void)k8;
     return 0;
 #endif
 }
@@ -2358,18 +2367,24 @@ int qf_act_prep(const float *x, int K, int B) {
 int qf_gemv_cpu_b_pre(const QTensor *t, int B, float *y) {
     if (!t || !y || B < 1 || B > QF_PREFILL_CHUNK) return 0;
     if (g_actStamp != g_actGen) return 0;
-    if (g_actK != t->K || g_actB != B || !t->ksc || (t->K % 256) != 0) return 0;
-    if (t->fmt != QF_Q4K && t->fmt != QF_Q5K && t->fmt != QF_Q6K) return 0;
-    const int nsb = t->K / 256, nbx = t->K / 32;
-    g_use_k8 = 1;
+    if (g_actK != t->K || g_actB != B) return 0;
+    // The prepared rows are either the q8_K (int8/256) or the per-32 layout,
+    // and a projection can only use the one that matches its own kernel.
+    const int is_k8 = t->ksc && (t->K % 256) == 0 &&
+                      (t->fmt == QF_Q4K || t->fmt == QF_Q5K || t->fmt == QF_Q6K);
+    if (g_actK8 != is_k8) return 0;
+    if (!is_k8 && t->fmt != QF_Q4 && t->fmt != QF_Q8) return 0;
+    if (!is_k8 && !t->scf) qf_build_scf(t);
+    const int nbx = t->K / 32, nsb = t->K / 256;
+    g_use_k8 = is_k8;
     pool_start();
     const int isa = qf_host_avx2() ? 2 : (qf_host_avx1() ? 1 : 0);
     for (int off = 0; off < B; off += QF_GEMV_MAXB) {
         int nb = B - off > QF_GEMV_MAXB ? QF_GEMV_MAXB : B - off;
         gemv_b_dispatch(t, nb, y,
                         g_bx + (size_t)off * (t->K + 16),
-                        g_bsc + (size_t)off * nsb,
-                        g_bis + (size_t)off * nbx,
+                        g_bsc + (size_t)off * (is_k8 ? nsb : nbx),
+                        g_bis + (size_t)off * (is_k8 ? nbx : nbx * 2),
                         g_bfs + (size_t)off * nbx, isa);
     }
     return 1;

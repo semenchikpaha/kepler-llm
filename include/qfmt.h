@@ -77,7 +77,10 @@ void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y);
 // runs a projection from them. Both return 0 when unsupported, and the caller
 // must fall back to qf_gemv_cpu_b. Prep supports up to QF_PREFILL_CHUNK rows
 // and pre() splits them into QF_GEMV_MAXB-row groups internally.
-int  qf_act_prep(const float *x, int K, int B);
+// `k8` selects the q8_K (one scale per 256) layout used by Q4_K/Q5_K/Q6_K,
+// otherwise the per-32 layout used by Q4_0/Q8_0. The layout must match the
+// tensor handed to qf_gemv_cpu_b_pre.
+int  qf_act_prep(const float *x, int K, int B, int k8);
 int  qf_gemv_cpu_b_pre(const QTensor *t, int B, float *y);
 // Exact int16 reference (no int8 activation quantisation); used by tests and
 // by KLLM_CPU_ACCURATE=1.
