@@ -50,7 +50,7 @@ static void help(FILE *f) {
 "  benchmark [model]        prefill/decode table at 128/512/2048/4096 tokens\n"
 "  doctor [model]           host/device diagnostics: CPU threads, VRAM, ctx fit, backend\n"
 "  run    [model]           start one model server (picker on a tty)\n"
-"  chat   [model]           interactive terminal chat\n"
+"  chat   [model]           interactive terminal chat (chat/agent/plan modes)\n"
 "  start  [options]         start the resident engine (loads models on demand)\n"
 "  ps                       what is running: engine + model servers\n"
 "  stop   [name|all|engine] stop one model, the engine, or everything\n"
@@ -60,6 +60,9 @@ static void help(FILE *f) {
 "run options:\n"
 "  -m, --model PATH   --port N   --ctx N|auto   --chat   --foreground   --force\n"
 "  --n-gpu-layers N, -ngl N   last N layers on GPU (0=CPU, default auto)\n"
+"\n"
+"chat options (after `kepler chat`):\n"
+"  --mode chat|agent|plan   --allow-tools   --max-steps N   -n N   --greedy\n"
 "\n"
 "start options:\n"
 "  --port N   --ctx N   --idle SEC   --foreground, -f\n"
@@ -517,6 +520,7 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
 
 static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int force_chat) {
     int port = c->port, ctx = c->ctx, chat = force_chat, fg = 0, force = 0;
+    const char *pass[64]; int npass = 0;   // forwarded to tools/chat unchanged
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
@@ -525,6 +529,7 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
         else if (!strcmp(argv[i], "--force")) force = 1;
         else if ((!strcmp(argv[i], "--n-gpu-layers") || !strcmp(argv[i], "-ngl")) && i + 1 < argc)
             c->n_gpu_layers = atoi(argv[++i]);
+        else if (npass < (int)(sizeof pass / sizeof pass[0])) pass[npass++] = argv[i];
     }
     c->ctx = ctx;
     char *path = resolve_model(c, arg, 1);
@@ -587,9 +592,18 @@ static int cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
     else snprintf(binpath, sizeof binpath, "./tools/%s", bin);
 
     if (chat) {
-        // Replace this process with the terminal chat.
+        // Replace this process with the terminal chat. Anything we did not
+        // consume (--mode, --allow-tools, --max-steps, -n, --greedy, ...)
+        // goes straight to tools/chat.
         if (why_cpu) setenv("KLLM_CPU", "1", 1);
-        char *args[] = { (char *)binpath, "--model", path, "--ctx", ctx_s, "--repl", NULL };
+        char *args[80];
+        int na = 0;
+        args[na++] = (char *)binpath;
+        args[na++] = "--model"; args[na++] = path;
+        args[na++] = "--ctx"; args[na++] = ctx_s;
+        args[na++] = "--repl";
+        for (int i = 0; i < npass && na < 78; i++) args[na++] = (char *)pass[i];
+        args[na] = NULL;
         execv(binpath, args);
         perror(binpath);
         free(path);

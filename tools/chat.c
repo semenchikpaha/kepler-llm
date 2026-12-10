@@ -4,6 +4,7 @@
 // stdin, unless --repl) it runs a single turn and exits.
 #include "clocksub.h"
 #include "chat.h"
+#include "agent_tools.h"
 #include "lineedit.h"
 #include "runtime.h"
 #include "think.h"
@@ -41,6 +42,7 @@ static pthread_mutex_t g_out_mtx = PTHREAD_MUTEX_INITIALIZER;
 static double g_spin_t0;
 static char g_ui_model[128] = "model";
 static const char *g_ui_backend = "cpu";
+static char g_ui_mode[16] = "chat";
 static int g_ui_ctx;
 static long g_ui_gen;
 static double g_ui_tps;
@@ -59,6 +61,15 @@ typedef struct {
     char *sys, *model;
     int started;                 // KV already holds the base + at least one turn
 
+    // agent state
+    int mode;                    // MODE_CHAT / MODE_AGENT / MODE_PLAN
+    ChatMode cmode;              // dialect detected from the model template
+    const ChatTool *tools;
+    int ntools;
+    int allow_tools;             // --allow-tools: no approval prompt
+    int max_steps;               // tool rounds per user turn
+    unsigned approved;           // tools the user allowed for this session
+
     // conversation history (for /save)
     char **h_role, **h_text;
     int n_hist, cap_hist;
@@ -68,6 +79,24 @@ typedef struct {
     double tot_ms, tot_dec_ms;
     int turns;
 } Chat;
+
+enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
+
+static const char *mode_name(int m) {
+    return m == MODE_AGENT ? "agent" : m == MODE_PLAN ? "plan" : "chat";
+}
+
+static const char *mode_prompt(int m) {
+    return m == MODE_AGENT ? "agent> " : m == MODE_PLAN ? "plan> " : "> ";
+}
+
+// Bind the tool list to the mode. Call after loading the model and on /mode.
+static void mode_bind(Chat *c) {
+    AgentToolSet s = agent_tools(c->mode == MODE_PLAN);
+    c->tools = s.v;
+    c->ntools = s.n;
+    snprintf(g_ui_mode, sizeof g_ui_mode, "%s", mode_name(c->mode));
+}
 
 static void usage(const char *a0) {
     fprintf(stderr,
@@ -90,6 +119,9 @@ static void usage(const char *a0) {
         "      --ctx N          context size (default 8192, `auto` = fit VRAM)\n"
         "      --n-gpu-layers N, -ngl N  last N layers on GPU (0=CPU, default auto)\n"
         "      --raw            no chat template\n"
+        "      --mode M         chat | agent | plan (default chat)\n"
+        "      --allow-tools    run tools without asking (agent mode; scripts)\n"
+        "      --max-steps N    tool rounds per turn (default 8)\n"
         "      --repl           force the interactive loop even without a TTY\n"
         "      --no-stats       hide the per-turn stats line\n", a0);
 }
@@ -116,6 +148,7 @@ static void help(void) {
       "  /save [path]     write the conversation as JSON\n"
       "  /session         show cumulative session stats\n"
       "  /settings        show the current settings\n"
+      "  /mode chat|agent|plan  switch mode (resets context)\n"
       "  /reset /clear    drop the conversation (keeps settings)\n"
       "  /stats on|off    toggle the per-turn stats line\n"
       "  Enter sends; Ctrl+J, Shift+Enter or Alt+Enter add a line break;\n"
@@ -179,9 +212,37 @@ static int feed_text(Runtime *rt, const char *text, int *ntok, double *ms) {
 // Feed `pre` then decode. close_msg=1 feeds the EOS token afterwards so the
 // next turn can continue the same sequence with a fresh user message.
 // `asst` returns the generated text (caller frees).
-static int generate(Chat *c, const char *pre, int close_msg, char **asst,
+// Tool-call markup must not reach the terminal: hold back a suffix that could
+// be the start of a marker until it either completes or turns out to be text.
+static const char *const g_markers[] = { "<tool_call>", "<function=" };
+
+static size_t marker_suffix_len(const char *s, size_t n) {
+    size_t best = 0;
+    for (size_t i = 0; i < sizeof g_markers / sizeof g_markers[0]; i++) {
+        const char *m = g_markers[i];
+        size_t ml = strlen(m);
+        for (size_t k = n < ml - 1 ? n : ml - 1; k > best; k--)
+            if (!memcmp(s + n - k, m, k)) { best = k; break; }
+    }
+    return best;
+}
+
+// Earliest complete marker at or after s, or NULL.
+static const char *marker_find(const char *s) {
+    const char *best = NULL;
+    for (size_t i = 0; i < sizeof g_markers / sizeof g_markers[0]; i++) {
+        const char *p = strstr(s, g_markers[i]);
+        if (p && (!best || p < best)) best = p;
+    }
+    return best;
+}
+
+static int generate(Chat *c, const char *pre, int close_msg, int stream,
+                    int hold_markup, char **asst, size_t *shown,
                     int *ptok, double *pms, int *gtok, double *gms, double *ttfb) {
     double t_all = now_ms();             // Enter -> first token, includes prefill
+    size_t out_n = 0;                    // bytes already streamed
+    *shown = 0;
     if (feed_text(c->rt, pre, ptok, pms)) { ui_thinking_stop(); return -1; }
 
     char *as = NULL; size_t an = 0, ac = 0;
@@ -201,8 +262,10 @@ static int generate(Chat *c, const char *pre, int close_msg, char **asst,
         int pn = rt_piece(c->rt, tok, piece, (int)sizeof piece);
         if (first < 0) {
             first = kllm_dt_ms(t_all);
-            ui_thinking_stop();          // prefill is over, tokens start now
-            if (g_ui) { const char *h = "\x1b[?25l"; ssize_t w = write(STDOUT_FILENO, h, 6); (void)w; }
+            if (stream) {
+                ui_thinking_stop();      // prefill is over, tokens start now
+                if (g_ui) { const char *h = "\x1b[?25l"; ssize_t w = write(STDOUT_FILENO, h, 6); (void)w; }
+            }
         }
         if (pn > 0) {
             if (think_is_open(piece, pn)) {
@@ -217,12 +280,33 @@ static int generate(Chat *c, const char *pre, int close_msg, char **asst,
                     pthread_mutex_unlock(&g_out_mtx);
                 }
             } else {
-                ui_write_out(piece, (size_t)pn);
                 if (an + (size_t)pn + 1 > ac) {
                     ac = (an + (size_t)pn + 1) * 2;
                     as = realloc(as, ac);
                 }
-                if (as) { memcpy(as + an, piece, (size_t)pn); an += (size_t)pn; as[an] = 0; }
+                if (as) {
+                    memcpy(as + an, piece, (size_t)pn); an += (size_t)pn; as[an] = 0;
+                    if (stream && hold_markup) {
+                        // Stream the text up to a marker; once one appears, keep
+                        // the rest for the parser so the call renders as a card.
+                        const char *mk = marker_find(as + out_n);
+                        if (mk) {
+                            if ((size_t)(mk - as) > out_n) {
+                                ui_write_out(as + out_n, (size_t)(mk - as) - out_n);
+                                out_n = (size_t)(mk - as);
+                            }
+                            hold_markup = 0;    // latched: stop streaming
+                        } else {
+                            size_t safe = an - marker_suffix_len(as, an);
+                            if (safe > out_n) {
+                                ui_write_out(as + out_n, safe - out_n);
+                                out_n = safe;
+                            }
+                        }
+                    } else if (stream) {
+                        ui_write_out(piece, (size_t)pn);
+                    }
+                }
             }
         }
         gen++;
@@ -238,6 +322,12 @@ static int generate(Chat *c, const char *pre, int close_msg, char **asst,
     *gms = kllm_dt_ms(t0);
     *gtok = gen;
     *ttfb = first;
+    if (stream && hold_markup && as && an > out_n) {
+        // Held-back tail was not a tool marker after all.
+        ui_write_out(as + out_n, an - out_n);
+        out_n = an;
+    }
+    *shown = out_n;
     ui_thinking_stop();
     if (g_ui) {
         const char *h = "\x1b[?25h";
@@ -257,7 +347,12 @@ static int generate(Chat *c, const char *pre, int close_msg, char **asst,
 }
 
 static char *make_turn_prompt(Chat *c, const char *user, int first) {
-    size_t cap = strlen(user) + (c->sys ? strlen(c->sys) : 0) + 1024;
+    size_t cap = strlen(user) + (c->sys ? strlen(c->sys) : 0) + 32768;
+    if (first)
+        for (int i = 0; i < c->ntools; i++)
+            cap += strlen(c->tools[i].name ? c->tools[i].name : "") +
+                   strlen(c->tools[i].description ? c->tools[i].description : "") +
+                   strlen(c->tools[i].spec ? c->tools[i].spec : "") + 64;
     char *out = malloc(cap);
     if (!out) return NULL;
     if (c->raw) {
@@ -268,15 +363,34 @@ static char *make_turn_prompt(Chat *c, const char *user, int first) {
         ChatMsg msgs[2]; int nm = 0;
         if (c->sys) msgs[nm++] = (ChatMsg){ "system", c->sys };
         msgs[nm++] = (ChatMsg){ "user", user };
-        if (rt_chat_prompt(c->rt, msgs, nm, out, cap, c->think) < 0) { free(out); return NULL; }
+        ChatMode m = c->cmode ? c->cmode : CHAT_MODE_QWEN;
+        if (chat_prompt_mode(msgs, nm, c->tools, c->ntools, m, c->think, out, cap) < 0) {
+            free(out); return NULL;
+        }
     } else {
         ChatMsg m = { "user", user };
-        if (rt_chat_prompt(c->rt, &m, 1, out, cap, c->think) < 0) { free(out); return NULL; }
+        if (chat_prompt_mode(&m, 1, NULL, 0, c->cmode ? c->cmode : CHAT_MODE_QWEN,
+                             c->think, out, cap) < 0) { free(out); return NULL; }
         size_t n = strlen(out);
         if (n + 2 > cap) { free(out); return NULL; }
         memmove(out + 1, out, n + 1);
         out[0] = '\n';
     }
+    return out;
+}
+
+// Tool results are the user turn that follows an assistant call in ChatML.
+// Rendering them as one message keeps consecutive results in one envelope.
+static char *make_tool_prompt(Chat *c, const ChatMsg *msgs, int n) {
+    size_t cap = 4096;
+    for (int i = 0; i < n; i++) cap += strlen(msgs[i].content ? msgs[i].content : "");
+    char *out = malloc(cap);
+    if (!out) return NULL;
+    if (chat_prompt_mode(msgs, n, NULL, 0, c->cmode ? c->cmode : CHAT_MODE_QWEN,
+                         c->think, out, cap) < 0) { free(out); return NULL; }
+    size_t len = strlen(out);
+    memmove(out + 1, out, len + 1);
+    out[0] = '\n';
     return out;
 }
 
@@ -392,15 +506,33 @@ static int handle_cmd(Chat *c, char *line) {
     } else if (!strcmp(cmd, "session")) {
         session_stats(c);
     } else if (!strcmp(cmd, "settings")) {
-        printf("[settings] model=%s backend=%s ctx=%d n_predict=%d\n"
+        printf("[settings] model=%s backend=%s ctx=%d n_predict=%d mode=%s tools=%d\n"
                "           temp=%.2f top_k=%d top_p=%.2f min_p=%.2f repeat=%.2f/%d seed=%llu\n"
-               "           think=%s raw=%s greedy=%s stats=%s\n",
+               "           think=%s raw=%s greedy=%s stats=%s allow_tools=%s\n",
                c->model ? c->model : "", rt_gpu_active(c->rt) ? "gpu" : "cpu", c->ctx,
-               c->npred, c->sp.temp, c->sp.top_k, c->sp.top_p, c->sp.min_p,
+               c->npred, mode_name(c->mode), c->ntools,
+               c->sp.temp, c->sp.top_k, c->sp.top_p, c->sp.min_p,
                c->sp.repeat_penalty, c->sp.repeat_last,
                (unsigned long long)c->sp.seed,
                c->think ? "on" : "off", c->raw ? "on" : "off",
-               c->greedy ? "on" : "off", c->stats_on ? "on" : "off");
+               c->greedy ? "on" : "off", c->stats_on ? "on" : "off",
+               c->allow_tools ? "on" : "off");
+    } else if (!strcmp(cmd, "mode")) {
+        int m = !strcmp(arg, "agent") ? MODE_AGENT
+              : !strcmp(arg, "plan") ? MODE_PLAN
+              : !strcmp(arg, "chat") ? MODE_CHAT : -1;
+        if (m < 0) {
+            printf("[usage: /mode chat|agent|plan]\n");
+        } else if (m == c->mode) {
+            printf("[mode=%s]\n", mode_name(m));
+        } else {
+            c->mode = m;
+            mode_bind(c);
+            rt_reset(c->rt); c->started = 0; hist_clear(c);
+            printf("[mode=%s; context reset]\n", mode_name(m));
+            if (c->raw)
+                printf("[note: /raw off is required for tool calls]\n");
+        }
     } else if (!strcmp(cmd, "n")) {
         c->npred = atoi(arg); printf("[num_predict=%d]\n", c->npred);
     } else if (!strcmp(cmd, "temp")) {
@@ -512,11 +644,11 @@ static void footer_draw_locked(void) {
         static const char *fr[] = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
         double el = now_ms() - g_spin_t0;
         int idx = (int)(el / 80.0) % 10;
-        snprintf(body, sizeof body, "%s thinking… %.1fs  |  %s  |  %s  |  ctx %d",
-                 fr[idx], el / 1000.0, g_ui_model, g_ui_backend, g_ui_ctx);
+        snprintf(body, sizeof body, "%s thinking… %.1fs  |  %s  |  %s  |  [%s]  |  ctx %d",
+                 fr[idx], el / 1000.0, g_ui_model, g_ui_backend, g_ui_mode, g_ui_ctx);
     } else {
-        snprintf(body, sizeof body, "%s  |  %s  |  ctx %d  |  gen %ld tok  |  %.1f tok/s",
-                 g_ui_model, g_ui_backend, g_ui_ctx, g_ui_gen, g_ui_tps);
+        snprintf(body, sizeof body, "%s  |  %s  |  [%s]  |  ctx %d  |  gen %ld tok  |  %.1f tok/s",
+                 g_ui_model, g_ui_backend, g_ui_mode, g_ui_ctx, g_ui_gen, g_ui_tps);
     }
     if ((int)strlen(body) > cols - 1) body[cols - 1] = 0;
 
@@ -580,7 +712,7 @@ static void ui_hint(const char *buf, size_t len) {
     if (len > 0 && buf[0] == '/' &&
         !memchr(buf, ' ', len) && !memchr(buf, '\n', len)) {
         static const char *cmds[] = {
-            "/help", "/settings", "/session", "/clear", "/reset",
+            "/help", "/settings", "/mode", "/session", "/clear", "/reset",
             "/save", "/model", "/ctx", "/n", "/temp", "/topk", "/topp",
             "/minp", "/repeat", "/repeat-n", "/seed", "/think", "/greedy",
             "/raw", "/stats", "/sys", "/exit", "/quit", NULL
@@ -607,6 +739,13 @@ static void ui_init(Chat *c) {
     snprintf(g_ui_model, sizeof g_ui_model, "%s", b);
     char *dot = strrchr(g_ui_model, '.');
     if (dot && dot != g_ui_model) *dot = 0;
+    // The full name plus the counters does not fit an 80-column footer.
+    // Keep the family and size ("Qwen3.5-0.8B"); /settings has the full path.
+    char *d1 = strchr(g_ui_model, '-');
+    if (d1) {
+        char *d2 = strchr(d1 + 1, '-');
+        if (d2) *d2 = 0;
+    }
     int rows = term_rows();
     if (rows < 6) return;
     char seq[64];
@@ -752,15 +891,192 @@ static char *read_message(const char *prompt, int tty) {
     return chat_read_message(stdin);
 }
 
+static int tool_index(Chat *c, const char *name) {
+    for (int i = 0; i < c->ntools; i++)
+        if (!strcmp(c->tools[i].name, name)) return i;
+    return -1;
+}
+
+// Dangerous tools (write/exec) ask first unless --allow-tools or the user
+// already chose "always" for that tool. Without a TTY the answer is no.
+static int approve_tool(Chat *c, int idx, const char *name) {
+    if (!agent_tool_needs_approval(name)) return 1;
+    if (c->allow_tools) return 1;
+    if (idx >= 0 && idx < 32 && (c->approved & (1u << idx))) return 1;
+    if (!g_raw_on) {
+        printf("  denied: %s needs approval and there is no TTY (use --allow-tools)\n", name);
+        return 0;
+    }
+    printf("  allow? [y]es / [n]o / [a]lways: ");
+    fflush(stdout);
+    int ok = 0;
+    for (;;) {
+        unsigned char k = 0;
+        int r = read_key(&k);
+        if (r <= 0) break;
+        if (k == 'y' || k == 'Y') { ok = 1; printf("y\n"); break; }
+        if (k == 'a' || k == 'A') {
+            ok = 1;
+            if (idx >= 0 && idx < 32) c->approved |= 1u << idx;
+            printf("always\n");
+            break;
+        }
+        if (k == '\r' || k == '\n' || k == 'n' || k == 'N' || k == 0x1b) {
+            printf("n\n");
+            break;
+        }
+    }
+    fflush(stdout);
+    return ok;
+}
+
+// One user turn. In chat mode output streams as before; agent and plan buffer
+// the reply so a tool call can be rendered as a card instead of raw markup.
+static void run_turn(Chat *c, const char *line) {
+    char *pre = make_turn_prompt(c, line, !c->started);
+    if (!pre) { printf("[prompt too long]\n"); return; }
+    hist_push(c, "user", line);
+
+    int total_pt = 0, total_gt = 0, ttfb = -1, rounds = 0, final_step = 0;
+    double total_pms = 0, total_gms = 0;
+
+    for (;;) {
+        printf("\nassistant: "); fflush(stdout);
+        ui_thinking_start();
+        int pt = 0, gt = 0; double pms = 0, gms = 0, tf = -1;
+        char *asst = NULL;
+        size_t shown = 0;
+        // Agent replies stream too, but hold back tool-call markup so a call
+        // turns into a card instead of leaking <tool_call> into the terminal.
+        int hold_markup = c->mode != MODE_CHAT && !c->raw;
+        if (generate(c, pre, !c->raw, 1, hold_markup, &asst, &shown,
+                     &pt, &pms, &gt, &gms, &tf)) {
+            printf("\n[error: context full? use /reset]\n");
+            free(asst); free(pre);
+            printf("\n");
+            print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
+            return;
+        }
+        c->started = 1;
+        total_pt += pt; total_gt += gt; total_pms += pms; total_gms += gms;
+        if (ttfb < 0) ttfb = tf;
+        hist_push(c, "assistant", asst ? asst : "");
+
+        ChatToolCalls tc = {0};
+        char *clean = NULL;
+        if (c->mode != MODE_CHAT && !c->raw)
+            chat_parse_calls_mode(asst ? asst : "", c->cmode, &tc, &clean);
+        else
+            clean = strdup(asst ? asst : "");
+
+        if (clean && clean[0]) {
+            size_t cl = strlen(clean);
+            if (cl > shown && asst && !strncmp(clean, asst, shown))
+                ui_write_out(clean + shown, cl - shown);
+        }
+        if (tc.n) printf("\n");
+        free(clean);
+        free(asst);
+
+        if (!tc.n) { chat_tool_calls_free(&tc); break; }
+
+        if (final_step || g_intr) {
+            if (g_intr) printf("\n[interrupted]\n");
+            else printf("[tool budget exhausted; not running more calls]\n");
+            chat_tool_calls_free(&tc);
+            break;
+        }
+
+        size_t slots = (size_t)tc.n + 1;
+        char **results = calloc(slots, sizeof *results);
+        ChatMsg *tmsgs = calloc(slots, sizeof *tmsgs);
+        int nres = 0;
+        if (!results || !tmsgs) {
+            free(results); free(tmsgs); chat_tool_calls_free(&tc);
+            printf("[out of memory]\n");
+            break;
+        }
+        for (int i = 0; i < tc.n; i++) {
+            const char *name = tc.v[i].name ? tc.v[i].name : "";
+            char *sum = agent_tool_summary(name, tc.v[i].args);
+            printf("  \xe2\x8f\xba %s\n", sum ? sum : name);
+            int ti = tool_index(c, name);
+            char *res = NULL;
+            int ok = 0;
+            if (ti < 0) {
+                // A mode that did not offer the tool must not run it.
+                size_t need = strlen(name) + 64;
+                res = malloc(need);
+                if (res)
+                    snprintf(res, need, "ERROR: tool \"%s\" is not available in %s mode.",
+                             name, mode_name(c->mode));
+            } else if (!approve_tool(c, ti, name)) {
+                res = strdup("ERROR: the user denied this tool call.");
+            } else {
+                ok = agent_tool_run(name, tc.v[i].args, &res) == 0;
+            }
+            if (!res) res = strdup("ERROR: tool returned no result.");
+            if (ok) {
+                printf("  \xe2\x9c\x93 ok\n");
+            } else {
+                char one[160];
+                size_t n = 0;
+                const char *e = res ? res : "";
+                while (e[n] && n + 1 < sizeof one && e[n] != '\n') { one[n] = e[n]; n++; }
+                one[n] = 0;
+                printf("  \xe2\x9c\x97 %s\n", one[0] ? one : "failed");
+            }
+            free(sum);
+            hist_push(c, "tool", res);
+            results[nres] = res;
+            tmsgs[nres].role = "tool";
+            tmsgs[nres].content = res;
+            nres++;
+        }
+        chat_tool_calls_free(&tc);
+
+        rounds++;
+        int stop_after = g_intr || rounds >= c->max_steps;
+        if (stop_after) {
+            if (g_intr) {
+                printf("\n[interrupted]\n");
+            } else {
+                const char *note =
+                    "[tool budget for this turn is exhausted; answer the user now "
+                    "without calling more tools.]";
+                results[nres] = strdup(note);
+                if (results[nres]) {
+                    hist_push(c, "tool", note);
+                    tmsgs[nres].role = "tool";
+                    tmsgs[nres].content = results[nres];
+                    nres++;
+                }
+                final_step = 1;
+            }
+        }
+
+        free(pre);
+        pre = make_tool_prompt(c, tmsgs, nres);
+        for (int i = 0; i < nres; i++) free(results[i]);
+        free(results); free(tmsgs);
+        if (!pre) { printf("[tool response too long]\n"); break; }
+        if (g_intr) break;
+    }
+
+    printf("\n");
+    print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
+    free(pre);
+}
+
 static void repl(Chat *c) {
     int tty = term_raw();
     atexit(term_restore);
     if (tty) ui_init(c);
-    printf("kepler-llm chat (%s, ctx %d). /help for commands, /exit to quit.\n",
-           rt_gpu_active(c->rt) ? "gpu" : "cpu", rt_n_ctx(c->rt));
+    printf("kepler-llm chat (%s, ctx %d, mode %s). /help for commands, /exit to quit.\n",
+           rt_gpu_active(c->rt) ? "gpu" : "cpu", rt_n_ctx(c->rt), mode_name(c->mode));
     for (;;) {
         printf("\n");
-        char *line = read_message("> ", tty);
+        char *line = read_message(mode_prompt(c->mode), tty);
         if (!line) {
             if (g_intr) { g_intr = 0; printf("\n"); continue; }
             break;
@@ -769,23 +1085,9 @@ static void repl(Chat *c) {
         if (line[0] == '/') { int ex = handle_cmd(c, line); free(line); if (ex) break; continue; }
 
         g_intr = 0;
-        char *pre = make_turn_prompt(c, line, !c->started);
-        if (!pre) { printf("[prompt too long]\n"); free(line); continue; }
-        int pt = 0, gt = 0; double pms = 0, gms = 0, ttfb = -1;
-        char *asst = NULL;
-        printf("\nassistant: "); fflush(stdout);
-        ui_thinking_start();
-        if (generate(c, pre, !c->raw, &asst, &pt, &pms, &gt, &gms, &ttfb)) {
-            printf("\n[error: context full? use /reset]\n");
-        } else {
-            c->started = 1;
-            hist_push(c, "user", line);
-            hist_push(c, "assistant", asst ? asst : "");
-            printf("\n");
-            print_stats(c, pt, pms, gt, gms, ttfb);
-        }
+        run_turn(c, line);
         g_intr = 0;
-        free(asst); free(pre); free(line);
+        free(line);
     }
     term_restore();
 }
@@ -828,6 +1130,9 @@ int main(int argc, char **argv) {
     Chat c; memset(&c, 0, sizeof c);
     setvbuf(stdin, NULL, _IONBF, 0);   // exec must not lose buffered input
     sp_defaults(&c.sp);
+    c.mode = MODE_CHAT;
+    c.max_steps = 8;
+    c.cmode = CHAT_MODE_QWEN;
     c.sp.temp = kc.temp;
     c.sp.top_k = kc.top_k;
     c.sp.top_p = kc.top_p;
@@ -859,6 +1164,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-n") || !strcmp(a, "--n-predict")) { c.npred = atoi(v); i++; }
         else if (!strcmp(a, "--ctx"))                           { ctx = atoi(v); i++; }
         else if (!strcmp(a, "--n-gpu-layers") || !strcmp(a, "-ngl")) { setenv("KLLM_GPU_LAYERS", v, 1); i++; }
+        else if (!strcmp(a, "--mode"))                          {
+            if (!strcmp(v, "agent")) c.mode = MODE_AGENT;
+            else if (!strcmp(v, "plan")) c.mode = MODE_PLAN;
+            else if (!strcmp(v, "chat")) c.mode = MODE_CHAT;
+            else { fprintf(stderr, "chat: unknown --mode %s (chat|agent|plan)\n", v); return 1; }
+            i++;
+        }
+        else if (!strcmp(a, "--allow-tools"))                   { c.allow_tools = 1; }
+        else if (!strcmp(a, "--max-steps"))                     { c.max_steps = atoi(v); if (c.max_steps < 1) c.max_steps = 8; i++; }
         else if (!strcmp(a, "--repl"))                          { repl_forced = 1; }
         else if (!strcmp(a, "--no-stats"))                      { c.stats_on = 0; }
         else if (!strcmp(a, "--config") && i + 1 < argc)        { i++; }
@@ -882,18 +1196,41 @@ int main(int argc, char **argv) {
     c.rt = rt_new(model, ctx);
     if (!c.rt) { fprintf(stderr, "failed to load model\n"); return 1; }
     install_sigint();          // after driver init, which may reset handlers
+    agent_tools_set_interrupt(&g_intr);
     c.model = strdup(model);
     c.ctx = ctx;
     c.sys = sys ? strdup(sys) : NULL;
     rt_seed(c.rt, c.sp.seed);
 
+    // Detect the model's own dialect once, exactly like serve does.
+    c.cmode = CHAT_MODE_GENERIC;
+    {
+        ChatMsg probe[1] = { { "user", "hi" } };
+        char pb[4096];
+        if (rt_chat_prompt(c.rt, probe, 1, pb, sizeof pb, 0) > 0)
+            c.cmode = chat_detect_mode(pb);
+    }
+    mode_bind(&c);
+
     if (c.raw && c.think) {
         fprintf(stderr, "chat: --think is ignored with --raw (no template to open it)\n");
         c.think = 0;
     }
+    if (c.raw && c.mode != MODE_CHAT) {
+        fprintf(stderr, "chat: --raw ignores the chat template; tools are unavailable in this turn\n");
+        c.mode = MODE_CHAT;
+        mode_bind(&c);
+    }
 
     int interactive = repl_forced || (!prompt && isatty(fileno(stdin)));
     int exit_code = 0;
+
+    if (!interactive && c.mode != MODE_CHAT) {
+        fprintf(stderr, "chat: --mode %s needs the interactive REPL; this is one chat turn\n",
+                mode_name(c.mode));
+        c.mode = MODE_CHAT;
+        mode_bind(&c);
+    }
 
     if (!interactive) {
         char *text = prompt ? strdup(prompt) : read_all_stdin();
@@ -902,7 +1239,9 @@ int main(int argc, char **argv) {
         if (!pre) { fprintf(stderr, "prompt too long\n"); return 1; }
         int pt = 0, gt = 0; double pms = 0, gms = 0, ttfb = -1;
         char *asst = NULL;
-        if (generate(&c, pre, 1, &asst, &pt, &pms, &gt, &gms, &ttfb)) {
+        size_t shown = 0;
+        if (generate(&c, pre, 1, 1, 0, &asst, &shown,
+                     &pt, &pms, &gt, &gms, &ttfb)) {
             fprintf(stderr, "generation failed (context full?)\n");
             exit_code = 1;
         } else {

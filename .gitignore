@@ -75,4 +75,5 @@ tests/test_sampler
 tests/test_repack_band
 tests/test_chat
 tests/test_lineedit
+tests/test_agent_tools
 tests/test_kepler_cpp

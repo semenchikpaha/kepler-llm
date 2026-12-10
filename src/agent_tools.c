@@ -1,0 +1,543 @@
+// agent_tools.c — local tools and argument parsing for the interactive chat.
+// This is frontend code: it links into tools/chat and its test, not libkepler.
+#include "agent_tools.h"
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define READ_MAX_BYTES  (48 * 1024)
+#define READ_MAX_LINES  2000
+#define LIST_MAX_ENTRIES 300
+#define LIST_MAX_BYTES   (16 * 1024)
+#define WRITE_MAX_BYTES (1024 * 1024)
+#define RUN_MAX_BYTES   (64 * 1024)
+#define RUN_TIMEOUT_MS  30000
+
+static char *fmt_alloc(const char *fmt, ...) {
+    va_list ap, aq;
+    va_start(ap, fmt);
+    va_copy(aq, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0) { va_end(aq); return NULL; }
+    char *s = malloc((size_t)n + 1);
+    if (s) vsnprintf(s, (size_t)n + 1, fmt, aq);
+    va_end(aq);
+    return s;
+}
+
+// ---- tool declarations -----------------------------------------------------
+
+static const ChatTool g_agent[] = {
+    { "read_file",
+      "Read a UTF-8 text file. Returns numbered lines; large files are truncated.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the current directory.\"},"
+      "\"offset\":{\"type\":\"integer\",\"description\":\"First line to return (1-based).\"},"
+      "\"limit\":{\"type\":\"integer\",\"description\":\"Maximum number of lines.\"}},"
+      "\"required\":[\"path\"]}" },
+    { "list_dir",
+      "List a directory. Entries are sorted; a trailing slash marks a subdirectory.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"path\":{\"type\":\"string\",\"description\":\"Directory path (default: current directory).\"}},"
+      "\"required\":[]}" },
+    { "write_file",
+      "Write a UTF-8 file, replacing its contents. Creates the file if needed.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the current directory.\"},"
+      "\"content\":{\"type\":\"string\",\"description\":\"Complete new file contents.\"}},"
+      "\"required\":[\"path\",\"content\"]}" },
+    { "run_command",
+      "Run a shell command with /bin/sh -c and return its output and exit code.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"command\":{\"type\":\"string\",\"description\":\"Command line to execute.\"}},"
+      "\"required\":[\"command\"]}" },
+};
+
+AgentToolSet agent_tools(int plan) {
+    AgentToolSet s = { g_agent, plan ? 2 : (int)(sizeof g_agent / sizeof g_agent[0]) };
+    return s;
+}
+
+int agent_tool_needs_approval(const char *name) {
+    return name && (!strcmp(name, "write_file") || !strcmp(name, "run_command"));
+}
+
+// ---- JSON arguments --------------------------------------------------------
+
+// Return the start of the value for top-level key `key`, or NULL.
+static const char *find_key(const char *json, const char *key) {
+    if (!json || !key) return NULL;
+    size_t kl = strlen(key);
+    const char *p = json;
+    while ((p = strchr(p, '"')) != NULL) {
+        const char *k = ++p;
+        // Skip one JSON string.
+        while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; }
+        if (!*p) return NULL;
+        if ((size_t)(p - k) == kl && !memcmp(k, key, kl)) {
+            const char *q = p + 1;
+            while (*q == ' ' || *q == '\t' || *q == '\n') q++;
+            if (*q != ':') { p++; continue; }
+            q++;
+            while (*q == ' ' || *q == '\t' || *q == '\n') q++;
+            return q;
+        }
+        p++;
+    }
+    return NULL;
+}
+
+static unsigned hex4(const char *p) {
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+        else return 0xFFFD;
+    }
+    return v;
+}
+
+static size_t utf8_put(char *out, unsigned cp) {
+    if (cp <= 0x7F) { out[0] = (char)cp; return 1; }
+    if (cp <= 0x7FF) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+    out[0] = (char)(0xE0 | (cp >> 12));
+    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+}
+
+// Decode one JSON string starting at '"'. Appends into a growing buffer.
+static char *decode_string(const char *v) {
+    if (!v || *v != '"') return NULL;
+    v++;
+    size_t cap = 64, n = 0;
+    char *s = malloc(cap);
+    if (!s) return NULL;
+    while (*v && *v != '"') {
+        unsigned char c = (unsigned char)*v++;
+        char tmp[4];
+        size_t tn = 1;
+        tmp[0] = (char)c;
+        if (c == '\\' && *v) {
+            char e = *v++;
+            switch (e) {
+            case 'n': tmp[0] = '\n'; break;
+            case 'r': tmp[0] = '\r'; break;
+            case 't': tmp[0] = '\t'; break;
+            case 'b': tmp[0] = '\b'; break;
+            case 'f': tmp[0] = '\f'; break;
+            case '\\': tmp[0] = '\\'; break;
+            case '"': tmp[0] = '"'; break;
+            case '/': tmp[0] = '/'; break;
+            case 'u':
+                if (isxdigit((unsigned char)v[0]) && isxdigit((unsigned char)v[1]) &&
+                    isxdigit((unsigned char)v[2]) && isxdigit((unsigned char)v[3])) {
+                    unsigned cp = hex4(v);
+                    v += 4;
+                    tn = utf8_put(tmp, cp);
+                } else {
+                    tmp[0] = '?';
+                }
+                break;
+            default: tmp[0] = e; break;
+            }
+        }
+        if (n + tn + 1 > cap) {
+            cap = (n + tn + 1) * 2;
+            char *p = realloc(s, cap);
+            if (!p) { free(s); return NULL; }
+            s = p;
+        }
+        memcpy(s + n, tmp, tn);
+        n += tn;
+    }
+    if (*v != '"') { free(s); return NULL; }
+    s[n] = 0;
+    return s;
+}
+
+char *agent_arg_dup(const char *json, const char *key) {
+    const char *v = find_key(json, key);
+    if (!v) return NULL;
+    if (*v == '"') return decode_string(v);
+    // Bare number / literal: copy up to the object separator.
+    const char *e = v;
+    while (*e && *e != ',' && *e != '}' && *e != '\n' && *e != '\r') e++;
+    while (e > v && (e[-1] == ' ' || e[-1] == '\t')) e--;
+    return fmt_alloc("%.*s", (int)(e - v), v);
+}
+
+int agent_arg_str(const char *json, const char *key, char *out, size_t cap) {
+    char *s = agent_arg_dup(json, key);
+    if (!s) return -1;
+    size_t n = strlen(s);
+    if (n + 1 > cap) { free(s); return -1; }
+    memcpy(out, s, n + 1);
+    free(s);
+    return 0;
+}
+
+int agent_arg_int(const char *json, const char *key, int def) {
+    char *s = agent_arg_dup(json, key);
+    if (!s) return def;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    int ok = end && end != s;
+    free(s);
+    return ok ? (int)v : def;
+}
+
+// ---- output helpers --------------------------------------------------------
+
+char *agent_tool_summary(const char *name, const char *args) {
+    if (!name) return strdup("(unnamed tool)");
+    if (!strcmp(name, "read_file")) {
+        char path[512];
+        if (agent_arg_str(args, "path", path, sizeof path) == 0)
+            return fmt_alloc("read_file(%s)", path);
+    } else if (!strcmp(name, "list_dir")) {
+        char path[512];
+        if (agent_arg_str(args, "path", path, sizeof path) == 0)
+            return fmt_alloc("list_dir(%s)", path);
+        return strdup("list_dir(.)");
+    } else if (!strcmp(name, "write_file")) {
+        char path[512];
+        char *content = agent_arg_dup(args, "content");
+        size_t n = content ? strlen(content) : 0;
+        free(content);
+        if (agent_arg_str(args, "path", path, sizeof path) == 0)
+            return fmt_alloc("write_file(%s, %zu bytes)", path, n);
+    } else if (!strcmp(name, "run_command")) {
+        char cmd[160];
+        if (agent_arg_str(args, "command", cmd, sizeof cmd) == 0) {
+            for (char *p = cmd; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
+            return fmt_alloc("run_command($ %s)", cmd);
+        }
+    }
+    return strdup(name);
+}
+
+// ---- read_file / list_dir --------------------------------------------------
+
+typedef struct { char *p; size_t n, cap; } Buf;
+
+static int buf_add(Buf *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        size_t c = (b->n + n + 1) * 2;
+        char *p = realloc(b->p, c);
+        if (!p) return -1;
+        b->p = p;
+        b->cap = c;
+    }
+    memcpy(b->p + b->n, s, n);
+    b->n += n;
+    b->p[b->n] = 0;
+    return 0;
+}
+
+static int buf_s(Buf *b, const char *s) { return buf_add(b, s, strlen(s)); }
+
+static int tool_read_file(const char *args, char **out) {
+    char path[1024];
+    if (agent_arg_str(args, "path", path, sizeof path) || !path[0]) {
+        *out = strdup("ERROR: read_file needs a non-empty \"path\".");
+        return -1;
+    }
+    int off = agent_arg_int(args, "offset", 1);
+    int lim = agent_arg_int(args, "limit", 400);
+    if (off < 1) off = 1;
+    if (lim < 1) lim = 400;
+    if (lim > READ_MAX_LINES) lim = READ_MAX_LINES;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        *out = fmt_alloc("ERROR: cannot open %s: %s", path, strerror(errno));
+        return -1;
+    }
+    Buf b = {0};
+    char *line = NULL;
+    size_t lcap = 0;
+    ssize_t lr;
+    int lineno = 0, kept = 0;
+    while ((lr = getline(&line, &lcap, f)) >= 0) {
+        lineno++;
+        if (memchr(line, 0, (size_t)lr)) {
+            free(line); free(b.p); fclose(f);
+            *out = fmt_alloc("ERROR: %s looks like a binary file (NUL byte at line %d).", path, lineno);
+            return -1;
+        }
+        if (lineno < off) continue;
+        if (kept >= lim || b.n >= READ_MAX_BYTES) break;
+        char num[32];
+        int nn = snprintf(num, sizeof num, "%6d\t", lineno);
+        if (buf_add(&b, num, (size_t)nn)) { free(line); free(b.p); fclose(f); return -1; }
+        if (buf_add(&b, line, (size_t)lr)) { free(line); free(b.p); fclose(f); return -1; }
+        if (lr == 0 || line[lr - 1] != '\n') {
+            if (buf_s(&b, "\n")) { free(line); free(b.p); fclose(f); return -1; }
+        }
+        kept++;
+    }
+    int hit_eof = feof(f);
+    free(line);
+    fclose(f);
+
+    if (kept == 0) {
+        if (lineno == 0) {
+            *out = fmt_alloc("(%s is empty)", path);
+        } else {
+            *out = fmt_alloc("(offset %d is past the end of %s, %d lines)", off, path, lineno);
+        }
+        free(b.p);
+        return 0;
+    }
+    if (!hit_eof) {
+        if (buf_s(&b, "\n[truncated: use offset/limit to read further]\n")) {
+            free(b.p);
+            return -1;
+        }
+    }
+    *out = b.p ? b.p : strdup("(empty)");
+    return 0;
+}
+
+static int name_cmp(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static int tool_list_dir(const char *args, char **out) {
+    char path[1024] = ".";
+    agent_arg_str(args, "path", path, sizeof path);
+    if (!path[0]) snprintf(path, sizeof path, ".");
+
+    DIR *d = opendir(path);
+    if (!d) {
+        *out = fmt_alloc("ERROR: cannot open directory %s: %s", path, strerror(errno));
+        return -1;
+    }
+    char **names = NULL;
+    int n = 0, cap = 0, more = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (n == cap) {
+            int c = cap ? cap * 2 : 32;
+            char **p = realloc(names, sizeof(char *) * (size_t)c);
+            if (!p) break;
+            names = p;
+            cap = c;
+        }
+        if (n >= LIST_MAX_ENTRIES) { more = 1; break; }
+        names[n] = strdup(de->d_name);
+        if (names[n]) n++;
+    }
+    closedir(d);
+    if (n > 1) qsort(names, (size_t)n, sizeof(char *), name_cmp);
+
+    Buf b = {0};
+    for (int i = 0; i < n && b.n < LIST_MAX_BYTES; i++) {
+        char full[2048];
+        snprintf(full, sizeof full, "%s/%s", path, names[i]);
+        struct stat st;
+        int isdir = stat(full, &st) == 0 && S_ISDIR(st.st_mode);
+        if (buf_s(&b, isdir ? "d " : "f ")) break;
+        if (buf_s(&b, names[i])) break;
+        if (buf_s(&b, isdir ? "/\n" : "\n")) break;
+    }
+    for (int i = 0; i < n; i++) free(names[i]);
+    free(names);
+    if (!b.p) { *out = strdup("ERROR: out of memory"); return -1; }
+    if (b.n == 0) {
+        free(b.p);
+        *out = fmt_alloc("(%s is empty)", path);
+        return 0;
+    }
+    if (more || b.n >= LIST_MAX_BYTES) {
+        if (buf_s(&b, "[truncated]\n")) { free(b.p); return -1; }
+    }
+    *out = b.p;
+    return 0;
+}
+
+// ---- write_file ------------------------------------------------------------
+
+static int tool_write_file(const char *args, char **out) {
+    char path[1024];
+    if (agent_arg_str(args, "path", path, sizeof path) || !path[0]) {
+        *out = strdup("ERROR: write_file needs a non-empty \"path\".");
+        return -1;
+    }
+    char *content = agent_arg_dup(args, "content");
+    if (!content) {
+        *out = strdup("ERROR: write_file needs \"content\" (may be an empty string).");
+        return -1;
+    }
+    size_t n = strlen(content);
+    if (n > WRITE_MAX_BYTES) {
+        free(content);
+        *out = fmt_alloc("ERROR: refusing to write %zu bytes (limit %d).", n, WRITE_MAX_BYTES);
+        return -1;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        free(content);
+        *out = fmt_alloc("ERROR: cannot write %s: %s", path, strerror(errno));
+        return -1;
+    }
+    size_t wr = fwrite(content, 1, n, f);
+    int bad = wr != n || fclose(f) != 0;
+    free(content);
+    if (bad) {
+        *out = fmt_alloc("ERROR: short write to %s", path);
+        return -1;
+    }
+    *out = fmt_alloc("wrote %zu bytes to %s", n, path);
+    return 0;
+}
+
+// ---- run_command -----------------------------------------------------------
+
+static long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static volatile sig_atomic_t *g_intr_flag;
+
+void agent_tools_set_interrupt(volatile sig_atomic_t *flag) {
+    g_intr_flag = flag;
+}
+
+static int tool_run_command(const char *args, char **out) {
+    char *cmd = agent_arg_dup(args, "command");
+    if (!cmd || !cmd[0]) {
+        free(cmd);
+        *out = strdup("ERROR: run_command needs a non-empty \"command\".");
+        return -1;
+    }
+    int pfd[2];
+    if (pipe(pfd)) {
+        free(cmd);
+        *out = fmt_alloc("ERROR: pipe: %s", strerror(errno));
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]); close(pfd[1]);
+        free(cmd);
+        *out = fmt_alloc("ERROR: fork: %s", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[0]); close(pfd[1]);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    setpgid(pid, pid);
+    close(pfd[1]);
+    free(cmd);
+
+    Buf b = {0};
+    char tmp[4096];
+    long deadline = now_ms() + RUN_TIMEOUT_MS;
+    int timed_out = 0, interrupted = 0;
+    for (;;) {
+        if (g_intr_flag && *g_intr_flag) { interrupted = 1; break; }
+        long left = deadline - now_ms();
+        if (left <= 0) { timed_out = 1; break; }
+        struct pollfd p = { pfd[0], POLLIN, 0 };
+        int pr = poll(&p, 1, left > 200 ? 200 : (int)left);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        ssize_t r = read(pfd[0], tmp, sizeof tmp);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        if (b.n < RUN_MAX_BYTES) {
+            size_t take = (size_t)r;
+            if (take > RUN_MAX_BYTES - b.n) take = RUN_MAX_BYTES - b.n;
+            if (buf_add(&b, tmp, take)) break;
+        }
+    }
+    close(pfd[0]);
+
+    int status = 0;
+    if (timed_out || interrupted) {
+        // Kill the whole process group: a shell may have started children.
+        kill(-pid, SIGTERM);
+        usleep(100 * 1000);
+        kill(-pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    } else {
+        // The child may still be alive if reading stopped early; drain it.
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+
+    if (!b.p) b.p = strdup("");
+    if (!b.p) { *out = strdup("ERROR: out of memory"); return -1; }
+
+    Buf r = {0};
+    if (interrupted) {
+        buf_s(&r, b.p);
+        buf_s(&r, "\n[interrupted: command killed]\n");
+    } else if (timed_out) {
+        buf_s(&r, b.p);
+        buf_s(&r, "\n[timeout: command killed]\n");
+    } else if (WIFSIGNALED(status)) {
+        buf_s(&r, b.p);
+        char tail[64];
+        snprintf(tail, sizeof tail, "\n[exit: signal %d]\n", WTERMSIG(status));
+        buf_s(&r, tail);
+    } else {
+        buf_s(&r, b.p);
+        char tail[64];
+        snprintf(tail, sizeof tail, "\n[exit: %d]\n", WEXITSTATUS(status));
+        buf_s(&r, tail);
+    }
+    free(b.p);
+    if (!r.p) { *out = strdup("ERROR: out of memory"); return -1; }
+    *out = r.p;
+    return interrupted || timed_out || WIFSIGNALED(status) || WEXITSTATUS(status) != 0 ? -1 : 0;
+}
+
+// ---- dispatch --------------------------------------------------------------
+
+int agent_tool_run(const char *name, const char *args, char **out) {
+    if (out) *out = NULL;
+    if (!name || !out) return -1;
+    if (!strcmp(name, "read_file"))  return tool_read_file(args, out);
+    if (!strcmp(name, "list_dir"))   return tool_list_dir(args, out);
+    if (!strcmp(name, "write_file")) return tool_write_file(args, out);
+    if (!strcmp(name, "run_command")) return tool_run_command(args, out);
+    *out = fmt_alloc("ERROR: unknown tool \"%s\". Available: read_file, list_dir, write_file, run_command.", name);
+    return -1;
+}
