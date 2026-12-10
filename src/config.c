@@ -1,6 +1,7 @@
 // config.c — kepler.conf parser and a header-only VRAM planner.
 #include "config.h"
 #include "gpu.h"
+#include "kv_fmt.h"
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
@@ -511,24 +512,16 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
     pl->layer_bytes = pl->weight_bytes > p.emb_bytes + p.head_bytes
                     ? pl->weight_bytes - p.emb_bytes - p.head_bytes : 0;
 
-    // K/V may use different formats: q8 K = 1 B, q6 K/V = 0.75 B, q4 V =
-    // 0.5 B, plus one f32 scale per 32 values for q4/q6 and one per (token,
-    // kv head) for q8. `per` is per token for one cache (K or V).
+    // K/V may use different formats; sizes and the q6/q4 fallback live in
+    // kv_fmt.h so the planner, allocator and snapshots cannot disagree.
     {
-        unsigned long long row = (unsigned long long)head_dim;
-        // The q6 kernels pack one warp per 32-value block and are only built
-        // for head_dim=256; gpu_kv_types falls back to q8 otherwise, so the
-        // plan must use the same effective format.
-        int q6ok = head_dim == 256;
-        int k6 = q6ok && !strcmp(c->kv_k, "q6_0");
-        int v6 = q6ok && !strcmp(c->kv_v, "q6_0");
-        int v4 = !strcmp(c->kv_v, "q4_0");
-        unsigned long long kb = !kq ? row * 2 : (k6 ? row * 3 / 4 : row);
-        unsigned long long vb = !vq ? row * 2 : (v6 ? row * 3 / 4 : (v4 ? (row + 1) / 2 : row));
+        int kk = kv_code(c->kv_k), vv = kv_code(c->kv_v);
+        kv_normalize(&kk, &vv, (size_t)head_dim);
         unsigned long long per = (unsigned long long)n_full * kvh * c->ctx;
-        pl->kv_bytes = per * kb + per * vb;
-        if (kq) pl->kv_bytes += per * 4 * (k6 ? head_dim / 32 : 1);
-        if (vq) pl->kv_bytes += per * 4 * ((v6 || v4) ? head_dim / 32 : 1);
+        pl->kv_bytes = per * (kv_row_bytes(kk, (size_t)head_dim) +
+                              kv_row_bytes(vv, (size_t)head_dim));
+        pl->kv_bytes += per * (kv_scale_bytes(kk, (size_t)head_dim) +
+                               kv_scale_bytes(vv, (size_t)head_dim));
     }
     if (p.conv_kernel > 0) {
         unsigned long long conv_dim = (unsigned long long)2 * p.d_state * p.n_group + p.d_inner;

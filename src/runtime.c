@@ -6,6 +6,7 @@
 #include "forward.h"
 #include "gpu_model.h"
 #include "gpu.h"
+#include "kv_fmt.h"
 #include "qfmt.h"
 #include "tokenizer.h"
 #include "config.h"
@@ -437,20 +438,16 @@ size_t rt_kv_bytes_per_token(Runtime *rt) {
     if (!rt) return 0;
     const QwHparams *h = &rt->mdl->m.hp;
     // Match the formats gpu_model actually allocates (KLLM_KV_K/V), instead
-    // of assuming f16: q8 halves this and q4 V halves it again.
-    int kk = (getenv("KLLM_KV_K")) ? atoi(getenv("KLLM_KV_K")) : 1;
-    int vv = (getenv("KLLM_KV_V")) ? atoi(getenv("KLLM_KV_V")) : kk;
-    if (kk != 0) kk = 1;
-    if (kk == 0) vv = 0;
-    else if (vv < 0 || vv > 2) vv = 1;
-    if (vv == 2 && (h->head_dim != 256 || h->head_dim % 32)) vv = 1;
-    size_t kb = kk == 0 ? (size_t)h->head_dim * 2 : (size_t)h->head_dim;
-    size_t vb = vv == 0 ? (size_t)h->head_dim * 2
-              : vv == 1 ? (size_t)h->head_dim : ((size_t)h->head_dim + 1) / 2;
-    size_t sc = (kk != 0 ? 4u : 0u) + (vv != 0 ? (vv == 2 ? 4u * (h->head_dim / 32) : 4u) : 0u);
+    // of assuming f16: q8 halves this and q6/q4 shrink it further.
+    int kk = getenv("KLLM_KV_K") ? atoi(getenv("KLLM_KV_K")) : KV_Q8;
+    int vv = getenv("KLLM_KV_V") ? atoi(getenv("KLLM_KV_V")) : kk;
+    kv_normalize(&kk, &vv, (size_t)h->head_dim);
+    size_t hd = (size_t)h->head_dim;
+    size_t per_row = kv_row_bytes(kk, hd) + kv_row_bytes(vv, hd) +
+                     kv_scale_bytes(kk, hd) + kv_scale_bytes(vv, hd);
     int full = 0;
     for (int il = 0; il < h->n_layer; il++) if (!rt->mdl->m.layers[il].is_recr) full++;
-    return (kb + vb + sc) * (size_t)h->n_head_kv * (size_t)full;
+    return per_row * (size_t)h->n_head_kv * (size_t)full;
 }
 int rt_gpu_active(Runtime *rt){ return rt && rt->g; }
 int rt_eos(Runtime *rt)       { return rt ? tok_eos(rt->mdl->tok) : -1; }
@@ -517,13 +514,12 @@ static void snap_layer_sizes(const QwModel *m, size_t *sbytes, size_t *cbytes) {
 
 static void snap_kv_parts(const QwModel *m, const QwGpu *g, int n, size_t p[4]) {
     const QwHparams *h = &m->hp;
-    size_t row = (size_t)n * (size_t)h->n_head_kv * (size_t)h->head_dim;
-    p[0] = g->kv_ktype == 0 ? row * 2 : row;
-    p[1] = g->kv_vtype == 0 ? row * 2 : g->kv_vtype == 1 ? row : (row + 1) / 2;
-    p[2] = g->kv_ktype != 0 ? (size_t)n * (size_t)h->n_head_kv * 4 : 0;
-    p[3] = g->kv_vtype == 1 ? (size_t)n * (size_t)h->n_head_kv * 4 :
-           g->kv_vtype == 2 ? (size_t)n * (size_t)h->n_head_kv *
-                              (size_t)(h->head_dim / 32) * 4 : 0;
+    size_t rows = (size_t)n * (size_t)h->n_head_kv;
+    size_t hd = (size_t)h->head_dim;
+    p[0] = rows * kv_row_bytes(g->kv_ktype, hd);
+    p[1] = rows * kv_row_bytes(g->kv_vtype, hd);
+    p[2] = rows * kv_scale_bytes(g->kv_ktype, hd);
+    p[3] = rows * kv_scale_bytes(g->kv_vtype, hd);
 }
 
 static size_t snap_kv_layer_bytes(const QwModel *m, const QwGpu *g, int n, size_t p[4]) {

@@ -47,7 +47,10 @@ int main(int argc, char **argv) {
     if (!rt) { fprintf(stderr, "load failed: %s\n", path); return 1; }
     if (!rt_gpu_active(rt)) { printf("  SKIP (CPU path has no snapshot support)\n"); rt_free(rt); return 0; }
     int kvb = kv_bits();
-    printf("  kv=%s\n", kvb == 0 ? "f16" : kvb == 1 ? "q8" : "q4");
+    const char *ke = getenv("KLLM_KV_K"), *ve = getenv("KLLM_KV_V");
+    int kki = ke ? atoi(ke) : 1, vvi = ve ? atoi(ve) : 1;
+    printf("  kv=%s\n", (kki == 3 && vvi == 3) ? "q6"
+                       : kvb == 0 ? "f16" : kvb == 1 ? "q8" : "q4");
 
     int V = rt_n_vocab(rt);
     float *ref = malloc((size_t)V * 4), *a = malloc((size_t)V * 4), *b = malloc((size_t)V * 4);
