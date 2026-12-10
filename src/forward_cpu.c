@@ -795,6 +795,138 @@ void qw_attn_decode(QwModel *m, QwState *st, int il, int pos,
     free(a.scratch);
 }
 
+// Prefill attention for a whole chunk. The K/V of every chunk token is
+// appended first, then the queries of all B tokens are attended together.
+// Each task owns one KV head and a contiguous slice of the chunk, so a K/V
+// pair is loaded once per slice instead of once per query token: with
+// B=8 the KV traffic drops several-fold. The per-(token,head) score scan,
+// softmax and t-ascending V accumulation are unchanged, so every output row
+// is bit-identical to the per-token qw_attn_decode path.
+typedef struct {
+    const QwHparams *h;
+    QwLayer *L;
+    QwState *st;
+    int il, pos0, B, D, H, KVH, rep, nsplit, nmax;
+    float kq_scale;
+    float *qg, *kk, *vv, *out;
+    float *scratch;      // par_threads() * (D + rep*nmax + rep) floats
+    size_t stride;
+} AttnBJob;
+
+static void attn_b_worker(void *arg, int task) {
+    AttnBJob *a = arg;
+    const int D = a->D, H = a->H, rep = a->rep, KVH = a->KVH;
+    const QwHparams *h = a->h;
+    const int kvh = task / a->nsplit;
+    const int sp  = task % a->nsplit;
+    const int j0 = (int)((long long)sp * a->B / a->nsplit);
+    const int j1 = (int)((long long)(sp + 1) * a->B / a->nsplit);
+    const int q0 = kvh * rep;
+    float *scratch = a->scratch + (size_t)par_tid() * a->stride;
+    float *tmp = scratch;
+    float *scores = scratch + D;
+    float *inv = scores + (size_t)rep * a->nmax;
+    const int simd = attn_simd_get();
+
+    for (int j = j0; j < j1; j++) {
+        const int pos = a->pos0 + j;
+        float *qg = a->qg + (size_t)j * H * D * 2;
+        float *out = a->out + (size_t)j * H * D;
+        for (int r = 0; r < rep; r++) {
+            float *qrow = qg + (size_t)(q0 + r) * D;
+            rmsnorm(qrow, a->L->q_norm, D, h->eps, tmp);
+            memcpy(qrow, tmp, (size_t)D * 4);
+            rope_neox(qrow, h->n_rot, pos, h->freq_base);
+        }
+#if QF_HAVE_AVX_FN
+        if (simd) {
+            attn_kv_avx(qg, qg + (size_t)H * D, a->st->kcache[a->il],
+                        a->st->vcache[a->il], pos, KVH, kvh, D, rep,
+                        a->kq_scale, scores, out, inv);
+            continue;
+        }
+#endif
+        const float *gate = qg + (size_t)H * D;
+        for (int r = 0; r < rep; r++) {
+            const float *qrow = qg + (size_t)(q0 + r) * D;
+            float *oh = out + (size_t)(q0 + r) * D;
+            float *sc = scores + (size_t)r * a->nmax;
+            float maxs = -INFINITY;
+            for (int t = 0; t <= pos; t++) {
+                const float *kt = a->st->kcache[a->il] + (size_t)t * KVH * D + kvh * D;
+                double d = attn_dot(qrow, kt, D, simd);
+                sc[t] = (float)d * a->kq_scale;
+                if (sc[t] > maxs) maxs = sc[t];
+            }
+            double sum = 0;
+            for (int t = 0; t <= pos; t++) { sc[t] = expf(sc[t] - maxs); sum += sc[t]; }
+            float iv = 1.0f / (float)sum;
+            memset(oh, 0, (size_t)D * 4);
+            for (int t = 0; t <= pos; t++)
+                attn_axpy(oh, sc[t] * iv,
+                          a->st->vcache[a->il] + (size_t)t * KVH * D + kvh * D,
+                          D, simd);
+            for (int i = 0; i < D; i++)
+                oh[i] *= 1.0f / (1.0f + expf(-gate[(size_t)(q0 + r) * D + i]));
+        }
+    }
+}
+
+static void qw_attn_decode_b(QwModel *m, QwState *st, int il, int pos0, int B,
+                      const float *qg_in, const float *kk_in,
+                      const float *vv_in, float *out) {
+    const QwHparams *h = &m->hp;
+    const int H = h->n_head, KVH = h->n_head_kv, D = h->head_dim;
+    const float kq_scale = 1.0f / sqrtf((float)D);
+    QwLayer *L = &m->layers[il];
+    float *qg = (float *)qg_in, *kk = (float *)kk_in, *vv = (float *)vv_in;
+    const int rep = H / KVH;
+    float *tmp = malloc((size_t)D * 4);
+    if (!tmp) return;
+
+    // Append every chunk token's K/V first so each query sees the full causal
+    // prefix. rmsnorm+rope of k happens here exactly as in qw_attn_decode.
+    for (int j = 0; j < B; j++) {
+        const int pos = pos0 + j;
+        float *kkj = kk + (size_t)j * KVH * D;
+        float *vvj = vv + (size_t)j * KVH * D;
+        for (int hh = 0; hh < KVH; hh++) {
+            float *kh = kkj + hh * D;
+            rmsnorm(kh, L->k_norm, D, h->eps, tmp);
+            memcpy(kh, tmp, (size_t)D * 4);
+            rope_neox(kh, h->n_rot, pos, h->freq_base);
+            memcpy(st->kcache[il] + (size_t)pos * KVH * D + hh * D, kh, (size_t)D * 4);
+            memcpy(st->vcache[il] + (size_t)pos * KVH * D + hh * D, vvj + hh * D, (size_t)D * 4);
+        }
+    }
+    free(tmp);
+
+    int nthr = par_threads();
+    int nsplit = (nthr + KVH - 1) / KVH;
+    if (nsplit < 1) nsplit = 1;
+    if (nsplit > B) nsplit = B;
+    const int nmax = pos0 + B;          // largest pos+1 in this chunk
+    AttnBJob a;
+    a.h = h; a.L = L; a.st = st; a.il = il; a.pos0 = pos0; a.B = B;
+    a.D = D; a.H = H; a.KVH = KVH; a.rep = rep; a.nsplit = nsplit; a.nmax = nmax;
+    a.kq_scale = kq_scale; a.qg = qg; a.kk = kk; a.vv = vv; a.out = out;
+    a.stride = (size_t)D + (size_t)rep * nmax + (size_t)rep;
+    a.scratch = malloc((size_t)nthr * a.stride * 4);
+    const int ntask = KVH * nsplit;
+    int par = ntask > 1 && nthr > 1 &&
+              !(getenv("KLLM_ATTN_PAR") && getenv("KLLM_ATTN_PAR")[0] == '0');
+    if (!a.scratch) {
+        a.scratch = malloc(a.stride * 4);
+        if (!a.scratch) return;
+        for (int i = 0; i < ntask; i++) attn_b_worker(&a, i);
+    } else if (par) {
+        par_run(ntask, attn_b_worker, &a);
+    } else {
+        for (int i = 0; i < ntask; i++) attn_b_worker(&a, i);
+    }
+    free(a.scratch);
+}
+
 static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, float *logits,
                          int il_end, float *out_x, QwPart2Out *o2) {
     double _t_start = now_ms();
@@ -1146,12 +1278,7 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
             PROF_B_GEMV(qf_gemv_cpu_b(&L->wk, xn, B, kk));
             PROF_B_GEMV(qf_gemv_cpu_b(&L->wv, xn, B, vv));
             const double _tattn = now_ms();
-            for (int j = 0; j < B; j++)
-                qw_attn_decode(m, st, il, pos0 + j,
-                               qg + (size_t)j * H * D * 2,
-                               kk + (size_t)j * KVH * D,
-                               vv + (size_t)j * KVH * D,
-                               out + (size_t)j * H * D);
+            qw_attn_decode_b(m, st, il, pos0, B, qg, kk, vv, out);
             prof_b_attn += now_ms() - _tattn;
             PROF_B_GEMV(qf_gemv_cpu_b(&L->wo, out, B, attn));
             free(qg); free(kk); free(vv); free(out);
