@@ -5,7 +5,7 @@
 This release makes the server usable by an agent: it speaks the OpenAI
 tool-calling dialect, and a 4B model no longer drags the machine into swap.
 Inference speed is unchanged; see [README.md](../README.md) and
-[docs/state.md](state.md) for the measured numbers.
+[docs/history.md](history.md) for the measured numbers.
 
 ## Tool calling
 

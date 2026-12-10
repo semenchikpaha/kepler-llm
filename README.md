@@ -310,7 +310,7 @@ Validated against llama.cpp tensor dumps on the same GGUF and prompt:
 | Qwen3.5-2B Q4_0 | 0.99867 | 0.99962 | ` Paris. The capital…` |
 
 `test_matrix` 40/40, `test_fmt` all tensors OK. See
-[docs/state.md](docs/state.md) and [docs/open-issues.md](docs/open-issues.md).
+[docs/history.md](docs/history.md) and [docs/open-issues.md](docs/open-issues.md).
 
 ## Hardware compatibility
 

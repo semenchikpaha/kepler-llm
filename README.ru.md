@@ -303,7 +303,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 | Qwen3.5-2B Q4_0 | 0.99867 | 0.99962 | ` Paris. The capital…` |
 
 `test_matrix` 40/40, `test_fmt` — все тензоры OK. Подробности:
-[docs/state.md](docs/state.md), [docs/open-issues.md](docs/open-issues.md).
+[docs/history.md](docs/history.md), [docs/open-issues.md](docs/open-issues.md).
 
 ## Совместимость с железом
 

@@ -198,7 +198,7 @@ kepler pull https://example.com/model.gguf
 Экспериментально: `KLLM_HEAD_Q4=1` переквантовывает tied LM-голову в Q4_0
 (decode 19.8 → 20.5 tok/s, −137 МБ VRAM, cos логитов 0.99885 → 0.99419;
 top-1 не меняется). По умолчанию голова остаётся Q6_K — см.
-`docs/state.md` §1.11.
+`docs/history.md` §1.11.
 
 `KLLM_DIET_Q4` — такой же opt-in для отдельных классов тензоров:
 `ffn_gate,ffn_up,ffn_down,attn_qkv,attn_gate,ssm_out` (через запятую).

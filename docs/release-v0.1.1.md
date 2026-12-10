@@ -5,7 +5,7 @@
 A small release about getting the engine onto a machine with less friction.
 Inference speed is unchanged: the honest numbers remain ~20 tok/s decode and
 93–95 tok/s prefill on the reference GT 740M; see [README.md](../README.md)
-and [docs/state.md](state.md).
+and [docs/history.md](history.md).
 
 ## Install without a compiler
 
