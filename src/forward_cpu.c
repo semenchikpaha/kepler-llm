@@ -379,6 +379,18 @@ QF_AVX_FN static void avx_silu_mul(float *y, const float *x, const float *u, int
     for (; i < n; i++) y[i] = (x[i] / (1.0f + expf(-x[i]))) * u[i];
 }
 
+// sigmoid(g)*y, used for the attention output gate; exp via exp_ps256.
+QF_AVX_FN static void avx_sigmoid_mul(float *y, const float *g, int n) {
+    const __m256 one = _mm256_set1_ps(1.0f), zero = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 e = exp_ps256(_mm256_sub_ps(zero, _mm256_loadu_ps(g + i)));
+        __m256 s = _mm256_div_ps(one, _mm256_add_ps(one, e));
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(_mm256_loadu_ps(y + i), s));
+    }
+    for (; i < n; i++) y[i] *= 1.0f / (1.0f + expf(-g[i]));
+}
+
 QF_AVX_FN static void avx_axpy_f(float *y, float p, const float *x, int n) {
     __m256 pv = _mm256_set1_ps(p);
     int i = 0;
@@ -564,9 +576,37 @@ typedef struct {
     size_t stride;
 } AttnJob;
 
+// AVX body of one attention head: the K/V scans and the gate all run in one
+// target(avx) function so the per-key dot/axpy helpers inline instead of
+// paying a cross-target call for every cached position. The accumulation
+// order (t ascending per output element) matches the scalar path.
+#if QF_HAVE_AVX_FN
+QF_AVX_FN static void attn_head_avx(const float *qrow, const float *gate,
+                                    const float *kc, const float *vc,
+                                    int pos, int KVH, int kvh, int D,
+                                    float kq_scale, float *scores, float *oh) {
+    float maxs = -INFINITY;
+    const size_t stride = (size_t)KVH * D;
+    for (int t = 0; t <= pos; t++) {
+        const float *kt = kc + (size_t)t * stride + kvh * D;
+        scores[t] = avx_dot_ps(qrow, kt, D) * kq_scale;
+        if (scores[t] > maxs) maxs = scores[t];
+    }
+    double sum = 0;
+    avx_softmax_exp(scores, pos + 1, maxs, &sum);
+    float invs = 1.0f / (float)sum;
+    memset(oh, 0, (size_t)D * 4);
+    for (int t = 0; t <= pos; t++) {
+        const float *vt = vc + (size_t)t * stride + kvh * D;
+        avx_axpy_f(oh, scores[t] * invs, vt, D);
+    }
+    avx_sigmoid_mul(oh, gate, D);
+}
+#endif
+
 // One query head: normalise+rope its q row, then attend over the cached K/V.
-// Heads never touch each other's q/out rows, so this is bit-identical to the
-// previous sequential loop. Scratch (rmsnorm temp + score row) is per worker.
+// Heads never touch each other's q/out rows. Scratch (rmsnorm temp + score
+// row) is per worker.
 static void attn_head_worker(void *arg, int hh) {
     AttnJob *a = arg;
     const int D = a->D, pos = a->pos;
@@ -579,6 +619,15 @@ static void attn_head_worker(void *arg, int hh) {
     rope_neox(qrow, h->n_rot, pos, h->freq_base);
 
     int kvh = hh / a->rep;
+    float *oh = a->out + (size_t)hh * D;
+    const float *gate = a->qg + (size_t)a->H * D + (size_t)hh * D;
+#if QF_HAVE_AVX_FN
+    if (attn_simd_get()) {
+        attn_head_avx(qrow, gate, a->st->kcache[a->il], a->st->vcache[a->il],
+                      pos, a->KVH, kvh, D, a->kq_scale, scores, oh);
+        return;
+    }
+#endif
     const int simd = attn_simd_get();
     float maxs = -INFINITY;
     for (int t = 0; t <= pos; t++) {
@@ -588,21 +637,106 @@ static void attn_head_worker(void *arg, int hh) {
         if (scores[t] > maxs) maxs = scores[t];
     }
     double sum = 0;
-#if QF_HAVE_AVX_FN
-    if (simd) avx_softmax_exp(scores, pos + 1, maxs, &sum);
-    else
-#endif
     for (int t = 0; t <= pos; t++) { scores[t] = expf(scores[t] - maxs); sum += scores[t]; }
     float invs = 1.0f / (float)sum;
-    float *oh = a->out + (size_t)hh * D;
     for (int t = 0; t <= pos; t++) {
         float p = scores[t] * invs;
         const float *vt = a->st->vcache[a->il] + (size_t)t * a->KVH * D + kvh * D;
         attn_axpy(oh, p, vt, D, simd);
     }
     for (int i = 0; i < D; i++) {
-        float gv = a->qg[(size_t)a->H * D + (size_t)hh * D + i];
+        float gv = gate[i];
         oh[i] *= 1.0f / (1.0f + expf(-gv));
+    }
+}
+
+// Query heads that share one KV head read the same K/V rows. Gathering them
+// into one task loads each key/value vector once and reuses it for all `rep`
+// heads, cutting KV traffic `rep`-fold. The per-(head,position) dot and the
+// t-ascending V accumulation are unchanged, so the result matches the
+// per-head worker exactly.
+#if QF_HAVE_AVX_FN
+QF_AVX_FN static void attn_kv_avx(const float *qg, const float *gate_all,
+                                  const float *kc, const float *vc, int pos,
+                                  int KVH, int kvh, int D, int rep,
+                                  float kq_scale, float *scores, float *out,
+                                  float *inv) {
+    const size_t stride = (size_t)KVH * D;
+    const int n = pos + 1, q0 = kvh * rep;
+    float maxs[8];
+    for (int r = 0; r < rep; r++) maxs[r] = -INFINITY;
+    for (int t = 0; t <= pos; t++) {
+        const float *kt = kc + (size_t)t * stride + kvh * D;
+        for (int r = 0; r < rep; r++) {
+            float sc = avx_dot_ps(qg + (size_t)(q0 + r) * D, kt, D) * kq_scale;
+            scores[(size_t)r * n + t] = sc;
+            if (sc > maxs[r]) maxs[r] = sc;
+        }
+    }
+    for (int r = 0; r < rep; r++) {
+        double sum = 0;
+        avx_softmax_exp(scores + (size_t)r * n, n, maxs[r], &sum);
+        inv[r] = 1.0f / (float)sum;
+    }
+    for (int r = 0; r < rep; r++)
+        memset(out + (size_t)(q0 + r) * D, 0, (size_t)D * 4);
+    for (int t = 0; t <= pos; t++) {
+        const float *vt = vc + (size_t)t * stride + kvh * D;
+        for (int r = 0; r < rep; r++)
+            avx_axpy_f(out + (size_t)(q0 + r) * D,
+                       scores[(size_t)r * n + t] * inv[r], vt, D);
+    }
+    for (int r = 0; r < rep; r++)
+        avx_sigmoid_mul(out + (size_t)(q0 + r) * D,
+                        gate_all + (size_t)(q0 + r) * D, D);
+}
+#endif
+
+static void attn_kv_worker(void *arg, int kvh) {
+    AttnJob *a = arg;
+    const int D = a->D, pos = a->pos, rep = a->rep;
+    const QwHparams *h = a->h;
+    const int q0 = kvh * rep, n = pos + 1;
+    float *scratch = a->scratch + (size_t)par_tid() * a->stride;
+    float *tmp = scratch;
+    float *scores = scratch + D;
+    float *inv = scores + (size_t)rep * n;
+    for (int r = 0; r < rep; r++) {
+        float *qrow = a->qg + (size_t)(q0 + r) * D;
+        rmsnorm(qrow, a->L->q_norm, D, h->eps, tmp);
+        memcpy(qrow, tmp, (size_t)D * 4);
+        rope_neox(qrow, h->n_rot, pos, h->freq_base);
+    }
+    const float *gate = a->qg + (size_t)a->H * D;
+#if QF_HAVE_AVX_FN
+    if (attn_simd_get()) {
+        attn_kv_avx(a->qg, gate, a->st->kcache[a->il], a->st->vcache[a->il],
+                    pos, a->KVH, kvh, D, rep, a->kq_scale, scores, a->out, inv);
+        return;
+    }
+#endif
+    const int simd = attn_simd_get();
+    for (int r = 0; r < rep; r++) {
+        const float *qrow = a->qg + (size_t)(q0 + r) * D;
+        float *oh = a->out + (size_t)(q0 + r) * D;
+        float *sc = scores + (size_t)r * n;
+        float maxs = -INFINITY;
+        for (int t = 0; t <= pos; t++) {
+            const float *kt = a->st->kcache[a->il] + (size_t)t * a->KVH * D + kvh * D;
+            double d = attn_dot(qrow, kt, D, simd);
+            sc[t] = (float)d * a->kq_scale;
+            if (sc[t] > maxs) maxs = sc[t];
+        }
+        double sum = 0;
+        for (int t = 0; t <= pos; t++) { sc[t] = expf(sc[t] - maxs); sum += sc[t]; }
+        float iv = 1.0f / (float)sum;
+        memset(oh, 0, (size_t)D * 4);
+        for (int t = 0; t <= pos; t++)
+            attn_axpy(oh, sc[t] * iv,
+                      a->st->vcache[a->il] + (size_t)t * a->KVH * D + kvh * D,
+                      D, simd);
+        for (int i = 0; i < D; i++)
+            oh[i] *= 1.0f / (1.0f + expf(-gate[(size_t)(q0 + r) * D + i]));
     }
 }
 
@@ -628,22 +762,35 @@ void qw_attn_decode(QwModel *m, QwState *st, int il, int pos,
     // q projection rows are [q_0..q_{H-1}|gate_0..gate_{H-1}] (see
     // mat_deinterleave_qgate), so the gate of head hh is at row H+hh.
     int nthr = par_threads();
-    size_t stride = (size_t)D + (size_t)pos + 1;
+    int rep = H / KVH;
+    // Group query heads by KV head when several heads share one, so the K/V
+    // rows are read once per group instead of once per query head. Only group
+    // when that still keeps at least half the pool busy, so a wide machine
+    // (many cores, few KV heads) keeps its per-head parallelism.
+    int group = (KVH >= 2 && rep >= 2 && rep <= 8 && KVH * 2 >= nthr);
+    size_t stride = group ? (size_t)D + (size_t)rep * (pos + 1) + (size_t)rep
+                          : (size_t)D + (size_t)pos + 1;
     AttnJob a;
     a.h = h; a.L = L; a.st = st; a.il = il; a.pos = pos;
-    a.D = D; a.H = H; a.KVH = KVH; a.rep = H / KVH;
+    a.D = D; a.H = H; a.KVH = KVH; a.rep = rep;
     a.kq_scale = kq_scale; a.qg = qg; a.vv = vv; a.out = out;
     a.stride = stride;
+    int ntask = group ? KVH : H;
     a.scratch = malloc((size_t)nthr * stride * 4);
     memset(out, 0, (size_t)H * D * 4);
+    int par = H > 1 && nthr > 1 &&
+              !(getenv("KLLM_ATTN_PAR") && getenv("KLLM_ATTN_PAR")[0] == '0');
     if (!a.scratch) {                  // fall back to a single worker
         a.scratch = malloc(stride * 4);
         if (!a.scratch) return;
-        for (int hh = 0; hh < H; hh++) attn_head_worker(&a, hh);
-    } else if (H > 1 && nthr > 1 && !(getenv("KLLM_ATTN_PAR") && getenv("KLLM_ATTN_PAR")[0] == '0')) {
-        par_run(H, attn_head_worker, &a);
+        for (int i = 0; i < ntask; i++)
+            group ? attn_kv_worker(&a, i) : attn_head_worker(&a, i);
+    } else if (par) {
+        if (group) par_run(ntask, attn_kv_worker, &a);
+        else       par_run(ntask, attn_head_worker, &a);
     } else {
-        for (int hh = 0; hh < H; hh++) attn_head_worker(&a, hh);
+        for (int i = 0; i < ntask; i++)
+            group ? attn_kv_worker(&a, i) : attn_head_worker(&a, i);
     }
     free(a.scratch);
 }
