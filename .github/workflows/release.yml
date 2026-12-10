@@ -13,13 +13,13 @@ jobs:
     # Build on the oldest supported Ubuntu so the binary needs an old glibc.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build prebuilt archive
         run: |
           make -j"$(nproc)" release-tarball
           sha256sum kepler-llm-linux-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: prebuilt
           path: |
@@ -31,11 +31,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
         with:
           name: prebuilt
-      - name: Create GitHub release
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -45,20 +45,36 @@ jobs:
             echo "missing release notes: $notes" >&2
             exit 1
           fi
-          # Stable tags become the repository's Latest release; only explicit
-          # pre-release tags keep the prerelease flag. gh release create marks
-          # a non-prerelease as Latest by default.
-          prerelease=""
-          title="$TAG"
+          # Stable tags become the repository's Latest release; explicit
+          # pre-release tags are marked prerelease and never Latest. The title
+          # is the first Markdown heading of the notes file.
+          title=$(sed -n '1s/^# *//p' "$notes")
+          [ -n "$title" ] || title="$TAG"
+          prerelease="--prerelease=false"
+          latest="--latest"
           case "$TAG" in
             *-rc*|*-pre*|*-alpha*|*-beta*)
-              prerelease="--prerelease"
-              title="$TAG — pre-release"
+              prerelease="--prerelease=true"
+              latest="--latest=false"
               ;;
           esac
-          gh release create "$TAG" \
-            --title "$title" \
-            --notes-file "$notes" \
-            $prerelease \
-            --verify-tag \
-            kepler-llm-linux-*.tar.gz SHA256SUMS
+          # A release may already exist (for example, when it was published
+          # by hand before the tag workflow finished). Publishing is
+          # idempotent: update the metadata and re-upload the archives, or
+          # create the release when this is the first run for the tag.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists; updating it"
+            gh release edit "$TAG" \
+              --title "$title" \
+              --notes-file "$notes" \
+              $prerelease $latest
+            gh release upload "$TAG" --clobber \
+              kepler-llm-linux-*.tar.gz SHA256SUMS
+          else
+            gh release create "$TAG" \
+              --title "$title" \
+              --notes-file "$notes" \
+              $prerelease $latest \
+              --verify-tag \
+              kepler-llm-linux-*.tar.gz SHA256SUMS
+          fi
