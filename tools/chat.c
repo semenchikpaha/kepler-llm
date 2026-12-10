@@ -6,12 +6,14 @@
 #include "chat.h"
 #include "agent_tools.h"
 #include "chat_config.h"
+#include "chat_ui.h"
 #include "lineedit.h"
 #include "runtime.h"
 #include "think.h"
 #include "config.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -21,6 +23,10 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <pthread.h>
+
+#ifndef KEPLER_VERSION
+#define KEPLER_VERSION "0.1.4.1"
+#endif
 
 static double now_ms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -33,29 +39,52 @@ static int g_raw_on;   // raw terminal mode is on (defined with the editor)
 static void on_sigint(int s) { (void)s; g_intr = 1; }
 
 // ---- terminal UI -----------------------------------------------------------
-// The footer lives on the last row (a scroll region keeps it there) and the
-// spinner updates it from a small thread during prefill. Anything that can
-// race with that thread writes under g_out_mtx.
-static int g_ui;
-static volatile int g_thinking;
-static volatile int g_spin_run;
-static int g_spin_started;
-static pthread_t g_spin_tid;
-static pthread_mutex_t g_out_mtx = PTHREAD_MUTEX_INITIALIZER;
-static double g_spin_t0;
-static char g_ui_model[128] = "model";
-static const char *g_ui_backend = "cpu";
-static char g_ui_mode[16] = "chat";
-static int g_ui_ctx;
-static long g_ui_gen;
-static double g_ui_tps;
-static char g_ui_hint[512];
+// tools/chat keeps all screen state in src/chat_ui.c: the transcript is a list
+// of blocks and every redraw paints a whole frame. Nothing prints directly to
+// the terminal while the full-screen UI is on, so a finished answer cannot be
+// re-printed over the lines that are already visible.
+static ChatUI *g_cui;
+static int g_ui_failed;
+static volatile sig_atomic_t g_winch;
+
+static void on_winch(int s) { (void)s; g_winch = 1; }
+static void install_sigwinch(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_winch;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGWINCH, &sa, NULL);
+}
+
+static int ui_on(void) { return !g_ui_failed && g_cui && cui_on(g_cui); }
 
 static void ui_thinking_start(void);
 static void ui_thinking_stop(void);
 static void ui_footer_update(long gen, double tps);
 static void ui_write_out(const char *s, size_t n);
-static void ui_done(void);
+static void ui_stream(CuiStyle st, const char *s, size_t n);
+
+// Format into the transcript. Without the UI this is plain stdout, so pipes,
+// one-shot prompts and --settings keep their old behaviour.
+static int chat_printf(const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    char stack[1024];
+    char *buf = n >= 0 && (size_t)n + 1 <= sizeof stack ? stack : NULL;
+    if (!buf && n >= 0) buf = malloc((size_t)n + 1);
+    if (buf) vsnprintf(buf, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    if (buf) {
+        if (ui_on()) cui_note(g_cui, CUI_NOTE, "%s", buf);
+        else fputs(buf, stdout);
+        if (buf != stack) free(buf);
+    }
+    return n;
+}
+#define printf chat_printf
 
 typedef struct {
     Runtime *rt;
@@ -99,7 +128,7 @@ static void mode_bind(Chat *c) {
     AgentToolSet s = agent_tools(c->mode == MODE_PLAN);
     c->tools = s.v;
     c->ntools = s.n;
-    snprintf(g_ui_mode, sizeof g_ui_mode, "%s", mode_name(c->mode));
+    if (ui_on()) cui_set_mode(g_cui, mode_name(c->mode));
 }
 
 static void hist_clear(Chat *c);
@@ -183,12 +212,10 @@ static void usage(const char *a0) {
         "      --no-stats       hide the per-turn stats line\n", a0);
 }
 
-static char *read_message(const char *prompt, int tty);
+static char *read_message(Chat *c, const char *prompt, int tty);
 static void cfg_from_chat(Chat *c);
 static void chat_apply_cfg(Chat *c);
 static int settings_panel(ChatConfig *c, int *saved);
-static void ui_done(void);
-static void ui_init(Chat *c);
 
 static void help(void) {
     printf(
@@ -216,6 +243,7 @@ static void help(void) {
       "  /mode chat|agent|plan  switch mode (resets context)\n"
       "  /reset /clear    drop the conversation (keeps settings)\n"
       "  /stats on|off    toggle the per-turn stats line\n"
+      "  Shift+Tab cycles chat/agent/plan; Ctrl+P opens the command palette.\n"
       "  Enter sends; Ctrl+J, Shift+Enter or Alt+Enter add a line break;\n"
       "  a multi-line paste stays one message. Up/Down recall history.\n");
 }
@@ -237,27 +265,29 @@ static void hist_push(Chat *c, const char *role, const char *text) {
 }
 
 static void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, double ttfb) {
-    if (!c->stats_on) return;
-    size_t per = rt_kv_bytes_per_token(c->rt);
-    int pos = rt_pos(c->rt), ctx = rt_n_ctx(c->rt);
-    fprintf(stderr,
-        "[stats] read: %d tok / %.0f ms (%.1f tok/s) | decode: %d tok / %.0f ms (%.1f tok/s)"
-        " | cache: %d/%d tok (%.1f%%, %.1f MB) | total %.2f s\n",
-        ptok, pms, pms > 0 ? 1000.0 * ptok / pms : 0.0,
-        gtok, gms, gms > 0 ? 1000.0 * gtok / gms : 0.0,
-        pos, ctx, ctx ? 100.0 * pos / ctx : 0.0, per * (size_t)pos / 1048576.0,
-        (pms + gms) / 1000.0);
-    if (ttfb >= 0) {
-        fflush(stdout);   // do not let the stats line overtake pending text
-        fprintf(stderr, "        first token: %.0f ms (incl. prefill); backend: %s\n",
-                ttfb, rt_gpu_active(c->rt) ? "gpu" : "cpu");
-    }
-
     c->tot_read += ptok;
     c->tot_gen += gtok;
     c->tot_ms += pms + gms;
     c->tot_dec_ms += gms;
     c->turns++;
+    if (!c->stats_on) return;
+
+    size_t per = rt_kv_bytes_per_token(c->rt);
+    int pos = rt_pos(c->rt), ctx = rt_n_ctx(c->rt);
+    char msg[1024];
+    int n = snprintf(msg, sizeof msg,
+        "[stats] read: %d tok / %.0f ms (%.1f tok/s) | decode: %d tok / %.0f ms (%.1f tok/s)"
+        " | cache: %d/%d tok (%.1f%%, %.1f MB) | total %.2f s",
+        ptok, pms, pms > 0 ? 1000.0 * ptok / pms : 0.0,
+        gtok, gms, gms > 0 ? 1000.0 * gtok / gms : 0.0,
+        pos, ctx, ctx ? 100.0 * pos / ctx : 0.0, per * (size_t)pos / 1048576.0,
+        (pms + gms) / 1000.0);
+    if (ttfb >= 0 && n > 0 && (size_t)n < sizeof msg)
+        snprintf(msg + n, sizeof msg - (size_t)n,
+                 "\nfirst token: %.0f ms (incl. prefill); backend: %s",
+                 ttfb, rt_gpu_active(c->rt) ? "gpu" : "cpu");
+    if (ui_on()) cui_note(g_cui, CUI_STATS, "%s", msg);
+    else fprintf(stderr, "%s\n", msg);
 }
 
 static int feed_text(Runtime *rt, const char *text, int *ntok, double *ms) {
@@ -311,7 +341,7 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
     if (feed_text(c->rt, pre, ptok, pms)) { ui_thinking_stop(); return -1; }
 
     char *as = NULL; size_t an = 0, ac = 0;
-    int gen = 0;
+    int gen = 0, stream_done = 0;
     double t0 = now_ms(), first = -1, last_foot = 0;
     int tok;
     int in_think = c->think;  // при think=true открывающий тег уже в промпте
@@ -327,10 +357,7 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
         int pn = rt_piece(c->rt, tok, piece, (int)sizeof piece);
         if (first < 0) {
             first = kllm_dt_ms(t_all);
-            if (stream) {
-                ui_thinking_stop();      // prefill is over, tokens start now
-                if (g_ui) { const char *h = "\x1b[?25l"; ssize_t w = write(STDOUT_FILENO, h, 6); (void)w; }
-            }
+            if (stream) ui_thinking_stop();   // prefill is over, tokens start now
         }
         if (pn > 0) {
             if (think_is_open(piece, pn)) {
@@ -338,12 +365,7 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
             } else if (think_is_close(piece, pn)) {
                 in_think = 0;
             } else if (in_think && !c->show_all) {
-                if (c->think) {
-                    pthread_mutex_lock(&g_out_mtx);
-                    fwrite(piece, 1, (size_t)pn, stderr);
-                    fflush(stderr);
-                    pthread_mutex_unlock(&g_out_mtx);
-                }
+                if (c->think) ui_stream(CUI_THINK, piece, (size_t)pn);
             } else {
                 if (an + (size_t)pn + 1 > ac) {
                     ac = (an + (size_t)pn + 1) * 2;
@@ -360,7 +382,11 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
                                 ui_write_out(as + out_n, (size_t)(mk - as) - out_n);
                                 out_n = (size_t)(mk - as);
                             }
-                            hold_markup = 0;    // latched: stop streaming
+                            // The call itself must go to the parser, not the
+                            // screen. Latch both flags: later pieces of the
+                            // message belong to the call and must not stream.
+                            hold_markup = 0;
+                            stream_done = 1;
                         } else {
                             size_t safe = an - marker_suffix_len(as, an);
                             if (safe > out_n) {
@@ -368,14 +394,15 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
                                 out_n = safe;
                             }
                         }
-                    } else if (stream) {
+                    } else if (stream && !stream_done) {
                         ui_write_out(piece, (size_t)pn);
+                        out_n = an;     // everything up to here is on screen
                     }
                 }
             }
         }
         gen++;
-        if (g_ui && first >= 0) {
+        if (ui_on() && first >= 0) {
             double now = now_ms();
             if (now - last_foot >= 120) {
                 ui_footer_update(gen, gen > 0 ? 1000.0 * gen / (now - t0) : 0.0);
@@ -387,20 +414,14 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
     *gms = kllm_dt_ms(t0);
     *gtok = gen;
     *ttfb = first;
-    if (stream && hold_markup && as && an > out_n) {
+    if (stream && hold_markup && !stream_done && as && an > out_n) {
         // Held-back tail was not a tool marker after all.
         ui_write_out(as + out_n, an - out_n);
         out_n = an;
     }
     *shown = out_n;
     ui_thinking_stop();
-    if (g_ui) {
-        const char *h = "\x1b[?25h";
-        ssize_t w = write(STDOUT_FILENO, h, 6);
-        (void)w;
-        ui_footer_update(gen, *gms > 0 ? 1000.0 * gen / *gms : 0.0);
-    }
-    if (g_intr) fprintf(stderr, "\n[interrupted]\n");
+    if (ui_on()) ui_footer_update(gen, *gms > 0 ? 1000.0 * gen / *gms : 0.0);
     if (!as) { as = malloc(1); if (as) as[0] = 0; }
     *asst = as;
 
@@ -547,6 +568,24 @@ static void session_stats(Chat *c) {
     printf("\n");
 }
 
+static void open_settings(Chat *c) {
+    char path[1024] = "";
+    chatc_user_path(path, sizeof path);
+    if (!g_raw_on) {
+        chatc_print(stdout, &c->cfg);
+        printf("[config: %s]\n", path);
+        return;
+    }
+    cfg_from_chat(c);
+    int saved = 0;
+    int changed = settings_panel(&c->cfg, &saved);
+    chat_apply_cfg(c);
+    if (changed && !saved) saved = chatc_save(&c->cfg) == 0;
+    if (ui_on()) cui_redraw(g_cui);
+    printf("[settings %s%s; %s]\n", changed ? "updated" : "unchanged",
+           saved ? ", saved" : "", path);
+}
+
 static int handle_cmd(Chat *c, char *line) {
     char *cmd = line + 1;
     char *arg = strchr(cmd, ' ');
@@ -571,22 +610,7 @@ static int handle_cmd(Chat *c, char *line) {
     } else if (!strcmp(cmd, "session")) {
         session_stats(c);
     } else if (!strcmp(cmd, "settings")) {
-        char path[1024] = "";
-        chatc_user_path(path, sizeof path);
-        if (!g_raw_on) {
-            chatc_print(stdout, &c->cfg);
-            printf("[config: %s]\n", path);
-            return 0;
-        }
-        cfg_from_chat(c);
-        int saved = 0, was_ui = g_ui;
-        if (was_ui) ui_done();
-        int changed = settings_panel(&c->cfg, &saved);
-        chat_apply_cfg(c);
-        if (changed && !saved) saved = chatc_save(&c->cfg) == 0;
-        if (was_ui) ui_init(c);
-        printf("[settings %s%s; %s]\n", changed ? "updated" : "unchanged",
-               saved ? ", saved" : "", path);
+        open_settings(c);
     } else if (!strcmp(cmd, "set")) {
         char key[64] = "", val[512] = "";
         if (*arg) {
@@ -696,7 +720,7 @@ static int g_raw_on;
 static void mouse_set(int on);   // defined with the key reader below
 
 static void term_restore(void) {
-    ui_done();
+    if (g_cui && cui_on(g_cui)) cui_stop(g_cui);
     if (!g_raw_on) return;
     mouse_set(0);
     static const char off[] = "\x1b[?2004l\x1b[>4m";
@@ -741,154 +765,47 @@ static int term_rows(void) {
     return v > 0 ? v : 24;
 }
 
-static void footer_draw_locked(void) {
-    if (!g_ui) return;
-    int rows = term_rows(), cols = term_width();
-    if (rows < 6 || cols < 20) return;
-
-    char body[640];
-    if (g_ui_hint[0]) {
-        snprintf(body, sizeof body, "%s", g_ui_hint);
-    } else if (g_thinking) {
-        static const char *fr[] = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
-        double el = now_ms() - g_spin_t0;
-        int idx = (int)(el / 80.0) % 10;
-        snprintf(body, sizeof body, "%s thinking… %.1fs  |  %s  |  %s  |  [%s]  |  ctx %d",
-                 fr[idx], el / 1000.0, g_ui_model, g_ui_backend, g_ui_mode, g_ui_ctx);
-    } else {
-        snprintf(body, sizeof body, "%s  |  %s  |  [%s]  |  ctx %d  |  gen %ld tok  |  %.1f tok/s",
-                 g_ui_model, g_ui_backend, g_ui_mode, g_ui_ctx, g_ui_gen, g_ui_tps);
-    }
-    if ((int)strlen(body) > cols - 1) body[cols - 1] = 0;
-
-    char out[768];
-    int n = snprintf(out, sizeof out, "\x1b" "7\x1b[%d;1H\x1b[K%s\x1b" "8", rows, body);
-    if (n > 0) { ssize_t w = write(STDOUT_FILENO, out, (size_t)n); (void)w; }
-}
-
-static void footer_draw(void) {
-    pthread_mutex_lock(&g_out_mtx);
-    footer_draw_locked();
-    pthread_mutex_unlock(&g_out_mtx);
-}
-
-static void *spinner_fn(void *arg) {
-    (void)arg;
-    while (g_spin_run) {
-        footer_draw();
-        struct timespec ts = { 0, 80 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
-    }
-    return NULL;
-}
-
-static void ui_thinking_start(void) {
-    if (!g_ui) return;
-    g_thinking = 1;
-    g_spin_t0 = now_ms();
-    g_spin_run = 1;
-    g_spin_started = pthread_create(&g_spin_tid, NULL, spinner_fn, NULL) == 0;
-    if (!g_spin_started) g_spin_run = 0;
-    footer_draw();
-}
-
-static void ui_thinking_stop(void) {
-    if (!g_thinking && !g_spin_run) return;
-    g_thinking = 0;
-    g_spin_run = 0;
-    if (g_spin_started) { pthread_join(g_spin_tid, NULL); g_spin_started = 0; }
-    footer_draw();
-}
-
+static void ui_thinking_start(void) { if (ui_on()) cui_set_busy(g_cui, 1); }
+static void ui_thinking_stop(void)  { if (ui_on()) cui_set_busy(g_cui, 0); }
 static void ui_footer_update(long gen, double tps) {
-    if (!g_ui) return;
-    g_ui_gen = gen;
-    g_ui_tps = tps;
-    footer_draw();
+    if (ui_on()) cui_set_progress(g_cui, gen, tps);
 }
 
 static void ui_write_out(const char *s, size_t n) {
-    pthread_mutex_lock(&g_out_mtx);
-    fwrite(s, 1, n, stdout);
-    fflush(stdout);
-    pthread_mutex_unlock(&g_out_mtx);
+    if (ui_on()) cui_append(g_cui, CUI_ASSIST, s, n);
+    else { fwrite(s, 1, n, stdout); fflush(stdout); }
 }
 
-// While the line starts with "/", turn the footer into a command palette.
-// The rendered spans are kept so a click on the footer can pick one.
-static const char *g_hint_cmd[24];
-static int g_hint_col[24], g_hint_len[24], g_nhints;
-
-static void ui_hint(const char *buf, size_t len) {
-    if (!g_ui) return;
-    char hint[512] = "";
-    g_nhints = 0;
-    if (len > 0 && buf[0] == '/' &&
-        !memchr(buf, ' ', len) && !memchr(buf, '\n', len)) {
-        static const char *cmds[] = {
-            "/help", "/settings", "/mode", "/session", "/clear", "/reset",
-            "/save", "/model", "/ctx", "/n", "/temp", "/topk", "/topp",
-            "/minp", "/repeat", "/repeat-n", "/seed", "/think", "/greedy",
-            "/raw", "/stats", "/sys", "/exit", "/quit", NULL
-        };
-        size_t o = 0;
-        o += (size_t)snprintf(hint + o, sizeof hint - o, "commands");
-        for (int i = 0; cmds[i] && o + 40 < sizeof hint; i++) {
-            if (strncmp(cmds[i], buf, len)) continue;
-            o += (size_t)snprintf(hint + o, sizeof hint - o, "  %s", cmds[i]);
-            if (g_nhints < (int)(sizeof g_hint_cmd / sizeof g_hint_cmd[0])) {
-                g_hint_col[g_nhints] = (int)o - (int)strlen(cmds[i]);
-                g_hint_len[g_nhints] = (int)strlen(cmds[i]);
-                g_hint_cmd[g_nhints] = cmds[i];
-                g_nhints++;
-            }
-        }
-        if (!strcmp(hint, "commands")) { hint[0] = 0; g_nhints = 0; }
+static void ui_stream(CuiStyle st, const char *s, size_t n) {
+    if (ui_on()) {
+        cui_append(g_cui, st, s, n);
+    } else if (st == CUI_THINK) {
+        fwrite(s, 1, n, stderr);
+        fflush(stderr);
+    } else {
+        fwrite(s, 1, n, stdout);
+        fflush(stdout);
     }
-    pthread_mutex_lock(&g_out_mtx);
-    memcpy(g_ui_hint, hint, sizeof g_ui_hint);
-    footer_draw_locked();
-    pthread_mutex_unlock(&g_out_mtx);
 }
 
-static void ui_init(Chat *c) {
-    if (!isatty(STDOUT_FILENO) || !isatty(STDIN_FILENO)) return;
-    g_ui_ctx = rt_n_ctx(c->rt);
-    g_ui_backend = rt_gpu_active(c->rt) ? "gpu" : "cpu";
-    const char *b = c->model ? strrchr(c->model, '/') : NULL;
-    b = b ? b + 1 : (c->model ? c->model : "model");
-    snprintf(g_ui_model, sizeof g_ui_model, "%s", b);
-    char *dot = strrchr(g_ui_model, '.');
-    if (dot && dot != g_ui_model) *dot = 0;
-    // The full name plus the counters does not fit an 80-column footer.
-    // Keep the family and size ("Qwen3.5-0.8B"); /settings has the full path.
-    char *d1 = strchr(g_ui_model, '-');
-    if (d1) {
-        char *d2 = strchr(d1 + 1, '-');
-        if (d2) *d2 = 0;
-    }
-    int rows = term_rows();
-    if (rows < 6) return;
-    char seq[64];
-    int n = snprintf(seq, sizeof seq, "\x1b[1;%dr\x1b[H", rows - 1);
-    ssize_t w = write(STDOUT_FILENO, seq, (size_t)n);
-    (void)w;
-    g_ui = 1;
-    footer_draw();
+// One line of a tool card. The UI groups it with the running transcript;
+// without a TTY it keeps the old two-space indented output.
+static void ui_tool_line(const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    char *buf = n > 0 ? malloc((size_t)n + 1) : NULL;
+    if (buf) vsnprintf(buf, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+    if (ui_on()) cui_note(g_cui, CUI_TOOL, "%s", buf ? buf : "");
+    else { fputs("  ", stdout); fputs(buf ? buf : "", stdout); fputc('\n', stdout); fflush(stdout); }
+    free(buf);
 }
 
-static void ui_done(void) {
-    if (!g_ui) return;
-    ui_thinking_stop();
-    pthread_mutex_lock(&g_out_mtx);
-    int rows = term_rows();
-    char seq[96];
-    int n = snprintf(seq, sizeof seq, "\x1b[?25h\x1b" "7\x1b[%d;1H\x1b[K\x1b" "8\x1b[r", rows);
-    ssize_t w = write(STDOUT_FILENO, seq, (size_t)n);
-    (void)w;
-    g_ui_hint[0] = 0;
-    g_ui = 0;
-    pthread_mutex_unlock(&g_out_mtx);
+static void ui_user_message(const char *s) {
+    if (ui_on()) cui_note(g_cui, CUI_USER, "%s", s);
 }
 
 static unsigned char g_in[4096];
@@ -898,6 +815,8 @@ static size_t g_in_n, g_in_i;
 // while the config asks for it; a click or wheel event is returned as
 // KEY_MOUSE with the button/x/y globals filled in.
 #define KEY_MOUSE (-3)
+#define KEY_SHIFT_TAB (-4)
+#define KEY_CTRL_P (-5)
 static int g_mouse_on, g_mouse_b, g_mouse_x, g_mouse_y, g_mouse_release;
 
 static void mouse_set(int on) {
@@ -915,15 +834,64 @@ static int refill_keys(void) {
         ssize_t n = read(STDIN_FILENO, g_in, sizeof g_in);
         if (n > 0) { g_in_i = 0; g_in_n = (size_t)n; return 1; }
         if (n == 0) return 0;
-        if (errno == EINTR) { if (g_intr) return -2; continue; }
+        if (errno == EINTR) {
+            if (g_intr) return -2;
+            if (g_winch) { g_winch = 0; if (g_cui) cui_resized(g_cui); }
+            continue;
+        }
         return -1;
     }
 }
 
-// 1 = byte, 0 = EOF, -1 = error, -2 = interrupted by Ctrl-C, KEY_MOUSE.
+// Decode the few CSI sequences the UI needs before the line editor sees
+// them: Shift+Tab (ESC[Z, or modifyOtherKeys ESC[27;2;9~) and Ctrl+P
+// (ESC[27;5;112~ / ESC[112;5u). Everything else stays with LineEdit.
+static int csi_key(const unsigned char *p, size_t n, char final) {
+    if (final == 'Z' && n == 0) return KEY_SHIFT_TAB;
+    int v[3] = { 0, 0, 0 }, vi = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] >= '0' && p[i] <= '9') v[vi] = v[vi] * 10 + (p[i] - '0');
+        else if (p[i] == ';') { if (++vi > 2) return 0; }
+        else return 0;
+    }
+    if (final == '~' && vi == 2 && v[0] == 27) {
+        if (v[2] == 112 && (v[1] == 5 || v[1] == 6)) return KEY_CTRL_P;
+        if (v[2] == 9 && v[1] == 2) return KEY_SHIFT_TAB;
+    }
+    if (final == 'u') {
+        int key = v[0], mod = vi >= 1 ? v[1] : 1;
+        if (key == 112 && (mod == 5 || mod == 6)) return KEY_CTRL_P;
+        if (key == 9 && mod == 2) return KEY_SHIFT_TAB;
+    }
+    return 0;
+}
+
+// 1 = byte, 0 = EOF, -1 = error, -2 = interrupted by Ctrl-C, KEY_MOUSE,
+// KEY_SHIFT_TAB, KEY_CTRL_P.
 static int read_key(unsigned char *c) {
     int r = refill_keys();
     if (r <= 0) return r;
+    if (g_in[g_in_i] == 0x1b && g_in_i + 1 < g_in_n && g_in[g_in_i + 1] == '[') {
+        // A CSI sequence may be split across reads; give it one short grace
+        // period, then let LineEdit's own state machine take over.
+        for (int attempt = 0; attempt < 2; attempt++) {
+            size_t j = g_in_i + 2;
+            while (j < g_in_n && (g_in[j] < 0x40 || g_in[j] > 0x7e)) j++;
+            if (j < g_in_n) {
+                if (g_in[g_in_i + 2] != '<') {
+                    int code = csi_key(g_in + g_in_i + 2, j - (g_in_i + 2),
+                                       (char)g_in[j]);
+                    if (code) { g_in_i = j + 1; return code; }
+                }
+                break;
+            }
+            struct pollfd pfd = { STDIN_FILENO, POLLIN, 0 };
+            if (poll(&pfd, 1, 10) <= 0) break;
+            ssize_t n = read(STDIN_FILENO, g_in + g_in_n, sizeof g_in - g_in_n);
+            if (n <= 0) break;
+            g_in_n += (size_t)n;
+        }
+    }
     if (g_in[g_in_i] == 0x1b && g_in_i + 2 < g_in_n &&
         g_in[g_in_i + 1] == '[' && g_in[g_in_i + 2] == '<') {
         size_t j = g_in_i + 3;
@@ -954,66 +922,9 @@ static int read_key(unsigned char *c) {
             if (n < 0 && errno == EINTR && !g_intr) return read_key(c);
         }
     }
+    if (g_in[g_in_i] == 0x10) { g_in_i++; return KEY_CTRL_P; }
     *c = g_in[g_in_i++];
     return 1;
-}
-
-// One-row, horizontally scrolling render. Keeping the editor on a single row
-// avoids fragile wrap arithmetic; a long paste scrolls around the cursor.
-// Geometry of the last prompt render, for click-to-cursor and palette clicks.
-static const char *g_draw_prompt;
-static size_t g_draw_pw, g_draw_start, g_draw_avail;
-
-static void draw_line(const LineEdit *e, const char *prompt) {
-    int w = term_width();
-    if (w < 16) w = 16;
-    size_t pw = le_visual_cols(prompt, strlen(prompt));
-    size_t avail = (size_t)w > pw + 1 ? (size_t)w - pw - 1 : 8;
-    size_t cur = le_visual_cols(e->buf, e->pos);
-    size_t start = cur >= avail ? cur - avail + 1 : 0;
-    size_t end = start + avail;
-    g_draw_prompt = prompt;
-    g_draw_pw = pw;
-    g_draw_start = start;
-    g_draw_avail = avail;
-
-    size_t i = 0, col = 0;
-    while (i < e->len && col < start) {
-        unsigned char b = (unsigned char)e->buf[i];
-        if (b == '\n' || (b & 0xC0) != 0x80) col++;
-        i++;
-        while (i < e->len && ((unsigned char)e->buf[i] & 0xC0) == 0x80) i++;
-    }
-
-    char *out = malloc((avail + 1) * 3 + 1);
-    if (!out) return;
-    size_t o = 0;
-    col = start;
-    while (i < e->len && col < end) {
-        unsigned char b = (unsigned char)e->buf[i];
-        if (b == '\n') {
-            out[o++] = (char)0xE2; out[o++] = (char)0x86; out[o++] = (char)0xB5;
-            i++; col++;
-        } else if ((b & 0xC0) == 0x80) {
-            i++;
-        } else {
-            size_t n = 1;
-            while (i + n < e->len && ((unsigned char)e->buf[i + n] & 0xC0) == 0x80) n++;
-            memcpy(out + o, e->buf + i, n);
-            o += n; i += n; col++;
-        }
-    }
-    out[o] = 0;
-
-    fputs("\r\x1b[K", stdout);
-    fputs(prompt, stdout);
-    fputs(out, stdout);
-    free(out);
-
-    size_t ccol = pw + (cur - start);
-    fputs("\r", stdout);
-    if (ccol) printf("\x1b[%zuC", ccol);
-    fflush(stdout);
 }
 
 // Byte offset for a visual column in the line buffer (UTF-8 aware).
@@ -1029,7 +940,7 @@ static size_t pos_for_visual(const char *buf, size_t len, size_t vc) {
     return i;
 }
 
-// Replace the line contents as if typed; used by palette clicks.
+// Replace the line contents as if typed; used by palette completion.
 static void line_set(LineEdit *e, const char *s) {
     e->len = 0;
     e->pos = 0;
@@ -1037,84 +948,256 @@ static void line_set(LineEdit *e, const char *s) {
     for (const char *p = s; *p; p++) le_feed(e, (unsigned char)*p);
 }
 
-// Mouse at the prompt: footer picks a palette command, the input row moves the
-// cursor by click, and the wheel walks the input history.
-static int handle_mouse(LineEdit *e) {
-    if (!g_ui || !g_mouse_on) return 0;
-    int rows = term_rows();
-    int wheel = (g_mouse_b & 64) != 0;
-    if (wheel) {
-        const char *seq = (g_mouse_b & 3) == 0 ? "\x1b[A" : "\x1b[B";
-        for (; *seq; seq++) le_feed(e, (unsigned char)*seq);
-        return 1;
-    }
-    if (g_mouse_release || (g_mouse_b & 3) != 0) return 0;
-    if (g_mouse_y == rows && g_nhints > 0) {
-        int x = g_mouse_x - 1;
-        for (int i = 0; i < g_nhints; i++) {
-            if (x >= g_hint_col[i] && x < g_hint_col[i] + g_hint_len[i]) {
-                line_set(e, g_hint_cmd[i]);
-                return 1;
-            }
-        }
-        return 0;
-    }
-    if (g_mouse_y == rows - 1) {
-        int x = g_mouse_x - 1;
-        if (x < 0 || (size_t)x < g_draw_pw) return 0;
-        size_t vc = g_draw_start + ((size_t)x - g_draw_pw);
-        e->pos = pos_for_visual(e->buf, e->len, vc);
-        return 1;
-    }
+static int key_timeout(unsigned char *c, int ms);   // defined with the panel
+
+// ---- command palette ------------------------------------------------------
+
+static const CuiCmd g_cmds[] = {
+    { "/help",     "show every command" },
+    { "/settings", "open the settings panel" },
+    { "/mode",     "switch chat / agent / plan" },
+    { "/session",  "session totals" },
+    { "/clear",    "drop the conversation" },
+    { "/reset",    "drop the conversation and the cache" },
+    { "/save",     "write the conversation as JSON" },
+    { "/model",    "reload another GGUF" },
+    { "/ctx",      "reload with a different context size" },
+    { "/set",      "change one setting and save it" },
+    { "/n",        "max new tokens" },
+    { "/temp",     "temperature" },
+    { "/topk",     "top-k" },
+    { "/topp",     "top-p" },
+    { "/minp",     "min-p" },
+    { "/repeat",   "repetition penalty" },
+    { "/repeat-n", "penalty window" },
+    { "/seed",     "random seed" },
+    { "/think",    "thinking prefix on / off" },
+    { "/greedy",   "greedy decoding on / off" },
+    { "/raw",      "send the line without the chat template" },
+    { "/stats",    "stats line on / off" },
+    { "/sys",      "system prompt" },
+    { "/exit",     "leave" },
+    { "/quit",     "leave" },
+};
+#define NCMDS ((int)(sizeof g_cmds / sizeof g_cmds[0]))
+
+static CuiCmd g_pal[NCMDS];
+static int g_pal_n;
+static int g_pal_open;
+
+static int cmd_needs_arg(const char *name) {
+    static const char *const a[] = {
+        "/mode", "/model", "/ctx", "/set", "/n", "/temp", "/topk", "/topp",
+        "/minp", "/repeat", "/repeat-n", "/seed", "/think", "/greedy",
+        "/raw", "/stats", "/sys", NULL
+    };
+    for (int i = 0; a[i]; i++) if (!strcmp(a[i], name)) return 1;
     return 0;
 }
 
-static char *read_message_tty(const char *prompt) {
+// Rebuild the filtered list. force=1 is the Ctrl+P palette: it stays open and
+// filters whatever is typed. Without force the palette follows the input: it
+// opens on a leading "/word" and closes as soon as that word ends.
+static void pal_refresh(LineEdit *e, int force, int *psel) {
+    const char *b = e->buf ? e->buf : "";
+    size_t len = e->len;
+    int show = 0;
+    const char *pat = b;
+    size_t plen = 0;
+
+    if (len > 0 && !memchr(b, '\n', len) && !memchr(b, ' ', len)) {
+        if (b[0] == '/') { show = 1; pat = b + 1; plen = len - 1; }
+        else if (force) { show = 1; pat = b; plen = len; }
+    } else if (len == 0 && force) {
+        show = 1;
+    }
+
+    if (!show) {
+        g_pal_n = 0;
+        g_pal_open = 0;
+        if (ui_on()) cui_clear_palette(g_cui);
+        return;
+    }
+    int n = 0;
+    for (int i = 0; i < NCMDS; i++) {
+        const char *name = g_cmds[i].name;
+        if (name[0] == '/') name++;
+        if (plen && strncmp(name, pat, plen)) continue;
+        g_pal[n++] = g_cmds[i];
+    }
+    g_pal_n = n;
+    g_pal_open = 1;
+    if (*psel >= n) *psel = n ? n - 1 : 0;
+    if (*psel < 0) *psel = 0;
+    if (ui_on()) cui_set_palette(g_cui, g_pal, n, *psel);
+}
+
+// 1 = returned a command to run, 2 = filled the line and needs an argument.
+static int pal_exec(LineEdit *e, int sel, char **cmd) {
+    if (sel < 0 || sel >= g_pal_n) return 0;
+    const char *name = g_pal[sel].name;
+    if (!cmd_needs_arg(name)) {
+        *cmd = strdup(name);
+        return 1;
+    }
+    line_set(e, name);
+    le_feed(e, ' ');
+    return 2;
+}
+
+static void cycle_mode(Chat *c) {
+    c->mode = (c->mode + 1) % 3;
+    snprintf(c->cfg.mode, sizeof c->cfg.mode, "%s", mode_name(c->mode));
+    mode_bind(c);
+    rt_reset(c->rt);
+    c->started = 0;
+    hist_clear(c);
+    printf("[mode=%s; context reset]\n", mode_name(c->mode));
+    if (c->raw)
+        printf("[note: /raw off is required for tool calls]\n");
+}
+
+static char *read_message_tty(Chat *c, const char *prompt) {
+    (void)prompt;
     LineEdit e;
     le_init(&e);
-    ui_hint("", 0);
-    draw_line(&e, prompt);
+    int pal = 0, psel = 0;
+    if (ui_on()) {
+        cui_set_input(g_cui, "", 0, 0);
+        cui_clear_palette(g_cui);
+    }
     for (;;) {
-        unsigned char c;
-        int r = read_key(&c);
+        unsigned char ch;
+        int r = read_key(&ch);
+
         if (r == KEY_MOUSE) {
-            if (handle_mouse(&e)) { ui_hint(e.buf, e.len); draw_line(&e, prompt); }
+            int item = -1;
+            CuiHit hit = cui_hit(g_cui, g_mouse_x, g_mouse_y, g_mouse_b,
+                                 g_mouse_release, &item);
+            if (hit == CUI_HIT_SETTINGS) {
+                open_settings(c);
+            } else if (hit == CUI_HIT_PALETTE) {
+                char *cmd = NULL;
+                psel = item;
+                int a = pal_exec(&e, psel, &cmd);
+                if (a == 1) {
+                    if (ui_on()) cui_clear_palette(g_cui);
+                    le_free(&e);
+                    return cmd;
+                }
+                pal = 0;
+                if (ui_on()) cui_clear_palette(g_cui);
+            } else if (hit == CUI_HIT_INPUT) {
+                size_t vc = item > 0 ? (size_t)item : 0;
+                e.pos = pos_for_visual(e.buf ? e.buf : "", e.len, vc);
+            }
+            if (ui_on()) cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
+            continue;
+        }
+        if (r == KEY_SHIFT_TAB) {
+            cycle_mode(c);
+            pal = 0;
+            if (ui_on()) cui_clear_palette(g_cui);
+            continue;
+        }
+        if (r == KEY_CTRL_P) {
+            pal = !pal;
+            psel = 0;
+            if (pal) pal_refresh(&e, 1, &psel);
+            else if (ui_on()) cui_clear_palette(g_cui);
             continue;
         }
         if (r == -2) {                       // Ctrl-C while editing: drop line
             g_intr = 0;
-            fputs("^C\n", stdout);
+            le_clear(&e);
             le_reset(&e);
-            ui_hint("", 0);
-            draw_line(&e, prompt);
+            pal = 0;
+            if (ui_on()) {
+                cui_clear_palette(g_cui);
+                cui_set_input(g_cui, "", 0, 0);
+            } else {
+                fputs("^C\n", stdout);
+            }
             continue;
         }
         if (r <= 0) { le_free(&e); return NULL; }
 
-        if (le_feed(&e, c)) {
-            if (e.submit) {
-                fputc('\n', stdout);
-                fflush(stdout);
-                ui_hint("", 0);
-                char *line = le_take_line(&e);
-                le_free(&e);
-                return line;
+        // Arrows move the palette selection; Esc closes it.
+        if (pal && ch == 0x1b) {
+            unsigned char k2 = 0, k3 = 0;
+            if (key_timeout(&k2, 25) == 1 && k2 == '[' && key_timeout(&k3, 25) == 1) {
+                if (k3 == 'A' && psel > 0) psel--;
+                else if (k3 == 'B' && psel + 1 < g_pal_n) psel++;
+                pal_refresh(&e, 1, &psel);
+                continue;
             }
-            if (e.eof) { fputc('\n', stdout); fflush(stdout); ui_hint("", 0); le_free(&e); return NULL; }
-            if (e.cancel) {
-                fputs("^C\n", stdout);
-                le_clear(&e);
-                le_reset(&e);
-                ui_hint("", 0);
-                draw_line(&e, prompt);
+            pal = 0;
+            if (ui_on()) cui_clear_palette(g_cui);
+            continue;
+        }
+
+        if (pal) {
+            if (ch == '\r' || ch == '\n') {
+                char *cmd = NULL;
+                int a = pal_exec(&e, psel, &cmd);
+                if (a == 1) {
+                    if (ui_on()) cui_clear_palette(g_cui);
+                    le_free(&e);
+                    return cmd;
+                }
+                pal = 0;
+                if (ui_on()) {
+                    cui_clear_palette(g_cui);
+                    cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
+                }
+                continue;
+            }
+            if (ch == '\t') {
+                if (psel >= 0 && psel < g_pal_n) line_set(&e, g_pal[psel].name);
+                pal = 0;
+                if (ui_on()) {
+                    cui_clear_palette(g_cui);
+                    cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
+                }
                 continue;
             }
         }
-        if (e.clear) { e.clear = 0; fputs("\x1b[2J\x1b[H", stdout); }
-        // A paste arrives in chunks; don't repaint for every byte inside it.
-        if (g_in_i >= g_in_n || !e.paste) {
-            ui_hint(e.buf ? e.buf : "", e.len);
-            draw_line(&e, prompt);
+
+        if (le_feed(&e, ch)) {
+            if (e.submit) {
+                char *line = le_take_line(&e);
+                if (ui_on()) {
+                    cui_clear_palette(g_cui);
+                    cui_set_input(g_cui, "", 0, 0);
+                } else {
+                    fputc('\n', stdout);
+                }
+                le_free(&e);
+                return line;
+            }
+            if (e.eof) { le_free(&e); return NULL; }
+            if (e.cancel) {
+                le_clear(&e);
+                le_reset(&e);
+                pal = 0;
+                if (ui_on()) {
+                    cui_clear_palette(g_cui);
+                    cui_set_input(g_cui, "", 0, 0);
+                } else {
+                    fputs("^C\n", stdout);
+                }
+                continue;
+            }
+        }
+        if (e.clear) {
+            e.clear = 0;
+            if (ui_on()) cui_clear(g_cui);
+            else fputs("\x1b[2J\x1b[H", stdout);
+        }
+        if (ui_on()) {
+            cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
+            pal_refresh(&e, pal, &psel);
+            pal = g_pal_open;
         }
     }
 }
@@ -1233,28 +1316,28 @@ static void panel_draw(const ChatConfig *c, int sel, const char *path,
     int h = panel_height();
     int top = rows - h + 1;
     if (top < 1) top = 1;
-    printf("\x1b[?25l");
+    fprintf(stdout, "\x1b[?25l");
     for (int i = 0; i < h; i++) {
-        printf("\x1b[%d;1H\x1b[K", top + i);
+        fprintf(stdout, "\x1b[%d;1H\x1b[K", top + i);
         if (i == 0) {
-            printf(" Settings  \x1b[2m%s\x1b[0m", path);
+            fprintf(stdout, " Settings  \x1b[2m%s\x1b[0m", path);
         } else if (i == 1 || i == 2 + SROW_N) {
-            printf("\x1b[2m");
+            fprintf(stdout, "\x1b[2m");
             for (int k = 0; k < term_width() - 1; k++) putchar('-');
-            printf("\x1b[0m");
+            fprintf(stdout, "\x1b[0m");
         } else if (i >= 2 && i < 2 + SROW_N) {
             int row = i - 2;
             char val[64];
             srow_text(c, row, val, sizeof val);
-            if (row == sel) printf("\x1b[7m > ");
-            else printf("   ");
-            printf("%-22s %-16s", g_srows[row].label, val);
-            if (row == sel) printf("\x1b[0m");
+            if (row == sel) fprintf(stdout, "\x1b[7m > ");
+            else fprintf(stdout, "   ");
+            fprintf(stdout, "%-22s %-16s", g_srows[row].label, val);
+            if (row == sel) fprintf(stdout, "\x1b[0m");
         } else if (i == 3 + SROW_N) {
-            printf("\x1b[2m arrows: move/change   enter: toggle   "
+            fprintf(stdout, "\x1b[2m arrows: move/change   enter: toggle   "
                    "s: save   esc: close (saves)\x1b[0m");
         } else {
-            printf("\x1b[2m %s\x1b[0m", status);
+            fprintf(stdout, "\x1b[2m %s\x1b[0m", status);
         }
     }
     fflush(stdout);
@@ -1274,7 +1357,7 @@ static int settings_panel(ChatConfig *c, int *saved) {
     if (!g_raw_on) return 0;
     int rows = term_rows();
     if (rows < panel_height() + 2) {
-        printf("[terminal too small for the settings panel; use /settings in a "
+        fprintf(stdout, "[terminal too small for the settings panel; use /settings in a "
                "larger window]\n");
         return 0;
     }
@@ -1336,15 +1419,15 @@ static int settings_panel(ChatConfig *c, int *saved) {
     }
 
     int top = term_rows() - panel_height() + 1;
-    printf("\x1b[?25h");
-    for (int i = 0; i < panel_height(); i++) printf("\x1b[%d;1H\x1b[K", top + i);
-    printf("\x1b[%d;1H", term_rows());
+    fprintf(stdout, "\x1b[?25h");
+    for (int i = 0; i < panel_height(); i++) fprintf(stdout, "\x1b[%d;1H\x1b[K", top + i);
+    fprintf(stdout, "\x1b[%d;1H", term_rows());
     fflush(stdout);
     return changed;
 }
 
-static char *read_message(const char *prompt, int tty) {
-    if (tty) return read_message_tty(prompt);
+static char *read_message(Chat *c, const char *prompt, int tty) {
+    if (tty) return read_message_tty(c, prompt);
     fputs(prompt, stdout);
     fflush(stdout);
     return chat_read_message(stdin);
@@ -1366,26 +1449,34 @@ static int approve_tool(Chat *c, int idx, const char *name) {
         printf("  denied: %s needs approval and there is no TTY (use --allow-tools)\n", name);
         return 0;
     }
-    printf("  allow? [y]es / [n]o / [a]lways: ");
-    fflush(stdout);
-    int ok = 0;
+
+    char q[280];
+    snprintf(q, sizeof q, "allow %s?  [y]es / [n]o / [a]lways", name);
+    if (ui_on()) cui_set_ask(g_cui, q);
+    else { printf("  %s: ", q); fflush(stdout); }
+    int ok = 0, always = 0;
     for (;;) {
         unsigned char k = 0;
         int r = read_key(&k);
         if (r <= 0) break;
-        if (k == 'y' || k == 'Y') { ok = 1; printf("y\n"); break; }
+        if (k == 'y' || k == 'Y') { ok = 1; break; }
         if (k == 'a' || k == 'A') {
             ok = 1;
+            always = 1;
             if (idx >= 0 && idx < 32) c->approved |= 1u << idx;
-            printf("always\n");
             break;
         }
-        if (k == '\r' || k == '\n' || k == 'n' || k == 'N' || k == 0x1b) {
-            printf("n\n");
+        if (k == '\r' || k == '\n' || k == 'n' || k == 'N' || k == 0x1b)
             break;
-        }
     }
-    fflush(stdout);
+    if (ui_on()) {
+        cui_set_ask(g_cui, NULL);
+        if (ok) cui_note(g_cui, CUI_NOTE, "\xe2\x9c\x93 allowed %s%s", name,
+                         always ? " (always)" : "");
+        else cui_note(g_cui, CUI_NOTE, "\xe2\x9c\x97 denied %s", name);
+    } else {
+        printf("%s\n", ok ? (always ? "always" : "yes") : "no");
+    }
     return ok;
 }
 
@@ -1395,12 +1486,12 @@ static void run_turn(Chat *c, const char *line) {
     char *pre = make_turn_prompt(c, line, !c->started);
     if (!pre) { printf("[prompt too long]\n"); return; }
     hist_push(c, "user", line);
+    ui_user_message(line);
 
     int total_pt = 0, total_gt = 0, ttfb = -1, rounds = 0, final_step = 0;
     double total_pms = 0, total_gms = 0;
 
     for (;;) {
-        printf("\nassistant: "); fflush(stdout);
         ui_thinking_start();
         int pt = 0, gt = 0; double pms = 0, gms = 0, tf = -1;
         char *asst = NULL;
@@ -1413,9 +1504,9 @@ static void run_turn(Chat *c, const char *line) {
         mouse_set(0);
         if (generate(c, pre, !c->raw, 1, hold_markup, &asst, &shown,
                      &pt, &pms, &gt, &gms, &tf)) {
-            printf("\n[error: context full? use /reset]\n");
+            printf("[error: context full? use /reset]\n");
             free(asst); free(pre);
-            printf("\n");
+            if (ui_on()) cui_break(g_cui);
             print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
             return;
         }
@@ -1430,20 +1521,13 @@ static void run_turn(Chat *c, const char *line) {
             chat_parse_calls_mode(asst ? asst : "", c->cmode, &tc, &clean);
         else
             clean = strdup(asst ? asst : "");
-
-        if (clean && clean[0]) {
-            size_t cl = strlen(clean);
-            if (cl > shown && asst && !strncmp(clean, asst, shown))
-                ui_write_out(clean + shown, cl - shown);
-        }
-        if (tc.n) printf("\n");
         free(clean);
         free(asst);
 
         if (!tc.n) { chat_tool_calls_free(&tc); break; }
 
         if (final_step || g_intr) {
-            if (g_intr) printf("\n[interrupted]\n");
+            if (g_intr) printf("[interrupted]\n");
             else printf("[tool budget exhausted; not running more calls]\n");
             chat_tool_calls_free(&tc);
             break;
@@ -1461,7 +1545,7 @@ static void run_turn(Chat *c, const char *line) {
         for (int i = 0; i < tc.n; i++) {
             const char *name = tc.v[i].name ? tc.v[i].name : "";
             char *sum = agent_tool_summary(name, tc.v[i].args);
-            printf("  \xe2\x8f\xba %s\n", sum ? sum : name);
+            ui_tool_line("%s", sum ? sum : name);
             int ti = tool_index(c, name);
             char *res = NULL;
             int ok = 0;
@@ -1479,14 +1563,14 @@ static void run_turn(Chat *c, const char *line) {
             }
             if (!res) res = strdup("ERROR: tool returned no result.");
             if (ok) {
-                printf("  \xe2\x9c\x93 ok\n");
+                ui_tool_line("\xe2\x9c\x93 ok");
             } else {
                 char one[160];
                 size_t n = 0;
                 const char *e = res ? res : "";
                 while (e[n] && n + 1 < sizeof one && e[n] != '\n') { one[n] = e[n]; n++; }
                 one[n] = 0;
-                printf("  \xe2\x9c\x97 %s\n", one[0] ? one : "failed");
+                ui_tool_line("\xe2\x9c\x97 %s", one[0] ? one : "failed");
             }
             free(sum);
             hist_push(c, "tool", res);
@@ -1501,7 +1585,7 @@ static void run_turn(Chat *c, const char *line) {
         int stop_after = g_intr || rounds >= c->max_steps;
         if (stop_after) {
             if (g_intr) {
-                printf("\n[interrupted]\n");
+                printf("[interrupted]\n");
             } else {
                 const char *note =
                     "[tool budget for this turn is exhausted; answer the user now "
@@ -1525,24 +1609,53 @@ static void run_turn(Chat *c, const char *line) {
         if (g_intr) break;
     }
 
-    printf("\n");
+    if (ui_on()) cui_break(g_cui);
     print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
     free(pre);
     mouse_set(c->cfg.mouse);
 }
 
+static void model_short_name(const char *path, char *out, size_t cap) {
+    const char *b = path ? strrchr(path, '/') : NULL;
+    b = b ? b + 1 : (path && *path ? path : "model");
+    snprintf(out, cap, "%s", b);
+    char *dot = strrchr(out, '.');
+    if (dot && dot != out) *dot = 0;
+    char *d1 = strchr(out, '-');
+    if (d1) {
+        char *d2 = strchr(d1 + 1, '-');
+        if (d2) *d2 = 0;
+    }
+}
+
 static void repl(Chat *c) {
     int tty = term_raw();
     atexit(term_restore);
-    if (tty) ui_init(c);
+    if (tty) {
+        g_cui = cui_new();
+        char mname[128];
+        model_short_name(c->model, mname, sizeof mname);
+        const char *backend = rt_gpu_active(c->rt) ? "gpu" : "cpu";
+        if (!g_cui || !cui_start(g_cui, KEPLER_VERSION, mname, backend,
+                                 mode_name(c->mode), rt_n_ctx(c->rt))) {
+            g_ui_failed = 1;
+            term_restore();
+            tty = 0;
+        } else {
+            install_sigwinch();
+        }
+    }
     if (tty) mouse_set(c->cfg.mouse);
-    printf("kepler-llm chat (%s, ctx %d, mode %s). /help for commands, /exit to quit.\n",
-           rt_gpu_active(c->rt) ? "gpu" : "cpu", rt_n_ctx(c->rt), mode_name(c->mode));
+
+    if (!tty) {
+        printf("kepler-llm chat (%s, ctx %d, mode %s). /help for commands, /exit to quit.\n",
+               rt_gpu_active(c->rt) ? "gpu" : "cpu", rt_n_ctx(c->rt), mode_name(c->mode));
+    }
     for (;;) {
-        printf("\n");
-        char *line = read_message(mode_prompt(c->mode), tty);
+        if (!tty) printf("\n");
+        char *line = read_message(c, mode_prompt(c->mode), tty);
         if (!line) {
-            if (g_intr) { g_intr = 0; printf("\n"); continue; }
+            if (g_intr) { g_intr = 0; continue; }
             break;
         }
         if (!line[0]) { free(line); continue; }
@@ -1554,6 +1667,7 @@ static void repl(Chat *c) {
         free(line);
     }
     term_restore();
+    if (g_cui) { cui_free(g_cui); g_cui = NULL; }
 }
 
 static char *read_all_stdin(void) {

@@ -57,6 +57,8 @@ LINEEDIT_OBJ := src/lineedit.o
 AGENT_OBJ := src/agent_tools.o
 # Chat settings (system + user files); also frontend-only.
 CHATCFG_OBJ := src/chat_config.o
+# Full-screen chat UI (transcript, palette, mouse); frontend-only.
+CHATUI_OBJ := src/chat_ui.o
 
 # ---- libkepler (stage 0) -----------------------------------------------
 # A shared/static library around the current Runtime. PIC objects are built
@@ -64,7 +66,7 @@ CHATCFG_OBJ := src/chat_config.o
 LIB_OBJ := $(SRC_MODEL:.c=.pic.o) $(SRC_CORE:.c=.pic.o) src/kepler.pic.o
 LIB_SO  := lib/libkepler.so
 LIB_A   := lib/libkepler.a
-LIB_VERSION := 0.1.4
+LIB_VERSION := 0.1.4.1
 KEPLER_PC   := lib/pkgconfig/kepler.pc
 
 FMTS    := q4 q4k q5k q6k q8
@@ -273,8 +275,8 @@ tools/sweep_model: tools/sweep_model.c $(OBJ_MODEL) $(OBJ_CORE)
 tools/tokenize: tools/tokenize.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/chat: tools/chat.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+tools/chat: tools/chat.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ)
+	$(CC) $(CFLAGS) -DKEPLER_VERSION='"$(LIB_VERSION)"' -o $@ $^ $(LDLIBS)
 
 tools/serve: tools/serve.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
@@ -444,6 +446,9 @@ drift: ref tests/test_llama_drift
 
 PREFIX ?= $(HOME)/.local
 LIBDIR ?= $(PREFIX)/lib/kepler-llm
+# The .desktop entry needs an absolute path from a normal install; the
+# release tarball uses a bare `kepler` and install.sh rewrites it after copy.
+DESKTOP_EXEC ?= $(PREFIX)/bin/kepler
 
 DIST ?= kepler-llm-$(shell date +%Y%m%d)
 
@@ -489,7 +494,8 @@ install: all lib
 	    ln -sfn "$$(realpath -m --relative-to=$(PREFIX)/bin $(LIBDIR)/bin/$$t)" "$(PREFIX)/bin/$$t"; \
 	done
 	@mkdir -p $(PREFIX)/share/applications $(PREFIX)/share/icons/hicolor/scalable/apps
-	cp contrib/kepler-chat.desktop contrib/kepler-settings.desktop $(PREFIX)/share/applications/
+	rm -f $(PREFIX)/share/applications/kepler-settings.desktop
+	sed 's|^Exec=kepler |Exec=$(DESKTOP_EXEC) |' contrib/kepler-chat.desktop > $(PREFIX)/share/applications/kepler-chat.desktop
 	cp contrib/kepler.svg $(PREFIX)/share/icons/hicolor/scalable/apps/kepler.svg
 	@command -v update-desktop-database >/dev/null 2>&1 && \
 	    update-desktop-database $(PREFIX)/share/applications >/dev/null 2>&1 || true
@@ -508,7 +514,7 @@ RELDIR  ?= build/$(RELNAME)
 release-tarball: all lib
 	rm -rf $(RELDIR) $(RELNAME).tar.gz
 	mkdir -p $(RELDIR)
-	$(MAKE) install PREFIX=$(CURDIR)/$(RELDIR)
+	$(MAKE) install PREFIX=$(CURDIR)/$(RELDIR) DESKTOP_EXEC=kepler
 	printf '%s\n' '$(LIB_VERSION)' > $(RELDIR)/VERSION
 	tar czf $(RELNAME).tar.gz -C build $(RELNAME)
 	@ls -lh $(RELNAME).tar.gz
@@ -525,5 +531,6 @@ uninstall:
 
 clean:
 	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(BINS) tests/test_kepler_cpp kernels/*.ptx
+	rm -f $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ)
 	rm -rf kernels/sm_*
 	rm -rf lib

@@ -168,8 +168,9 @@ make install               # PREFIX=~/.local by default
 `make install` copies the binaries and PTX kernels into
 `$PREFIX/lib/kepler-llm/` and links `kepler`, `chat`, `serve`, `engine` and
 `tokenize` into `$PREFIX/bin`. It also adds **Kepler Chat** (plain
-`kepler chat`) and **Kepler Settings** (`kepler chat --settings`) to the
-application menu, with the `kepler` icon.
+`kepler chat`) to the application menu, with the `kepler` icon. Settings
+open inside the chat: the `settings` button in the bottom bar or
+`/settings`.
 
 More options and troubleshooting: [INSTALL.md](INSTALL.md).
 
@@ -242,9 +243,10 @@ with `--mode agent` or `/mode agent`; the mode is shown in the status line.
 
 Chat settings live in their own file, `~/.config/kepler/chat.conf` (system
 layer: `/etc/kepler/chat.conf`). Change and save one value with
-`/set temp 0.6`; open the panel with `/settings` or
-`kepler chat --settings` (no model is loaded). Mouse support is on by
-default: click a suggestion, click the input line, wheel through history.
+`/set temp 0.6`; open the panel with `/settings`, the `settings` button
+in the bottom bar, or `kepler chat --settings` with no model loaded.
+`Ctrl+P` opens a command palette with descriptions, `Shift+Tab` cycles the
+modes, and the mouse scrolls the transcript and clicks buttons.
 See [docs/kepler-cli.md](docs/kepler-cli.md).
 
 ### systemd user service

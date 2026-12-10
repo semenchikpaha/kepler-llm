@@ -163,9 +163,9 @@ make install               # PREFIX=~/.local по умолчанию
 
 `make install` кладёт бинари и PTX-ядра в `$PREFIX/lib/kepler-llm/` и
 симлинкует `kepler`, `chat`, `serve`, `engine`, `tokenize` в `$PREFIX/bin`.
-Заодно в меню приложений появляются ярлыки «Kepler Chat» (обычный
-`kepler chat`) и «Kepler Settings» (`kepler chat --settings`) с иконкой
-`kepler`.
+Заодно в меню приложений появляется ярлык «Kepler Chat» (обычный
+`kepler chat`) с иконкой `kepler`. Настройки открываются изнутри чата —
+кнопкой `settings` в нижней строке или командой `/settings`.
 
 Подробности и диагностика: [INSTALL.md](INSTALL.md).
 
@@ -239,9 +239,10 @@ kepler chat model.gguf --ctx auto
 
 Параметры чата хранятся отдельно от `kepler.conf`, в
 `~/.config/kepler/chat.conf` (системный слой — `/etc/kepler/chat.conf`).
-Изменить и сохранить: `/set temp 0.6`; открыть панель: `/settings` или
-`kepler chat --settings` (модель не загружается). Мышь включена по
-умолчанию: клик по подсказке, клик по строке ввода, колесо — история.
+Изменить и сохранить: `/set temp 0.6`; открыть панель: `/settings`,
+кнопка `settings` внизу или `kepler chat --settings` без загрузки модели.
+`Ctrl+P` открывает палитру команд с описаниями, `Shift+Tab` переключает
+режимы, мышь листает историю и нажимает кнопки.
 Подробности: [docs/kepler-cli.md](docs/kepler-cli.md).
 
 ### systemd user service

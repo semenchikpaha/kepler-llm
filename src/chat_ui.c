@@ -1,0 +1,996 @@
+// chat_ui.c — see include/chat_ui.h.
+#define _DEFAULT_SOURCE
+#include "chat_ui.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdarg.h>
+#include <unistd.h>
+#include <errno.h>
+#include <time.h>
+#include <pthread.h>
+#include <sys/ioctl.h>
+
+#define C_RESET  "\x1b[0m"
+#define C_DIM    "\x1b[2m"
+#define C_BOLD   "\x1b[1m"
+#define C_ACCENT "\x1b[38;5;75m"
+#define C_GREEN  "\x1b[38;5;114m"
+#define C_RED    "\x1b[38;5;203m"
+#define C_GRAY   "\x1b[38;5;245m"
+#define C_REV    "\x1b[7m"
+
+typedef struct {
+    CuiStyle st;
+    char *s;
+    size_t len, cap;
+} Block;
+
+struct ChatUI {
+    int on;
+    int w, h;
+
+    char version[32];
+    char model[128];
+    char backend[16];
+    char mode[16];
+    int ctx;
+    char cwd[160];
+
+    Block *blk;
+    int nblk, capblk;
+    int cur;                 // block that cui_append extends, -1 = none
+
+    int scroll;
+    int total;
+    int view_h;
+    int view_top;
+
+    pthread_mutex_t mtx;
+    pthread_t thr;
+    int thr_on;
+    volatile int busy;
+    double busy_t0;
+    long gen;
+    double tps;
+    char ask[300];
+
+    char *in;
+    size_t inlen, incap, inpos;
+    size_t in_start;
+    int in_x0;
+
+    CuiCmd *pcmd;
+    int npcmd, pcapcmd;
+    int pal_open, pal_sel, pal_n;
+    int pal_vis, pal_off, pal_top;
+
+    int set_x0, set_x1;
+    int cur_row, cur_col;
+    int show_cursor;
+
+    char hint[256];
+};
+
+// ---- small helpers --------------------------------------------------------
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+static void get_size(ChatUI *u) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+        u->w = ws.ws_col;
+        u->h = ws.ws_row;
+    } else {
+        u->w = 80;
+        u->h = 24;
+    }
+    if (u->w < 20) u->w = 20;
+    if (u->h < 8) u->h = 8;
+}
+
+static void write_all(const char *s, size_t n) {
+    while (n > 0) {
+        ssize_t w = write(STDOUT_FILENO, s, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        s += w;
+        n -= (size_t)w;
+    }
+}
+
+// UTF-8: return consumed bytes and the code point. Invalid bytes count as one
+// byte of width one so the renderer always makes progress.
+static size_t u8_next(const char *s, size_t n, unsigned *cp) {
+    const unsigned char *p = (const unsigned char *)s;
+    if (n == 0) { *cp = 0; return 0; }
+    if (p[0] < 0x80) { *cp = p[0]; return 1; }
+    if ((p[0] & 0xE0) == 0xC0 && n >= 2) {
+        *cp = ((unsigned)(p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+        return 2;
+    }
+    if ((p[0] & 0xF0) == 0xE0 && n >= 3) {
+        *cp = ((unsigned)(p[0] & 0x0F) << 12) |
+              ((unsigned)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+        return 3;
+    }
+    if ((p[0] & 0xF8) == 0xF0 && n >= 4) {
+        *cp = ((unsigned)(p[0] & 0x07) << 18) |
+              ((unsigned)(p[1] & 0x3F) << 12) |
+              ((unsigned)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+        return 4;
+    }
+    *cp = p[0];
+    return 1;
+}
+
+static int cp_width(unsigned cp) {
+    if (cp == 0) return 0;
+    if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) return 0;
+    if (cp >= 0x300 && cp <= 0x36F) return 0;             // combining marks
+    if ((cp >= 0x1100 && cp <= 0x115F) ||
+        (cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F) ||
+        (cp >= 0xAC00 && cp <= 0xD7A3) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) ||
+        (cp >= 0xFE10 && cp <= 0xFE19) ||
+        (cp >= 0xFE30 && cp <= 0xFE6F) ||
+        (cp >= 0xFF00 && cp <= 0xFF60) ||
+        (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+        (cp >= 0x1F300 && cp <= 0x1F64F) ||
+        (cp >= 0x1F900 && cp <= 0x1F9FF) ||
+        (cp >= 0x20000 && cp <= 0x3FFFD)) return 2;
+    return 1;
+}
+
+static int text_cols(const char *s, size_t n) {
+    int col = 0;
+    size_t i = 0;
+    while (i < n) {
+        unsigned cp;
+        size_t adv = u8_next(s + i, n - i, &cp);
+        if (!adv) break;
+        col += cp_width(cp);
+        i += adv;
+    }
+    return col;
+}
+
+// ---- frame buffer ---------------------------------------------------------
+
+typedef struct {
+    char *p;
+    size_t n, cap;
+} Out;
+
+static int o_reserve(Out *o, size_t extra) {
+    if (o->n + extra + 1 <= o->cap) return 1;
+    size_t cap = o->cap ? o->cap : 4096;
+    while (cap < o->n + extra + 1) cap *= 2;
+    char *p = realloc(o->p, cap);
+    if (!p) return 0;
+    o->p = p;
+    o->cap = cap;
+    return 1;
+}
+
+static void o_add(Out *o, const char *s, size_t n) {
+    if (!o_reserve(o, n)) return;
+    memcpy(o->p + o->n, s, n);
+    o->n += n;
+    o->p[o->n] = 0;
+}
+
+static void o_puts(Out *o, const char *s) { o_add(o, s, strlen(s)); }
+
+static void o_printf(Out *o, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n <= 0) { va_end(ap2); return; }
+    if (o_reserve(o, (size_t)n)) {
+        vsnprintf(o->p + o->n, o->cap - o->n, fmt, ap2);
+        o->n += (size_t)n;
+    }
+    va_end(ap2);
+}
+
+static void o_spaces(Out *o, int n) {
+    static const char sp[] = "                                                                ";
+    while (n > 0) {
+        int k = n > (int)sizeof sp - 1 ? (int)sizeof sp - 1 : n;
+        o_add(o, sp, (size_t)k);
+        n -= k;
+    }
+}
+
+// Append UTF-8 text truncated to `cols` terminal columns.
+static void o_text(Out *o, const char *s, size_t n, int cols) {
+    size_t i = 0;
+    int col = 0;
+    while (i < n && col < cols) {
+        unsigned cp;
+        size_t adv = u8_next(s + i, n - i, &cp);
+        if (!adv) break;
+        int w = cp_width(cp);
+        if (col + w > cols) break;
+        o_add(o, s + i, adv);
+        col += w;
+        i += adv;
+    }
+}
+
+static void row_begin(Out *o, int row) {
+    o_printf(o, "\x1b[%d;1H\x1b[K", row);
+}
+
+// ---- transcript store -----------------------------------------------------
+
+static void block_reserve(Block *b, size_t extra) {
+    if (b->len + extra + 1 <= b->cap) return;
+    size_t cap = b->cap ? b->cap * 2 : 256;
+    while (cap < b->len + extra + 1) cap *= 2;
+    char *p = realloc(b->s, cap);
+    if (!p) return;
+    b->s = p;
+    b->cap = cap;
+}
+
+// Strip control bytes and expand tabs: model output must never be able to
+// inject cursor control sequences into the screen.
+static void block_add(Block *b, const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\r') continue;
+        if (c == '\t') {
+            block_reserve(b, 4);
+            if (b->cap >= b->len + 5) {
+                memset(b->s + b->len, ' ', 4);
+                b->len += 4;
+                b->s[b->len] = 0;
+            }
+            continue;
+        }
+        if (c < 0x20 && c != '\n') continue;
+        if (c == 0x7F) continue;
+        block_reserve(b, 1);
+        if (b->cap >= b->len + 2) {
+            b->s[b->len++] = (char)c;
+            b->s[b->len] = 0;
+        }
+    }
+}
+
+static int block_new(ChatUI *u, CuiStyle st) {
+    if (u->nblk == u->capblk) {
+        int cap = u->capblk ? u->capblk * 2 : 32;
+        Block *p = realloc(u->blk, sizeof *p * (size_t)cap);
+        if (!p) return -1;
+        u->blk = p;
+        u->capblk = cap;
+    }
+    Block *b = &u->blk[u->nblk];
+    memset(b, 0, sizeof *b);
+    b->st = st;
+    return u->nblk++;
+}
+
+// ---- layout ---------------------------------------------------------------
+
+typedef struct {
+    const char *s;
+    size_t n;
+    CuiStyle st;
+    int first;
+} VLine;
+
+typedef struct {
+    VLine *v;
+    int n, cap;
+} VLines;
+
+static void vl_push(VLines *vl, const char *s, size_t n, CuiStyle st, int first) {
+    if (vl->n == vl->cap) {
+        int cap = vl->cap ? vl->cap * 2 : 256;
+        VLine *p = realloc(vl->v, sizeof *p * (size_t)cap);
+        if (!p) return;
+        vl->v = p;
+        vl->cap = cap;
+    }
+    vl->v[vl->n].s = s;
+    vl->v[vl->n].n = n;
+    vl->v[vl->n].st = st;
+    vl->v[vl->n].first = first;
+    vl->n++;
+}
+
+static int style_indent(CuiStyle st) {
+    return (st == CUI_NOTE || st == CUI_STATS || st == CUI_ERROR) ? 2 : 4;
+}
+
+// Wrap one block. Word breaks are preferred; a word longer than the viewport
+// is split at the column limit so the renderer always makes progress.
+static void wrap_block(const Block *b, int width, VLines *vl) {
+    int tw = width - style_indent(b->st);
+    if (tw < 4) tw = 4;
+    const char *p = b->s;
+    const char *end = b->s + b->len;
+    int first = 1;
+
+    for (;;) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (ll == 0) {
+            vl_push(vl, "", 0, b->st, first);
+            first = 0;
+        } else {
+            size_t off = 0;
+            while (off < ll) {
+                size_t i = off, col = 0, last_space = SIZE_MAX;
+                while (i < ll) {
+                    unsigned cp;
+                    size_t adv = u8_next(p + i, ll - i, &cp);
+                    if (!adv) break;
+                    int w = cp_width(cp);
+                    if (col + (size_t)w > (size_t)tw && col > 0) break;
+                    if (cp == ' ') last_space = i;
+                    col += (size_t)w;
+                    i += adv;
+                    if (col >= (size_t)tw) break;
+                }
+                if (i < ll && last_space != SIZE_MAX && last_space > off) {
+                    vl_push(vl, p + off, last_space - off, b->st, first);
+                    off = last_space;
+                    while (off < ll && p[off] == ' ') off++;
+                } else {
+                    size_t cut = i > off ? i - off : 1;
+                    vl_push(vl, p + off, cut, b->st, first);
+                    off += cut;
+                }
+                first = 0;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
+static void draw_vline(Out *o, const VLine *l, int width) {
+    switch (l->st) {
+    case CUI_USER:
+        o_puts(o, C_ACCENT "  \xe2\x94\x83 " C_RESET);
+        break;
+    case CUI_ASSIST:
+        o_puts(o, "  ");
+        if (l->first) o_puts(o, C_ACCENT "\xe2\x97\x8f " C_RESET);
+        else o_puts(o, "  ");
+        break;
+    case CUI_THINK:
+        o_puts(o, "  ");
+        if (l->first) o_puts(o, C_DIM "\xc2\xb7 " C_RESET);
+        else o_puts(o, "  ");
+        break;
+    case CUI_TOOL:
+        o_puts(o, "  ");
+        if (l->first) o_puts(o, C_GREEN "\xe2\x8f\xba " C_RESET);
+        else o_puts(o, "  ");
+        break;
+    case CUI_NOTE:
+        o_puts(o, "  ");
+        break;
+    case CUI_STATS:
+        o_puts(o, "  " C_DIM);
+        break;
+    case CUI_ERROR:
+        o_puts(o, "  " C_RED);
+        break;
+    }
+    int cols = width - style_indent(l->st);
+    if (cols < 1) cols = 1;
+    o_text(o, l->s, l->n, cols);
+    o_puts(o, C_RESET);
+}
+
+// ---- start screen ---------------------------------------------------------
+
+static const char *const g_logo[] = {
+    "██╗  ██╗ ███████╗ ██████╗  ██╗     ███████╗ ██████╗  ",
+    "██║ ██╔╝ ██╔════╝ ██╔══██╗ ██║     ██╔════╝ ██╔══██╗ ",
+    "█████╔╝  █████╗   ██████╔╝ ██║     █████╗   ██████╔╝ ",
+    "██╔═██╗  ██╔══╝   ██╔═══╝  ██║     ██╔══╝   ██╔══██╗ ",
+    "██║  ██╗ ███████╗ ██║      ███████╗ ███████╗ ██║  ██║",
+    "╚═╝  ╚═╝ ╚══════╝ ╚═╝      ╚══════╝ ╚══════╝ ╚═╝  ╚═╝",
+};
+
+// actual centering needs the terminal width; kept separate for clarity
+static void draw_center_row(Out *o, int row, int term_w, const char *s, const char *color) {
+    int cols = text_cols(s, strlen(s));
+    int x = (term_w - cols) / 2;
+    if (x < 0) x = 0;
+    o_printf(o, "\x1b[%d;1H\x1b[K", row);
+    o_spaces(o, x);
+    o_puts(o, color);
+    o_text(o, s, strlen(s), term_w - x);
+    o_puts(o, C_RESET);
+}
+
+// ---- rendering ------------------------------------------------------------
+
+static void render_locked(ChatUI *u) {
+    get_size(u);
+
+    int w = u->w, h = u->h;
+    int view_top = 2;
+    int view_h = h - 6;              // rows 2..h-5
+    if (view_h < 1) view_h = 1;
+    u->view_top = view_top;
+    u->view_h = view_h;
+
+    // Flatten the transcript and clamp the scroll offset.
+    VLines vl = {0};
+    for (int i = 0; i < u->nblk; i++) {
+        if (i > 0) vl_push(&vl, "", 0, CUI_NOTE, 0);
+        wrap_block(&u->blk[i], w, &vl);
+    }
+    u->total = vl.n;
+    int max_scroll = vl.n > view_h ? vl.n - view_h : 0;
+    if (u->scroll < 0) u->scroll = 0;
+    if (u->scroll > max_scroll) u->scroll = max_scroll;
+    int start = vl.n - view_h - u->scroll;
+    if (start < 0) start = 0;
+
+    Out o = {0};
+    o_puts(&o, "\x1b[?25l");
+
+    // Title row: name on the left, working directory on the right.
+    {
+        row_begin(&o, 1);
+        o_puts(&o, "  " C_BOLD C_ACCENT "kepler" C_RESET C_DIM " chat" C_RESET);
+        if (u->cwd[0]) {
+            int rc = text_cols(u->cwd, strlen(u->cwd));
+            int maxc = w - 22;
+            if (rc > maxc) rc = maxc > 0 ? maxc : 0;
+            int x = w - rc - 1;
+            if (rc > 0 && x > 18) {
+                o_printf(&o, "\x1b[1;%dH" C_DIM, x + 1);
+                o_text(&o, u->cwd, strlen(u->cwd), rc);
+                o_puts(&o, C_RESET);
+            }
+        }
+    }
+
+    // Transcript viewport.
+    for (int i = 0; i < view_h; i++) {
+        int row = view_top + i;
+        row_begin(&o, row);
+        int idx = start + i;
+        if (idx >= 0 && idx < vl.n) draw_vline(&o, &vl.v[idx], w);
+    }
+
+    // Start screen: no transcript yet and no palette.
+    if (u->nblk == 0 && !u->pal_open) {
+        int logo_w = text_cols(g_logo[0], strlen(g_logo[0]));
+        int logo_n = (int)(sizeof g_logo / sizeof g_logo[0]);
+        int need = logo_n + 4;
+        if (w >= logo_w + 2 && view_h >= need) {
+            int top = view_top + (view_h - need) / 2;
+            for (int i = 0; i < logo_n; i++)
+                draw_center_row(&o, top + i, w, g_logo[i], C_ACCENT);
+            draw_center_row(&o, top + logo_n + 1, w, "chat with a local model", C_DIM);
+            char meta[256];
+            snprintf(meta, sizeof meta, "%s \xc2\xb7 %s \xc2\xb7 ctx %d",
+                     u->model[0] ? u->model : "model",
+                     u->backend[0] ? u->backend : "cpu", u->ctx);
+            draw_center_row(&o, top + logo_n + 2, w, meta, C_DIM);
+        } else {
+            draw_center_row(&o, view_top + view_h / 2, w, "kepler", C_BOLD C_ACCENT);
+        }
+    }
+
+    // Palette overlay above the input rule.
+    u->pal_top = 0;
+    u->pal_vis = 0;
+    u->pal_off = 0;
+    if (u->pal_open) {
+        int vis = u->npcmd < view_h - 1 ? u->npcmd : view_h - 1;
+        if (vis < 1) vis = 1;
+        int off = 0;
+        if (u->npcmd > vis) {
+            off = u->pal_sel - vis / 2;
+            if (off < 0) off = 0;
+            if (off > u->npcmd - vis) off = u->npcmd - vis;
+        }
+        int top = view_top + view_h - vis;
+        u->pal_top = top;
+        u->pal_vis = vis;
+        u->pal_off = off;
+        for (int i = 0; i < vis; i++) {
+            row_begin(&o, top + i);
+            int idx = off + i;
+            o_puts(&o, idx == u->pal_sel ? C_REV : "");
+            if (idx < u->npcmd) {
+                const CuiCmd *c = &u->pcmd[idx];
+                int namecols = text_cols(c->name, strlen(c->name));
+                o_puts(&o, "  ");
+                o_printf(&o, "%s", c->name);
+                o_spaces(&o, 16 > namecols ? 16 - namecols : 1);
+                o_puts(&o, C_DIM);
+                o_text(&o, c->desc ? c->desc : "", c->desc ? strlen(c->desc) : 0,
+                       w - 20);
+                o_puts(&o, C_RESET);
+            } else {
+                o_puts(&o, C_DIM "  no matching commands" C_RESET);
+            }
+            if (idx == u->pal_sel) {
+                o_spaces(&o, 1);
+                o_puts(&o, C_RESET);
+            }
+        }
+    }
+
+    // Separator, input, build/status line, hints, bottom bar.
+    int row_rule = h - 4, row_in = h - 3, row_build = h - 2, row_hint = h - 1, row_bar = h;
+
+    row_begin(&o, row_rule);
+    o_puts(&o, C_DIM);
+    {
+        int n = w - 1;
+        static const char dash[] = "\xe2\x94\x80";
+        while (n-- > 0) o_puts(&o, dash);
+    }
+    o_puts(&o, C_RESET);
+
+    // Input line: single-row editor, horizontally scrolled around the cursor.
+    row_begin(&o, row_in);
+    o_puts(&o, "  " C_ACCENT "\xe2\x9d\xaf " C_RESET);
+    u->in_x0 = 4;
+    int avail = w - 5;
+    if (avail < 4) avail = 4;
+    int cur_col = 0;
+    {
+        size_t i = 0;
+        while (i < u->inpos) {
+            unsigned cp;
+            size_t adv = u8_next(u->in + i, u->inpos - i, &cp);
+            if (!adv) break;
+            cur_col += cp == '\n' ? 1 : cp_width(cp);
+            i += adv;
+        }
+    }
+    size_t s0 = cur_col >= avail ? (size_t)(cur_col - avail + 1) : 0;
+    u->in_start = s0;
+    if (u->inlen == 0) {
+        static const char ph[] = "Ask anything\xe2\x80\xa6  \"/help for commands\"";
+        o_puts(&o, C_DIM);
+        o_text(&o, ph, sizeof ph - 1, avail);
+        o_puts(&o, C_RESET);
+        u->cur_col = u->in_x0 + 1;
+    } else {
+        size_t i = 0;
+        int col = 0, out_col = 0;
+        while (i < u->inlen && out_col < avail) {
+            unsigned cp;
+            size_t adv = u8_next(u->in + i, u->inlen - i, &cp);
+            if (!adv) break;
+            int cw = cp == '\n' ? 1 : cp_width(cp);
+            if (col >= (int)s0) {
+                if (col + cw > (int)s0 + avail) break;
+                if (cp == '\n') o_puts(&o, "\xe2\x86\xb5");
+                else o_add(&o, u->in + i, adv);
+                out_col += cw;
+            }
+            col += cw;
+            i += adv;
+        }
+        u->cur_col = u->in_x0 + (cur_col - (int)s0) + 1;
+    }
+    u->cur_row = row_in;
+
+    // Build/model line with a right-aligned progress indicator or question.
+    row_begin(&o, row_build);
+    {
+        char left[512];
+        snprintf(left, sizeof left, "\xc2\xb7 %s \xc2\xb7 %s \xc2\xb7 ctx %d \xc2\xb7 %s",
+                 u->model[0] ? u->model : "model",
+                 u->backend[0] ? u->backend : "cpu", u->ctx, u->mode);
+        char right[320] = "";
+        if (u->ask[0]) {
+            snprintf(right, sizeof right, "%s", u->ask);
+        } else if (u->busy) {
+            static const char *const fr[] = {
+                "\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8",
+                "\xe2\xa0\xbc", "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7",
+                "\xe2\xa0\x87", "\xe2\xa0\x8f"
+            };
+            double el = (now_ms() - u->busy_t0) / 1000.0;
+            const char *sp = fr[(int)(el * 12) % 10];
+            if (u->gen > 0)
+                snprintf(right, sizeof right, "%s %ld tok \xc2\xb7 %.1f tok/s", sp,
+                         u->gen, u->tps);
+            else
+                snprintf(right, sizeof right, "%s thinking\xe2\x80\xa6 %.1fs", sp, el);
+        }
+        int rx = 0;
+        if (right[0]) {
+            int rc = text_cols(right, strlen(right));
+            rx = w - rc - 1;
+            if (rx < 14) { right[0] = 0; rx = 0; }
+        }
+        int limit = rx > 0 ? rx - 2 : w - 2;
+        int lavail = limit - 8;               // "  Build "
+        if (lavail < 0) lavail = 0;
+        o_puts(&o, "  " C_DIM "Build" C_RESET " ");
+        o_text(&o, left, strlen(left), lavail);
+        if (right[0]) {
+            o_printf(&o, "\x1b[%d;%dH", row_build, rx + 1);
+            o_puts(&o, u->ask[0] ? C_ACCENT : C_DIM);
+            o_text(&o, right, strlen(right), w - rx - 1);
+            o_puts(&o, C_RESET);
+        }
+    }
+
+    // Hint line: keyboard help on the right, scroll indicator on the left.
+    row_begin(&o, row_hint);
+    if (u->scroll > 0)
+        o_printf(&o, C_DIM "  \xe2\x86\x91 %d lines" C_RESET, u->scroll);
+    {
+        const char *hint = u->pal_open ? "\xe2\x86\x91\xe2\x86\x93 navigate   enter select   esc close"
+                          : u->hint[0] ? u->hint
+                          : "shift+tab modes   ctrl+p commands";
+        int hc = text_cols(hint, strlen(hint));
+        int x = w - hc - 1;
+        if (x < 1) x = 1;
+        o_printf(&o, "\x1b[%d;%dH" C_DIM, row_hint, x + 1);
+        o_text(&o, hint, strlen(hint), w - x);
+        o_puts(&o, C_RESET);
+    }
+
+    // Bottom bar: the settings button and version.
+    row_begin(&o, row_bar);
+    if (w >= 30) {
+        o_puts(&o, "  " C_ACCENT "\xe2\x8a\x99 " C_RESET "settings" C_DIM "  /settings" C_RESET);
+        u->set_x0 = 3;
+        u->set_x1 = 22;
+    } else if (w >= 14) {
+        o_puts(&o, "  " C_ACCENT "\xe2\x8a\x99 " C_RESET "settings");
+        u->set_x0 = 3;
+        u->set_x1 = 12;
+    } else {
+        o_puts(&o, "  " C_ACCENT "\xe2\x8a\x99" C_RESET);
+        u->set_x0 = 3;
+        u->set_x1 = 4;
+    }
+    if (u->set_x1 > w) u->set_x1 = w;
+    {
+        char ver[48];
+        snprintf(ver, sizeof ver, "v%s", u->version[0] ? u->version : "0");
+        int vc = text_cols(ver, strlen(ver));
+        int x = w - vc - 1;
+        if (x > 20) o_printf(&o, "\x1b[%d;%dH" C_DIM "%s" C_RESET, row_bar, x + 1, ver);
+    }
+
+    u->show_cursor = !u->busy && !u->ask[0];
+    if (u->show_cursor) {
+        int col = u->cur_col;
+        if (col < 1) col = 1;
+        if (col > w) col = w;
+        o_printf(&o, "\x1b[%d;%dH\x1b[?25h", u->cur_row, col);
+    }
+
+    write_all(o.p ? o.p : "", o.n);
+    free(o.p);
+    free(vl.v);
+}
+
+static void render(ChatUI *u) {
+    if (!u || !u->on) return;
+    pthread_mutex_lock(&u->mtx);
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+// ---- spinner --------------------------------------------------------------
+
+static void *spinner_fn(void *arg) {
+    ChatUI *u = arg;
+    for (;;) {
+        pthread_mutex_lock(&u->mtx);
+        int busy = u->busy;
+        pthread_mutex_unlock(&u->mtx);
+        if (!busy) break;
+        struct timespec ts = { 0, 80 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+        render(u);
+    }
+    return NULL;
+}
+
+// ---- public API -----------------------------------------------------------
+
+ChatUI *cui_new(void) {
+    ChatUI *u = calloc(1, sizeof *u);
+    if (!u) return NULL;
+    pthread_mutex_init(&u->mtx, NULL);
+    u->cur = -1;
+    snprintf(u->mode, sizeof u->mode, "chat");
+    return u;
+}
+
+void cui_free(ChatUI *u) {
+    if (!u) return;
+    if (u->on) cui_stop(u);
+    for (int i = 0; i < u->nblk; i++) free(u->blk[i].s);
+    free(u->blk);
+    free(u->in);
+    free(u->pcmd);
+    pthread_mutex_destroy(&u->mtx);
+    free(u);
+}
+
+int cui_start(ChatUI *u, const char *version, const char *model,
+              const char *backend, const char *mode, int ctx) {
+    if (!u || u->on) return u && u->on;
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 0;
+    snprintf(u->version, sizeof u->version, "%s", version ? version : "");
+    snprintf(u->model, sizeof u->model, "%s", model ? model : "");
+    snprintf(u->backend, sizeof u->backend, "%s", backend ? backend : "cpu");
+    snprintf(u->mode, sizeof u->mode, "%s", mode ? mode : "chat");
+    u->ctx = ctx;
+
+    char cwd[sizeof u->cwd];
+    if (getcwd(cwd, sizeof cwd)) {
+        const char *home = getenv("HOME");
+        if (home && *home && !strncmp(cwd, home, strlen(home)) &&
+            (cwd[strlen(home)] == '/' || cwd[strlen(home)] == 0))
+            snprintf(u->cwd, sizeof u->cwd, "~%s", cwd + strlen(home));
+        else
+            snprintf(u->cwd, sizeof u->cwd, "%s", cwd);
+    }
+
+    u->on = 1;
+    static const char enter[] = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
+    write_all(enter, sizeof enter - 1);
+    render(u);
+    return 1;
+}
+
+void cui_stop(ChatUI *u) {
+    if (!u || !u->on) return;
+    pthread_mutex_lock(&u->mtx);
+    u->busy = 0;
+    pthread_mutex_unlock(&u->mtx);
+    if (u->thr_on) { pthread_join(u->thr, NULL); u->thr_on = 0; }
+    static const char leave[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
+    write_all(leave, sizeof leave - 1);
+    u->on = 0;
+}
+
+int cui_on(const ChatUI *u) { return u && u->on; }
+
+void cui_set_meta(ChatUI *u, const char *model, const char *backend,
+                  const char *mode, int ctx) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    if (model) snprintf(u->model, sizeof u->model, "%s", model);
+    if (backend) snprintf(u->backend, sizeof u->backend, "%s", backend);
+    if (mode) snprintf(u->mode, sizeof u->mode, "%s", mode);
+    u->ctx = ctx;
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_set_mode(ChatUI *u, const char *mode) {
+    if (!u || !mode) return;
+    pthread_mutex_lock(&u->mtx);
+    snprintf(u->mode, sizeof u->mode, "%s", mode);
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_set_input(ChatUI *u, const char *buf, size_t len, size_t pos) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    if (len + 1 > u->incap) {
+        size_t cap = u->incap ? u->incap : 128;
+        while (cap < len + 1) cap *= 2;
+        char *p = realloc(u->in, cap);
+        if (p) { u->in = p; u->incap = cap; }
+    }
+    if (u->in) {
+        if (buf && len) memcpy(u->in, buf, len);
+        u->in[len] = 0;
+        u->inlen = len;
+        u->inpos = pos > len ? len : pos;
+    }
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_set_hint(ChatUI *u, const char *hint) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    snprintf(u->hint, sizeof u->hint, "%s", hint ? hint : "");
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_set_busy(ChatUI *u, int busy) {
+    if (!u) return;
+    int join = 0;
+    pthread_mutex_lock(&u->mtx);
+    if (busy) {
+        if (!u->busy) {
+            u->busy = 1;
+            u->busy_t0 = now_ms();
+            u->gen = 0;
+            u->tps = 0;
+        }
+        if (!u->thr_on) {
+            if (pthread_create(&u->thr, NULL, spinner_fn, u) == 0) u->thr_on = 1;
+        }
+    } else if (u->busy) {
+        u->busy = 0;
+        join = u->thr_on;
+    }
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+    if (join) { pthread_join(u->thr, NULL); u->thr_on = 0; }
+}
+
+void cui_set_progress(ChatUI *u, long gen, double tps) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    u->gen = gen;
+    u->tps = tps;
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_set_ask(ChatUI *u, const char *question) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    snprintf(u->ask, sizeof u->ask, "%s", question ? question : "");
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_set_palette(ChatUI *u, const CuiCmd *cmds, int n, int sel) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    if (n > u->pcapcmd) {
+        int cap = u->pcapcmd ? u->pcapcmd : 32;
+        while (cap < n) cap *= 2;
+        CuiCmd *p = realloc(u->pcmd, sizeof *p * (size_t)cap);
+        if (p) { u->pcmd = p; u->pcapcmd = cap; }
+    }
+    if (n > u->pcapcmd) n = u->pcapcmd;
+    for (int i = 0; i < n; i++) u->pcmd[i] = cmds[i];
+    u->npcmd = n;
+    u->pal_open = 1;
+    u->pal_sel = sel < 0 ? 0 : (sel >= n ? (n ? n - 1 : 0) : sel);
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_clear_palette(ChatUI *u) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    u->pal_open = 0;
+    u->npcmd = 0;
+    u->pal_sel = 0;
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_clear(ChatUI *u) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    for (int i = 0; i < u->nblk; i++) free(u->blk[i].s);
+    u->nblk = 0;
+    u->cur = -1;
+    u->scroll = 0;
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_note(ChatUI *u, CuiStyle st, const char *fmt, ...) {
+    if (!u) return;
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    char *buf = n > 0 ? malloc((size_t)n + 1) : NULL;
+    if (buf) vsnprintf(buf, (size_t)n + 1, fmt, ap2);
+    va_end(ap2);
+
+    pthread_mutex_lock(&u->mtx);
+    int i = block_new(u, st);
+    if (i >= 0) {
+        block_add(&u->blk[i], buf ? buf : "", buf ? (size_t)n : 0);
+        u->cur = -1;
+        u->scroll = 0;
+    }
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+    free(buf);
+}
+
+void cui_append(ChatUI *u, CuiStyle st, const char *s, size_t n) {
+    if (!u || !s || !n) return;
+    pthread_mutex_lock(&u->mtx);
+    int i = u->cur;
+    if (i < 0 || i >= u->nblk || u->blk[i].st != st) {
+        i = block_new(u, st);
+        u->cur = i;
+    }
+    if (i >= 0) block_add(&u->blk[i], s, n);
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_break(ChatUI *u) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    u->cur = -1;
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_scroll(ChatUI *u, int lines) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    u->scroll += lines;
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_redraw(ChatUI *u) { render(u); }
+
+void cui_resized(ChatUI *u) { render(u); }
+
+CuiHit cui_hit(ChatUI *u, int x, int y, int button, int release, int *item) {
+    if (!u || !u->on) return CUI_HIT_NONE;
+    if (item) *item = -1;
+    if (button & 64) {                       // wheel
+        cui_scroll(u, (button & 3) == 0 ? 3 : -3);
+        return CUI_HIT_NONE;
+    }
+    if (release || (button & 3) != 0) return CUI_HIT_NONE;
+
+    pthread_mutex_lock(&u->mtx);
+    int w = u->w, h = u->h;
+    int pal_open = u->pal_open, pal_top = u->pal_top, pal_vis = u->pal_vis;
+    int pal_off = u->pal_off, np = u->npcmd;
+    int set0 = u->set_x0, set1 = u->set_x1;
+    int in_x0 = u->in_x0;
+    size_t in_start = u->in_start;
+    pthread_mutex_unlock(&u->mtx);
+
+    (void)w;
+    if (y == h && x >= set0 && x <= set1) return CUI_HIT_SETTINGS;
+    if (pal_open && y >= pal_top && y < pal_top + pal_vis) {
+        int idx = pal_off + (y - pal_top);
+        if (idx >= 0 && idx < np) {
+            if (item) *item = idx;
+            return CUI_HIT_PALETTE;
+        }
+    }
+    if (y == h - 3) {
+        if (item) {
+            int col = x < in_x0 ? 0 : (int)(in_start + (size_t)(x - in_x0));
+            *item = col;
+        }
+        return CUI_HIT_INPUT;
+    }
+    return CUI_HIT_VIEW;
+}

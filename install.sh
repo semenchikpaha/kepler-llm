@@ -89,6 +89,16 @@ try_prebuilt() {
 
     mkdir -p "$PREFIX"
     cp -a "$pre"/. "$PREFIX"/ || die "cannot copy the archive into $PREFIX"
+    # The archive ships a PATH-based Exec= because the unpack location is not
+    # known at build time. Point it at this prefix's binary now.
+    d="$PREFIX/share/applications/kepler-chat.desktop"
+    if [ -f "$d" ]; then
+        sed "s|^Exec=kepler |Exec=$PREFIX/bin/kepler |" "$d" > "$d.tmp" \
+            && mv "$d.tmp" "$d"
+    fi
+    rm -f "$PREFIX/share/applications/kepler-settings.desktop"
+    command -v update-desktop-database >/dev/null 2>&1 \
+        && update-desktop-database "$PREFIX/share/applications" >/dev/null 2>&1 || true
     return 0
 }
 

@@ -1,0 +1,80 @@
+// chat_ui.h — full-screen terminal UI for the chat frontend.
+//
+// The UI owns the alternate screen and draws one complete frame per redraw:
+// a title row, the transcript viewport, the input box and a status bar with
+// the settings button. All transcript output goes through this module, so a
+// token is rendered from the stored block list instead of being printed once
+// and then painted over. That is what keeps long answers from duplicating or
+// overwriting earlier lines.
+//
+// Frontend-only: it is linked into tools/chat and not into libkepler.
+#ifndef KLLM_CHAT_UI_H
+#define KLLM_CHAT_UI_H
+
+#include <stddef.h>
+
+typedef struct ChatUI ChatUI;
+
+typedef enum {
+    CUI_USER = 0,
+    CUI_ASSIST,
+    CUI_THINK,
+    CUI_TOOL,
+    CUI_NOTE,
+    CUI_STATS,
+    CUI_ERROR
+} CuiStyle;
+
+typedef struct {
+    const char *name;        // "/mode"
+    const char *desc;        // "switch chat / agent / plan"
+} CuiCmd;
+
+typedef enum {
+    CUI_HIT_NONE = 0,
+    CUI_HIT_INPUT,
+    CUI_HIT_SETTINGS,
+    CUI_HIT_PALETTE,
+    CUI_HIT_VIEW
+} CuiHit;
+
+ChatUI *cui_new(void);
+void cui_free(ChatUI *u);
+
+// Enter/leave the alternate screen. cui_start returns 0 when stdin/stdout is
+// not a TTY (the caller then keeps the plain line-oriented path).
+int  cui_start(ChatUI *u, const char *version, const char *model,
+               const char *backend, const char *mode, int ctx);
+void cui_stop(ChatUI *u);
+int  cui_on(const ChatUI *u);
+
+// Header/status metadata.
+void cui_set_meta(ChatUI *u, const char *model, const char *backend,
+                  const char *mode, int ctx);
+void cui_set_mode(ChatUI *u, const char *mode);
+
+// Input line (the caller still owns the LineEdit).
+void cui_set_input(ChatUI *u, const char *buf, size_t len, size_t pos);
+void cui_set_hint(ChatUI *u, const char *hint);      // NULL restores the default
+void cui_set_busy(ChatUI *u, int busy);
+void cui_set_progress(ChatUI *u, long gen, double tps);
+void cui_set_ask(ChatUI *u, const char *question);   // NULL clears it
+
+// Command palette, shown above the input box.
+void cui_set_palette(ChatUI *u, const CuiCmd *cmds, int n, int sel);
+void cui_clear_palette(ChatUI *u);
+
+// Transcript.
+void cui_clear(ChatUI *u);
+void cui_note(ChatUI *u, CuiStyle st, const char *fmt, ...);
+void cui_append(ChatUI *u, CuiStyle st, const char *s, size_t n);
+void cui_break(ChatUI *u);                           // next append starts a block
+void cui_scroll(ChatUI *u, int lines);
+
+// Rendering and mouse hit-testing. CUI_HIT_PALETTE stores the visible item
+// index in *item; CUI_HIT_INPUT stores the visual column of the click.
+void cui_redraw(ChatUI *u);
+void cui_resized(ChatUI *u);
+CuiHit cui_hit(ChatUI *u, int x, int y, int button, int release, int *item);
+
+#endif
