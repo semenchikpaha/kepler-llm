@@ -65,7 +65,11 @@ int main(int argc, char **argv) {
     // way there. KLLM_TEST_MAXDIFF widens the bar for exploratory runs.
     const char *md_env = getenv("KLLM_TEST_MAXDIFF");
     if (md_env) maxd = atof(md_env);
-    printf("  kv=%s threshold=%.6f\n", kvb == 0 ? "f16" : kvb == 1 ? "q8" : "q4", need);
+    const char *ke = getenv("KLLM_KV_K"), *ve = getenv("KLLM_KV_V");
+    int kki = ke ? atoi(ke) : 1, vvi = ve ? atoi(ve) : 1;
+    const char *kvname = (kki == 3 && vvi == 3) ? "q6"
+                       : kvb == 0 ? "f16" : kvb == 1 ? "q8" : "q4";
+    printf("  kv=%s threshold=%.6f\n", kvname, need);
 
     size_t V = (size_t)m.hp.n_vocab;
     float *la = malloc(V * 4), *lb = malloc(V * 4);

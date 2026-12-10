@@ -1,8 +1,12 @@
 // test_attn_q8.c — quantized KV cache vs the f16 path.
 //
 // K is int8 with a per-(token,head) scale; V is int8 or packed q4 (+8, two
-// nibbles per byte). No dp4a on Kepler: bytes are unpacked with shifts/masks.
-// Acceptance: cosine similarity of the attention output vs f16 > 0.999.
+// nibbles per byte). q6 packs both K and V as 6-bit with one scale per 32
+// values (low nibbles + a 2-bit plane, 3*hd/4 bytes per row). No dp4a on
+// Kepler: bytes are unpacked with shifts/masks.
+// Acceptance: cosine similarity of the attention output vs f16 > 0.999; the
+// q4/q6 gates also check the kernel against a CPU quantizer so packing bugs
+// cannot hide behind the intrinsic quantization error.
 #include "gpu.h"
 #include "gpu_ops.h"
 #include <stdio.h>
@@ -75,6 +79,20 @@ static double cosine(const float *a, const float *b, int n) {
     for (int i = 0; i < n; i++) { ab += (double)a[i] * b[i]; aa += (double)a[i] * a[i]; bb += (double)b[i] * b[i]; }
     return ab / (sqrt(aa) * sqrt(bb) + 1e-30);
 }
+// 6-bit per-32 quantizer matching the PTX: d = absmax/31, round, clamp +-31.
+static void q6ref(float *x, size_t n) {
+    for (size_t base = 0; base < n; base += 32) {
+        float mx = 0;
+        for (int i = 0; i < 32; i++) { float a = fabsf(x[base + i]); if (a > mx) mx = a; }
+        float d = mx / 31.0f, mul = d > 0 ? 1.0f / d : 0.0f;
+        for (int i = 0; i < 32; i++) {
+            int q = (int)lrintf(x[base + i] * mul);
+            if (q < -31) q = -31;
+            if (q > 31) q = 31;
+            x[base + i] = q * d;
+        }
+    }
+}
 
 typedef struct {
     unsigned long long d_rope, dq, dk, dv, dqw, dkw, dpos, dsc, dout;
@@ -91,10 +109,12 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
             alloc_note("kv alloc"), _exit(1);
         }
     } else {
-        size_t vb = vv == 1 ? row : (row + 1) / 2;
-        if (gpu_ops_alloc(row, &dkc) || gpu_ops_alloc(vb, &dvc) ||
-            gpu_ops_alloc((size_t)SMAX * KVH * 4, &dks) ||
-            gpu_ops_alloc((size_t)SMAX * KVH * 4 * (vv == 2 ? HD / 32 : 1), &dvs)) {
+        size_t vb = vv == 1 ? row : vv == 3 ? row * 3 / 4 : (row + 1) / 2;
+        size_t kb = vv == 3 ? row * 3 / 4 : row;
+        size_t nb = (vv == 2 || vv == 3) ? HD / 32 : 1;
+        if (gpu_ops_alloc(kb, &dkc) || gpu_ops_alloc(vb, &dvc) ||
+            gpu_ops_alloc((size_t)SMAX * KVH * 4 * nb, &dks) ||
+            gpu_ops_alloc((size_t)SMAX * KVH * 4 * nb, &dvs)) {
             alloc_note("kv alloc"), _exit(1);
         }
     }
@@ -198,6 +218,7 @@ int main(int argc, char **argv) {
         float *out_f16 = malloc((size_t)H * HD * 4);
         float *out_q8 = malloc((size_t)H * HD * 4);
         float *out_q4 = malloc((size_t)H * HD * 4);
+        float *out_q6 = malloc((size_t)H * HD * 4);
         printf("T=%d f16/ref...\n", T); fflush(stdout);
         {
             float *_qg = malloc((size_t)H * HD * 2 * 4), *_ref = calloc((size_t)H * HD, 4);
@@ -238,6 +259,8 @@ int main(int argc, char **argv) {
         run_pipeline(&b, 1, 1, T, kraw, vraw, qlast, out_q8, getenv("KLLM_NOSPLIT") ? 0 : 1);
         printf("T=%d q4...\n", T); fflush(stdout);
         run_pipeline(&b, 1, 2, T, kraw, vraw, qlast, out_q4, 1);
+        printf("T=%d q6...\n", T); fflush(stdout);
+        run_pipeline(&b, 1, 3, T, kraw, vraw, qlast, out_q6, getenv("KLLM_NOSPLIT") ? 0 : 1);
 
         float *qg = malloc((size_t)H * HD * 2 * 4);
         getf(b.dq, qg, (size_t)H * HD * 2);
@@ -300,19 +323,56 @@ int main(int argc, char **argv) {
         double cq4lim = cosine(refq4, ref, H * HD);
         double c4kern = cosine(out_q4, refq4, H * HD);
         free(vq4); free(refq4);
+        // Same 6-bit per-32 quantizer on the CPU, applied to K and V, so the
+        // packing/kernel error is separable from the quantization limit.
+        float *kq6 = malloc((size_t)T * KVH * HD * 4);
+        float *vq6 = malloc((size_t)T * KVH * HD * 4);
+        memcpy(kq6, kref, (size_t)T * KVH * HD * 4);
+        memcpy(vq6, vref, (size_t)T * KVH * HD * 4);
+        for (int t = 0; t < T; t++)
+            for (int hh = 0; hh < KVH; hh++) {
+                q6ref(kq6 + ((size_t)t * KVH + hh) * HD, HD);
+                q6ref(vq6 + ((size_t)t * KVH + hh) * HD, HD);
+            }
+        float *refq6 = calloc((size_t)H * HD, 4);
+        for (int hh = 0; hh < H; hh++) {
+            int kvh = hh / (H / KVH);
+            float *qh = qg + (size_t)hh * HD * 2;
+            float sc[SMAX], mx = -INFINITY;
+            for (int t = 0; t < T; t++) {
+                double d = 0;
+                for (int i = 0; i < HD; i++) d += (double)qh[i] * kq6[((size_t)t * KVH + kvh) * HD + i];
+                sc[t] = (float)d / sqrtf((float)HD);
+                if (sc[t] > mx) mx = sc[t];
+            }
+            double sum = 0;
+            for (int t = 0; t < T; t++) { sc[t] = expf(sc[t] - mx); sum += sc[t]; }
+            for (int t = 0; t < T; t++) {
+                float pp = (float)(sc[t] / sum);
+                for (int i = 0; i < HD; i++) refq6[(size_t)hh * HD + i] += pp * vq6[((size_t)t * KVH + kvh) * HD + i];
+            }
+            for (int i = 0; i < HD; i++) refq6[(size_t)hh * HD + i] *= 1.0f / (1.0f + expf(-qh[HD + i]));
+        }
+        double c6lim = cosine(refq6, ref, H * HD);
+        double c6kern = cosine(out_q6, refq6, H * HD);
+        free(kq6); free(vq6); free(refq6);
         double c8 = cosine(out_q8, out_f16, H * HD);
         double c4 = cosine(out_q4, out_f16, H * HD);
+        double c6 = cosine(out_q6, out_f16, H * HD);
         double cf = cosine(out_f16, ref, H * HD);
         double cr8 = cosine(out_q8, ref, H * HD);
         double cr4 = cosine(out_q4, ref, H * HD);
-        printf("T=%-5d cos f16/ref=%.6f q8/f16=%.6f q4/f16=%.6f | q8/ref=%.6f q4/ref=%.6f\n",
-               T, cf, c8, c4, cr8, cr4);
+        double cr6 = cosine(out_q6, ref, H * HD);
+        printf("T=%-5d cos f16/ref=%.6f q8/f16=%.6f q4/f16=%.6f q6/f16=%.6f\n",
+               T, cf, c8, c4, c6);
+        printf("        q8/ref=%.6f q4/ref=%.6f q6/ref=%.6f\n", cr8, cr4, cr6);
         printf("        q4 4-bit limit/ref=%.6f  kernel/q4-limit=%.6f\n", cq4lim, c4kern);
+        printf("        q6 6-bit limit/ref=%.6f  kernel/q6-limit=%.6f\n", c6lim, c6kern);
         // split-K exponentiates twice (per chunk, then in the merge). Measured
         // 0.99985-0.99989 from 511 to 40960 keys, so 0.9998 is a tight bar.
-        if (cf < 0.999 || c8 < 0.999 || c4kern < 0.9998) fails++;
+        if (cf < 0.999 || c8 < 0.999 || c4kern < 0.9998 || c6kern < 0.9998) fails++;
         free(kraw); free(vraw); free(kref); free(vref);
-        free(out_f16); free(out_q8); free(out_q4); free(qg); free(ref);
+        free(out_f16); free(out_q8); free(out_q4); free(out_q6); free(qg); free(ref);
     }
     printf("%s\n", fails ? "q8 attention FAIL" : "q8 attention OK");
     return fails ? 1 : 0;

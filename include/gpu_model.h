@@ -29,11 +29,11 @@ typedef struct {
     unsigned long long d_rope;                  // [max_t][n_rot] cos|sin table
     unsigned long long d_kcache[QW_MAX_LAYER];
     unsigned long long d_vcache[QW_MAX_LAYER];
-    unsigned long long d_kscale[QW_MAX_LAYER];   // f32 per (token, kv head), q8 K
-    unsigned long long d_vscale[QW_MAX_LAYER];   // f32 per (token, kv head), q8/q4 V
+    unsigned long long d_kscale[QW_MAX_LAYER];   // f32 per (token,kv head[,block])
+    unsigned long long d_vscale[QW_MAX_LAYER];   // f32 per (token,kv head[,block])
     unsigned long long d_apart[QW_MAX_LAYER];    // split-K partial outputs
     unsigned long long d_aml[QW_MAX_LAYER];      // split-K partial (m, l)
-    int kv_ktype, kv_vtype;                      // 0=f16, 1=q8, 2=q4 (K never 2)
+    int kv_ktype, kv_vtype;                      // 0=f16, 1=q8, 2=q4 V, 3=q6 K+V
     int kv_chunk;                                // keys per split-K block
     int kv_nchunk;                               // chunks per head at max_t
     unsigned long long d_scores;                // batched decode score stage (attn_ng*n_head*max_t)

@@ -115,12 +115,18 @@ static void gpu_kv_types(const QwHparams *h, int *kk, int *vv) {
     const char *ev;
     int k = (ev = getenv("KLLM_KV_K")) ? atoi(ev) : 1;
     int v = (ev = getenv("KLLM_KV_V")) ? atoi(ev) : 1;
-    if (k != 0) k = 1;                   // K is never quantized below q8
-    if (v < 0 || v > 2) v = 1;
+    if (k != 0 && k != 3) k = 1;         // K is f16, q8 or q6
+    if (v < 0 || v > 3) v = 1;
     if (k == 0) v = 0;                   // f16 K only pairs with f16 V
     else if (v == 0) v = 1;
-    // q4 V kernel maps one warp to one 32-value block; only hd=256.
-    if (v == 2 && (h->head_dim != 256 || h->head_dim % 32)) v = 1;
+    // q6 is a paired K+V mode: the kernels key off one vtype and use the same
+    // 3*hd/4 packing for both caches.
+    if (k == 3 || v == 3) { k = 3; v = 3; }
+    // q4/q6 kernels map one warp to one 32-value block; only hd=256.
+    if ((v == 2 || v == 3) && (h->head_dim != 256 || h->head_dim % 32)) {
+        v = 1;
+        if (k == 3) k = 1;
+    }
     *kk = k; *vv = v;
 }
 
@@ -214,15 +220,16 @@ size_t qw_gpu_layer_bytes(const QwModel *m, int il, int max_t) {
         b += (size_t)h->head_dim * 4 * 2;      // q_norm, k_norm
         int kk, vv; gpu_kv_types(h, &kk, &vv);
         size_t row = (size_t)max_t * h->n_head_kv * h->head_dim;
-        size_t kb = kk == 0 ? row * 2 : row;
-        size_t vb = vv == 0 ? row * 2 : vv == 1 ? row : (row + 1) / 2;
+        size_t kb = kk == 0 ? row * 2 : kk == 3 ? row * 3 / 4 : row;
+        size_t vb = vv == 0 ? row * 2 : vv == 3 ? row * 3 / 4 : vv == 1 ? row : (row + 1) / 2;
         size_t sbytes = (size_t)max_t * h->n_head_kv * 4;
-        size_t vsbytes = sbytes * (vv == 2 ? (size_t)(h->head_dim / 32) : 1);
+        size_t ksb = sbytes * (kk == 3 ? (size_t)(h->head_dim / 32) : 1);
+        size_t vsbytes = sbytes * ((vv == 2 || vv == 3) ? (size_t)(h->head_dim / 32) : 1);
         int nch = (max_t + 127) / 128;
         size_t pbytes = (size_t)nch * h->n_head * h->head_dim * 4;
         size_t mbytes = (size_t)nch * h->n_head * 2 * 4;
         b += kb + vb;
-        if (kk) b += sbytes + pbytes + mbytes;
+        if (kk) b += ksb + pbytes + mbytes;
         if (vv) b += vsbytes;
     }
     return b;
@@ -480,10 +487,11 @@ static int alloc_state(QwGpu *g, const QwModel *m, int max_t) {
 
     const int kk = g->kv_ktype, vv = g->kv_vtype;
     const size_t row = (size_t)max_t * h->n_head_kv * h->head_dim;
-    const size_t kb = kk == 0 ? row * 2 : row;
-    const size_t vb = vv == 0 ? row * 2 : vv == 1 ? row : (row + 1) / 2;
+    const size_t kb = kk == 0 ? row * 2 : kk == 3 ? row * 3 / 4 : row;
+    const size_t vb = vv == 0 ? row * 2 : vv == 3 ? row * 3 / 4 : vv == 1 ? row : (row + 1) / 2;
     const size_t kvs = (size_t)max_t * h->n_head_kv * 4;
-    const size_t vsb = kvs * (vv == 2 ? (size_t)(h->head_dim / 32) : 1);
+    const size_t ksb = kvs * (kk == 3 ? (size_t)(h->head_dim / 32) : 1);
+    const size_t vsb = kvs * ((vv == 2 || vv == 3) ? (size_t)(h->head_dim / 32) : 1);
     const size_t pbytes = (size_t)g->kv_nchunk * h->n_head * h->head_dim * 4;
     const size_t mbytes = (size_t)g->kv_nchunk * h->n_head * 2 * 4;
 
@@ -502,7 +510,7 @@ static int alloc_state(QwGpu *g, const QwModel *m, int max_t) {
         } else {
             if (gpu_ops_alloc(kb, &g->d_kcache[il]) ||
                 gpu_ops_alloc(vb, &g->d_vcache[il]) ||
-                (kk != 0 && gpu_ops_alloc(kvs, &g->d_kscale[il])) ||
+                (kk != 0 && gpu_ops_alloc(ksb, &g->d_kscale[il])) ||
                 (vv != 0 && gpu_ops_alloc(vsb, &g->d_vscale[il])) ||
                 (kk != 0 && gpu_ops_alloc(pbytes, &g->d_apart[il])) ||
                 (kk != 0 && gpu_ops_alloc(mbytes, &g->d_aml[il]))) bad = 1;
@@ -554,10 +562,11 @@ size_t qw_gpu_state_bytes(const QwModel *m, int max_t) {
     const size_t sbytes = (size_t)VH * KD * KD * 4;
     const size_t cbytes = (size_t)(h->ssm_conv_kernel - 1) * CD * 4;
     const size_t row = (size_t)max_t * h->n_head_kv * h->head_dim;
-    const size_t kb = kk == 0 ? row * 2 : row;
-    const size_t vb = vv == 0 ? row * 2 : vv == 1 ? row : (row + 1) / 2;
+    const size_t kb = kk == 0 ? row * 2 : kk == 3 ? row * 3 / 4 : row;
+    const size_t vb = vv == 0 ? row * 2 : vv == 3 ? row * 3 / 4 : vv == 1 ? row : (row + 1) / 2;
     const size_t kvs = (size_t)max_t * h->n_head_kv * 4;
-    const size_t vsb = kvs * (vv == 2 ? (size_t)(h->head_dim / 32) : 1);
+    const size_t ksb = kvs * (kk == 3 ? (size_t)(h->head_dim / 32) : 1);
+    const size_t vsb = kvs * ((vv == 2 || vv == 3) ? (size_t)(h->head_dim / 32) : 1);
     const int kv_chunk = 128;
     const int kv_nchunk = (max_t + kv_chunk - 1) / kv_chunk;
     const size_t pbytes = (size_t)kv_nchunk * h->n_head * h->head_dim * 4;
@@ -569,7 +578,7 @@ size_t qw_gpu_state_bytes(const QwModel *m, int max_t) {
             total += sbytes + cbytes;
         } else {
             total += kb + vb;
-            if (kk) total += kvs + pbytes + mbytes;
+            if (kk) total += ksb + pbytes + mbytes;
             if (vv) total += vsb;
         }
     }

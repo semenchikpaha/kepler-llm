@@ -286,7 +286,10 @@ same machine).
 - Whole model on GPU, CPU-only, or an automatic GPU+CPU layer split for
   models larger than VRAM (`--n-gpu-layers N` to pin it).
 - Batched prefill, CUDA graphs per token, argmax LM head on device.
-- KV cache in f16, Q8_0 or Q4_0; prefix snapshots for fast follow-up prompts.
+- KV cache in f16, Q8_0, Q6_0 (K+V) or Q4_0 (V); prefix snapshots for fast
+  follow-up prompts. Q6_0 stores both K and V as 6-bit with one scale per 32
+  values: ~14% fewer KV bytes than Q8_0, at a small prefill/decode cost and
+  only on the GPU path (hd=256).
 - Tokenizer, sampler, JSON grammar, embeddings.
 - OpenAI-compatible HTTP endpoints: `GET /v1/models`, and
   `POST /v1/chat/completions` with stream and `tools` (function calling in

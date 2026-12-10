@@ -69,17 +69,34 @@ static int parse_bool(const char *v) {
 }
 
 static void kv_norm(KeplerConfig *c) {
-    if (strcmp(c->kv_k, "f16") && strcmp(c->kv_k, "q8_0")) copy_str(c->kv_k, sizeof c->kv_k, "q8_0");
-    if (strcmp(c->kv_v, "f16") && strcmp(c->kv_v, "q8_0") && strcmp(c->kv_v, "q4_0"))
+    if (strcmp(c->kv_k, "f16") && strcmp(c->kv_k, "q8_0") && strcmp(c->kv_k, "q6_0"))
+        copy_str(c->kv_k, sizeof c->kv_k, "q8_0");
+    if (strcmp(c->kv_v, "f16") && strcmp(c->kv_v, "q8_0") && strcmp(c->kv_v, "q4_0") &&
+        strcmp(c->kv_v, "q6_0"))
         copy_str(c->kv_v, sizeof c->kv_v, "q8_0");
     // A quantized V needs at least q8 K: K quantisation errors hit the scores.
+    // q6 K is a quantized K, so it is allowed with any quantized V.
     if (!strcmp(c->kv_k, "f16") && strcmp(c->kv_v, "f16")) copy_str(c->kv_k, sizeof c->kv_k, "q8_0");
+    // q6 is a paired K+V mode (one kernel path, identical packing for both).
+    if (!strcmp(c->kv_k, "q6_0") || !strcmp(c->kv_v, "q6_0")) {
+        copy_str(c->kv_k, sizeof c->kv_k, "q6_0");
+        copy_str(c->kv_v, sizeof c->kv_v, "q6_0");
+    }
+}
+
+static int kv_code(const char *s) {
+    if (!strcmp(s, "f16")) return 0;
+    if (!strcmp(s, "q4_0")) return 2;
+    if (!strcmp(s, "q6_0")) return 3;
+    return 1;                    // q8_0
 }
 
 void kc_export_kv(const KeplerConfig *c) {
-    if (!getenv("KLLM_KV_K"))
-        setenv("KLLM_KV_K", !strcmp(c->kv_k, "f16") ? "0" : "1", 1);
-    int v = !strcmp(c->kv_v, "f16") ? 0 : !strcmp(c->kv_v, "q4_0") ? 2 : 1;
+    if (!getenv("KLLM_KV_K")) {
+        char b[2] = { (char)('0' + kv_code(c->kv_k)), 0 };
+        setenv("KLLM_KV_K", b, 1);
+    }
+    int v = kv_code(c->kv_v);
     if (!strcmp(c->kv_k, "f16")) v = 0;
     if (!getenv("KLLM_KV_V")) {
         char b[2] = { (char)('0' + v), 0 };
@@ -103,6 +120,7 @@ int kc_set(KeplerConfig *c, const char *key, const char *val) {
         copy_str(c->kv_type, sizeof c->kv_type, val);
         if (!strcmp(val, "f16")) { copy_str(c->kv_k, sizeof c->kv_k, "f16"); copy_str(c->kv_v, sizeof c->kv_v, "f16"); }
         else if (!strcmp(val, "q4_0")) { copy_str(c->kv_k, sizeof c->kv_k, "q8_0"); copy_str(c->kv_v, sizeof c->kv_v, "q4_0"); }
+        else if (!strcmp(val, "q6_0")) { copy_str(c->kv_k, sizeof c->kv_k, "q6_0"); copy_str(c->kv_v, sizeof c->kv_v, "q6_0"); }
         else { copy_str(c->kv_k, sizeof c->kv_k, "q8_0"); copy_str(c->kv_v, sizeof c->kv_v, "q8_0"); }
     } else if (!strcmp(key, "model.kv_k") || !strcmp(key, "kv_k")) {
         copy_str(c->kv_k, sizeof c->kv_k, val);
@@ -493,17 +511,20 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
     pl->layer_bytes = pl->weight_bytes > p.emb_bytes + p.head_bytes
                     ? pl->weight_bytes - p.emb_bytes - p.head_bytes : 0;
 
-    // K/V may use different formats: q8 K = 1 B, q4 V = 0.5 B, plus one f32
-    // scale per (token, kv head) for each quantized cache. `per` is per token
-    // for one cache (K or V); scales are also per token per kv head.
+    // K/V may use different formats: q8 K = 1 B, q6 K/V = 0.75 B, q4 V =
+    // 0.5 B, plus one f32 scale per 32 values for q4/q6 and one per (token,
+    // kv head) for q8. `per` is per token for one cache (K or V).
     {
         unsigned long long row = (unsigned long long)head_dim;
-        unsigned long long kb = kq ? row : row * 2;
-        unsigned long long vb = !vq ? row * 2 : (!strcmp(c->kv_v, "q4_0") ? (row + 1) / 2 : row);
+        int k6 = !strcmp(c->kv_k, "q6_0");
+        int v6 = !strcmp(c->kv_v, "q6_0");
+        int v4 = !strcmp(c->kv_v, "q4_0");
+        unsigned long long kb = !kq ? row * 2 : (k6 ? row * 3 / 4 : row);
+        unsigned long long vb = !vq ? row * 2 : (v6 ? row * 3 / 4 : (v4 ? (row + 1) / 2 : row));
         unsigned long long per = (unsigned long long)n_full * kvh * c->ctx;
         pl->kv_bytes = per * kb + per * vb;
-        if (kq) pl->kv_bytes += per * 4;
-        if (vq) pl->kv_bytes += per * 4 * (!strcmp(c->kv_v, "q4_0") ? head_dim / 32 : 1);
+        if (kq) pl->kv_bytes += per * 4 * (k6 ? head_dim / 32 : 1);
+        if (vq) pl->kv_bytes += per * 4 * ((v6 || v4) ? head_dim / 32 : 1);
     }
     if (p.conv_kernel > 0) {
         unsigned long long conv_dim = (unsigned long long)2 * p.d_state * p.n_group + p.d_inner;
