@@ -1,6 +1,7 @@
 #ifndef KLLM_CHAT_H
 #define KLLM_CHAT_H
 #include <stddef.h>
+#include <stdio.h>
 #include "runtime.h"
 
 // Chat rendering for the model's own ChatML dialect: tools go into a template
@@ -56,5 +57,9 @@ int chat_render_tool_call(char **out, const char *name, const char *args);
 int chat_prompt(const ChatMsg *msgs, int n, const ChatTool *tools, int ntools,
                 int dialect_qwen, int think, char *out, size_t cap);
 int chat_parse_tool_calls(const char *text, ChatToolCalls *out, char **clean);
+
+// Read one interactive message. Bracketed-paste blocks keep their newlines and
+// are submitted only by the Enter that follows the block.
+char *chat_read_message(FILE *in);
 
 #endif

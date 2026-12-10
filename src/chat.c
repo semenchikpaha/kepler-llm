@@ -376,6 +376,74 @@ ChatMode chat_mode_parse(const char *s) {
     return CHAT_MODE_NONE;
 }
 
+// Read one REPL message from `in`. A normal line is one message; a trailing
+// backslash continues it. Inside a bracketed-paste block
+// (ESC[200~ ... ESC[201~, enabled by the caller) newlines are literal, so a
+// pasted article is one message instead of one message per line. The Enter
+// after the block submits it.
+#define PASTE_BEGIN "\x1b[200~"
+#define PASTE_END   "\x1b[201~"
+
+char *chat_read_message(FILE *in) {
+    char *line = NULL;
+    size_t lcap = 0;
+    char *buf = NULL;
+    size_t n = 0, cap = 0;
+    int in_paste = 0;
+
+#define MSG_ADD(s, m) do { \
+        const char *_s = (s); size_t _m = (m); \
+        if (n + _m + 1 > cap) { \
+            size_t _c = (n + _m + 1) * 2; \
+            char *_p = realloc(buf, _c); \
+            if (!_p) { free(line); free(buf); return NULL; } \
+            buf = _p; cap = _c; \
+        } \
+        memcpy(buf + n, _s, _m); n += _m; buf[n] = 0; \
+    } while (0)
+
+    for (;;) {
+        ssize_t r = getline(&line, &lcap, in);
+        if (r < 0) break;                     // EOF or EINTR (caller checks)
+        while (r > 0 && (line[r - 1] == '\n' || line[r - 1] == '\r')) line[--r] = 0;
+
+        const char *pb = strstr(line, PASTE_BEGIN);
+        const char *pe = strstr(line, PASTE_END);
+        if (!in_paste && !pb && !pe) {
+            int cont = r > 0 && line[r - 1] == '\\';
+            if (cont) line[--r] = 0;
+            MSG_ADD(line, (size_t)r);
+            if (!cont) break;
+            MSG_ADD("\n", 1);
+            continue;
+        }
+
+        const char *p = line;
+        for (;;) {
+            const char *b = strstr(p, PASTE_BEGIN);
+            const char *e = strstr(p, PASTE_END);
+            const char *m;
+            int begin;
+            if (b && (!e || b < e)) { m = b; begin = 1; }
+            else if (e)             { m = e; begin = 0; }
+            else                    { MSG_ADD(p, strlen(p)); break; }
+            MSG_ADD(p, (size_t)(m - p));
+            in_paste = begin;
+            p = m + 6;
+        }
+        if (in_paste) MSG_ADD("\n", 1);
+        else break;   // the newline that delivered this line was Enter
+    }
+    free(line);
+    if (!buf) { buf = malloc(1); if (buf) buf[0] = 0; }
+    if (buf) {
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) n--;
+        buf[n] = 0;
+    }
+    return buf;
+#undef MSG_ADD
+}
+
 const char *chat_tool_call_end(ChatMode m) {
     return m == CHAT_MODE_QWEN ? "</tool_call>" : NULL;
 }

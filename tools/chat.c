@@ -3,6 +3,7 @@
 // No -p and a TTY on stdin => REPL with slash commands. With -p (or piped
 // stdin, unless --repl) it runs a single turn and exits.
 #include "clocksub.h"
+#include "chat.h"
 #include "runtime.h"
 #include "think.h"
 #include "config.h"
@@ -12,7 +13,6 @@
 #include <time.h>
 #include <unistd.h>
 #include <signal.h>
-#include <errno.h>
 
 static double now_ms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -88,7 +88,8 @@ static void help(void) {
       "  /session         show cumulative session stats\n"
       "  /reset /clear    drop the conversation (keeps settings)\n"
       "  /stats on|off    toggle the per-turn stats line\n"
-      "  (a line ending with \\ continues on the next line)\n");
+      "  (a line ending with \\ continues on the next line; a multi-line\n"
+      "   paste stays one message and Enter sends it)\n");
 }
 
 static void hist_clear(Chat *c) {
@@ -377,33 +378,35 @@ static int handle_cmd(Chat *c, char *line) {
     return 0;
 }
 
-// Read one message; a trailing backslash continues on the next line.
+// Read one message; the core reader understands bracketed-paste blocks, so a
+// pasted multi-line article is a single turn.
 static char *read_message(void) {
-    char *line = NULL; size_t lcap = 0;
-    char *buf = NULL; size_t n = 0, cap = 0;
-    for (;;) {
-        ssize_t r = getline(&line, &lcap, stdin);
-        if (r < 0) {
-            if (errno == EINTR && !g_intr) continue;   // spurious wakeup
-            break;
-        }
-        while (r > 0 && (line[r - 1] == '\n' || line[r - 1] == '\r')) line[--r] = 0;
-        int cont = (r > 0 && line[r - 1] == '\\');
-        if (cont) line[--r] = 0;
-        size_t add = (size_t)r + (cont ? 1 : 0);
-        if (n + add + 1 > cap) { cap = (n + add + 1) * 2; buf = realloc(buf, cap); }
-        if (!buf) break;
-        memcpy(buf + n, line, (size_t)r); n += (size_t)r;
-        if (cont) buf[n++] = '\n';
-        if (!cont) break;
+    return chat_read_message(stdin);
+}
+
+// Ask the terminal to wrap paste in ESC[200~ ... ESC[201~. Without this a
+// paste is indistinguishable from typing, and the line discipline submits every
+// pasted line on its own newline.
+static int g_paste_tty;
+
+static void paste_mode(int on) {
+    if (on && !(isatty(fileno(stdin)) && isatty(fileno(stdout)))) return;
+    g_paste_tty = on;
+    fputs(on ? "\x1b[?2004h" : "\x1b[?2004l", stdout);
+    fflush(stdout);
+}
+
+static void paste_mode_off(void) {
+    if (g_paste_tty) {
+        fputs("\x1b[?2004l", stdout);
+        fflush(stdout);
+        g_paste_tty = 0;
     }
-    free(line);
-    if (!buf) return NULL;                     // real EOF
-    buf[n] = 0;
-    return buf;                                // empty line is a valid message
 }
 
 static void repl(Chat *c) {
+    paste_mode(1);
+    atexit(paste_mode_off);
     printf("kepler-llm chat (%s, ctx %d). /help for commands, /exit to quit.\n",
            rt_gpu_active(c->rt) ? "gpu" : "cpu", rt_n_ctx(c->rt));
     for (;;) {
@@ -421,6 +424,7 @@ static void repl(Chat *c) {
         if (!pre) { printf("[prompt too long]\n"); free(line); continue; }
         int pt = 0, gt = 0; double pms = 0, gms = 0, ttfb = -1;
         char *asst = NULL;
+        printf("\nassistant: "); fflush(stdout);
         if (generate(c, pre, !c->raw, &asst, &pt, &pms, &gt, &gms, &ttfb)) {
             printf("\n[error: context full? use /reset]\n");
         } else {

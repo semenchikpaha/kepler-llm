@@ -1,5 +1,6 @@
 // test_chat — rendering of the Qwen ChatML prompt with tools, and parsing of
 // <tool_call> blocks back into JSON arguments. CPU only: no model or GPU.
+#define _GNU_SOURCE
 #include "chat.h"
 #include "think.h"
 #include <stdio.h>
@@ -24,8 +25,58 @@ static int count_of(const char *hay, const char *needle) {
     return n;
 }
 
-static void test_params(void) {
-    char *out = NULL;
+static char *read_input(const char *s) {
+    FILE *f = fmemopen((void *)s, strlen(s), "r");
+    if (!f) return NULL;
+    char *r = chat_read_message(f);
+    fclose(f);
+    return r;
+}
+
+static void test_read_message(void) {
+    char *m;
+
+    m = read_input("hello\n");
+    check(m && !strcmp(m, "hello"), "read: plain line");
+    free(m);
+
+    m = read_input("one\\\ntwo\n");
+    check(m && !strcmp(m, "one\ntwo"), "read: backslash continuation");
+    free(m);
+
+    m = read_input("\n");
+    check(m && !m[0], "read: empty line");
+    free(m);
+
+    // A bracketed paste keeps every internal newline and is submitted by the
+    // Enter after the end marker, not by the newlines inside the block.
+    m = read_input("\x1b[200~one\ntwo\n\x1b[201~\n");
+    check(m && !strcmp(m, "one\ntwo"), "read: paste with trailing newline");
+    free(m);
+
+    m = read_input("\x1b[200~one\ntwo\x1b[201~\n");
+    check(m && !strcmp(m, "one\ntwo"), "read: paste without trailing newline");
+    free(m);
+
+    m = read_input("say \x1b[200~one\ntwo\x1b[201~\n");
+    check(m && !strcmp(m, "say one\ntwo"), "read: typed prefix before paste");
+    free(m);
+
+    m = read_input("\x1b[200~a\r\nb\r\n\x1b[201~\n");
+    check(m && !strcmp(m, "a\nb"), "read: paste CRLF becomes LF");
+    free(m);
+
+    const char *two_msgs = "\x1b[200~a\nb\x1b[201~\nnext\n";
+    FILE *f = fmemopen((void *)two_msgs, strlen(two_msgs), "r");
+    char *first = f ? chat_read_message(f) : NULL;
+    char *second = f ? chat_read_message(f) : NULL;
+    if (f) fclose(f);
+    check(first && !strcmp(first, "a\nb") && second && !strcmp(second, "next"),
+          "read: message after paste");
+    free(first); free(second);
+}
+
+static void test_params(void) {    char *out = NULL;
     check(chat_render_tool_call(&out, "bash", "{\"command\":\"ls -la\",\"timeout\":5}") == 0,
           "render_tool_call: returns 0");
     check(contains(out, "<tool_call>\n<function=bash>\n"), "render_tool_call: opens block");
@@ -161,6 +212,7 @@ static void test_prompt(void) {
 }
 
 int main(void) {
+    test_read_message();
     test_params();
     test_parse();
     test_prompt();
