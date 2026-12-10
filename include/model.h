@@ -35,6 +35,7 @@ typedef struct {
     QTensor wqkv;                // [n_embd, 6144]
     QTensor wgate;               // [n_embd, 2048]
     float  *conv1d;              // [4][6144]
+    float  *conv1d_t;            // [4][6144] transposed: [k][c], vector-friendly
     float  *ssm_dt, *ssm_a;      // [16]
     // ssm_alpha/ssm_beta are stored fused and adjacent, so a single 2*rank
     // wide tensor can address both.

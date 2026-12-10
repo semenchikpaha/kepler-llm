@@ -340,6 +340,14 @@ int qw_load(QwModel *m, const char *path) {
             if (need_mat_into(m, tn("blk.%d.ssm_out.weight%s", il, ""), OW(QW_OWN_SSM_OUT), h->n_embd, value_dim)) return -1;
             L->w_ssm_out = *OW(QW_OWN_SSM_OUT);
             if (!L->conv1d || !L->ssm_dt || !L->ssm_a || !L->ssm_norm) return -1;
+            // Transposed copy [k][c] so the CPU conv is contiguous in c and
+            // vectorises; the GPU path keeps using the original layout.
+            L->conv1d_t = malloc((size_t)h->ssm_conv_kernel * conv_dim * 4);
+            if (!L->conv1d_t) return -1;
+            for (int c = 0; c < conv_dim; c++)
+                for (int k = 0; k < h->ssm_conv_kernel; k++)
+                    L->conv1d_t[(size_t)k * conv_dim + c] =
+                        L->conv1d[(size_t)c * h->ssm_conv_kernel + k];
         } else {
             int qdim = h->n_head * h->head_dim * 2;   // per head: q (D) | gate (D)
             int kdim = h->n_head_kv * h->head_dim;
@@ -410,7 +418,7 @@ void qw_free(QwModel *m) {
         QwLayer *L = &m->layers[il];
         free(L->attn_norm); free(L->post_attention_norm);
         if (L->is_recr) {
-            free(L->conv1d); free(L->ssm_dt); free(L->ssm_a); free(L->ssm_norm);
+            free(L->conv1d); free(L->conv1d_t); free(L->ssm_dt); free(L->ssm_a); free(L->ssm_norm);
         } else {
             free(L->q_norm); free(L->k_norm);
         }

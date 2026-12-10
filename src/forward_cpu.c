@@ -455,26 +455,27 @@ static void silu_mul(float *y, const float *x, const float *u, int n) {
 // Short causal depthwise conv over the per-channel history, then silu. The
 // tap loop is split from the branchy (k<hist) form and specialised for the
 // small kernels Qwen uses, so the compiler unrolls it.
-static void conv1d_apply(float *dst, const float *cur, const float *cs,
-                         const float *w, int CD, int K, int hist) {
+static void conv1d_apply(float *__restrict dst, const float *__restrict cur,
+                         const float *__restrict cs,
+                         const float *__restrict wt, int CD, int K, int hist) {
+    // wt is [K][CD] (wt[k*CD + c]): each kernel tap is a contiguous plane, so
+    // the loop vectorises. Summation order over k is unchanged -> the result
+    // is bit-identical to the [c][k]-interleaved version.
     if (K == 4) {
         const float *c0 = cs, *c1 = cs + CD, *c2 = cs + 2 * CD;
-        for (int c = 0; c < CD; c++) {
-            const float *wc = w + (size_t)c * 4;
-            dst[c] = wc[0] * c0[c] + wc[1] * c1[c] + wc[2] * c2[c]
-                   + wc[3] * cur[c];
-        }
+        const float *w0 = wt, *w1 = wt + CD, *w2 = wt + 2 * CD, *w3 = wt + 3 * CD;
+        for (int c = 0; c < CD; c++)
+            dst[c] = w0[c] * c0[c] + w1[c] * c1[c] + w2[c] * c2[c]
+                   + w3[c] * cur[c];
     } else if (K == 2) {
-        const float *c0 = cs;
-        for (int c = 0; c < CD; c++) {
-            const float *wc = w + (size_t)c * 2;
-            dst[c] = wc[0] * c0[c] + wc[1] * cur[c];
-        }
+        const float *w0 = wt, *w1 = wt + CD;
+        for (int c = 0; c < CD; c++)
+            dst[c] = w0[c] * cs[c] + w1[c] * cur[c];
     } else {
         for (int c = 0; c < CD; c++) {
-            const float *wc = w + (size_t)c * K;
-            float v = wc[hist] * cur[c];
-            for (int k = 0; k < hist; k++) v += wc[k] * cs[(size_t)k * CD + c];
+            float v = wt[(size_t)hist * CD + c] * cur[c];
+            for (int k = 0; k < hist; k++)
+                v += wt[(size_t)k * CD + c] * cs[(size_t)k * CD + c];
             dst[c] = v;
         }
     }
@@ -544,6 +545,43 @@ static void gdn_heads_run(int VH, const float *q, const float *k, const float *v
     GdnHeadsJob j = { q, k, v, decay, bt, gout, Sall, KD, ngroup };
     if (VH > 1 && par_threads() > 1) par_run(VH, gdn_heads_worker, &j);
     else for (int hh = 0; hh < VH; hh++) gdn_heads_worker(&j, hh);
+}
+
+// Chunk form: one task owns a head and scans all B tokens of the chunk in
+// order (head-outer, token-inner, the same order llama.cpp uses). The head's
+// state matrix (KD*KD floats, 64 KiB here) is touched B times back to back, so
+// it stays resident in L2 across the chunk instead of being re-read from DRAM
+// once per token. The recurrence per token is unchanged, so every output is
+// bit-identical to the per-token gdn_heads_run path.
+typedef struct {
+    const float *qkv;                 // [B][CD] rows: q | k | v
+    int CD, KEYD, KD, ngroup, B, VH;
+    const float *decay, *bt;          // [B][VH]
+    float *gout;                      // [B][VH*KD]
+    float *Sall;
+} GdnBJob;
+
+static void gdn_b_worker(void *arg, int hh) {
+    const GdnBJob *a = arg;
+    const int kg = hh % a->ngroup;
+    float *S = a->Sall + (size_t)hh * a->KD * a->KD;
+    for (int j = 0; j < a->B; j++) {
+        const float *base = a->qkv + (size_t)j * a->CD;
+        gdn_head_call(S, base + (size_t)kg * a->KD,
+                      base + a->KEYD + (size_t)kg * a->KD,
+                      base + 2 * (size_t)a->KEYD + (size_t)hh * a->KD,
+                      a->decay[(size_t)j * a->VH + hh],
+                      a->bt[(size_t)j * a->VH + hh], a->KD,
+                      a->gout + (size_t)j * (size_t)a->VH * a->KD + (size_t)hh * a->KD, 1);
+    }
+}
+
+static void gdn_heads_run_b(int VH, int B, const float *qkv, int CD, int KEYD,
+                            const float *decay, const float *bt, int KD,
+                            int ngroup, float *Sall, float *gout) {
+    GdnBJob a = { qkv, CD, KEYD, KD, ngroup, B, VH, decay, bt, gout, Sall };
+    if (VH > 1 && par_threads() > 1) par_run(VH, gdn_b_worker, &a);
+    else for (int hh = 0; hh < VH; hh++) gdn_b_worker(&a, hh);
 }
 
 static double prof_gemv, prof_total, prof_gdn, prof_conv, prof_attn, prof_norm, prof_ffn, prof_gdngpu, prof_cpugdn;
@@ -970,7 +1008,7 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token, int pos, 
             int hist = h->ssm_conv_kernel - 1;
             float *cout = qkv;  // reuse in place: compute into a temp first
             float *ctmp = malloc(CD * 4);
-            conv1d_apply(ctmp, qkv, cs, L->conv1d, CD,
+            conv1d_apply(ctmp, qkv, cs, L->conv1d_t, CD,
                          h->ssm_conv_kernel, hist);
             // shift history and store the raw current token
             for (int k = 0; k < hist - 1; k++)
@@ -1206,29 +1244,33 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
             float *ba  = malloc((size_t)B * BAM * 4);
             float *qn  = malloc((size_t)B * QD * 4);
             float *ctmp = malloc((size_t)CD * 4);
-            float *gout = malloc((size_t)QD * 4);
-            if (!qkv || !z || !ba || !qn || !ctmp || !gout) {
+            float *gout = malloc((size_t)B * QD * 4);
+            float *decay_b = malloc((size_t)B * VH * 4);
+            float *bt_b  = malloc((size_t)B * VH * 4);
+            if (!qkv || !z || !ba || !qn || !ctmp || !gout || !decay_b || !bt_b) {
                 free(qkv); free(z); free(ba); free(qn); free(ctmp); free(gout);
+                free(decay_b); free(bt_b);
                 goto done;
             }
             PROF_B_GEMV(qf_gemv_cpu_b(&L->wqkv, xn, B, qkv));
             PROF_B_GEMV(qf_gemv_cpu_b(&L->wgate, xn, B, z));
             PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ba, xn, B, ba));
+            // Pass 1: per-token conv (its state is sequential), decay/beta and
+            // the q/k l2 norms, all stored for the head-outer recurrence.
             for (int j = 0; j < B; j++) {
                 double _tconv = now_ms();
                 float *qk = qkv + (size_t)j * CD;
-                float *zj = z + (size_t)j * INN;
                 const float *baj = ba + (size_t)j * BAM;
                 float *cs = st->conv[il];
                 int hist = h->ssm_conv_kernel - 1;
-                conv1d_apply(ctmp, qk, cs, L->conv1d, CD,
+                conv1d_apply(ctmp, qk, cs, L->conv1d_t, CD,
                              h->ssm_conv_kernel, hist);
                 for (int k = 0; k < hist - 1; k++)
                     memcpy(cs + (size_t)k * CD, cs + (size_t)(k + 1) * CD, CD * 4);
                 if (hist > 0) memcpy(cs + (size_t)(hist - 1) * CD, qk, CD * 4);
                 memcpy(qk, ctmp, CD * 4);
 
-                float *q = qk, *k = qk + KEYD, *v = qk + 2 * KEYD;
+                float *q = qk, *k = qk + KEYD;
                 float alpha[64], beta[64], decay[64], bt[64];
                 for (int vv = 0; vv < VH; vv++) {
                     beta[vv]  = baj[2 * vv];
@@ -1239,32 +1281,43 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
                     float sp = a > 20.0f ? a : log1pf(expf(a));
                     decay[hh] = expf(sp * L->ssm_a[hh]);
                     bt[hh] = 1.0f / (1.0f + expf(-beta[hh]));
+                    decay_b[(size_t)j * VH + hh] = decay[hh];
+                    bt_b[(size_t)j * VH + hh] = bt[hh];
                 }
                 for (int hh = 0; hh < h->ssm_n_group; hh++) {
                     l2norm(q + hh * KD, KD, h->eps);
                     l2norm(k + hh * KD, KD, h->eps);
                 }
                 prof_b_conv += now_ms() - _tconv;
+            }
+            // Pass 2: head-outer recurrence over the whole chunk (each head's
+            // state stays hot in L2 across the B tokens).
+            {
                 const double _tgdn = now_ms();
-                gdn_heads_run(VH, q, k, v, decay, bt, KD, h->ssm_n_group,
-                              st->gdn[il], gout);
+                gdn_heads_run_b(VH, B, qkv, CD, KEYD, decay_b, bt_b, KD,
+                                h->ssm_n_group, st->gdn[il], gout);
                 prof_b_gdn += now_ms() - _tgdn;
+            }
+            // Pass 3: per-token gated norm -> w_ssm_out input.
+            for (int j = 0; j < B; j++) {
                 double _tsn = now_ms();
-                memcpy(q, gout, (size_t)QD * 4);
+                float *zj = z + (size_t)j * INN;
+                const float *gj = gout + (size_t)j * QD;
                 for (int hh = 0; hh < VH; hh++) {
-                    float *oh = q + hh * KD, *zh = zj + hh * KD;
+                    const float *oh = gj + hh * KD, *zh = zj + hh * KD;
                     double ss = 0;
                     for (int i = 0; i < KD; i++) ss += (double)oh[i] * oh[i];
                     float inv = 1.0f / sqrtf((float)(ss / KD) + h->eps);
                     silu_array(ctmp, zh, KD);
+                    float *dst = qn + (size_t)j * QD + hh * KD;
                     for (int i = 0; i < KD; i++)
-                        oh[i] = oh[i] * inv * L->ssm_norm[i] * ctmp[i];
+                        dst[i] = oh[i] * inv * L->ssm_norm[i] * ctmp[i];
                 }
-                memcpy(qn + (size_t)j * QD, q, (size_t)QD * 4);
                 prof_b_ssmn += now_ms() - _tsn;
             }
             PROF_B_GEMV(qf_gemv_cpu_b(&L->w_ssm_out, qn, B, attn));
             free(qkv); free(z); free(ba); free(qn); free(ctmp); free(gout);
+            free(decay_b); free(bt_b);
         } else {
             float *qg = malloc((size_t)B * H * D * 2 * 4);
             float *kk = malloc((size_t)B * KVH * D * 4);
