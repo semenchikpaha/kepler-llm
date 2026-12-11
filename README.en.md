@@ -262,6 +262,21 @@ in the bottom bar, or `kepler chat --settings` with no model loaded.
 modes. Mouse capture is off by default, so text selects and copies with a
 normal drag; `Ctrl+O` toggles capture for the session, and `PgUp`/`PgDn`
 scroll the transcript.
+
+The context compacts itself: when `compact_pct` percent of the window is used
+(90 by default), the chat folds older turns into a short digest, keeps the
+latest messages verbatim and rebuilds the KV state once. The digest is
+extractive, not a model summary, so it is deterministic and cannot make a
+small model invent a fact. `/compact` compacts on demand, `/set compact off`
+disables the automatic pass, and `/set compact_pct 95` moves the threshold.
+
+In `agent` mode, external tools can be added over MCP (Model Context
+Protocol). Servers live in `~/.config/kepler/mcp.conf`, one line per server:
+`name command` (stdio) or `name http://host:port/path` (Streamable HTTP).
+MCP stays off until the file exists; every call asks for confirmation like
+`write_file`. `/mcp` shows the state, `/mcp tools` lists the tools, and
+`/mcp reload` re-reads the config.
+
 See [docs/kepler-cli.md](docs/kepler-cli.md).
 
 ### systemd user service
@@ -331,8 +346,9 @@ same machine).
   values: ~14% fewer KV bytes than Q8_0, at a small prefill/decode cost and
   only on the GPU path (hd=256).
 - Tokenizer, sampler, JSON grammar, embeddings.
-- Interactive chat with `chat`/`agent`/`plan` modes, local tools, a separate
-  settings file, mouse support and desktop launchers.
+- Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP
+  servers, automatic context compaction, a separate settings file, mouse
+  support and desktop launchers.
 - OpenAI-compatible HTTP endpoints: `GET /v1/models`, and
   `POST /v1/chat/completions` with stream and `tools` (function calling in
   the model's own chat template).
@@ -351,7 +367,8 @@ What works today:
 - Qwen3.5-0.8B/2B in GGUF (Q4/Q5/Q6/Q8) on GPU, CPU, or hybrid when weights
   do not fit in VRAM;
 - `serve` as an OpenAI/Ollama-compatible endpoint for scripts and apps;
-- `kepler chat` with chat/agent/plan modes, model picker, history and settings;
+- `kepler chat` with chat/agent/plan modes, model picker, history, settings,
+  MCP tools and automatic context compaction;
 - quality gates: `make test` compares logits with llama.cpp, with separate
   tests for quants, offload, long context and HTTP.
 
@@ -364,9 +381,10 @@ Where it is still rough:
   tests remain your responsibility.
 
 The project is moving, not frozen: CI builds it, runs the CPU tests and
-`make memcheck`; recent work added the full-screen chat, serialised model
-loads, a safer VRAM plan and a split of the heavy modules. See
-[docs/history.md](docs/history.md) for the changelog and reproducible numbers.
+`make memcheck`; recent work added the full-screen chat, MCP servers,
+automatic context compaction, serialised model loads, a safer VRAM plan and a
+split of the heavy modules. See [docs/history.md](docs/history.md) for the
+changelog and reproducible numbers.
 
 Validated against llama.cpp tensor dumps on the same GGUF and prompt:
 

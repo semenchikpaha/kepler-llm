@@ -68,7 +68,7 @@ MCP_OBJ := src/mcp.o
 LIB_OBJ := $(SRC_MODEL:.c=.pic.o) $(SRC_CORE:.c=.pic.o) src/kepler.pic.o
 LIB_SO  := lib/libkepler.so
 LIB_A   := lib/libkepler.a
-LIB_VERSION := 0.1.4.1
+LIB_VERSION := 0.1.5
 KEPLER_PC   := lib/pkgconfig/kepler.pc
 
 FMTS    := q4 q4k q5k q6k q8
