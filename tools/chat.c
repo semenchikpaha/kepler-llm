@@ -75,8 +75,10 @@ static void ui_write_out(const char *s, size_t n);
 static void ui_stream(CuiStyle st, const char *s, size_t n);
 
 // Format into the transcript. Without the UI this is plain stdout, so pipes,
-// one-shot prompts and --settings keep their old behaviour.
-static int chat_printf(const char *fmt, ...) {
+// one-shot prompts and --settings keep their old behaviour. Named chat_log()
+// instead of redefining standard printf: the macro was easy to miss when
+// reading the file and would silently change any future call here.
+static int chat_log(const char *fmt, ...) {
     va_list ap, ap2;
     va_start(ap, fmt);
     va_copy(ap2, ap);
@@ -94,7 +96,6 @@ static int chat_printf(const char *fmt, ...) {
     }
     return n;
 }
-#define printf chat_printf
 
 typedef struct {
     Runtime *rt;
@@ -157,11 +158,11 @@ static void mode_switch(Chat *c, int m) {
     snprintf(c->cfg.mode, sizeof c->cfg.mode, "%s", mode_name(m));
     mode_bind(c);
     if (c->started && c->n_hist > 0) c->mode_dirty = 1;
-    printf("[%s=%s; %s]\n",
+    chat_log("[%s=%s; %s]\n",
            trc("mode", "режим"), mode_name(m),
            trc("conversation kept", "контекст сохранён"));
     if (c->raw)
-        printf("[%s]\n", trc("note: /raw off is required for tool calls",
+        chat_log("[%s]\n", trc("note: /raw off is required for tool calls",
                              "примечание: для инструментов нужен /raw off"));
 }
 
@@ -171,7 +172,7 @@ static void warn_budget(Chat *c) {
     if (c->warned_budget || c->mode == MODE_CHAT || c->raw) return;
     if (c->npred > 0 && c->npred < 128) {
         c->warned_budget = 1;
-        printf("[n_predict=%d %s]\n", c->npred,
+        chat_log("[n_predict=%d %s]\n", c->npred,
                trc("is too small for tool calls; /n 512 recommended",
                    "мало для вызова инструментов; рекомендуем /n 512"));
     }
@@ -263,7 +264,7 @@ static int model_picker_startup(const char *dir, const char *current,
 
 static void help(void) {
     if (g_lang_ru) {
-        printf(
+        chat_log(
           "команды (с префиксом /):\n"
           "  /help            эта справка\n"
           "  /exit /quit      выйти\n"
@@ -295,7 +296,7 @@ static void help(void) {
           "  многострочная вставка остаётся одним сообщением. Стрелки — история.\n");
         return;
     }
-    printf(
+    chat_log(
       "commands (prefix with /):\n"
       "  /help            this help\n"
       "  /exit /quit      leave\n"
@@ -666,7 +667,7 @@ static void reexec_self(Chat *c, const char *model, int ctx) {
     fflush(stdout); fflush(stderr);
     execv(g_exe, (char *const *)av);
     perror(g_exe);
-    printf("[reload failed]\n");
+    chat_log("[reload failed]\n");
 }
 
 static void jesc(FILE *f, const char *s) {
@@ -705,14 +706,14 @@ static void save_chat(Chat *c, const char *path) {
     }
     fputs("]}\n", f);
     fclose(f);
-    printf("[saved %s (%d messages)]\n", path, c->n_hist);
+    chat_log("[saved %s (%d messages)]\n", path, c->n_hist);
 }
 
 static void session_stats(Chat *c) {
-    printf("[session] turns=%d read=%ld tok decode=%ld tok wall=%.1f s",
+    chat_log("[session] turns=%d read=%ld tok decode=%ld tok wall=%.1f s",
            c->turns, c->tot_read, c->tot_gen, c->tot_ms / 1000.0);
-    if (c->tot_dec_ms > 0) printf(" avg decode=%.1f tok/s", 1000.0 * c->tot_gen / c->tot_dec_ms);
-    printf("\n");
+    if (c->tot_dec_ms > 0) chat_log(" avg decode=%.1f tok/s", 1000.0 * c->tot_gen / c->tot_dec_ms);
+    chat_log("\n");
 }
 
 static void open_settings(Chat *c) {
@@ -720,7 +721,7 @@ static void open_settings(Chat *c) {
     chatc_user_path(path, sizeof path);
     if (!g_raw_on) {
         chatc_print(stdout, &c->cfg);
-        printf("[config: %s]\n", path);
+        chat_log("[config: %s]\n", path);
         return;
     }
     cfg_from_chat(c);
@@ -737,16 +738,16 @@ static void open_settings(Chat *c) {
         const char *m = reload_model ? c->cfg.model : c->model;
         int nc = reload_ctx ? c->cfg.ctx : c->ctx;
         if (reload_model && reload_ctx)
-            printf("[%s %s, ctx %d ...]\n", trc("reloading", "перезапуск"), m, nc);
+            chat_log("[%s %s, ctx %d ...]\n", trc("reloading", "перезапуск"), m, nc);
         else if (reload_model)
-            printf("[%s %s ...]\n", trc("reloading with", "перезапуск с"), m);
+            chat_log("[%s %s ...]\n", trc("reloading with", "перезапуск с"), m);
         else
-            printf("[%s ctx %d ...]\n", trc("reloading with", "перезапуск с"), nc);
+            chat_log("[%s ctx %d ...]\n", trc("reloading with", "перезапуск с"), nc);
         reexec_self(c, m, nc);
     }
     chat_apply_cfg(c);
     if (ui_on()) cui_redraw(g_cui);
-    printf("[%s %s%s; %s]\n", trc("settings", "настройки"),
+    chat_log("[%s %s%s; %s]\n", trc("settings", "настройки"),
            changed ? trc("updated", "обновлены") : trc("unchanged", "без изменений"),
            saved ? trc(", saved", ", сохранены") : "", path);
 }
@@ -759,39 +760,39 @@ static int handle_cmd(Chat *c, char *line) {
     else if (!strcmp(cmd, "help")) help();
     else if (!strcmp(cmd, "reset") || !strcmp(cmd, "clear")) {
         rt_reset(c->rt); c->started = 0; c->mode_dirty = 0; hist_clear(c);
-        printf("[context reset]\n");
+        chat_log("[context reset]\n");
     } else if (!strcmp(cmd, "sys")) {
         free(c->sys); c->sys = *arg ? strdup(arg) : NULL;
         rt_reset(c->rt); c->started = 0; c->mode_dirty = 0; hist_clear(c);
-        printf("[system %s; context reset]\n", c->sys ? "set" : "cleared");
+        chat_log("[system %s; context reset]\n", c->sys ? "set" : "cleared");
     } else if (!strcmp(cmd, "model")) {
         if (!*arg) {
             char chosen[1024];
             if (model_picker(c, chosen, sizeof chosen)) {
                 if (same_model(chosen, c->model)) {
-                    printf("[%s %s]\n", trc("already using", "уже используется"), c->model);
+                    chat_log("[%s %s]\n", trc("already using", "уже используется"), c->model);
                 } else {
                     snprintf(c->cfg.model, sizeof c->cfg.model, "%s", chosen);
                     chatc_save(&c->cfg);
-                    printf("[%s %s ...]\n", trc("reloading with", "перезапуск с"), chosen);
+                    chat_log("[%s %s ...]\n", trc("reloading with", "перезапуск с"), chosen);
                     reexec_self(c, chosen, c->ctx);
                 }
             }
         } else if (same_model(arg, c->model)) {
-            printf("[%s %s]\n", trc("already using", "уже используется"), c->model);
+            chat_log("[%s %s]\n", trc("already using", "уже используется"), c->model);
         } else {
-            printf("[%s %s ...]\n", trc("reloading with", "перезапуск с"), arg);
+            chat_log("[%s %s ...]\n", trc("reloading with", "перезапуск с"), arg);
             reexec_self(c, arg, c->ctx);
         }
     } else if (!strcmp(cmd, "ctx")) {
         int v = atoi(arg);
         if (v > 1 && v == c->ctx) {
-            printf("[ctx %s %d]\n", trc("already", "уже"), c->ctx);
+            chat_log("[ctx %s %d]\n", trc("already", "уже"), c->ctx);
         } else if (v > 1) {
-            printf("[%s ctx %d ...]\n", trc("reloading with", "перезапуск с"), v);
+            chat_log("[%s ctx %d ...]\n", trc("reloading with", "перезапуск с"), v);
             reexec_self(c, c->model, v);
         } else {
-            printf("[usage: /ctx <tokens>]\n");
+            chat_log("[usage: /ctx <tokens>]\n");
         }
     } else if (!strcmp(cmd, "lang")) {
         if (!strcmp(arg, "en") || !strcmp(arg, "ru")) {
@@ -799,9 +800,9 @@ static int handle_cmd(Chat *c, char *line) {
             g_lang_ru = !strcmp(arg, "ru");
             if (ui_on()) cui_set_lang(g_cui, arg);
             chatc_save(&c->cfg);
-            printf("[%s=%s]\n", trc("language", "язык"), arg);
+            chat_log("[%s=%s]\n", trc("language", "язык"), arg);
         } else {
-            printf("[usage: /lang en|ru]\n");
+            chat_log("[usage: /lang en|ru]\n");
         }
     } else if (!strcmp(cmd, "save")) {
         save_chat(c, arg);
@@ -824,7 +825,7 @@ static int handle_cmd(Chat *c, char *line) {
         char path[1024] = "";
         chatc_user_path(path, sizeof path);
         if (!key[0]) {
-            printf("[usage: /set key value]  keys: mode temp top_k top_p min_p "
+            chat_log("[usage: /set key value]  keys: mode temp top_k top_p min_p "
                    "repeat repeat_last n_predict think greedy stats allow_tools "
                    "max_steps mouse model ctx seed lang\n");
             return 0;
@@ -833,68 +834,68 @@ static int handle_cmd(Chat *c, char *line) {
         // the one key just changed does not revert them.
         cfg_from_chat(c);
         if (chatc_set(&c->cfg, key, val) != 0) {
-            printf("[unknown key or bad value: %s]\n", key);
+            chat_log("[unknown key or bad value: %s]\n", key);
         } else {
             if (!strcmp(key, "model") || !strcmp(key, "ctx")) {
-                printf("[%s=%s; takes effect on the next start]\n", key, val);
+                chat_log("[%s=%s; takes effect on the next start]\n", key, val);
             } else {
                 chat_apply_cfg(c);
-                printf("[%s=%s]\n", key, val);
+                chat_log("[%s=%s]\n", key, val);
             }
-            if (chatc_save(&c->cfg) == 0) printf("[saved to %s]\n", path);
-            else printf("[could not write %s]\n", path);
+            if (chatc_save(&c->cfg) == 0) chat_log("[saved to %s]\n", path);
+            else chat_log("[could not write %s]\n", path);
         }
     } else if (!strcmp(cmd, "mode")) {
         int m = !strcmp(arg, "agent") ? MODE_AGENT
               : !strcmp(arg, "plan") ? MODE_PLAN
               : !strcmp(arg, "chat") ? MODE_CHAT : -1;
         if (m < 0) {
-            printf("[usage: /mode chat|agent|plan]\n");
+            chat_log("[usage: /mode chat|agent|plan]\n");
         } else if (m == c->mode) {
-            printf("[mode=%s]\n", mode_name(m));
+            chat_log("[mode=%s]\n", mode_name(m));
         } else {
             mode_switch(c, m);
         }
     } else if (!strcmp(cmd, "n")) {
-        c->npred = atoi(arg); printf("[num_predict=%d]\n", c->npred);
+        c->npred = atoi(arg); chat_log("[num_predict=%d]\n", c->npred);
     } else if (!strcmp(cmd, "temp")) {
         c->sp.temp = (float)atof(arg); c->greedy = 0;
-        printf("[temperature=%.2f]\n", c->sp.temp);
+        chat_log("[temperature=%.2f]\n", c->sp.temp);
     } else if (!strcmp(cmd, "topk")) {
-        c->sp.top_k = atoi(arg); printf("[top_k=%d]\n", c->sp.top_k);
+        c->sp.top_k = atoi(arg); chat_log("[top_k=%d]\n", c->sp.top_k);
     } else if (!strcmp(cmd, "topp")) {
-        c->sp.top_p = (float)atof(arg); printf("[top_p=%.2f]\n", c->sp.top_p);
+        c->sp.top_p = (float)atof(arg); chat_log("[top_p=%.2f]\n", c->sp.top_p);
     } else if (!strcmp(cmd, "minp")) {
-        c->sp.min_p = (float)atof(arg); printf("[min_p=%.2f]\n", c->sp.min_p);
+        c->sp.min_p = (float)atof(arg); chat_log("[min_p=%.2f]\n", c->sp.min_p);
     } else if (!strcmp(cmd, "repeat")) {
-        c->sp.repeat_penalty = (float)atof(arg); printf("[repeat_penalty=%.2f]\n", c->sp.repeat_penalty);
+        c->sp.repeat_penalty = (float)atof(arg); chat_log("[repeat_penalty=%.2f]\n", c->sp.repeat_penalty);
     } else if (!strcmp(cmd, "repeat-n")) {
-        c->sp.repeat_last = atoi(arg); printf("[repeat_last=%d]\n", c->sp.repeat_last);
+        c->sp.repeat_last = atoi(arg); chat_log("[repeat_last=%d]\n", c->sp.repeat_last);
     } else if (!strcmp(cmd, "seed")) {
         c->sp.seed = strtoull(arg, NULL, 10);
         rt_seed(c->rt, c->sp.seed);
-        printf("[seed=%llu]\n", (unsigned long long)c->sp.seed);
+        chat_log("[seed=%llu]\n", (unsigned long long)c->sp.seed);
     } else if (!strcmp(cmd, "think")) {
         c->think = !strcmp(arg, "on") || !strcmp(arg, "1");
         if (c->think && c->raw) {
             c->think = 0;
-            printf("[think unavailable in raw mode]\n");
+            chat_log("[think unavailable in raw mode]\n");
         } else {
-            printf("[think=%s]\n", c->think ? "on" : "off");
+            chat_log("[think=%s]\n", c->think ? "on" : "off");
         }
     } else if (!strcmp(cmd, "greedy")) {
         c->greedy = !strcmp(arg, "on") || !strcmp(arg, "1");
         if (c->greedy) c->sp.temp = 0.0f;
-        printf("[greedy=%s]\n", c->greedy ? "on" : "off");
+        chat_log("[greedy=%s]\n", c->greedy ? "on" : "off");
     } else if (!strcmp(cmd, "raw")) {
         c->raw = !strcmp(arg, "on") || !strcmp(arg, "1");
-        if (c->raw && c->think) { c->think = 0; printf("[think off: raw mode]\n"); }
-        printf("[raw=%s]\n", c->raw ? "on" : "off");
+        if (c->raw && c->think) { c->think = 0; chat_log("[think off: raw mode]\n"); }
+        chat_log("[raw=%s]\n", c->raw ? "on" : "off");
     } else if (!strcmp(cmd, "stats")) {
         c->stats_on = !strcmp(arg, "on") || !strcmp(arg, "1");
-        printf("[stats=%s]\n", c->stats_on ? "on" : "off");
+        chat_log("[stats=%s]\n", c->stats_on ? "on" : "off");
     } else {
-        printf("unknown command /%s (try /help)\n", cmd);
+        chat_log("unknown command /%s (try /help)\n", cmd);
     }
     return 0;
 }
@@ -1335,10 +1336,10 @@ static char *read_message_tty(Chat *c, const char *prompt) {
             c->cfg.mouse = !c->cfg.mouse;
             mouse_set(c->cfg.mouse);
             if (c->cfg.mouse)
-                printf("[mouse on: wheel scrolls, click moves the cursor; "
+                chat_log("[mouse on: wheel scrolls, click moves the cursor; "
                        "Shift+drag selects text]\n");
             else
-                printf("[mouse off: drag selects text; Ctrl+O turns it back on; "
+                chat_log("[mouse off: drag selects text; Ctrl+O turns it back on; "
                        "/set mouse off keeps this]\n");
             continue;
         }
@@ -1748,15 +1749,15 @@ static int pick_menu(int allow_mouse, char *out, size_t cap) {
 static int model_picker(Chat *c, char *out, size_t cap) {
     int n = pick_scan(c->model_dir, c->model);
     if (n < 1) {
-        printf("[no *.gguf in %s; use `kepler pull` or /model PATH]\n",
+        chat_log("[no *.gguf in %s; use `kepler pull` or /model PATH]\n",
                c->model_dir[0] ? c->model_dir : "~/models");
         return 0;
     }
     if (!ui_on() || !g_raw_on) {
-        printf("[models in %s]\n", c->model_dir[0] ? c->model_dir : "~/models");
+        chat_log("[models in %s]\n", c->model_dir[0] ? c->model_dir : "~/models");
         for (int i = 0; i < n; i++)
-            printf("  %2d) %s\n", i + 1, g_pick[i].name);
-        printf("[use /model PATH to choose one]\n");
+            chat_log("  %2d) %s\n", i + 1, g_pick[i].name);
+        chat_log("[use /model PATH to choose one]\n");
         return 0;
     }
     int ok = pick_menu(c->cfg.mouse, out, cap);
@@ -1916,14 +1917,14 @@ static int approve_tool(Chat *c, int idx, const char *name) {
     if (c->allow_tools) return 1;
     if (idx >= 0 && idx < 32 && (c->approved & (1u << idx))) return 1;
     if (!g_raw_on) {
-        printf("  denied: %s needs approval and there is no TTY (use --allow-tools)\n", name);
+        chat_log("  denied: %s needs approval and there is no TTY (use --allow-tools)\n", name);
         return 0;
     }
 
     char q[280];
     snprintf(q, sizeof q, "allow %s?  [y]es / [n]o / [a]lways", name);
     if (ui_on()) cui_set_ask(g_cui, q);
-    else { printf("  %s: ", q); fflush(stdout); }
+    else { chat_log("  %s: ", q); fflush(stdout); }
     int ok = 0, always = 0;
     for (;;) {
         unsigned char k = 0;
@@ -1945,7 +1946,7 @@ static int approve_tool(Chat *c, int idx, const char *name) {
                          always ? " (always)" : "");
         else cui_note(g_cui, CUI_NOTE, "\xe2\x9c\x97 denied %s", name);
     } else {
-        printf("%s\n", ok ? (always ? "always" : "yes") : "no");
+        chat_log("%s\n", ok ? (always ? "always" : "yes") : "no");
     }
     return ok;
 }
@@ -1955,7 +1956,7 @@ static int approve_tool(Chat *c, int idx, const char *name) {
 static void run_turn(Chat *c, const char *line) {
     warn_budget(c);
     char *pre = make_turn_prompt(c, line, !c->started);
-    if (!pre) { printf("[prompt too long]\n"); return; }
+    if (!pre) { chat_log("[prompt too long]\n"); return; }
     hist_push(c, "user", line);
     ui_user_message(line);
 
@@ -1975,7 +1976,7 @@ static void run_turn(Chat *c, const char *line) {
         mouse_set(0);
         if (generate(c, pre, !c->raw, 1, hold_markup, &asst, &shown,
                      &pt, &pms, &gt, &gms, &tf)) {
-            printf("[error: context full? use /reset]\n");
+            chat_log("[error: context full? use /reset]\n");
             free(asst); free(pre);
             if (ui_on()) cui_break(g_cui);
             print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
@@ -2003,9 +2004,9 @@ static void run_turn(Chat *c, const char *line) {
                 const char *raw = asst ? asst : "";
                 size_t total = strlen(raw);
                 if (shown < total) raw += shown;
-                printf("[%s]\n", trc("tool call was not complete (increase /n and retry)",
+                chat_log("[%s]\n", trc("tool call was not complete (increase /n and retry)",
                                      "вызов инструмента оборван (увеличьте /n и повторите)"));
-                printf("%.800s\n", raw);
+                chat_log("%.800s\n", raw);
             }
             chat_tool_calls_free(&tc);
             free(asst);
@@ -2014,8 +2015,8 @@ static void run_turn(Chat *c, const char *line) {
         free(asst);
 
         if (final_step || g_intr) {
-            if (g_intr) printf("[interrupted]\n");
-            else printf("[tool budget exhausted; not running more calls]\n");
+            if (g_intr) chat_log("[interrupted]\n");
+            else chat_log("[tool budget exhausted; not running more calls]\n");
             chat_tool_calls_free(&tc);
             break;
         }
@@ -2026,7 +2027,7 @@ static void run_turn(Chat *c, const char *line) {
         int nres = 0;
         if (!results || !tmsgs) {
             free(results); free(tmsgs); chat_tool_calls_free(&tc);
-            printf("[out of memory]\n");
+            chat_log("[out of memory]\n");
             break;
         }
         for (int i = 0; i < tc.n; i++) {
@@ -2072,7 +2073,7 @@ static void run_turn(Chat *c, const char *line) {
         int stop_after = g_intr || rounds >= c->max_steps;
         if (stop_after) {
             if (g_intr) {
-                printf("[interrupted]\n");
+                chat_log("[interrupted]\n");
             } else {
                 const char *note =
                     "[tool budget for this turn is exhausted; answer the user now "
@@ -2092,7 +2093,7 @@ static void run_turn(Chat *c, const char *line) {
         pre = make_tool_prompt(c, tmsgs, nres);
         for (int i = 0; i < nres; i++) free(results[i]);
         free(results); free(tmsgs);
-        if (!pre) { printf("[tool response too long]\n"); break; }
+        if (!pre) { chat_log("[tool response too long]\n"); break; }
         if (g_intr) break;
     }
 
@@ -2136,11 +2137,11 @@ static void repl(Chat *c) {
     if (tty) mouse_set(c->cfg.mouse);
 
     if (!tty) {
-        printf("kepler-llm chat (%s, ctx %d, mode %s). /help for commands, /exit to quit.\n",
+        chat_log("kepler-llm chat (%s, ctx %d, mode %s). /help for commands, /exit to quit.\n",
                rt_gpu_active(c->rt) ? "gpu" : "cpu", rt_n_ctx(c->rt), mode_name(c->mode));
     }
     for (;;) {
-        if (!tty) printf("\n");
+        if (!tty) chat_log("\n");
         char *line = read_message(c, mode_prompt(c->mode), tty);
         if (!line) {
             if (g_intr) { g_intr = 0; continue; }
@@ -2302,16 +2303,16 @@ int main(int argc, char **argv) {
         chatc_user_path(path, sizeof path);
         if (!term_raw()) {
             chatc_print(stdout, &g);
-            printf("[config: %s]\n", path);
+            chat_log("[config: %s]\n", path);
             return 0;
         }
-        printf("%s\n", trc("kepler-llm settings", "настройки kepler-llm"));
+        chat_log("%s\n", trc("kepler-llm settings", "настройки kepler-llm"));
         int saved = 0;
         int changed = settings_panel(&g, NULL, &saved);
         mouse_set(0);
         if (changed && !saved) saved = chatc_save(&g) == 0;
         term_restore();
-        printf("[%s %s%s; %s]\n", trc("settings", "настройки"),
+        chat_log("[%s %s%s; %s]\n", trc("settings", "настройки"),
                changed ? trc("updated", "обновлены") : trc("unchanged", "без изменений"),
                saved ? trc(", saved", ", сохранены") : "", path);
         return 0;
@@ -2388,7 +2389,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "generation failed (context full?)\n");
             exit_code = 1;
         } else {
-            printf("\n");
+            chat_log("\n");
             print_stats(&c, pt, pms, gt, gms, ttfb);
         }
         free(asst); free(pre); free(text);

@@ -432,7 +432,8 @@ std::string out = s.generate(ids, kepler::sample_params(0.0f), 16);
 ```
 
 `make test` runs `tests/test_kepler_cpp` (no GPU or model required), and
-`make install` ships the header next to `kepler.h`.
+`make install` ships the header next to `kepler.h`. `make memcheck` runs the
+fast CPU tests under valgrind (used in CI; install valgrind to run it locally).
 
 ## Documentation
 

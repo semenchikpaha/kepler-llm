@@ -10,8 +10,14 @@
 #include <time.h>
 #include "clocksub.h"
 
-typedef int CUresult; typedef int CUdevice; typedef void *CUcontext;
-typedef void *CUmodule; typedef void *CUfunction; typedef unsigned long long CUdeviceptr;
+typedef int CUresult; typedef int CUdevice;
+// Opaque driver handles. The typedefs above used to be void*, which let a
+// CUmodule be passed where a CUfunction was expected; distinct struct tags
+// make those mix-ups a compiler error without pulling in the CUDA headers.
+typedef struct CUctx_st *CUcontext;
+typedef struct CUmod_st *CUmodule;
+typedef struct CUfunc_st *CUfunction;
+typedef unsigned long long CUdeviceptr;
 
 static void *culib;
 static char errbuf[256];
@@ -44,7 +50,9 @@ static int g_inited;
 static int g_driver_loaded;
 
 // ---- optional stream / graph support (CUDA 11+) -------------------------
-typedef void *CUstream; typedef void *CUgraph; typedef void *CUgraphExec;
+typedef struct CUstream_st *CUstream;
+typedef struct CUgraph_st *CUgraph;
+typedef struct CUgraphexec_st *CUgraphExec;
 static CUstream (*cuStreamCreate)(CUstream*, unsigned);
 static CUresult (*cuStreamDestroy)(CUstream);
 static CUresult (*cuStreamSynchronize)(CUstream);

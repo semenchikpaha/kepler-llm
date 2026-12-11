@@ -68,6 +68,11 @@ typedef struct {
     QwHparams hp;
     float  *tok_embd_f32;   // dequantized row cache is expensive; keep tensor
     QTensor **gq_wq;         // [n_layer] x QW_OWN_SLOTS owned matrices
+    // Loader slot for one repacked tensor. Ownership moves out of it into a
+    // destination in the same call and the slot is cleared; keeping it in the
+    // model (rather than a file-static) makes its lifetime explicit and lets
+    // qw_free() release a partial load.
+    QTensor scratch;
     QTensor tok_embd;       // [n_embd, n_vocab] (Q6_K usually)
     QTensor output;         // untied LM head [n_embd, n_vocab], optional
     int     has_output;     // 1 when output.weight is present and distinct

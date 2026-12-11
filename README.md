@@ -427,7 +427,8 @@ std::string out = s.generate(ids, kepler::sample_params(0.0f), 16);
 ```
 
 `make test` запускает `tests/test_kepler_cpp` (без GPU и модели), а
-`make install` кладёт заголовок рядом с `kepler.h`.
+`make install` кладёт заголовок рядом с `kepler.h`. `make memcheck` гоняет
+быстрые CPU-тесты под valgrind (в CI; локально нужен установленный valgrind).
 
 ## Документация
 

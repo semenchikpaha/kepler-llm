@@ -8,17 +8,17 @@
 static QTensor *need_mat(QwModel *m, const char *name, int *M, int *K) {
     GgufTensor *t = gguf_find(&m->gguf, name);
     if (!t) { fprintf(stderr, "missing tensor %s\n", name); return NULL; }
-    // One static slot, released before every refill.  Callers either hand its
-    // buffers to a destination (need_mat_into, which clears the slot) or must
-    // copy the struct before the next call.
-    static QTensor tmp;
-    qf_free(&tmp);
+    // One slot per model, released before every refill.  Callers either hand
+    // its buffers to a destination (need_mat_into, which clears the slot) or
+    // must copy the struct before the next call.
+    QTensor *tmp = &m->scratch;
+    qf_free(tmp);
     int k = (int)t->dims[0];
     int r = t->nd > 1 ? (int)t->dims[1] : 1;
-    if (qf_repack(&tmp, t->type, gguf_tensor_data(&m->gguf, t), r, k)) return NULL;
+    if (qf_repack(tmp, t->type, gguf_tensor_data(&m->gguf, t), r, k)) return NULL;
     if (M) *M = r;
     if (K) *K = k;
-    return &tmp;
+    return tmp;
 }
 
 static float *need_f32(QwModel *m, const char *name, size_t n) {
@@ -215,7 +215,7 @@ static QTensor *opt_mat(QwModel *m, const char *name, const char *alt, int *M, i
     return t;
 }
 
-int qw_load(QwModel *m, const char *path) {
+static int load_impl(QwModel *m, const char *path) {
     memset(m, 0, sizeof *m);
     if (gguf_open(&m->gguf, path)) {
         fprintf(stderr, "%s: %s\n", path, gguf_error(&m->gguf));
@@ -254,6 +254,11 @@ int qw_load(QwModel *m, const char *path) {
         uint32_t n = 0;
         snprintf(key, sizeof key, "%s.nextn_predict_layers", a);
         h->n_layer = h->n_layer_all - (gguf_u32(&m->gguf, key, &n) ? 0 : (int)n);
+    }
+    if (h->n_layer < 1 || h->n_layer > QW_MAX_LAYER) {
+        fprintf(stderr, "%s: %d layers is outside 1..%d\n",
+                path, h->n_layer, QW_MAX_LAYER);
+        return -1;
     }
     {
         // Optional: models may omit context_length. gguf_u32 returns 0 on success.
@@ -438,12 +443,26 @@ void qw_layer_drop_host(QwModel *m, int il) {
     qf_blank(&L->w_ffn_gate); qf_blank(&L->w_ffn_up); qf_blank(&L->w_ffn_down);
 }
 
+int qw_load(QwModel *m, const char *path) {
+    if (!m || !path) return -1;
+    if (load_impl(m, path) == 0) return 0;
+    // load_impl() zeroes the model first and fills it incrementally. Release
+    // whatever it managed to allocate so a corrupt file cannot leak, and so
+    // the scratch slot never outlives a failed load.
+    qw_free(m);
+    return -1;
+}
+
 void qw_free(QwModel *m) {
     // tensors point into the GGUF mapping; free only our copies
+    qf_free(&m->scratch);
     qf_free(&m->tok_embd);
     if (m->has_output) qf_free(&m->output);
     free(m->output_norm);
-    for (int il = 0; il < m->hp.n_layer; il++) {
+    int nlayer = m->hp.n_layer;
+    if (nlayer < 0) nlayer = 0;
+    if (nlayer > QW_MAX_LAYER) nlayer = QW_MAX_LAYER;
+    for (int il = 0; il < nlayer; il++) {
         QwLayer *L = &m->layers[il];
         free(L->attn_norm); free(L->post_attention_norm);
         if (L->is_recr) {
@@ -453,7 +472,7 @@ void qw_free(QwModel *m) {
         }
         // gq_wq[il] owns every heap-backed tensor of the layer: its own slots
         // release the qf blocks, f32_il copies and the dense w_ba block.
-        if (m->gq_wq[il]) {
+        if (m->gq_wq && m->gq_wq[il]) {
             for (int k = 0; k < QW_OWN_SLOTS; k++) qf_free(&m->gq_wq[il][k]);
             free(m->gq_wq[il]);
             m->gq_wq[il] = NULL;

@@ -25,6 +25,11 @@ jobs:
           ./tests/test_kl_err
           ./tests/test_kepler_cpp
           make pull-test
+      - name: Memory check (CPU-only)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y valgrind
+          make memcheck
       - name: Distribution tarball
         run: make dist
       - name: Prebuilt archive

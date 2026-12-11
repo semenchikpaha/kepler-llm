@@ -91,7 +91,7 @@ BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz lib smoke python-test pull-test serve-test serve-tools-test install uninstall drift ref baseline avx
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test install uninstall drift ref baseline avx
 
 all: kernels $(BINS)
 
@@ -389,6 +389,22 @@ tools/fuzz_gguf: tools/fuzz_gguf.c src/gguf.c src/qfmt.c
 
 tools/fuzz_json: tools/fuzz_json.c src/jsongram.c
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $^ $(LDLIBS)
+
+# Memory check for the CPU-only frontend tests. Kept out of `make test`: a
+# model run under valgrind takes hours, while these six finish in seconds.
+# CI installs valgrind and runs this target; a local run without the tool
+# stops with a clear message instead of silently doing nothing.
+MEMCHECK_TESTS := tests/test_chat tests/test_chat_config tests/test_lineedit \
+                  tests/test_agent_tools tests/test_think tests/test_jsongram
+memcheck: $(MEMCHECK_TESTS)
+	@command -v valgrind >/dev/null || { \
+	    echo "memcheck: valgrind is not installed"; exit 1; }
+	@for t in $(MEMCHECK_TESTS); do \
+	    echo "== $$t"; \
+	    valgrind --quiet --leak-check=full --show-leak-kinds=definite \
+	             --errors-for-leak-kinds=definite --error-exitcode=1 \
+	             ./$$t || exit 1; \
+	done
 
 # Model used by the correctness tests. Override for a different GGUF:
 #   make test MODEL=/path/to/model.gguf

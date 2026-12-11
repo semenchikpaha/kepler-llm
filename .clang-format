@@ -1,0 +1,17 @@
+# House style for the C sources. This is a starting point, not a gate: the tree
+# has not been reformatted wholesale, so run clang-format only on files you
+# already touch and keep the diff reviewable.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ContinuationIndentWidth: 4
+ColumnLimit: 120
+UseTab: Never
+PointerAlignment: Right
+SortIncludes: false
+BreakBeforeBraces: Attach
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: false
+IndentCaseLabels: false
+SpaceAfterCStyleCast: false
+AlignConsecutiveAssignments: false
+AlignConsecutiveDeclarations: false
