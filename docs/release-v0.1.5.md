@@ -44,8 +44,8 @@ and nothing is spent on memory.
 
 When the next turn would pass `compact_pct` percent of the window (90 by
 default), the chat folds the old history into a short extractive digest,
-keeps the last eight messages verbatim and rebuilds the KV state once. The
-digest is not a model summary: it is deterministic and cheap, and a small
+keeps up to the last eight messages verbatim and rebuilds the KV state once.
+The digest is not a model summary: it is deterministic and cheap, and a small
 model cannot invent a fact in it. Repeated compactions roll the previous
 digest forward, so the start of a dialogue leaves a trace.
 
