@@ -22,11 +22,11 @@ CXXFLAGS ?= -O2 -g -std=c++17
 ARCHFLAGS ?= -msse4.1
 CFLAGS  += $(ARCHFLAGS) -pthread -Iinclude -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation
 
-# The CPU dot kernels (qfmt.c) are the one place where -O3's register
-# allocation and loop transforms measurably help: the batched prefill GEMV
-# goes from ~1.0x to ~1.3x (Q4_0) / ~1.6x (Q8) over -O2. The rest of the tree
-# stays at -O2.
-src/qfmt.o src/qfmt.pic.o: CFLAGS += -O3
+# The CPU dot kernels (qfmt.c/qfmt_gemv.c) are the one place where -O3's
+# register allocation and loop transforms measurably help: the batched prefill
+# GEMV goes from ~1.0x to ~1.3x (Q4_0) / ~1.6x (Q8) over -O2. The rest of the
+# tree stays at -O2.
+src/qfmt.o src/qfmt.pic.o src/qfmt_gemv.o src/qfmt_gemv.pic.o: CFLAGS += -O3
 CXXFLAGS += -Iinclude -Wall -Wextra
 LDLIBS  += -ldl -lm -pthread
 
@@ -46,7 +46,7 @@ KDIR    ?= kernels
 R ?= 4
 W ?= 4
 
-SRC_CORE := src/gguf.c src/qfmt.c src/cpu_isa.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c
+SRC_CORE := src/gguf.c src/qfmt.c src/qfmt_gemv.c src/cpu_isa.c src/gpu.c src/tokenizer.c src/config.c src/jsongram.c src/think.c
 SRC_MODEL := src/model.c src/runtime.c src/chat.c src/sampler.c src/forward_cpu.c src/par.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_ops.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
@@ -300,11 +300,11 @@ tests/test_kepler_cpp: tests/test_kepler_cpp.cpp include/kepler.hpp src/kepler.o
 tools/budget: tools/budget.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-src/%.o: src/%.c $(wildcard include/*.h)
+src/%.o: src/%.c $(wildcard include/*.h src/*.h)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # PIC variants go only into libkepler; the tools keep the plain objects.
-src/%.pic.o: src/%.c $(wildcard include/*.h)
+src/%.pic.o: src/%.c $(wildcard include/*.h src/*.h)
 	$(CC) $(CFLAGS) -fPIC -c -o $@ $<
 
 # kepler_version() must match the release, not the hard-coded fallback.
@@ -384,7 +384,7 @@ fuzz: tools/fuzz_gguf tools/fuzz_json
 	./tools/fuzz_gguf
 	./tools/fuzz_json
 
-tools/fuzz_gguf: tools/fuzz_gguf.c src/gguf.c src/qfmt.c
+tools/fuzz_gguf: tools/fuzz_gguf.c src/gguf.c src/qfmt.c src/cpu_isa.c
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $^ $(LDLIBS)
 
 tools/fuzz_json: tools/fuzz_json.c src/jsongram.c

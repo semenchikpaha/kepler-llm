@@ -103,6 +103,7 @@ Capture работает на CC 3.0 с драйвером 11040 (CUDA 11.4), п
 |---|---|
 | `src/gguf.c` | парсер GGUF (метаданные + тензоры) |
 | `src/qfmt.c` | ggml -> внутренний репак, CPU-декодеры |
+| `src/qfmt_gemv.c` | CPU GEMV: fused dots, int8/q8_K, batched prefill, worker pool |
 | `src/gpu.c` | libcuda-обёртка, JIT PTX, GEMV, граф, bench, lint |
 | `src/model.c` | hparams и веса из GGUF, arch из `general.architecture`, tied/untied head |
 | `src/forward_cpu.c` | CPU-эталон (якорь корректности) |

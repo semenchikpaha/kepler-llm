@@ -7,6 +7,23 @@
 Числа в записях относятся к дате записи и не переписываются задним числом.
 Текущие команды и замеры — в `README.md` и `docs/kepler-cli.md`.
 
+## 2026-12-11 — `qfmt.c`: CPU GEMV вынесен в отдельный модуль
+
+- `src/qfmt_gemv.c` — worker pool, fused-dot хелперы, int8×q8_K и
+  батчевый prefill-GEMV; это бывший цельный блок `qfmt.c`.
+- `src/qfmt_internal.h` — общие SIMD-макросы и объявления
+  `qf_host_simd`/`qf_host_avx2`/`qf_host_avx1`. Заголовок читают оба файла,
+  поэтому раскладки и `-O3` остались общими.
+- В `qfmt.c` остались репак, row-декодеры и `qf_requant_q4`.
+- `Makefile`: `qfmt_gemv.c` добавлен в `SRC_CORE` и в правило `-O3`;
+  зависимости объектов теперь включают `src/*.h`. Заодно починен
+  `tools/fuzz_gguf`: он не линковал `cpu_isa.c`, хотя `qfmt.c` его требует.
+- Проверка: полный `make test` на 0.8B — exit 0, prefill 101.7 tok/s
+  (n=1509), `test_longrun` 240 шагов (worst cos=0.99999945), offload
+  cos=0.9987. `test_gemv_cpu_b` — batched путь битв-в-бит с одиночным
+  (rel=0), `test_fmt` — все форматы OK. `tools/fuzz_gguf` — 5080 кейсов,
+  0 падений.
+
 ## 2026-12-03 — подготовка к релизу v0.1.0
 
 - Добавлены формы issues: `hardware-report.yml` (GPU, compute capability,

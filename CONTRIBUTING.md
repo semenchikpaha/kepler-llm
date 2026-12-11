@@ -61,7 +61,8 @@ pass while both paths are wrong. Compare against an independent reference
 |---|---|
 | `src/gguf.c` | GGUF parser |
 | `src/model.c` | model/tensor loading and metadata |
-| `src/qfmt.c` | quantization repack + CPU GEMV kernels |
+| `src/qfmt.c` | quantization repack + row decoders |
+| `src/qfmt_gemv.c` | CPU GEMV kernels, batched prefill, worker pool |
 | `src/forward_cpu.c` | scalar reference forward pass |
 | `src/forward_gpu.c` | GPU graph |
 | `src/gpu*.c` | CUDA driver calls, kernels, memory |

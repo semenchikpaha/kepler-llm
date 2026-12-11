@@ -1,6 +1,6 @@
 // par.h — small persistent parallel-for pool for the CPU forward pass.
 //
-// The GEMV pool in qfmt.c parallelises matrix rows. The recurrent state and
+// The GEMV pool in qfmt_gemv.c parallelises matrix rows. The recurrent state and
 // attention, however, are parallel over heads with a per-head sequential scan;
 // this pool runs those tasks. It is deliberately tiny (static striding, one
 // job at a time, no nesting) so the order inside each task stays under the
