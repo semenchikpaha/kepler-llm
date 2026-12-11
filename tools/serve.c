@@ -551,20 +551,26 @@ static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_o
         http_reply(fd, 503, "Service Unavailable", "{\"error\":\"server is stopping\"}\n");
         return 1;
     }
-    // cached == n means the session already sits exactly at the end of this
-    // prompt (e.g. the previous reply stopped after one token, before feeding
-    // it). rt_prefill() rejects n == 0, and there is nothing to do: the
-    // logits for the last prompt token are already in place.
-    if (n > cached && rt_prefill(rt, ids + cached, n - cached)) { free(ids); return -1; }
-    // Keep the start of this prompt for the next request. Taken only under the
-    // default single-threaded server (rt_snapshot copies RT state): the
-    // in-process server serves on several threads, and a private scratch copy
-    // for the snapshot would double the model in RAM.
+    // Prefill up to the stable prefix, snapshot that state, then prefill the
+    // suffix (the last assistant header + empty thinking block). The suffix is
+    // part of any continuation of this very prompt, so state that already
+    // covers it is not rewound: a rewind would throw away valid KV, and a
+    // snapshot taken there would contain the generation suffix that the next
+    // turn replaces with the reply. Keep the old snapshot in that case.
+    int stable = rt_stable_prompt_tokens(rt, text, ids, n);
+    int snap_at = stable, can_snap = 1;
+    if (cached > stable) { snap_at = cached; can_snap = 0; }
+    if (snap_at > cached && rt_prefill(rt, ids + cached, snap_at - cached)) { free(ids); return -1; }
+    // Keep the start of this prompt for the next request. Taken only under
+    // the default single-threaded server (rt_snapshot copies RT state).
     int snap_on = 1;
     { const char *e = getenv("KLLM_SNAP");
       if (e && (*e == '0' || *e == 'n' || *e == 'N')) snap_on = 0; }
-    if (!g_snap || rt_snapshot_match(g_snap, ids, n) != n)
+    if (can_snap && snap_at > 0 &&
+        (!g_snap || rt_snapshot_len(g_snap) != snap_at ||
+         rt_snapshot_match(g_snap, ids, n) != snap_at))
         snap_set(snap_on ? rt_snapshot(rt) : NULL);
+    if (n > snap_at && rt_prefill(rt, ids + snap_at, n - snap_at)) { free(ids); return -1; }
     *ids_out = ids;
     gs->n = n;
     gs->cached = cached;

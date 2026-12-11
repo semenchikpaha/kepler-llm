@@ -343,6 +343,7 @@ pull-test: tools/kepler
 # without the variable it prints a skip and exits 0 (safe for CI).
 serve-test: all
 	$(PY) tests/test_serve_http.py "$(MODEL)"
+	$(PY) tests/test_serve_snapshot.py "$(MODEL)"
 
 # Tool calling on a real checkpoint (slow: a few generations on the GPU).
 # Pass an already loaded server with SERVE_PORT to skip the second copy of

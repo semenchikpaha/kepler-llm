@@ -16,6 +16,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 // Last load/session failure, for callers that do not read stderr (libkepler).
 static char g_rt_error[256];
@@ -660,8 +661,16 @@ int rt_snapshot_save(const RtSnap *s, const char *path) {
     h.kv_bytes = s->kv_bytes;
     h.crec_bytes = s->crec_bytes;
     h.ckv_bytes = s->ckv_bytes;
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
+    // Write to a per-process temp file and rename it into place. A crash in the
+    // middle of a save then leaves the previous cache intact; only a full,
+    // fsynced file ever replaces it. The checksum still guards torn writes on
+    // filesystems that do not honour rename+fsync.
+    size_t plen = strlen(path);
+    char *tmp = malloc(plen + 32);
+    if (!tmp) return -1;
+    snprintf(tmp, plen + 32, "%s.tmp.%ld", path, (long)getpid());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { free(tmp); return -1; }
     if (fwrite(&h, sizeof h, 1, f) != 1) goto fail;
     uint64_t sum = 0xcbf29ce484222325ull;
     if (snap_put(f, s->hist, (size_t)s->n * sizeof(int), &sum) ||
@@ -672,11 +681,16 @@ int rt_snapshot_save(const RtSnap *s, const char *path) {
         snap_put(f, s->ckv, s->ckv_bytes, &sum)) goto fail;
     h.payload_sum = sum;
     if (fseek(f, 0, SEEK_SET) != 0 || fwrite(&h, sizeof h, 1, f) != 1) goto fail;
-    if (fclose(f) != 0) { remove(path); return -1; }
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0) goto fail;
+    if (fclose(f) != 0) { f = NULL; goto fail; }
+    f = NULL;
+    if (rename(tmp, path) != 0) goto fail;
+    free(tmp);
     return 0;
 fail:
-    fclose(f);
-    remove(path);
+    if (f) fclose(f);
+    remove(tmp);
+    free(tmp);
     return -1;
 }
 
@@ -1055,5 +1069,37 @@ int rt_chat_prompt(Runtime *rt, const ChatMsg *msgs, int n,
                    char *out, size_t cap, int think) {
     (void)rt;
     return chat_prompt_mode(msgs, n, NULL, 0, CHAT_MODE_QWEN, think, out, cap);
+}
+
+// Number of tokens in the rendered prompt that every later turn will share.
+// The renderer ends with a generation prompt ("<|im_start|>assistant\n" plus
+// the empty thinking block), which the next request replaces with the reply
+// content, so a snapshot taken there never matches the follow-up. Cutting the
+// suffix gives a prefix that the next turn keeps; its few tokens are cheap to
+// prefill again. The result is accepted only if tokenizing the cut text
+// reproduces the same ids, so a tokenizer boundary can never desync it.
+int rt_stable_prompt_tokens(Runtime *rt, const char *text, const int *ids, int n) {
+    if (!rt || !text || !ids || n <= 0) return n;
+    const char *tail[3] = {
+        "<|im_start|>assistant\n",
+        "<|im_start|>assistant\n" THINK_OPEN "\n",
+        "<|im_start|>assistant\n" THINK_OPEN "\n\n" THINK_CLOSE "\n\n",
+    };
+    size_t tl = strlen(text), cut = 0;
+    for (int i = 0; i < 3; i++) {
+        size_t s = strlen(tail[i]);
+        if (tl >= s && memcmp(text + tl - s, tail[i], s) == 0) { cut = tl - s; break; }
+    }
+    if (cut == 0 || cut >= tl) return n;
+    char *pre = malloc(cut + 1);
+    int *sids = malloc(sizeof(int) * (size_t)n);
+    if (!pre || !sids) { free(pre); free(sids); return n; }
+    memcpy(pre, text, cut);
+    pre[cut] = 0;
+    int sn = rt_encode(rt, pre, sids, n);
+    int ok = sn > 0 && sn <= n && !memcmp(sids, ids, (size_t)sn * sizeof(int));
+    free(pre);
+    free(sids);
+    return ok ? sn : n;
 }
 

@@ -7,6 +7,7 @@
 //
 //   test_snapshot [model.gguf] [H ...]
 #include "runtime.h"
+#include "chat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,6 +49,38 @@ int main(int argc, char **argv) {
     int ctx = ce ? atoi(ce) : 1024;
     Runtime *rt = rt_new(path, ctx > 0 ? ctx : 1024);
     if (!rt) { fprintf(stderr, "load failed: %s\n", path); return 1; }
+
+    // The renderer ends the prompt with a generation suffix that the next turn
+    // replaces with the reply. rt_stable_prompt_tokens must cut it; if it did
+    // not, a snapshot taken there would never match a follow-up request.
+    {
+        static const ChatMsg msgs[] = {
+            { "system", "You are a coding agent." },
+            { "user", "Read src/qfmt.c and summarise the repack loop." },
+        };
+        char text[4096];
+        int tl = chat_prompt_mode(msgs, 2, NULL, 0, CHAT_MODE_QWEN, 0, text, sizeof text);
+        int cap = rt_n_ctx(rt);
+        int *ids = tl > 0 ? malloc(sizeof(int) * (size_t)cap) : NULL;
+        int np = ids ? rt_encode(rt, text, ids, cap) : -1;
+        if (!ids || np <= 0) {
+            free(ids);
+            printf("  FAIL stable-prefix tokenize\n"); return 1;
+        }
+        int st = rt_stable_prompt_tokens(rt, text, ids, np);
+        free(ids);
+
+        const char *plain_text = "hello world";
+        int *pids = malloc(sizeof(int) * (size_t)cap);
+        int pn = pids ? rt_encode(rt, plain_text, pids, cap) : -1;
+        int plain = pn > 0 ? rt_stable_prompt_tokens(rt, plain_text, pids, pn) : -1;
+        free(pids);
+        int ok = st > 0 && st < np && plain == pn;
+        printf("  %s stable-prefix tokens=%d/%d no-suffix=%d/%d\n",
+               ok ? "PASS" : "FAIL", st, np, plain, pn);
+        if (!ok) { rt_free(rt); return 1; }
+    }
+
     if (!rt_gpu_active(rt)) { printf("  SKIP (CPU path has no snapshot support)\n"); rt_free(rt); return 0; }
     int kvb = kv_bits();
     const char *ke = getenv("KLLM_KV_K"), *ve = getenv("KLLM_KV_V");
@@ -129,8 +162,8 @@ int main(int argc, char **argv) {
                 }
             }
             if (ld) rt_snapshot_free(ld);
+            // A flipped payload byte must fail the checksum, not restore.
             if (disk_ok) {
-                // A flipped payload byte must fail the checksum, not restore.
                 FILE *cf = fopen(tmp, "r+b");
                 if (cf) {
                     if (fseek(cf, -1, SEEK_END) == 0) {
@@ -143,6 +176,17 @@ int main(int argc, char **argv) {
                 RtSnap *bad = rt_snapshot_load(rt, tmp);
                 if (bad) { rt_snapshot_free(bad); disk_ok = 0; }
             }
+            // A good save must atomically replace the corrupt file and leave
+            // no temp behind, so a torn/partial cache can never survive.
+            char tpath[sizeof tmp + 32];
+            snprintf(tpath, sizeof tpath, "%s.tmp.%ld", tmp, (long)getpid());
+            if (disk_ok && rt_snapshot_save(snap, tmp) != 0) disk_ok = 0;
+            if (disk_ok) {
+                RtSnap *again = rt_snapshot_load(rt, tmp);
+                if (!again || rt_snapshot_len(again) != h) disk_ok = 0;
+                if (again) rt_snapshot_free(again);
+            }
+            if (access(tpath, F_OK) == 0) disk_ok = 0;
             unlink(tmp);
             if (!disk_ok) { printf("  FAIL H=%d disk round-trip\n", h); fails++; }
             printf("  disk H=%-4d save=%.1f ms load=%.1f ms (%.2f MB) cos=%.8f\n",

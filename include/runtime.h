@@ -56,6 +56,11 @@ int      rt_prefill(Runtime *rt, const int *ids, int n);
 int      rt_reusable_prefix(Runtime *rt, const int *ids, int n);
 // Longest common prefix of `ids` and the live history (0..min(pos,n)).
 int      rt_lcp(Runtime *rt, const int *ids, int n);
+// Tokens of the rendered prompt that a follow-up turn keeps: the renderer's
+// generation suffix (assistant header + empty thinking block) is dropped, so a
+// snapshot taken there still matches the next request. Returns n when the text
+// does not end in a known suffix or the cut prefix tokenizes differently.
+int      rt_stable_prompt_tokens(Runtime *rt, const char *text, const int *ids, int n);
 
 // Snapshot of everything that makes position `pos` reproducible: KV cache for
 // the first `pos` tokens, recurrent (GDN/conv) state, history. Used to keep a
