@@ -147,6 +147,20 @@ int main(void) {
         CHECK(ok, "top_k=5 stays in the top 5");
     }
 
+    // 9b. A window larger than the stack buffer still works (malloc fallback).
+    {
+        static float many[4096];
+        for (int i = 0; i < 4096; i++) many[i] = (float)i;
+        p.temp = 1.0f; p.top_k = 1500; p.top_p = 1.0f; p.min_p = 0.0f;
+        uint64_t r = 777;
+        int ok = 1;
+        for (int i = 0; i < 500; i++) {
+            int x = sp_sample(many, 4096, NULL, 0, &p, &r);
+            if (x < 4096 - 1500) ok = 0;
+        }
+        CHECK(ok, "large top_k window uses the fallback correctly");
+    }
+
     // 10. logit bias is additive and applied before candidate selection.
     {
         static float small[8];

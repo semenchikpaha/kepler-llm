@@ -143,7 +143,12 @@ int sp_sample_allow(const float *logits, int n, const int *hist, int n_hist,
     // top_p/min_p meaningful.
     int cap = p->top_k > 0 ? p->top_k : 1024;
     if (cap > n) cap = n;
-    Cand *heap = malloc((size_t)cap * sizeof(Cand));
+    // The common case (top_k <= 1024) fits on the stack: sampling happens once
+    // per token, so avoiding two heap calls here is cheap to do and keeps the
+    // hot path allocation-free. Larger windows still fall back to malloc.
+    enum { SP_STACK_CAND = 1024 };
+    Cand stack_heap[SP_STACK_CAND];
+    Cand *heap = cap <= SP_STACK_CAND ? stack_heap : malloc((size_t)cap * sizeof(Cand));
     if (!heap) return -1;
     int hn = 0, rp_i = 0, bzi = 0;
     for (int i = 0; i < n; i++) {
@@ -160,13 +165,17 @@ int sp_sample_allow(const float *logits, int n, const int *hist, int n_hist,
         }
     }
 
-    if (hn == 0) { free(heap); return -1; }   // grammar left nothing to pick
+    if (hn == 0) {   // grammar left nothing to pick
+        if (heap != stack_heap) free(heap);
+        return -1;
+    }
     int nc = hn;
     qsort(heap, (size_t)nc, sizeof(Cand), cand_cmp);
 
     // exp((v - max)/temp); max is heap[0], so the largest value maps to 1.0.
-    float *prob = malloc((size_t)nc * sizeof(float));
-    if (!prob) { free(heap); return -1; }
+    float stack_prob[SP_STACK_CAND];
+    float *prob = nc <= SP_STACK_CAND ? stack_prob : malloc((size_t)nc * sizeof(float));
+    if (!prob) { if (heap != stack_heap) free(heap); return -1; }
     const float maxv = heap[0].v;
     const float inv_t = 1.0f / p->temp;
     for (int i = 0; i < nc; i++) {
@@ -200,7 +209,8 @@ int sp_sample_allow(const float *logits, int n, const int *hist, int n_hist,
     for (int i = 0; i < nc; i++) sum += prob[i];
     if (!(sum > 0.0)) {                        // underflow: most likely token
         int r = heap[0].id;
-        free(prob); free(heap);
+        if (prob != stack_prob) free(prob);
+        if (heap != stack_heap) free(heap);
         return r;
     }
 
@@ -211,7 +221,8 @@ int sp_sample_allow(const float *logits, int n, const int *hist, int n_hist,
         if (r < acc) { pick = i; break; }
     }
     int id = heap[pick].id;
-    free(prob); free(heap);
+    if (prob != stack_prob) free(prob);
+    if (heap != stack_heap) free(heap);
     return id;
 }
 

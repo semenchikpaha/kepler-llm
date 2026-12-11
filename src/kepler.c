@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #ifndef KEPLER_VERSION
@@ -138,8 +139,14 @@ kl_status kl_device_query(int index, kl_device_info *out, kl_error *err) {
 
 // ---- model ----------------------------------------------------------------
 
-kl_status kl_model_load(const char *path, const kl_model_opts *opt,
-                        kl_model **out, kl_error *err) {
+// The engine still takes use_gpu/n_gpu_layers through environment variables,
+// so two concurrent loads could otherwise see each other's values. Model loads
+// are heavy and share the process-wide GPU context anyway; serialise them and
+// leave the documented "kl_model is thread-safe after load" contract intact.
+static pthread_mutex_t g_load_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static kl_status model_load_impl(const char *path, const kl_model_opts *opt,
+                                 kl_model **out, kl_error *err) {
     if (!path || !out) return fail(err, KL_EINVAL, "path and out are required");
     *out = NULL;
     if (access(path, R_OK) != 0)
@@ -174,6 +181,14 @@ kl_status kl_model_load(const char *path, const kl_model_opts *opt,
     m->refs = 1;
     *out = m;
     return ok(err);
+}
+
+kl_status kl_model_load(const char *path, const kl_model_opts *opt,
+                        kl_model **out, kl_error *err) {
+    pthread_mutex_lock(&g_load_mtx);
+    kl_status st = model_load_impl(path, opt, out, err);
+    pthread_mutex_unlock(&g_load_mtx);
+    return st;
 }
 
 void kl_model_ref(kl_model *m) {

@@ -391,11 +391,12 @@ tools/fuzz_json: tools/fuzz_json.c src/jsongram.c
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $^ $(LDLIBS)
 
 # Memory check for the CPU-only frontend tests. Kept out of `make test`: a
-# model run under valgrind takes hours, while these six finish in seconds.
+# model run under valgrind takes hours, while these seven finish in seconds.
 # CI installs valgrind and runs this target; a local run without the tool
 # stops with a clear message instead of silently doing nothing.
 MEMCHECK_TESTS := tests/test_chat tests/test_chat_config tests/test_lineedit \
-                  tests/test_agent_tools tests/test_think tests/test_jsongram
+                  tests/test_agent_tools tests/test_think tests/test_jsongram \
+                  tests/test_sampler
 memcheck: $(MEMCHECK_TESTS)
 	@command -v valgrind >/dev/null || { \
 	    echo "memcheck: valgrind is not installed"; exit 1; }
@@ -417,7 +418,7 @@ benchmark: tools/bench
 
 # The C++ wrapper test needs a C++17 compiler, so it is not part of the
 # default build: `make`/`make install` must work with a C compiler alone.
-test: all tests/test_kepler_cpp
+test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_isa
 	./tests/test_matrix "$(MODEL)"
 	./tests/test_gemv_b "$(MODEL)"
@@ -433,6 +434,7 @@ test: all tests/test_kepler_cpp
 	./tests/test_lineedit
 	./tests/test_agent_tools
 	./tests/test_chat_config
+	KLLM_MODEL="$(MODEL)" ./tests/test_config
 	./tests/test_sampler
 	./tests/test_embed "$(MODEL)"
 	./tests/test_snapshot "$(MODEL)"
