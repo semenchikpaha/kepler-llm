@@ -29,6 +29,7 @@ typedef struct {
     const char *name;        // "/mode" or a model name
     const char *desc;        // short row hint, may be NULL
     const char *detail;      // extra text for the selected row, may be NULL
+    const char *desc_ru;     // optional Russian row hint
 } CuiCmd;
 
 typedef enum {
@@ -66,6 +67,7 @@ void cui_set_ask(ChatUI *u, const char *question);   // NULL clears it
 void cui_set_palette(ChatUI *u, const CuiCmd *cmds, int n, int sel);
 void cui_set_menu(ChatUI *u, const char *title, const CuiCmd *cmds, int n, int sel);
 void cui_clear_palette(ChatUI *u);
+void cui_set_lang(ChatUI *u, const char *lang);      // "ru" switches chrome
 
 // Transcript.
 void cui_clear(ChatUI *u);

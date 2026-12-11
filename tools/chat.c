@@ -35,6 +35,14 @@ static double now_ms(void) {
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
+// Interface language. Commands and config keys stay in English; only the
+// messages the user reads are switched. Kept as a small helper so every call
+// site makes the two variants explicit and stays easy to review.
+static int g_lang_ru;
+static const char *trc(const char *en, const char *ru) {
+    return g_lang_ru ? ru : en;
+}
+
 static volatile sig_atomic_t g_intr;
 static int g_raw_on;   // raw terminal mode is on (defined with the editor)
 
@@ -95,6 +103,7 @@ typedef struct {
     char *sys, *model;
     int started;                 // KV already holds the base + at least one turn
     int mode_dirty;              // next turn must announce the new tool set
+    int warned_budget;           // small n_predict warning already shown
     char model_dir[512];         // where the model picker looks for *.gguf
 
     // agent state
@@ -144,12 +153,28 @@ static void mouse_set(int on);
 static void mode_switch(Chat *c, int m) {
     if (m == c->mode) return;
     c->mode = m;
+    c->warned_budget = 0;
     snprintf(c->cfg.mode, sizeof c->cfg.mode, "%s", mode_name(m));
     mode_bind(c);
     if (c->started && c->n_hist > 0) c->mode_dirty = 1;
-    printf("[mode=%s; conversation kept]\n", mode_name(m));
+    printf("[%s=%s; %s]\n",
+           trc("mode", "режим"), mode_name(m),
+           trc("conversation kept", "контекст сохранён"));
     if (c->raw)
-        printf("[note: /raw off is required for tool calls]\n");
+        printf("[%s]\n", trc("note: /raw off is required for tool calls",
+                             "примечание: для инструментов нужен /raw off"));
+}
+
+// A tiny generation budget cuts the JSON/XML tool call in half; the model then
+// returns markup that cannot be parsed and looks like an empty answer.
+static void warn_budget(Chat *c) {
+    if (c->warned_budget || c->mode == MODE_CHAT || c->raw) return;
+    if (c->npred > 0 && c->npred < 128) {
+        c->warned_budget = 1;
+        printf("[n_predict=%d %s]\n", c->npred,
+               trc("is too small for tool calls; /n 512 recommended",
+                   "мало для вызова инструментов; рекомендуем /n 512"));
+    }
 }
 
 // Mirror the live session into the settings struct, so the panel shows what
@@ -157,6 +182,8 @@ static void mode_switch(Chat *c, int m) {
 static void cfg_from_chat(Chat *c) {
     ChatConfig *g = &c->cfg;
     snprintf(g->mode, sizeof g->mode, "%s", mode_name(c->mode));
+    if (c->model && *c->model) snprintf(g->model, sizeof g->model, "%s", c->model);
+    if (c->ctx > 0) g->ctx = c->ctx;
     if (!c->greedy) g->temp = c->sp.temp;
     g->top_k = c->sp.top_k;
     g->top_p = c->sp.top_p;
@@ -175,6 +202,7 @@ static void cfg_from_chat(Chat *c) {
 // context, exactly like /mode.
 static void chat_apply_cfg(Chat *c) {
     ChatConfig *g = &c->cfg;
+    g_lang_ru = !strcmp(g->lang, "ru");
     c->sp.temp = g->greedy ? 0.0f : g->temp;
     c->sp.top_k = g->top_k;
     c->sp.top_p = g->top_p;
@@ -192,6 +220,7 @@ static void chat_apply_cfg(Chat *c) {
           : !strcmp(g->mode, "plan") ? MODE_PLAN : MODE_CHAT;
     mode_switch(c, m);
     mouse_set(g->mouse);
+    if (ui_on()) cui_set_lang(g_cui, g->lang);
 }
 
 static void usage(const char *a0) {
@@ -219,6 +248,7 @@ static void usage(const char *a0) {
         "      --allow-tools    run tools without asking (agent mode; scripts)\n"
         "      --max-steps N    tool rounds per turn (default 8)\n"
         "      --settings       open the settings panel and exit (no model needed)\n"
+        "      --lang en|ru     interface language (also stored in chat.conf)\n"
         "      --repl           force the interactive loop even without a TTY\n"
         "      --no-stats       hide the per-turn stats line\n", a0);
 }
@@ -226,12 +256,45 @@ static void usage(const char *a0) {
 static char *read_message(Chat *c, const char *prompt, int tty);
 static void cfg_from_chat(Chat *c);
 static void chat_apply_cfg(Chat *c);
-static int settings_panel(ChatConfig *c, int *saved);
+static int settings_panel(ChatConfig *c, Chat *chat, int *saved);
 static int model_picker(Chat *c, char *out, size_t cap);
 static int model_picker_startup(const char *dir, const char *current,
                                 char *out, size_t cap);
 
 static void help(void) {
+    if (g_lang_ru) {
+        printf(
+          "команды (с префиксом /):\n"
+          "  /help            эта справка\n"
+          "  /exit /quit      выйти\n"
+          "  /n <int>         макс. новых токенов (по умолчанию 1024; 0 = до eos/ctx)\n"
+          "  /temp <f>        температура (0 = жадная выборка)\n"
+          "  /topk <int>      top-k\n"
+          "  /topp <f>        top-p\n"
+          "  /minp <f>        min-p\n"
+          "  /repeat <f>      штраф повторов\n"
+          "  /repeat-n <int>  окно штрафа\n"
+          "  /seed <int>      зерно генерации\n"
+          "  /think on|off    размышления для следующего хода\n"
+          "  /greedy on|off   жадная выборка со штрафами\n"
+          "  /raw on|off      строка без chat-шаблона\n"
+          "  /sys <text>      системный промпт (сбрасывает контекст)\n"
+          "  /model [path]    выбрать модель или перезагрузить путь\n"
+          "  /ctx <int>       перезапуск с другим размером контекста\n"
+          "  /lang en|ru      язык интерфейса\n"
+          "  /save [path]     сохранить диалог в JSON\n"
+          "  /session         суммарная статистика сессии\n"
+          "  /settings        панель настроек (s — сохранить)\n"
+          "  /set key value   изменить и сохранить настройку\n"
+          "  /mode chat|agent|plan  сменить режим (контекст сохраняется)\n"
+          "  /reset /clear    очистить диалог (настройки остаются)\n"
+          "  /stats on|off    строка статистики\n"
+          "  Shift+Tab — режимы; Ctrl+P — палитра команд.\n"
+          "  Ctrl+O — захват мыши для выделения текста; PgUp/PgDn — прокрутка.\n"
+          "  Enter — отправить; Ctrl+J, Shift+Enter или Alt+Enter — перенос строки;\n"
+          "  многострочная вставка остаётся одним сообщением. Стрелки — история.\n");
+        return;
+    }
     printf(
       "commands (prefix with /):\n"
       "  /help            this help\n"
@@ -250,6 +313,7 @@ static void help(void) {
       "  /sys <text>      set system prompt (resets context)\n"
       "  /model [path]    pick a model, or reload this path\n"
       "  /ctx <int>       reload with a different context size\n"
+      "  /lang en|ru      interface language\n"
       "  /save [path]     write the conversation as JSON\n"
       "  /session         show cumulative session stats\n"
       "  /settings        open the settings panel (s saves)\n"
@@ -448,8 +512,25 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
     return 0;
 }
 
+// Instructions that make a mode readable to a small model. They are also the
+// only place where "plan" means "do not write yet": without them a model just
+// answers in prose and never reaches for the tools.
+static const char *mode_rules(int m) {
+    if (m == MODE_PLAN)
+        return "You are in plan mode. Use read_file and list_dir to inspect the "
+               "workspace, then propose a concrete step-by-step plan. Do not write "
+               "files or run commands; ask the user before changing anything.";
+    if (m == MODE_AGENT)
+        return "You are in agent mode. Use read_file and list_dir to understand "
+               "the workspace, and write_file or run_command to complete the task. "
+               "Check the result, then give a short summary.";
+    return NULL;
+}
+
 static char *make_turn_prompt(Chat *c, const char *user, int first) {
-    size_t cap = strlen(user) + (c->sys ? strlen(c->sys) : 0) + 32768;
+    const char *rules = mode_rules(c->mode);
+    size_t cap = strlen(user) + (c->sys ? strlen(c->sys) : 0) +
+                 (rules ? strlen(rules) : 0) + 32768;
     if (first || c->mode_dirty)
         for (int i = 0; i < c->ntools; i++)
             cap += strlen(c->tools[i].name ? c->tools[i].name : "") +
@@ -464,21 +545,30 @@ static char *make_turn_prompt(Chat *c, const char *user, int first) {
     }
     if (first) {
         ChatMsg msgs[2]; int nm = 0;
-        if (c->sys) msgs[nm++] = (ChatMsg){ "system", c->sys };
+        char *sysbuf = NULL;
+        if (c->sys && rules) {
+            size_t n = strlen(c->sys) + strlen(rules) + 3;
+            sysbuf = malloc(n);
+            if (sysbuf) snprintf(sysbuf, n, "%s\n\n%s", c->sys, rules);
+        }
+        if (sysbuf) msgs[nm++] = (ChatMsg){ "system", sysbuf };
+        else if (c->sys) msgs[nm++] = (ChatMsg){ "system", c->sys };
+        else if (rules) msgs[nm++] = (ChatMsg){ "system", rules };
         msgs[nm++] = (ChatMsg){ "user", user };
         ChatMode m = c->cmode ? c->cmode : CHAT_MODE_QWEN;
         if (chat_prompt_mode(msgs, nm, c->tools, c->ntools, m, c->think, out, cap) < 0) {
-            free(out); return NULL;
+            free(sysbuf); free(out); return NULL;
         }
+        free(sysbuf);
         c->mode_dirty = 0;
     } else if (c->mode_dirty) {
         // A mode change in the middle of a conversation gets one short
         // system turn. It keeps the history and tells the model which tools
         // are available now; the tool schemas go into the same turn.
-        char note[512];
+        char note[768];
         snprintf(note, sizeof note,
-                 "The user switched to %s mode. Continue the same conversation. "
-                 "Use the tools described below only when they help.",
+                 "%s The user switched to %s mode. Continue the same conversation.",
+                 rules ? rules : "You are in chat mode, with no tools.",
                  mode_name(c->mode));
         ChatMsg msgs[2] = {
             { "system", note },
@@ -528,6 +618,15 @@ static void install_sigint(void) {
 }
 
 static const char *g_exe;
+
+// Compare two model paths after resolving them, so /model ./x.gguf does not
+// reload the same file under a different spelling.
+static int same_model(const char *a, const char *b) {
+    if (!a || !*a || !b || !*b) return 0;
+    char ra[4096], rb[4096];
+    if (realpath(a, ra) && realpath(b, rb)) return !strcmp(ra, rb);
+    return !strcmp(a, b);
+}
 
 static void term_restore(void);   // defined with the raw-mode editor below
 
@@ -625,13 +724,31 @@ static void open_settings(Chat *c) {
         return;
     }
     cfg_from_chat(c);
+    int old_ctx = c->ctx;
+    char old_model[sizeof c->cfg.model];
+    snprintf(old_model, sizeof old_model, "%s", c->model ? c->model : "");
     int saved = 0;
-    int changed = settings_panel(&c->cfg, &saved);
-    chat_apply_cfg(c);
+    int changed = settings_panel(&c->cfg, c, &saved);
+    int reload_model = !same_model(c->cfg.model, old_model);
+    int reload_ctx = c->cfg.ctx > 0 && c->cfg.ctx != old_ctx;
     if (changed && !saved) saved = chatc_save(&c->cfg) == 0;
+    mouse_set(c->cfg.mouse);
+    if (reload_model || reload_ctx) {
+        const char *m = reload_model ? c->cfg.model : c->model;
+        int nc = reload_ctx ? c->cfg.ctx : c->ctx;
+        if (reload_model && reload_ctx)
+            printf("[%s %s, ctx %d ...]\n", trc("reloading", "перезапуск"), m, nc);
+        else if (reload_model)
+            printf("[%s %s ...]\n", trc("reloading with", "перезапуск с"), m);
+        else
+            printf("[%s ctx %d ...]\n", trc("reloading with", "перезапуск с"), nc);
+        reexec_self(c, m, nc);
+    }
+    chat_apply_cfg(c);
     if (ui_on()) cui_redraw(g_cui);
-    printf("[settings %s%s; %s]\n", changed ? "updated" : "unchanged",
-           saved ? ", saved" : "", path);
+    printf("[%s %s%s; %s]\n", trc("settings", "настройки"),
+           changed ? trc("updated", "обновлены") : trc("unchanged", "без изменений"),
+           saved ? trc(", saved", ", сохранены") : "", path);
 }
 
 static int handle_cmd(Chat *c, char *line) {
@@ -651,19 +768,41 @@ static int handle_cmd(Chat *c, char *line) {
         if (!*arg) {
             char chosen[1024];
             if (model_picker(c, chosen, sizeof chosen)) {
-                snprintf(c->cfg.model, sizeof c->cfg.model, "%s", chosen);
-                chatc_save(&c->cfg);
-                printf("[reloading with %s ...]\n", chosen);
-                reexec_self(c, chosen, c->ctx);
+                if (same_model(chosen, c->model)) {
+                    printf("[%s %s]\n", trc("already using", "уже используется"), c->model);
+                } else {
+                    snprintf(c->cfg.model, sizeof c->cfg.model, "%s", chosen);
+                    chatc_save(&c->cfg);
+                    printf("[%s %s ...]\n", trc("reloading with", "перезапуск с"), chosen);
+                    reexec_self(c, chosen, c->ctx);
+                }
             }
+        } else if (same_model(arg, c->model)) {
+            printf("[%s %s]\n", trc("already using", "уже используется"), c->model);
         } else {
-            printf("[reloading with %s ...]\n", arg);
+            printf("[%s %s ...]\n", trc("reloading with", "перезапуск с"), arg);
             reexec_self(c, arg, c->ctx);
         }
     } else if (!strcmp(cmd, "ctx")) {
         int v = atoi(arg);
-        if (v > 1) { printf("[reloading with ctx %d ...]\n", v); reexec_self(c, c->model, v); }
-        else printf("[usage: /ctx <tokens>]\n");
+        if (v > 1 && v == c->ctx) {
+            printf("[ctx %s %d]\n", trc("already", "уже"), c->ctx);
+        } else if (v > 1) {
+            printf("[%s ctx %d ...]\n", trc("reloading with", "перезапуск с"), v);
+            reexec_self(c, c->model, v);
+        } else {
+            printf("[usage: /ctx <tokens>]\n");
+        }
+    } else if (!strcmp(cmd, "lang")) {
+        if (!strcmp(arg, "en") || !strcmp(arg, "ru")) {
+            snprintf(c->cfg.lang, sizeof c->cfg.lang, "%s", arg);
+            g_lang_ru = !strcmp(arg, "ru");
+            if (ui_on()) cui_set_lang(g_cui, arg);
+            chatc_save(&c->cfg);
+            printf("[%s=%s]\n", trc("language", "язык"), arg);
+        } else {
+            printf("[usage: /lang en|ru]\n");
+        }
     } else if (!strcmp(cmd, "save")) {
         save_chat(c, arg);
     } else if (!strcmp(cmd, "session")) {
@@ -687,7 +826,7 @@ static int handle_cmd(Chat *c, char *line) {
         if (!key[0]) {
             printf("[usage: /set key value]  keys: mode temp top_k top_p min_p "
                    "repeat repeat_last n_predict think greedy stats allow_tools "
-                   "max_steps mouse model ctx seed\n");
+                   "max_steps mouse model ctx seed lang\n");
             return 0;
         }
         // Pull live /temp, /mode, ... values into the struct first, so applying
@@ -771,11 +910,12 @@ static struct termios g_saved_tio;
 static int g_raw_on;
 
 static void mouse_set(int on);   // defined with the key reader below
+static void mouse_force_off(void);
 
 static void term_restore(void) {
     if (g_cui && cui_on(g_cui)) cui_stop(g_cui);
-    if (!g_raw_on) return;
-    mouse_set(0);
+    if (!g_raw_on) { mouse_force_off(); return; }
+    mouse_force_off();
     static const char off[] = "\x1b[?2004l\x1b[>4m";
     ssize_t w = write(STDOUT_FILENO, off, sizeof off - 1);
     (void)w;
@@ -799,6 +939,7 @@ static int term_raw(void) {
     ssize_t w = write(STDOUT_FILENO, on, sizeof on - 1);
     (void)w;
     g_raw_on = 1;
+    mouse_force_off();          // drop stale capture from an earlier session
     return 1;
 }
 
@@ -880,6 +1021,18 @@ static void mouse_set(int on) {
     ssize_t w = write(STDOUT_FILENO, seq, strlen(seq));
     (void)w;
     g_mouse_on = on;
+}
+
+// A crashed or killed previous session can leave SGR mouse reporting enabled,
+// which blocks native drag-selection in the terminal. Always send the disable
+// sequence when entering raw mode and on the way out, even if this process
+// believes capture is already off.
+static void mouse_force_off(void) {
+    if (!isatty(STDOUT_FILENO)) return;
+    static const char off[] = "\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[?1015l";
+    ssize_t w = write(STDOUT_FILENO, off, sizeof off - 1);
+    (void)w;
+    g_mouse_on = 0;
 }
 
 // 1 = data, 0 = EOF, -1 = error, -2 = interrupted by Ctrl-C.
@@ -1012,31 +1165,32 @@ static int key_timeout(unsigned char *c, int ms);   // defined with the panel
 // ---- command palette ------------------------------------------------------
 
 static const CuiCmd g_cmds[] = {
-    { "/help",     "show every command", NULL },
-    { "/settings", "open the settings panel", NULL },
-    { "/mode",     "switch chat / agent / plan", NULL },
-    { "/session",  "session totals", NULL },
-    { "/clear",    "drop the conversation", NULL },
-    { "/reset",    "drop the conversation and the cache", NULL },
-    { "/save",     "write the conversation as JSON", NULL },
-    { "/model",    "pick a model or reload a path", NULL },
-    { "/ctx",      "reload with a different context size", NULL },
-    { "/set",      "change one setting and save it", NULL },
-    { "/n",        "max new tokens", NULL },
-    { "/temp",     "temperature", NULL },
-    { "/topk",     "top-k", NULL },
-    { "/topp",     "top-p", NULL },
-    { "/minp",     "min-p", NULL },
-    { "/repeat",   "repetition penalty", NULL },
-    { "/repeat-n", "penalty window", NULL },
-    { "/seed",     "random seed", NULL },
-    { "/think",    "thinking prefix on / off", NULL },
-    { "/greedy",   "greedy decoding on / off", NULL },
-    { "/raw",      "send the line without the chat template", NULL },
-    { "/stats",    "stats line on / off", NULL },
-    { "/sys",      "system prompt", NULL },
-    { "/exit",     "leave", NULL },
-    { "/quit",     "leave", NULL },
+    { "/help",     "show every command", NULL, "все команды" },
+    { "/settings", "open the settings panel", NULL, "панель настроек" },
+    { "/mode",     "switch chat / agent / plan", NULL, "режим chat / agent / plan" },
+    { "/session",  "session totals", NULL, "итоги сессии" },
+    { "/clear",    "drop the conversation", NULL, "очистить диалог" },
+    { "/reset",    "drop the conversation and the cache", NULL, "очистить диалог и кэш" },
+    { "/save",     "write the conversation as JSON", NULL, "сохранить диалог в JSON" },
+    { "/model",    "pick a model or reload a path", NULL, "выбрать модель или путь" },
+    { "/ctx",      "reload with a different context size", NULL, "другой размер контекста" },
+    { "/set",      "change one setting and save it", NULL, "изменить и сохранить настройку" },
+    { "/lang",     "interface language: en or ru", NULL, "язык интерфейса: en или ru" },
+    { "/n",        "max new tokens", NULL, "макс. новых токенов" },
+    { "/temp",     "temperature", NULL, "температура" },
+    { "/topk",     "top-k", NULL, "top-k" },
+    { "/topp",     "top-p", NULL, "top-p" },
+    { "/minp",     "min-p", NULL, "min-p" },
+    { "/repeat",   "repetition penalty", NULL, "штраф повторов" },
+    { "/repeat-n", "penalty window", NULL, "окно штрафа" },
+    { "/seed",     "random seed", NULL, "зерно генерации" },
+    { "/think",    "thinking prefix on / off", NULL, "размышления вкл/выкл" },
+    { "/greedy",   "greedy decoding on / off", NULL, "жадная выборка вкл/выкл" },
+    { "/raw",      "send the line without the chat template", NULL, "без chat-шаблона" },
+    { "/stats",    "stats line on / off", NULL, "строка статистики вкл/выкл" },
+    { "/sys",      "system prompt", NULL, "системный промпт" },
+    { "/exit",     "leave", NULL, "выйти" },
+    { "/quit",     "leave", NULL, "выйти" },
 };
 #define NCMDS ((int)(sizeof g_cmds / sizeof g_cmds[0]))
 
@@ -1048,7 +1202,7 @@ static int cmd_needs_arg(const char *name) {
     static const char *const a[] = {
         "/mode", "/ctx", "/set", "/n", "/temp", "/topk", "/topp",
         "/minp", "/repeat", "/repeat-n", "/seed", "/think", "/greedy",
-        "/raw", "/stats", "/sys", NULL
+        "/raw", "/stats", "/sys", "/lang", NULL
     };
     for (int i = 0; a[i]; i++) if (!strcmp(a[i], name)) return 1;
     return 0;
@@ -1277,26 +1431,30 @@ static char *read_message_tty(Chat *c, const char *prompt) {
 typedef struct {
     const char *key;
     const char *label;
-    int kind;                    // 0 mode, 1 float, 2 int, 3 bool
+    const char *label_ru;
+    int kind;                    // 0 mode, 1 float, 2 int, 3 bool, 4 model, 5 lang
     float fmin, fmax, fstep;
     int imin, imax, istep;
 } SRow;
 
 static const SRow g_srows[] = {
-    { "mode",        "mode",                0, 0, 0, 0, 0, 0, 0 },
-    { "temp",        "temperature",         1, 0.0f, 2.0f, 0.05f, 0, 0, 0 },
-    { "top_k",       "top_k",               2, 0, 0, 0, 0, 1000, 1 },
-    { "top_p",       "top_p",               1, 0.0f, 1.0f, 0.05f, 0, 0, 0 },
-    { "min_p",       "min_p",               1, 0.0f, 1.0f, 0.01f, 0, 0, 0 },
-    { "repeat",      "repeat penalty",      1, 0.0f, 4.0f, 0.01f, 0, 0, 0 },
-    { "repeat_last", "repeat last N",       2, 0, 0, 0, 0, 4096, 8 },
-    { "n_predict",   "max new tokens",      2, 0, 0, 0, 0, 32768, 16 },
-    { "think",       "show thinking",       3, 0, 0, 0, 0, 0, 0 },
-    { "greedy",      "greedy sampling",     3, 0, 0, 0, 0, 0, 0 },
-    { "stats",       "stats line",          3, 0, 0, 0, 0, 0, 0 },
-    { "allow_tools", "tools without asking",3, 0, 0, 0, 0, 0, 0 },
-    { "max_steps",   "tool rounds per turn",2, 0, 0, 0, 1, 64, 1 },
-    { "mouse",       "mouse",               3, 0, 0, 0, 0, 0, 0 },
+    { "mode",        "mode",                 "режим",             0, 0, 0, 0, 0, 0, 0 },
+    { "model",       "model",                "модель",            4, 0, 0, 0, 0, 0, 0 },
+    { "ctx",         "context size",         "размер контекста",  2, 0, 0, 0, 512, 131072, 1024 },
+    { "lang",        "language",             "язык",              5, 0, 0, 0, 0, 0, 0 },
+    { "temp",        "temperature",          "температура",       1, 0.0f, 2.0f, 0.05f, 0, 0, 0 },
+    { "top_k",       "top_k",                "top_k",             2, 0, 0, 0, 0, 1000, 1 },
+    { "top_p",       "top_p",                "top_p",             1, 0.0f, 1.0f, 0.05f, 0, 0, 0 },
+    { "min_p",       "min_p",                "min_p",             1, 0.0f, 1.0f, 0.01f, 0, 0, 0 },
+    { "repeat",      "repeat penalty",       "штраф повторов",    1, 0.0f, 4.0f, 0.01f, 0, 0, 0 },
+    { "repeat_last", "repeat last N",        "окно повторов",     2, 0, 0, 0, 0, 4096, 8 },
+    { "n_predict",   "max new tokens",       "макс. новых токенов",2, 0, 0, 0, 0, 32768, 16 },
+    { "think",       "show thinking",        "показ размышлений", 3, 0, 0, 0, 0, 0, 0 },
+    { "greedy",      "greedy sampling",      "жадная выборка",    3, 0, 0, 0, 0, 0, 0 },
+    { "stats",       "stats line",           "строка статистики", 3, 0, 0, 0, 0, 0, 0 },
+    { "allow_tools", "tools without asking", "инструменты без спроса", 3, 0, 0, 0, 0, 0, 0 },
+    { "max_steps",   "tool rounds per turn", "раундов инструментов", 2, 0, 0, 0, 1, 64, 1 },
+    { "mouse",       "mouse",                "мышь",              3, 0, 0, 0, 0, 0, 0 },
 };
 
 #define SROW_N ((int)(sizeof g_srows / sizeof g_srows[0]))
@@ -1310,6 +1468,7 @@ static float *sfloat(ChatConfig *c, const char *k) {
 }
 
 static int *sint(ChatConfig *c, const char *k) {
+    if (!strcmp(k, "ctx")) return &c->ctx;
     if (!strcmp(k, "top_k")) return &c->top_k;
     if (!strcmp(k, "repeat_last")) return &c->repeat_last;
     if (!strcmp(k, "n_predict")) return &c->n_predict;
@@ -1330,6 +1489,11 @@ static void srow_text(const ChatConfig *c, int row, char *out, size_t cap) {
     const SRow *r = &g_srows[row];
     if (r->kind == 0) {
         snprintf(out, cap, "%s", c->mode);
+    } else if (r->kind == 4) {
+        const char *b = strrchr(c->model, '/');
+        snprintf(out, cap, "%s", b ? b + 1 : (c->model[0] ? c->model : "not set"));
+    } else if (r->kind == 5) {
+        snprintf(out, cap, "%s", c->lang[0] ? c->lang : "en");
     } else if (r->kind == 1) {
         float *p = sfloat((ChatConfig *)c, r->key);
         snprintf(out, cap, "%.2f", p ? *p : 0.0f);
@@ -1343,7 +1507,10 @@ static void srow_text(const ChatConfig *c, int row, char *out, size_t cap) {
     }
 }
 
-static void srow_step(ChatConfig *c, int row, int dir) {
+static int cycle_model_path(Chat *chat, const char *cur, int dir,
+                            char *out, size_t cap);
+
+static void srow_step(ChatConfig *c, Chat *chat, int row, int dir) {
     const SRow *r = &g_srows[row];
     if (r->kind == 0) {
         const char *order[3] = { "chat", "agent", "plan" };
@@ -1351,6 +1518,16 @@ static void srow_step(ChatConfig *c, int row, int dir) {
         for (int i = 0; i < 3; i++) if (!strcmp(c->mode, order[i])) at = i;
         at = (at + dir + 3) % 3;
         snprintf(c->mode, sizeof c->mode, "%s", order[at]);
+    } else if (r->kind == 4) {
+        char next[1024];
+        if (cycle_model_path(chat, c->model, dir, next, sizeof next))
+            snprintf(c->model, sizeof c->model, "%s", next);
+    } else if (r->kind == 5) {
+        snprintf(c->lang, sizeof c->lang, "%s",
+                 !strcmp(c->lang, "ru") ? "en" : "ru");
+        // The panel itself is drawn from stdout and uses g_lang_ru for its
+        // labels, so switch that immediately; the chat chrome follows on close.
+        g_lang_ru = !strcmp(c->lang, "ru");
     } else if (r->kind == 1) {
         float *p = sfloat(c, r->key);
         if (!p) return;
@@ -1366,9 +1543,10 @@ static void srow_step(ChatConfig *c, int row, int dir) {
     }
 }
 
-static void srow_toggle(ChatConfig *c, int row) {
+static void srow_toggle(ChatConfig *c, Chat *chat, int row) {
     const SRow *r = &g_srows[row];
-    if (r->kind == 0) srow_step(c, row, 1);
+    if (r->kind == 0 || r->kind == 5) srow_step(c, chat, row, 1);
+    else if (r->kind == 4) srow_step(c, chat, row, 1);
     else if (r->kind == 3) {
         int *p = sbool(c, r->key);
         if (p) *p = !*p;
@@ -1376,6 +1554,14 @@ static void srow_toggle(ChatConfig *c, int row) {
 }
 
 static int panel_height(void) { return SROW_N + 5; }
+
+// Labels may be Cyrillic; %-Ns pads by bytes, so pad by display columns first.
+static int utf8_cols(const char *s) {
+    int n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if ((*p & 0xC0) != 0x80) n++;
+    return n;
+}
 
 static void panel_draw(const ChatConfig *c, int sel, const char *path,
                        const char *status) {
@@ -1387,7 +1573,8 @@ static void panel_draw(const ChatConfig *c, int sel, const char *path,
     for (int i = 0; i < h; i++) {
         fprintf(stdout, "\x1b[%d;1H\x1b[K", top + i);
         if (i == 0) {
-            fprintf(stdout, " Settings  \x1b[2m%s\x1b[0m", path);
+            fprintf(stdout, " %s  \x1b[2m%s\x1b[0m",
+                    trc("Settings", "Настройки"), path);
         } else if (i == 1 || i == 2 + SROW_N) {
             fprintf(stdout, "\x1b[2m");
             for (int k = 0; k < term_width() - 1; k++) putchar('-');
@@ -1396,13 +1583,18 @@ static void panel_draw(const ChatConfig *c, int sel, const char *path,
             int row = i - 2;
             char val[64];
             srow_text(c, row, val, sizeof val);
+            const char *label = g_lang_ru && g_srows[row].label_ru
+                                ? g_srows[row].label_ru : g_srows[row].label;
             if (row == sel) fprintf(stdout, "\x1b[7m > ");
             else fprintf(stdout, "   ");
-            fprintf(stdout, "%-22s %-16s", g_srows[row].label, val);
+            fprintf(stdout, "%-*s %-16s",
+                    (int)(strlen(label) + 24 - utf8_cols(label)), label, val);
             if (row == sel) fprintf(stdout, "\x1b[0m");
         } else if (i == 3 + SROW_N) {
-            fprintf(stdout, "\x1b[2m arrows: move/change   enter: toggle   "
-                   "s: save   esc: close (saves)\x1b[0m");
+            fprintf(stdout, "\x1b[2m %s\x1b[0m",
+                    trc("arrows: move/change   enter: toggle   s: save   esc: close (saves)",
+                        "стрелки: выбор/изменение   enter: переключить   s: сохранить   "
+                        "esc: закрыть (сохраняет)"));
         } else {
             fprintf(stdout, "\x1b[2m %s\x1b[0m", status);
         }
@@ -1495,7 +1687,7 @@ static int pick_menu(int allow_mouse, char *out, size_t cap) {
     if (!g_cui || g_pick_n < 1) return 0;
     int sel = 0;
     if (allow_mouse) mouse_set(1);
-    cui_set_menu(g_cui, "Select model", g_pick_cmd, g_pick_n, sel);
+    cui_set_menu(g_cui, trc("Select model", "Выбор модели"), g_pick_cmd, g_pick_n, sel);
     for (;;) {
         unsigned char k = 0;
         int r = read_key(&k);
@@ -1504,7 +1696,7 @@ static int pick_menu(int allow_mouse, char *out, size_t cap) {
                 int d = (g_mouse_b & 3) == 0 ? -1 : 1;
                 int ns = sel + d;
                 if (ns >= 0 && ns < g_pick_n) sel = ns;
-                cui_set_menu(g_cui, "Select model", g_pick_cmd, g_pick_n, sel);
+                cui_set_menu(g_cui, trc("Select model", "Выбор модели"), g_pick_cmd, g_pick_n, sel);
             } else if (!g_mouse_release && (g_mouse_b & 3) == 0) {
                 int item = -1;
                 CuiHit hit = cui_hit(g_cui, g_mouse_x, g_mouse_y, g_mouse_b,
@@ -1529,7 +1721,7 @@ static int pick_menu(int allow_mouse, char *out, size_t cap) {
                 else if (k3 == 'B') sel = sel + 1 < g_pick_n ? sel + 1 : sel;
                 else if (k3 == 'H') sel = 0;
                 else if (k3 == 'F') sel = g_pick_n - 1;
-                cui_set_menu(g_cui, "Select model", g_pick_cmd, g_pick_n, sel);
+                cui_set_menu(g_cui, trc("Select model", "Выбор модели"), g_pick_cmd, g_pick_n, sel);
                 continue;
             }
             break;                          // lone Esc cancels
@@ -1546,7 +1738,7 @@ static int pick_menu(int allow_mouse, char *out, size_t cap) {
         else if (k == 'g') sel = 0;
         else if (k == 'G') sel = g_pick_n - 1;
         else continue;
-        cui_set_menu(g_cui, "Select model", g_pick_cmd, g_pick_n, sel);
+        cui_set_menu(g_cui, trc("Select model", "Выбор модели"), g_pick_cmd, g_pick_n, sel);
     }
     cui_clear_palette(g_cui);
     if (allow_mouse) mouse_set(0);
@@ -1586,48 +1778,77 @@ static int model_picker_startup(const char *dir, const char *current,
     atexit(term_restore);
     g_cui = cui_new();
     if (!g_cui ||
-        !cui_start(g_cui, KEPLER_VERSION, "select a model", "cpu", "chat", 0)) {
+        !cui_start(g_cui, KEPLER_VERSION, trc("select a model", "выбор модели"), "cpu", "chat", 0)) {
         if (g_cui) { cui_free(g_cui); g_cui = NULL; }
         term_restore();
         return 0;
     }
+    cui_set_lang(g_cui, g_lang_ru ? "ru" : "en");
     int ok = pick_menu(0, out, cap);
     term_restore();
     if (g_cui) { cui_free(g_cui); g_cui = NULL; }
     return ok;
 }
 
+// Cycle through the same *.gguf list the /model picker uses. The settings
+// panel draws with plain stdout, so opening the picker's full-screen UI from
+// inside it would fight for the terminal; cycling inline stays predictable.
+static int cycle_model_path(Chat *chat, const char *cur, int dir,
+                            char *out, size_t cap) {
+    if (!chat || !chat->model_dir[0]) return 0;
+    int n = pick_scan(chat->model_dir, cur);
+    if (n < 1) return 0;
+    int at = 0;
+    for (int i = 0; i < n; i++)
+        if (same_model(g_pick[i].path, cur)) { at = i; break; }
+    at = (at + dir + n) % n;
+    snprintf(out, cap, "%s", g_pick[at].path);
+    return 1;
+}
+
 // Returns 1 when a value changed. `saved` tells whether 's' wrote the file.
-static int settings_panel(ChatConfig *c, int *saved) {
+static int settings_panel(ChatConfig *c, Chat *chat, int *saved) {
     if (!g_raw_on) return 0;
     int rows = term_rows();
     if (rows < panel_height() + 2) {
-        fprintf(stdout, "[terminal too small for the settings panel; use /settings in a "
-               "larger window]\n");
+        fprintf(stdout, "[%s]\n", trc(
+               "terminal too small for the settings panel; use /settings in a larger window",
+               "терминал слишком мал для панели настроек; откройте /settings в окне побольше"));
         return 0;
     }
     char path[1024] = "";
     chatc_user_path(path, sizeof path);
     int sel = 0, changed = 0;
+    int panel_lang = g_lang_ru;
     char status[256];
-    snprintf(status, sizeof status,
-             "changes apply on close and are saved (s saves now)");
+    snprintf(status, sizeof status, "%s", trc(
+             "changes apply on close and are saved (s saves now)",
+             "изменения применяются при закрытии и сохраняются (s — сразу)"));
     *saved = 0;
     mouse_set(1);
 
     for (;;) {
+        if (panel_lang != g_lang_ru) {
+            panel_lang = g_lang_ru;
+            snprintf(status, sizeof status, "%s", trc(
+                     "changes apply on close and are saved (s saves now)",
+                     "изменения применяются при закрытии и сохраняются (s — сразу)"));
+        }
         panel_draw(c, sel, path, status);
         unsigned char k;
         int r = read_key(&k);
         if (r == KEY_MOUSE) {
             int top = term_rows() - panel_height() + 1;
             if (g_mouse_b & 64) {
-                srow_step(c, sel, (g_mouse_b & 3) == 0 ? 1 : -1);
+                srow_step(c, chat, sel, (g_mouse_b & 3) == 0 ? 1 : -1);
                 changed = 1;
             } else if (!g_mouse_release && (g_mouse_b & 3) == 0) {
                 int idx = g_mouse_y - (top + 2);
                 if (idx >= 0 && idx < SROW_N) {
-                    if (idx == sel) { srow_toggle(c, idx); changed = 1; }
+                    if (idx == sel) {
+                        srow_toggle(c, chat, idx);
+                        changed = 1;
+                    }
                     else sel = idx;
                 }
             }
@@ -1639,8 +1860,8 @@ static int settings_panel(ChatConfig *c, int *saved) {
             if (key_timeout(&k2, 30) == 1 && k2 == '[' && key_timeout(&k3, 30) == 1) {
                 if (k3 == 'A' && sel > 0) sel--;
                 else if (k3 == 'B' && sel < SROW_N - 1) sel++;
-                else if (k3 == 'C') { srow_step(c, sel, 1); changed = 1; }
-                else if (k3 == 'D') { srow_step(c, sel, -1); changed = 1; }
+                else if (k3 == 'C') { srow_step(c, chat, sel, 1); changed = 1; }
+                else if (k3 == 'D') { srow_step(c, chat, sel, -1); changed = 1; }
                 continue;
             }
             break;                       // lone Esc closes
@@ -1649,18 +1870,22 @@ static int settings_panel(ChatConfig *c, int *saved) {
         if (k == 's' || k == 'S') {
             if (chatc_save(c) == 0) {
                 *saved = 1;
-                snprintf(status, sizeof status, "saved to %s", path);
+                snprintf(status, sizeof status, "%s %s", trc("saved to", "сохранено в"), path);
             } else {
-                snprintf(status, sizeof status, "error: could not write %s", path);
+                snprintf(status, sizeof status, "%s %s", trc("error: could not write",
+                                                             "ошибка записи"), path);
             }
             continue;
         }
         if (k == 'j' && sel < SROW_N - 1) { sel++; continue; }
         if (k == 'k' && sel > 0) { sel--; continue; }
-        if (k == 'h') { srow_step(c, sel, -1); changed = 1; continue; }
-        if (k == 'l') { srow_step(c, sel, 1); changed = 1; continue; }
+        if (k == 'h') { srow_step(c, chat, sel, -1); changed = 1; continue; }
+        if (k == 'l') { srow_step(c, chat, sel, 1); changed = 1; continue; }
         if (k == '\t') { sel = (sel + 1) % SROW_N; continue; }
-        if (k == '\r' || k == '\n' || k == ' ') { srow_toggle(c, sel); changed = 1; continue; }
+        if (k == '\r' || k == '\n' || k == ' ') {
+            srow_toggle(c, chat, sel); changed = 1;
+            continue;
+        }
     }
 
     int top = term_rows() - panel_height() + 1;
@@ -1728,6 +1953,7 @@ static int approve_tool(Chat *c, int idx, const char *name) {
 // One user turn. In chat mode output streams as before; agent and plan buffer
 // the reply so a tool call can be rendered as a card instead of raw markup.
 static void run_turn(Chat *c, const char *line) {
+    warn_budget(c);
     char *pre = make_turn_prompt(c, line, !c->started);
     if (!pre) { printf("[prompt too long]\n"); return; }
     hist_push(c, "user", line);
@@ -1762,14 +1988,30 @@ static void run_turn(Chat *c, const char *line) {
 
         ChatToolCalls tc = {0};
         char *clean = NULL;
+        int had_marker = asst && (strstr(asst, "<tool_call>") || strstr(asst, "<function="));
         if (c->mode != MODE_CHAT && !c->raw)
             chat_parse_calls_mode(asst ? asst : "", c->cmode, &tc, &clean);
         else
             clean = strdup(asst ? asst : "");
         free(clean);
-        free(asst);
 
-        if (!tc.n) { chat_tool_calls_free(&tc); break; }
+        if (!tc.n) {
+            if (had_marker) {
+                // The hold-back path hides everything from the first marker on,
+                // so an unfinished call would otherwise look like an empty
+                // answer. Show what the model actually produced and why.
+                const char *raw = asst ? asst : "";
+                size_t total = strlen(raw);
+                if (shown < total) raw += shown;
+                printf("[%s]\n", trc("tool call was not complete (increase /n and retry)",
+                                     "вызов инструмента оборван (увеличьте /n и повторите)"));
+                printf("%.800s\n", raw);
+            }
+            chat_tool_calls_free(&tc);
+            free(asst);
+            break;
+        }
+        free(asst);
 
         if (final_step || g_intr) {
             if (g_intr) printf("[interrupted]\n");
@@ -1887,6 +2129,7 @@ static void repl(Chat *c) {
             term_restore();
             tty = 0;
         } else {
+            cui_set_lang(g_cui, c->cfg.lang);
             install_sigwinch();
         }
     }
@@ -2034,6 +2277,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--max-steps"))                     { c.max_steps = atoi(v); if (c.max_steps < 1) c.max_steps = 8; i++; }
         else if (!strcmp(a, "--repl"))                          { repl_forced = 1; }
         else if (!strcmp(a, "--settings"))                      { settings_only = 1; }
+        else if (!strcmp(a, "--lang")) {
+            if (!strcmp(v, "en") || !strcmp(v, "ru"))
+                snprintf(c.cfg.lang, sizeof c.cfg.lang, "%s", v);
+            else { fprintf(stderr, "chat: --lang must be en or ru\n"); return 1; }
+            i++;
+        }
         else if (!strcmp(a, "--no-stats"))                      { c.stats_on = 0; }
         else if (!strcmp(a, "--config") && i + 1 < argc)        { i++; }
         else if (!strcmp(a, "-h") || !strcmp(a, "--help"))      { usage(argv[0]); return 0; }
@@ -2042,11 +2291,13 @@ int main(int argc, char **argv) {
 
     // Reflect command-line overrides in the settings struct, so the panel
     // shows what this session actually uses.
+    g_lang_ru = !strcmp(c.cfg.lang, "ru");
     cfg_from_chat(&c);
 
     if (settings_only) {
         ChatConfig g;
         chatc_load_from(&g, &base);
+        g_lang_ru = !strcmp(g.lang, "ru");
         char path[1024] = "";
         chatc_user_path(path, sizeof path);
         if (!term_raw()) {
@@ -2054,13 +2305,15 @@ int main(int argc, char **argv) {
             printf("[config: %s]\n", path);
             return 0;
         }
-        printf("kepler-llm settings\n");
+        printf("%s\n", trc("kepler-llm settings", "настройки kepler-llm"));
         int saved = 0;
-        int changed = settings_panel(&g, &saved);
+        int changed = settings_panel(&g, NULL, &saved);
+        mouse_set(0);
         if (changed && !saved) saved = chatc_save(&g) == 0;
         term_restore();
-        printf("[settings %s%s; %s]\n", changed ? "updated" : "unchanged",
-               saved ? ", saved" : "", path);
+        printf("[%s %s%s; %s]\n", trc("settings", "настройки"),
+               changed ? trc("updated", "обновлены") : trc("unchanged", "без изменений"),
+               saved ? trc(", saved", ", сохранены") : "", path);
         return 0;
     }
 

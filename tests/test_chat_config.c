@@ -66,6 +66,7 @@ int main(void) {
           "defaults: chat, mouse off, stats on, 8 steps");
     check(c.top_k == 40 && c.temp > 0.6f && c.temp < 0.8f, "defaults: sampling");
     check(c.n_predict == 1024, "defaults: max new tokens");
+    check(!strcmp(c.lang, "en"), "defaults: interface language");
 
     // Missing files are fine.
     check(chatc_load(&c) == 0 && !strcmp(c.mode, "chat"), "load: missing files keep defaults");
@@ -103,6 +104,9 @@ int main(void) {
     check(chatc_set(&c, "temp", "abc") == 1, "set: junk float rejected");
     check(chatc_set(&c, "top_p", "1.5") == 1, "set: out-of-range float rejected");
     check(chatc_set(&c, "mouse", "on") == 0 && c.mouse == 1, "set: boolean on");
+    check(chatc_set(&c, "lang", "ru") == 0 && !strcmp(c.lang, "ru"), "set: language");
+    check(chatc_set(&c, "lang", "de") == 1 && !strcmp(c.lang, "ru"),
+          "set: unknown language rejected");
     check(chatc_set(&c, "nope", "1") == 1, "set: unknown key rejected");
 
     snprintf(c.model, sizeof c.model, "%s/my model.gguf", dir);
@@ -116,8 +120,9 @@ int main(void) {
     chatc_defaults(&d);
     check(chatc_load(&d) == 0, "reload: after save");
     check(d.temp > 0.54f && d.temp < 0.56f && !strcmp(d.mode, "agent") &&
-          d.seed_set && d.seed == 123456789u && !strcmp(d.model, c.model),
-          "reload: values round-trip (path with a space, seed, mode)");
+          d.seed_set && d.seed == 123456789u && !strcmp(d.model, c.model) &&
+          !strcmp(d.lang, "ru"),
+          "reload: values round-trip (path with a space, seed, mode, language)");
 
     // The system file must not be touched by a save.
     char syscopy[512];
@@ -127,7 +132,7 @@ int main(void) {
           "save: system file unchanged");
 
     // A user file with '=' and comments parses too.
-    put(user, "# comment\nmode = plan\n  temp 0.2  \n");
+    put(user, "# comment\nmode = plan\n  temp 0.2  \nlang = ru\n");
     chatc_load(&d);
     check(!strcmp(d.mode, "plan") && d.temp > 0.19f && d.temp < 0.21f,
           "load: '=' separator, comments and padding");
@@ -137,7 +142,8 @@ int main(void) {
     FILE *mf = fmemopen(buf, sizeof buf, "w");
     chatc_print(mf, &d);
     fclose(mf);
-    check(strstr(buf, "mode plan") && strstr(buf, "mouse off") && strstr(buf, "temp 0.2"),
+    check(strstr(buf, "mode plan") && strstr(buf, "mouse off") &&
+          strstr(buf, "temp 0.2") && strstr(buf, "lang ru"),
           "print: key value lines");
 
     // Two saves in a row leave no temp file behind.

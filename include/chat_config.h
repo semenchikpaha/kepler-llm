@@ -22,6 +22,7 @@ typedef struct {
     int  think, stats, greedy, allow_tools;
     int  max_steps;
     int  mouse;           // click/wheel support at the prompt
+    char lang[8];         // en | ru: interface language
 } ChatConfig;
 
 void chatc_defaults(ChatConfig *c);

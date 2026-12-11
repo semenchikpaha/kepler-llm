@@ -53,6 +53,7 @@ void chatc_defaults(ChatConfig *c) {
     // Native text selection is more important than click/wheel for most
     // terminals; Ctrl+O turns mouse capture on for this session.
     c->mouse = 0;
+    snprintf(c->lang, sizeof c->lang, "en");
 }
 
 // ---- values ---------------------------------------------------------------
@@ -142,6 +143,9 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
         return parse_int(val, 1, &c->max_steps);
     } else if (!strcmp(key, "mouse")) {
         return parse_bool(val, &c->mouse);
+    } else if (!strcmp(key, "lang") || !strcmp(key, "language")) {
+        if (strcmp(val, "en") && strcmp(val, "ru")) return 1;
+        snprintf(c->lang, sizeof c->lang, "%s", val);
     } else {
         return 1;
     }
@@ -239,6 +243,7 @@ int chatc_save(const ChatConfig *c) {
     bad |= fprintf(f, "allow_tools %s\n", c->allow_tools ? "on" : "off") < 0;
     bad |= fprintf(f, "max_steps %d\n", c->max_steps) < 0;
     bad |= fprintf(f, "mouse %s\n", c->mouse ? "on" : "off") < 0;
+    bad |= fprintf(f, "lang %s\n", c->lang[0] ? c->lang : "en") < 0;
     if (fflush(f) || ferror(f)) bad = 1;
     if (fclose(f)) bad = 1;
     if (bad) { unlink(tmp); return -1; }
@@ -254,8 +259,8 @@ void chatc_print(FILE *f, const ChatConfig *c) {
             c->mode, c->ctx, c->temp, c->top_k, c->top_p, c->min_p,
             c->repeat_penalty, c->repeat_last, c->n_predict);
     if (c->seed_set) fprintf(f, "seed %llu\n", c->seed);
-    fprintf(f, "think %s\nstats %s\ngreedy %s\nallow_tools %s\nmax_steps %d\nmouse %s\n",
+    fprintf(f, "think %s\nstats %s\ngreedy %s\nallow_tools %s\nmax_steps %d\nmouse %s\nlang %s\n",
             c->think ? "on" : "off", c->stats ? "on" : "off",
             c->greedy ? "on" : "off", c->allow_tools ? "on" : "off",
-            c->max_steps, c->mouse ? "on" : "off");
+            c->max_steps, c->mouse ? "on" : "off", c->lang[0] ? c->lang : "en");
 }

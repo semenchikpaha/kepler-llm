@@ -78,6 +78,9 @@ struct ChatUI {
     int cur_row, cur_col;
     int show_cursor;
 
+    int lang_ru;
+    int prev_w, prev_h;
+
     char hint[256];
 };
 
@@ -428,6 +431,11 @@ static void short_ctx(int ctx, char *out, size_t cap) {
     else snprintf(out, cap, "%d", ctx);
 }
 
+// Pick a chrome string; the interface has exactly two languages for now.
+static const char *L(const ChatUI *u, const char *en, const char *ru) {
+    return u->lang_ru ? ru : en;
+}
+
 // actual centering needs the terminal width; kept separate for clarity
 static void draw_center_row(Out *o, int row, int term_w, const char *s, const char *color) {
     int cols = text_cols(s, strlen(s));
@@ -446,6 +454,9 @@ static void render_locked(ChatUI *u) {
     get_size(u);
 
     int w = u->w, h = u->h;
+    int resized = u->prev_w && (u->prev_w != w || u->prev_h != h);
+    u->prev_w = w;
+    u->prev_h = h;
     int view_top = 2;
     int view_h = h - 6;              // rows 2..h-5
     if (view_h < 1) view_h = 1;
@@ -466,6 +477,7 @@ static void render_locked(ChatUI *u) {
     if (start < 0) start = 0;
 
     Out o = {0};
+    if (resized) o_puts(&o, "\x1b[2J\x1b[H");
     o_puts(&o, "\x1b[?25l");
 
     // Title row: a thin tinted strip, name on the left, working directory on
@@ -509,15 +521,17 @@ static void render_locked(ChatUI *u) {
             for (int i = 0; i < logo_n; i++)
                 draw_center_row(&o, top + i, w, g_logo[i], g_logo_color[i]);
             draw_center_row(&o, top + logo_n + 1, w,
-                            "local inference \xc2\xb7 private by default", C_DIM);
+                            L(u, "local inference · private by default",
+                               "локальный инференс · приватность"), C_DIM);
             char ctx[16], meta[256];
             short_ctx(u->ctx, ctx, sizeof ctx);
-            snprintf(meta, sizeof meta, "%s  \xc2\xb7  %s  \xc2\xb7  %s ctx",
+            snprintf(meta, sizeof meta, "%s  ·  %s  ·  %s ctx",
                      u->model[0] ? u->model : "model",
                      u->backend[0] ? u->backend : "cpu", ctx);
             draw_center_row(&o, top + logo_n + 2, w, meta, C_ACCENT);
             draw_center_row(&o, top + logo_n + 4, w,
-                            "type a message  \xc2\xb7  ctrl+p commands  \xc2\xb7  shift+tab modes",
+                            L(u, "type a message  ·  ctrl+p commands  ·  shift+tab modes",
+                               "введите сообщение  ·  ctrl+p команды  ·  shift+tab режимы"),
                             C_GRAY);
         } else {
             draw_center_row(&o, view_top + view_h / 2, w, "kepler", C_BOLD C_ACCENT);
@@ -560,7 +574,8 @@ static void render_locked(ChatUI *u) {
             row_begin(&o, top);
             o_puts(&o, C_BG2 C_BORDER "\xe2\x95\xad\xe2\x94\x80 " C_RESET C_BG2
                        C_BOLD C_ACCENT);
-            const char *title = u->pal_title[0] ? u->pal_title : "Commands";
+            const char *title = u->pal_title[0] ? u->pal_title
+                                                 : L(u, "Commands", "Команды");
             o_text(&o, title, strlen(title), w - 8);
             int used = 5 + text_cols(title, strlen(title));
             o_puts(&o, C_RESET C_BG2 C_BORDER " ");
@@ -585,18 +600,22 @@ static void render_locked(ChatUI *u) {
                 o_spaces(&o, namew > nc ? namew - nc : 0);
                 if (sel) o_puts(&o, C_RESET C_BG2);
                 int room = w - 8 - namew;
-                if (c->desc && *c->desc && room > 6) {
-                    int dc = text_cols(c->desc, strlen(c->desc));
+                const char *desc = u->lang_ru && c->desc_ru ? c->desc_ru : c->desc;
+                if (desc && *desc && room > 6) {
+                    int dc = text_cols(desc, strlen(desc));
                     int lim = room - 2;
                     if (dc > lim) dc = lim;
                     o_puts(&o, "  " C_DIM);
-                    o_text(&o, c->desc, strlen(c->desc), lim);
+                    o_text(&o, desc, strlen(desc), lim);
                     o_puts(&o, C_RESET C_BG2);
                     used += 2 + dc;
                 }
             } else {
-                o_puts(&o, C_DIM "  no matches" C_RESET C_BG2);
-                used += 12;
+                o_puts(&o, C_DIM "  ");
+                const char *none = L(u, "no matches", "нет совпадений");
+                o_puts(&o, none);
+                o_puts(&o, C_RESET C_BG2);
+                used += 2 + text_cols(none, strlen(none));
             }
             if (bare) {
                 o_puts(&o, C_RESET);
@@ -618,9 +637,11 @@ static void render_locked(ChatUI *u) {
             o_puts(&o, C_BG2 C_BORDER "\xe2\x94\x82 " C_RESET C_BG2 C_DIM);
             const CuiCmd *selc = u->pal_sel >= 0 && u->pal_sel < u->npcmd
                                  ? &u->pcmd[u->pal_sel] : NULL;
+            const char *fallback = selc && u->lang_ru && selc->desc_ru
+                                   ? selc->desc_ru : (selc ? selc->desc : NULL);
             const char *det = selc ? (selc->detail && *selc->detail
                                         ? selc->detail
-                                        : (selc->desc ? selc->desc : "")) : "";
+                                        : (fallback ? fallback : "")) : "";
             o_text(&o, det, strlen(det), w - 4);
             int dc = text_cols(det, strlen(det));
             if (dc > w - 4) dc = w - 4;
@@ -641,13 +662,15 @@ static void render_locked(ChatUI *u) {
     int row_rule = h - 4, row_in = h - 3, row_build = h - 2, row_hint = h - 1, row_bar = h;
 
     row_begin(&o, row_rule);
-    o_puts(&o, "  " C_BORDER "\xe2\x95\xad\xe2\x94\x80 " C_RESET C_DIM "message"
-                C_RESET C_BORDER " ");
+    const char *msg_title = L(u, "message", "сообщение");
+    o_puts(&o, "  " C_BORDER "╭─ " C_RESET C_DIM);
+    o_puts(&o, msg_title);
+    o_puts(&o, C_RESET C_BORDER " ");
     {
-        int used = 13;                       // "  ╭─ message "
+        int used = 6 + text_cols(msg_title, strlen(msg_title));
         int n = w - used - 1;
-        while (n-- > 0) o_puts(&o, "\xe2\x94\x80");
-        o_puts(&o, "\xe2\x95\xae" C_RESET);
+        while (n-- > 0) o_puts(&o, "─");
+        o_puts(&o, "╮" C_RESET);
     }
 
     // Input line: single-row editor, horizontally scrolled around the cursor.
@@ -670,9 +693,10 @@ static void render_locked(ChatUI *u) {
     size_t s0 = cur_col >= avail ? (size_t)(cur_col - avail + 1) : 0;
     u->in_start = s0;
     if (u->inlen == 0) {
-        static const char ph[] = "Ask anything\xe2\x80\xa6  \"/help for commands\"";
+        const char *ph = L(u, "Ask anything…  \"/help for commands\"",
+                               "Спросите что угодно…  \"/help — команды\"");
         o_puts(&o, C_DIM);
-        o_text(&o, ph, sizeof ph - 1, avail);
+        o_text(&o, ph, strlen(ph), avail);
         o_puts(&o, C_RESET);
         u->cur_col = u->in_x0 + 1;
     } else {
@@ -726,7 +750,8 @@ static void render_locked(ChatUI *u) {
                 snprintf(right, sizeof right, "%s %ld tok \xc2\xb7 %.1f t/s", sp,
                          u->gen, u->tps);
             else
-                snprintf(right, sizeof right, "%s thinking\xe2\x80\xa6 %.1fs", sp, el);
+                snprintf(right, sizeof right, "%s %s %.1fs", sp,
+                         L(u, "thinking…", "думаю…"), el);
         }
         int rx = 0;
         if (right[0]) {
@@ -749,12 +774,18 @@ static void render_locked(ChatUI *u) {
 
     // Hint line: keyboard help on the right, scroll indicator on the left.
     row_begin(&o, row_hint);
-    if (u->scroll > 0)
-        o_printf(&o, C_DIM "  \xe2\x86\x91 %d lines" C_RESET, u->scroll);
+    if (u->scroll > 0) {
+        o_puts(&o, C_DIM "  ↑ ");
+        o_printf(&o, L(u, "%d lines", "%d строк"), (int)u->scroll);
+        o_puts(&o, C_RESET);
+    }
     {
-        const char *hint = u->pal_open ? "\xe2\x86\x91\xe2\x86\x93 move   enter select   esc close"
-                          : u->hint[0] ? u->hint
-                          : "shift+tab modes   ctrl+p commands   ctrl+o mouse";
+        const char *hint = u->pal_open
+            ? L(u, "↑↓ move   enter select   esc close",
+                    "↑↓ выбор   enter выбрать   esc закрыть")
+            : u->hint[0] ? u->hint
+            : L(u, "shift+tab modes   ctrl+p commands   ctrl+o mouse",
+                    "shift+tab режимы   ctrl+p команды   ctrl+o мышь");
         int hc = text_cols(hint, strlen(hint));
         int x = w - hc - 1;
         if (x < 1) x = 1;
@@ -763,24 +794,31 @@ static void render_locked(ChatUI *u) {
         o_puts(&o, C_RESET);
     }
 
-    // Bottom bar: a tinted strip with the settings button and the version.
+    // Bottom bar: a tinted strip with one settings button and the version.
     row_begin(&o, row_bar);
     o_puts(&o, C_BG1);
     o_spaces(&o, w);
     o_printf(&o, "\x1b[%d;1H", row_bar);
-    if (w >= 30) {
-        o_puts(&o, "  " C_ACCENT "\xe2\x8a\x99 " C_BG1 C_BOLD "settings" C_RESET C_BG1
-                    C_DIM "  /settings" C_RESET C_BG1);
-        u->set_x0 = 3;
-        u->set_x1 = 22;
-    } else if (w >= 14) {
-        o_puts(&o, "  " C_ACCENT "\xe2\x8a\x99 " C_BG1 C_BOLD "settings" C_RESET C_BG1);
-        u->set_x0 = 3;
-        u->set_x1 = 12;
-    } else {
-        o_puts(&o, "  " C_ACCENT "\xe2\x8a\x99" C_RESET C_BG1);
-        u->set_x0 = 3;
-        u->set_x1 = 4;
+    {
+        const char *slabel = L(u, "settings", "настройки");
+        int sw = 4 + text_cols(slabel, strlen(slabel)) + 11;
+        if (w >= 30 && sw < w - 12) {
+            o_puts(&o, "  " C_ACCENT "⊙ " C_BG1 C_BOLD);
+            o_puts(&o, slabel);
+            o_puts(&o, C_RESET C_BG1 C_DIM "  /settings" C_RESET C_BG1);
+            u->set_x0 = 3;
+            u->set_x1 = sw;
+        } else if (w >= 14) {
+            o_puts(&o, "  " C_ACCENT "⊙ " C_BG1 C_BOLD);
+            o_puts(&o, slabel);
+            o_puts(&o, C_RESET C_BG1);
+            u->set_x0 = 3;
+            u->set_x1 = 4 + text_cols(slabel, strlen(slabel));
+        } else {
+            o_puts(&o, "  " C_ACCENT "⊙" C_RESET C_BG1);
+            u->set_x0 = 3;
+            u->set_x1 = 4;
+        }
     }
     if (u->set_x1 > w) u->set_x1 = w;
     {
@@ -890,6 +928,13 @@ void cui_stop(ChatUI *u) {
 
 int cui_on(const ChatUI *u) { return u && u->on; }
 
+void cui_set_lang(ChatUI *u, const char *lang) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    u->lang_ru = lang && (!strcmp(lang, "ru") || !strcmp(lang, "russian"));
+    pthread_mutex_unlock(&u->mtx);
+    render(u);
+}
 void cui_set_meta(ChatUI *u, const char *model, const char *backend,
                   const char *mode, int ctx) {
     if (!u) return;
