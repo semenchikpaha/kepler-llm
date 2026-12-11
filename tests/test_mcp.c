@@ -48,13 +48,16 @@ static int read_small(const char *path, char *out, size_t cap) {
 }
 
 // Start the same fake server in HTTP mode; it writes the chosen port to
-// `port_file` once it is listening.
-static pid_t start_http(const char *script, const char *port_file) {
+// `port_file` once it is listening and appends DELETEs to `delete_log`.
+static pid_t start_http(const char *script, const char *port_file,
+                        const char *delete_log) {
     unlink(port_file);
+    unlink(delete_log);
     pid_t pid = fork();
     if (pid == 0) {
         execlp("python3", "python3", script, "--http",
-               "--port-file", port_file, (char *)NULL);
+               "--port-file", port_file, "--delete-log", delete_log,
+               (char *)NULL);
         _exit(127);
     }
     if (pid < 0) return -1;
@@ -75,6 +78,25 @@ static int count_lines(const char *path) {
     while (fgets(b, sizeof b, f)) n++;
     fclose(f);
     return n;
+}
+
+static int wait_lines(const char *path, int want, int ms) {
+    for (int i = 0; i < ms / 25; i++) {
+        int n = count_lines(path);
+        if (n >= want) return n;
+        usleep(25 * 1000);
+    }
+    return count_lines(path);
+}
+
+// Does the first line start with `prefix`?
+static int first_line_starts(const char *path, const char *prefix) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char line[256] = "";
+    char *s = fgets(line, sizeof line, f);
+    fclose(f);
+    return s && !strncmp(line, prefix, strlen(prefix));
 }
 
 int main(int argc, char **argv) {
@@ -181,12 +203,15 @@ int main(int argc, char **argv) {
           "add: a missing final newline is not glued");
 
     // ---- Streamable HTTP ---------------------------------------------------
-    char portfile[1200], httpconf[1200], httpbad[1200], ports[32], url[1400];
+    char portfile[1200], httpconf[1200], httpbad[1200], dlog[1200];
+    char ports[32], url[1400];
     snprintf(portfile, sizeof portfile, "%s/http-port", dir);
     snprintf(httpconf, sizeof httpconf, "%s/http.conf", dir);
     snprintf(httpbad, sizeof httpbad, "%s/http-bad.conf", dir);
+    snprintf(dlog, sizeof dlog, "%s/http-delete.log", dir);
 
-    pid_t hpid = start_http(script, portfile);
+    setenv("KLLM_MCP_DELETE_MS", "200", 1);
+    pid_t hpid = start_http(script, portfile, dlog);
     int have_http = hpid > 0 && read_small(portfile, ports, sizeof ports) == 0;
     check(have_http, "http: fake server is listening");
     if (have_http) {
@@ -236,6 +261,8 @@ int main(int argc, char **argv) {
         free(out);
         unsetenv("KLLM_MCP_CALL_MS");
         mcp_close(set);
+        check(wait_lines(dlog, 1, 2000) >= 1 && first_line_starts(dlog, "fake-"),
+              "http: close deletes the session");
 
         // Some servers answer with a plain JSON body instead of SSE.
         snprintf(url, sizeof url, "http://127.0.0.1:%s/json", ports);
@@ -251,6 +278,8 @@ int main(int argc, char **argv) {
         free(out);
         mcp_close(set);
         free(err);
+        check(wait_lines(dlog, 2, 2000) >= 2,
+              "http: each session is deleted once");
 
         // A server that goes away after initialize must fail the call fast,
         // not hang until the timeout.
@@ -271,7 +300,9 @@ int main(int argc, char **argv) {
         free(out);
         mcp_close(set);
         free(err);
+        check(count_lines(dlog) == 2, "http: a dead server gets no delete");
     }
+    unsetenv("KLLM_MCP_DELETE_MS");
     if (hpid > 0) {
         kill(hpid, SIGTERM);
         waitpid(hpid, NULL, 0);

@@ -7,7 +7,8 @@
 //     newline-delimited JSON-RPC 2.0 on its stdin/stdout;
 //   - streamable HTTP: a POST endpoint (JSON or text/event-stream) with the
 //     Mcp-Session-Id header after initialize. Plain http:// only; TLS is not
-//     linked in, so a local endpoint or a local proxy is the setup.
+//     linked in, so a local endpoint or a local proxy is the setup. On close
+//     the session is released with a best-effort DELETE.
 //
 // Only the parts the chat needs are implemented: initialize, tools/list and
 // tools/call.

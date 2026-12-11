@@ -725,6 +725,15 @@ static int http_reply_message(const HttpReply *p, long long id,
     return 0;
 }
 
+static char *http_host_header(const Server *s) {
+    int defport = !strcmp(s->port, "80");
+    if (strchr(s->host, ':'))
+        return fmt_alloc("[%s]%s%s", s->host,
+                         defport ? "" : ":", defport ? "" : s->port);
+    return fmt_alloc("%s%s%s", s->host,
+                     defport ? "" : ":", defport ? "" : s->port);
+}
+
 static int http_rpc(Server *s, const char *method, const char *params,
                     int timeout_ms, int want_reply, char **result) {
     if (result) *result = NULL;
@@ -737,14 +746,7 @@ static int http_rpc(Server *s, const char *method, const char *params,
                     params ? ",\"params\":" : "", params ? params : "");
     if (!msg) return -1;
 
-    char *hosthdr;
-    int defport = !strcmp(s->port, "80");
-    if (strchr(s->host, ':'))
-        hosthdr = fmt_alloc("[%s]%s%s", s->host,
-                            defport ? "" : ":", defport ? "" : s->port);
-    else
-        hosthdr = fmt_alloc("%s%s%s", s->host,
-                            defport ? "" : ":", defport ? "" : s->port);
+    char *hosthdr = http_host_header(s);
     char *sess = s->session ? fmt_alloc("Mcp-Session-Id: %s\r\n", s->session) : strdup("");
     char *proto = s->proto ? fmt_alloc("MCP-Protocol-Version: %s\r\n", s->proto) : strdup("");
     if (!hosthdr || !sess || !proto) {
@@ -824,6 +826,31 @@ static int http_rpc(Server *s, const char *method, const char *params,
         return -1;
     }
     return 0;
+}
+
+// Best-effort session teardown. The MCP Streamable HTTP spec says a client
+// SHOULD send DELETE when it no longer needs the session; it is optional and
+// must never delay exit, so failures are ignored and the wait is short.
+static void http_delete(Server *s) {
+    if (!s->http || !s->session) return;
+    long deadline = now_ms() + env_ms("KLLM_MCP_DELETE_MS", 500);
+    char *ce = NULL;
+    int fd = http_connect(s, deadline, &ce);
+    free(ce);
+    if (fd < 0) return;
+    char *host = http_host_header(s);
+    char *req = host ? fmt_alloc(
+        "DELETE %s HTTP/1.1\r\nHost: %s\r\nMcp-Session-Id: %s\r\n"
+        "MCP-Protocol-Version: %s\r\nContent-Length: 0\r\n"
+        "Connection: close\r\n\r\n",
+        s->path, host, s->session,
+        s->proto ? s->proto : "2025-03-26") : NULL;
+    free(host);
+    if (req) {
+        http_send_all(fd, req, strlen(req), deadline);
+        free(req);
+    }
+    close(fd);
 }
 
 // http://host[:port][/path][?query]
@@ -1201,6 +1228,7 @@ void mcp_close(McpSet *set) {
     if (!set) return;
     for (int i = 0; i < set->n; i++) {
         Server *s = &set->v[i];
+        http_delete(s);
         srv_close(s);
         free(s->name);
         free(s->cmd);

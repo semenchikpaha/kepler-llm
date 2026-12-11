@@ -5,7 +5,8 @@ It implements just enough of the protocol: initialize, tools/list (in two
 pages, to exercise the cursor) and tools/call for a few synthetic tools.
 Without arguments it speaks newline-delimited JSON-RPC on stdin/stdout; with
 `--http --port-file PATH` it serves the Streamable HTTP transport (POST + SSE)
-on a random loopback port and writes the chosen port to PATH.
+on a random loopback port and writes the chosen port to PATH. `--delete-log
+PATH` appends every DELETE session id, so a test can see the teardown.
 """
 import json
 import sys
@@ -135,6 +136,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     sessions = set()
     lock = threading.Lock()
+    delete_log = None
 
     def log_message(self, fmt, *args):
         pass
@@ -249,13 +251,24 @@ class Handler(BaseHTTPRequestHandler):
         send(payload, session)
 
     def do_DELETE(self):
+        sid = self.headers.get("Mcp-Session-Id") or "NO-SESSION"
+        if self.delete_log:
+            try:
+                with open(self.delete_log, "a") as f:
+                    f.write(sid + "\n")
+            except OSError:
+                pass
+        if sid != "NO-SESSION" and sid not in self.sessions:
+            self._simple(404, b'{"error":"unknown session"}')
+            return
         self._simple(204)
 
     def do_GET(self):
         self._simple(405, b'{"error":"use POST"}')
 
 
-def http_main(port, port_file):
+def http_main(port, port_file, delete_log=None):
+    Handler.delete_log = delete_log
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.daemon_threads = True
     if port_file:
@@ -268,11 +281,14 @@ def main():
     if "--http" in sys.argv:
         port = 0
         port_file = None
+        delete_log = None
         if "--port" in sys.argv:
             port = int(sys.argv[sys.argv.index("--port") + 1])
         if "--port-file" in sys.argv:
             port_file = sys.argv[sys.argv.index("--port-file") + 1]
-        http_main(port, port_file)
+        if "--delete-log" in sys.argv:
+            delete_log = sys.argv[sys.argv.index("--delete-log") + 1]
+        http_main(port, port_file, delete_log)
     else:
         stdio_main()
 

@@ -436,6 +436,36 @@ ast     http://127.0.0.1:8338/mcp
 сервера поднимите локальный прокси. Так подключаются `code-index` и
 `tree-sitter` из `AGENT.md` (порты 8337/8338).
 
+При закрытии чат best-effort отправляет `DELETE` с `Mcp-Session-Id`
+(короткий таймаут, ошибки игнорируются), чтобы сервер сразу освободил
+сессию, а не ждал своего таймаута.
+
+Если MCP-сервер доступен только по HTTPS, не обязательно встраивать TLS
+в чат: поднимите локальный терминатор TLS и укажите обычный `http://`
+адрес на loopback. Например, `stunnel`:
+
+```ini
+# /etc/stunnel/mcp-remote.conf (или ~/.config/stunnel/...)
+[mcp-remote]
+client = yes
+accept = 127.0.0.1:8339
+connect = remote.example.com:443
+verifyChain = yes
+CAfile = /etc/ssl/certs/ca-certificates.crt
+```
+
+```ini
+# ~/.config/kepler/mcp.conf
+remote  http://127.0.0.1:8339/mcp
+```
+
+Чат говорит с `127.0.0.1:8339` по обычному HTTP, stunnel шифрует трафик
+и идёт по HTTPS к удалённому серверу. Прокси должен слушать только
+loopback. Вместо stunnel подойдёт `socat
+TCP-LISTEN:8339,bind=127.0.0.1,reuseaddr,fork
+OPENSSL:remote.example.com:443,verify=1` или nginx/caddy с TLS
+termination.
+
 Ничего не запускается, пока файла нет: MCP выключен по умолчанию и не
 тратит память в обычной сессии. Если `engram` есть в `PATH`, но не
 настроен, чат один раз предлагает `/mcp add engram` — команда дописывает
