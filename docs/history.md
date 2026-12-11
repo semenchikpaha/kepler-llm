@@ -1153,6 +1153,34 @@ stdio — JSON-RPC 2.0, по строке на сообщение, как в с�
 результат; настоящий `engram` обнаружился и подключился по
 `/mcp add engram`. Полный `make test` — см. ниже.
 
+## 2026-12-12 — MCP по HTTP для code-index и tree-sitter
+
+Клиент MCP получил второй транспорт — Streamable HTTP. В `mcp.conf`
+строка вида `имя http://host:port/path` больше не запускает процесс:
+чат подключается к уже работающему endpoint. Это тот же протокол, что
+отдают `code-index` (порт 8337) и `tree-sitter` (8338) из `AGENT.md`,
+поэтому их больше не нужно держать только для opencode.
+
+HTTP-клиент (`src/mcp.c`) — минимальный HTTP/1.1 на сокетах, без libcurl:
+`POST` с `Content-Type: application/json`, `Accept: application/json,
+text/event-stream`, `Connection: close`; после `initialize` сохраняется
+`Mcp-Session-Id`, дальше шлётся согласованный `MCP-Protocol-Version`.
+Понимаются обычный JSON и SSE (`data:`-строки, несколько событий),
+chunked-тело и ответы без `Content-Length` до закрытия соединения.
+Таймауты, SIGPIPE, ошибки статуса и обрыв соединения обрабатываются так
+же, как у stdio; `https://` отклоняется с понятной причиной (TLS не
+влинкован, нужен локальный прокси).
+
+Проверка: фейковый сервер (`tests/fake_mcp_server.py --http`) отдаёт SSE
+двумя chunked-кусками и требует сессию с версией протокола; тест
+проверяет инициализацию, пагинацию, обычный вызов, `isError`, 20 КБ,
+обрыв соединения и следующий успешный вызов, таймаут, мёртвый endpoint
+и `https`. Живая проверка — `kepler chat` с настоящими code-index и
+tree-sitter: оба сервера поднялись (14 и 26 инструментов), прямой
+вызов `code_set_project_path` и `ast_list_projects_tool` вернул
+результат, а в PTY `/mcp` показал `code: ok, 14 tools` и
+`ast: ok, 26 tools`.
+
 ## Как ведётся журнал
 
 - Каждое логическое изменение — один коммит с префиксом

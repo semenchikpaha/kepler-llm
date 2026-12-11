@@ -113,7 +113,7 @@ typedef struct {
     ChatMode cmode;              // dialect detected from the model template
     const ChatTool *tools;
     int ntools;
-    McpSet *mcp;                 // configured stdio servers (may be NULL)
+    McpSet *mcp;                 // configured MCP servers (stdio or HTTP)
     ChatTool *tools_owned;       // local + MCP declarations, rebuilt on /mode
     int allow_tools;             // --allow-tools: no approval prompt
     int max_steps;               // tool rounds per user turn
@@ -1880,7 +1880,7 @@ static const SRow g_srows[] = {
     { "max_steps",   "tool rounds per turn", "раундов инструментов", 2, 0, 0, 0, 1, 64, 1 },
     { "compact",     "auto-compact context", "автосжатие контекста", 3, 0, 0, 0, 0, 0, 0 },
     { "compact_pct", "compact at % of ctx",  "сжатие при % контекста", 2, 0, 0, 0, 50, 99, 5 },
-    { "mcp",         "MCP tools (stdio)",    "MCP-инструменты (stdio)", 3, 0, 0, 0, 0, 0, 0 },
+    { "mcp",         "MCP tools (stdio/HTTP)", "MCP-инструменты (stdio/HTTP)", 3, 0, 0, 0, 0, 0, 0 },
     { "mouse",       "mouse",                "мышь",              3, 0, 0, 0, 0, 0, 0 },
 };
 

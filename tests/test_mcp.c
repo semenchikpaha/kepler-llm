@@ -1,9 +1,11 @@
-// test_mcp — the stdio MCP client against a fake server. No model needed.
+// test_mcp — the MCP client against a fake server (stdio and HTTP).
 #include "mcp.h"
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failures = 0;
@@ -33,6 +35,35 @@ static void server_script(char *out, size_t cap, const char *argv0) {
         }
     }
     snprintf(out, cap, "tests/fake_mcp_server.py");
+}
+
+static int read_small(const char *path, char *out, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    char *s = fgets(out, (int)cap, f);
+    fclose(f);
+    if (!s) return -1;
+    while (*out == ' ' || *out == '\t' || *out == '\n' || *out == '\r') memmove(out, out + 1, strlen(out));
+    return out[0] ? 0 : -1;
+}
+
+// Start the same fake server in HTTP mode; it writes the chosen port to
+// `port_file` once it is listening.
+static pid_t start_http(const char *script, const char *port_file) {
+    unlink(port_file);
+    pid_t pid = fork();
+    if (pid == 0) {
+        execlp("python3", "python3", script, "--http",
+               "--port-file", port_file, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) return -1;
+    for (int i = 0; i < 200; i++) {
+        char port[32];
+        if (read_small(port_file, port, sizeof port) == 0) return pid;
+        usleep(25 * 1000);
+    }
+    return pid;
 }
 
 // The command line is executed by /bin/sh, so quote the path.
@@ -148,6 +179,118 @@ int main(int argc, char **argv) {
     check(mcp_add_engram(engram) == 0 && mcp_conf_has(engram, "engram") &&
           count_lines(engram) == 2,
           "add: a missing final newline is not glued");
+
+    // ---- Streamable HTTP ---------------------------------------------------
+    char portfile[1200], httpconf[1200], httpbad[1200], ports[32], url[1400];
+    snprintf(portfile, sizeof portfile, "%s/http-port", dir);
+    snprintf(httpconf, sizeof httpconf, "%s/http.conf", dir);
+    snprintf(httpbad, sizeof httpbad, "%s/http-bad.conf", dir);
+
+    pid_t hpid = start_http(script, portfile);
+    int have_http = hpid > 0 && read_small(portfile, ports, sizeof ports) == 0;
+    check(have_http, "http: fake server is listening");
+    if (have_http) {
+        snprintf(url, sizeof url, "http://127.0.0.1:%s/mcp", ports);
+        snprintf(cmd, sizeof cmd, "web %s\n", url);
+        write_file(httpconf, cmd);
+
+        err = NULL;
+        set = mcp_open(httpconf, &err);
+        check(set && mcp_server_count(set) == 1, "http: one server");
+        check(set && mcp_server_ok(set, 0), "http: initialized over SSE");
+        if (set && !mcp_server_ok(set, 0))
+            fprintf(stderr, "  http server error: %s\n", mcp_server_error(set, 0));
+        check(set && mcp_server_ntools(set, 0) == 6,
+              "http: pagination collected all 6 tools");
+        check(set && mcp_owns(set, "web_echo"), "http: tool names are prefixed");
+        free(err);
+        err = NULL;
+
+        rc = mcp_call(set, "web_echo", "{\"text\":\"over http\"}", &out);
+        check(rc == 0 && out && strstr(out, "over http"),
+              "http: call returns the text");
+        free(out);
+
+        rc = mcp_call(set, "web_fail", "{}", &out);
+        check(rc == -1 && out && strstr(out, "boom"),
+              "http: isError becomes a failure");
+        free(out);
+
+        rc = mcp_call(set, "web_big", "{}", &out);
+        check(rc == 0 && out && strlen(out) >= 20000,
+              "http: a 20 KB reply survives chunked SSE");
+        free(out);
+
+        rc = mcp_call(set, "web_crash", "{}", &out);
+        check(rc == -1 && out && out[0], "http: a dropped connection is an error");
+        free(out);
+
+        rc = mcp_call(set, "web_echo", "{\"text\":\"again\"}", &out);
+        check(rc == 0 && out && strstr(out, "again"),
+              "http: the next call works after a drop");
+        free(out);
+
+        setenv("KLLM_MCP_CALL_MS", "300", 1);
+        rc = mcp_call(set, "web_slow", "{}", &out);
+        check(rc == -1, "http: slow call is cut off");
+        free(out);
+        unsetenv("KLLM_MCP_CALL_MS");
+        mcp_close(set);
+
+        // Some servers answer with a plain JSON body instead of SSE.
+        snprintf(url, sizeof url, "http://127.0.0.1:%s/json", ports);
+        snprintf(cmd, sizeof cmd, "json %s\n", url);
+        write_file(httpconf, cmd);
+        err = NULL;
+        set = mcp_open(httpconf, &err);
+        check(set && mcp_server_ok(set, 0),
+              "http: plain JSON replies are accepted");
+        rc = mcp_call(set, "json_echo", "{\"text\":\"as json\"}", &out);
+        check(rc == 0 && out && strstr(out, "as json"),
+              "http: call works with application/json");
+        free(out);
+        mcp_close(set);
+        free(err);
+
+        // A server that goes away after initialize must fail the call fast,
+        // not hang until the timeout.
+        snprintf(url, sizeof url, "http://127.0.0.1:%s/mcp", ports);
+        snprintf(cmd, sizeof cmd, "web %s\n", url);
+        write_file(httpconf, cmd);
+        err = NULL;
+        set = mcp_open(httpconf, &err);
+        check(set && mcp_server_ok(set, 0), "http: reopened before the drop");
+        if (hpid > 0) {
+            kill(hpid, SIGTERM);
+            waitpid(hpid, NULL, 0);
+            hpid = 0;
+        }
+        rc = mcp_call(set, "web_echo", "{\"text\":\"gone\"}", &out);
+        check(rc == -1 && out && strstr(out, "connect"),
+              "http: a server that went away is reported");
+        free(out);
+        mcp_close(set);
+        free(err);
+    }
+    if (hpid > 0) {
+        kill(hpid, SIGTERM);
+        waitpid(hpid, NULL, 0);
+    }
+
+    // Bad HTTP endpoints are reported, never fatal.
+    write_file(httpbad, "dead-http http://127.0.0.1:1/mcp\n"
+                        "secure https://127.0.0.1:1/mcp\n");
+    err = NULL;
+    set = mcp_open(httpbad, &err);
+    check(set && mcp_server_count(set) == 2 && !mcp_server_ok(set, 0) &&
+          !mcp_server_ok(set, 1),
+          "http: dead and https servers are reported");
+    check(set && strstr(mcp_server_error(set, 0), "connect"),
+          "http: a dead endpoint says it cannot connect");
+    check(set && strstr(mcp_server_error(set, 1), "https"),
+          "http: https explains itself");
+    mcp_close(set);
+    free(err);
 
     printf("%s (%d failure(s))\n", failures ? "mcp: FAILED" : "mcp: all checks passed",
            failures);

@@ -1,17 +1,26 @@
-// mcp.h — a small MCP (Model Context Protocol) client over stdio.
+// mcp.h — a small MCP (Model Context Protocol) client for the chat.
 //
-// Frontend code: it links into tools/chat and its test, not libkepler. Each
-// configured server is a child process; requests and responses are
-// newline-delimited JSON-RPC 2.0 on its stdin/stdout. Only the parts the chat
-// needs are implemented: initialize, tools/list and tools/call.
+// Frontend code: it links into tools/chat and its test, not libkepler. Two
+// transports are supported:
+//
+//   - stdio: each server is a child process; requests and responses are
+//     newline-delimited JSON-RPC 2.0 on its stdin/stdout;
+//   - streamable HTTP: a POST endpoint (JSON or text/event-stream) with the
+//     Mcp-Session-Id header after initialize. Plain http:// only; TLS is not
+//     linked in, so a local endpoint or a local proxy is the setup.
+//
+// Only the parts the chat needs are implemented: initialize, tools/list and
+// tools/call.
 //
 // Servers are opt-in. The config file lists one server per line:
 //
-//   # name  command
+//   # name  command or URL
 //   engram  engram serve
+//   code    http://127.0.0.1:8337/mcp
 //
-// The first word is a short server name (used as a prefix for its tools), the
-// rest is a shell command. Nothing is started when the file is missing.
+// The first word is a short server name (used as a prefix for its tools); the
+// rest is a shell command (stdio) or an http:// URL. Nothing is started when
+// the file is missing.
 #ifndef KLLM_MCP_H
 #define KLLM_MCP_H
 #include <stddef.h>
