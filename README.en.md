@@ -16,11 +16,13 @@ GPUs that modern stacks no longer support well.
 > New to Linux or LLMs? Step-by-step beginner guide (in Russian):
 > [docs/beginner.ru.md](docs/beginner.ru.md).
 
-> **Status: experimental.** This is a working engine, not a product. The
-> forward pass is checked against llama.cpp and the test suite is green on the
-> reference machine, but the API and model support may change, and only one GPU
-> family has been tested in depth. Treat it as a serious experiment: keep
-> backups and verify important output.
+> **Status: a working engine under active development.** It already runs
+> Qwen3.5-0.8B/2B, serves an OpenAI-compatible endpoint and includes a
+> full-screen terminal chat, including a CPU-only path. The project is young:
+> Kepler (sm_30) and a handful of GGUF quants are tested in depth, the API and
+> config format can still change, and unusual drivers may expose rough edges.
+> Fine for personal experiments and small jobs; for production, test your own
+> models and workflows first.
 
 ## Why
 
@@ -341,9 +343,30 @@ same machine).
 
 ## Status
 
-**Experimental.** The numbers below are real, but they come from one machine
-(and one GPU architecture). Expect rough edges, keep backups, and do not use it
-where a wrong answer is expensive.
+**A working engine under active development.** Not a release candidate, but
+not a demo either: it runs real models on a 12-year-old laptop.
+
+What works today:
+
+- Qwen3.5-0.8B/2B in GGUF (Q4/Q5/Q6/Q8) on GPU, CPU, or hybrid when weights
+  do not fit in VRAM;
+- `serve` as an OpenAI/Ollama-compatible endpoint for scripts and apps;
+- `kepler chat` with chat/agent/plan modes, model picker, history and settings;
+- quality gates: `make test` compares logits with llama.cpp, with separate
+  tests for quants, offload, long context and HTTP.
+
+Where it is still rough:
+
+- one GPU family (Kepler, sm_30) and a narrow model set are tested in depth;
+  other cards and drivers may surprise you;
+- the API, `chat.conf` format and flags may still change;
+- there are no production guarantees: backups, output checks and your own
+  tests remain your responsibility.
+
+The project is moving, not frozen: CI builds it, runs the CPU tests and
+`make memcheck`; recent work added the full-screen chat, serialised model
+loads, a safer VRAM plan and a split of the heavy modules. See
+[docs/history.md](docs/history.md) for the changelog and reproducible numbers.
 
 Validated against llama.cpp tensor dumps on the same GGUF and prompt:
 
