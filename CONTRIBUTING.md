@@ -69,6 +69,7 @@ pass while both paths are wrong. Compare against an independent reference
 | `src/runtime.c` | token loop, KV cache, snapshots |
 | `src/tokenizer.c`, `src/sampler.c` | text and sampling |
 | `tools/` | `kepler`, `chat`, `serve`, `engine`, benchmarks |
+| `tools/serve_http.c` | HTTP/JSON transport shared by the `serve` endpoints |
 | `kernels/` | PTX sources/generated kernels |
 | `tests/` | correctness gates |
 

@@ -278,8 +278,8 @@ tools/tokenize: tools/tokenize.c $(OBJ_CORE)
 tools/chat: tools/chat.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ)
 	$(CC) $(CFLAGS) -DKEPLER_VERSION='"$(LIB_VERSION)"' -o $@ $^ $(LDLIBS)
 
-tools/serve: tools/serve.c $(OBJ_MODEL) $(OBJ_CORE)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+tools/serve: tools/serve.c tools/serve_http.c tools/serve_http.h $(OBJ_MODEL) $(OBJ_CORE)
+	$(CC) $(CFLAGS) -o $@ tools/serve.c tools/serve_http.c $(OBJ_MODEL) $(OBJ_CORE) $(LDLIBS)
 
 tools/kepler: tools/kepler.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
