@@ -51,6 +51,7 @@ void chatc_defaults(ChatConfig *c) {
     c->max_steps = 8;
     c->compact = 1;
     c->compact_pct = 90;
+    c->mcp = 1;
     c->stats = 1;
     // Native text selection is more important than click/wheel for most
     // terminals; Ctrl+O turns mouse capture on for this session.
@@ -148,6 +149,8 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
     } else if (!strcmp(key, "compact_pct")) {
         if (parse_int(val, 50, &c->compact_pct)) return 1;
         if (c->compact_pct > 99) c->compact_pct = 99;
+    } else if (!strcmp(key, "mcp")) {
+        return parse_bool(val, &c->mcp);
     } else if (!strcmp(key, "mouse")) {
         return parse_bool(val, &c->mouse);
     } else if (!strcmp(key, "lang") || !strcmp(key, "language")) {
@@ -251,6 +254,7 @@ int chatc_save(const ChatConfig *c) {
     bad |= fprintf(f, "max_steps %d\n", c->max_steps) < 0;
     bad |= fprintf(f, "compact %s\n", c->compact ? "on" : "off") < 0;
     bad |= fprintf(f, "compact_pct %d\n", c->compact_pct) < 0;
+    bad |= fprintf(f, "mcp %s\n", c->mcp ? "on" : "off") < 0;
     bad |= fprintf(f, "mouse %s\n", c->mouse ? "on" : "off") < 0;
     bad |= fprintf(f, "lang %s\n", c->lang[0] ? c->lang : "en") < 0;
     if (fflush(f) || ferror(f)) bad = 1;
@@ -269,9 +273,10 @@ void chatc_print(FILE *f, const ChatConfig *c) {
             c->repeat_penalty, c->repeat_last, c->n_predict);
     if (c->seed_set) fprintf(f, "seed %llu\n", c->seed);
     fprintf(f, "think %s\nstats %s\ngreedy %s\nallow_tools %s\nmax_steps %d\n"
-               "compact %s\ncompact_pct %d\nmouse %s\nlang %s\n",
+               "compact %s\ncompact_pct %d\nmcp %s\nmouse %s\nlang %s\n",
             c->think ? "on" : "off", c->stats ? "on" : "off",
             c->greedy ? "on" : "off", c->allow_tools ? "on" : "off",
             c->max_steps, c->compact ? "on" : "off", c->compact_pct,
-            c->mouse ? "on" : "off", c->lang[0] ? c->lang : "en");
+            c->mcp ? "on" : "off", c->mouse ? "on" : "off",
+            c->lang[0] ? c->lang : "en");
 }

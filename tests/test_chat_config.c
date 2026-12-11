@@ -67,6 +67,7 @@ int main(void) {
     check(c.top_k == 40 && c.temp > 0.6f && c.temp < 0.8f, "defaults: sampling");
     check(c.n_predict == 1024, "defaults: max new tokens");
     check(c.compact == 1 && c.compact_pct == 90, "defaults: auto-compact at 90% ctx");
+    check(c.mcp == 1, "defaults: MCP master switch on (no servers by default)");
     check(!strcmp(c.lang, "en"), "defaults: interface language");
 
     // Missing files are fine.
@@ -80,13 +81,14 @@ int main(void) {
           cb.top_k == 7, "load: base values survive missing files");
 
     put(sys, "temp 0.30\nmode agent\nmax_steps 3\ncompact off\ncompact_pct 75\n"
-             "mouse off\nunknown_key x\n");
+             "mcp off\nmouse off\nunknown_key x\n");
     put(user, "temp 0.90\nmode plan\n");
     check(chatc_load(&c) == 0, "load: system + user");
     check(c.temp > 0.89f && c.temp < 0.91f, "load: user overrides system");
     check(!strcmp(c.mode, "plan"), "load: user mode wins");
     check(c.max_steps == 3, "load: system value survives when user omits it");
     check(c.compact == 0 && c.compact_pct == 75, "load: compact settings");
+    check(c.mcp == 0, "load: MCP switch from the system file");
     check(c.mouse == 0, "load: booleans from the system file");
 
     check(chatc_set(&c, "temp", "0.55") == 0 && c.temp > 0.54f && c.temp < 0.56f,
@@ -108,6 +110,7 @@ int main(void) {
     check(chatc_set(&c, "top_p", "1.5") == 1, "set: out-of-range float rejected");
     check(chatc_set(&c, "mouse", "on") == 0 && c.mouse == 1, "set: boolean on");
     check(chatc_set(&c, "compact", "on") == 0 && c.compact == 1, "set: auto-compact on");
+    check(chatc_set(&c, "mcp", "on") == 0 && c.mcp == 1, "set: MCP on");
     check(chatc_set(&c, "compact_pct", "95") == 0 && c.compact_pct == 95,
           "set: compact threshold");
     check(chatc_set(&c, "compact_pct", "120") == 0 && c.compact_pct == 99,
@@ -131,7 +134,8 @@ int main(void) {
     check(chatc_load(&d) == 0, "reload: after save");
     check(d.temp > 0.54f && d.temp < 0.56f && !strcmp(d.mode, "agent") &&
           d.seed_set && d.seed == 123456789u && !strcmp(d.model, c.model) &&
-          !strcmp(d.lang, "ru") && d.compact == 1 && d.compact_pct == 99,
+          !strcmp(d.lang, "ru") && d.compact == 1 && d.compact_pct == 99 &&
+          d.mcp == 1,
           "reload: values round-trip (path with a space, seed, mode, compaction)");
 
     // The system file must not be touched by a save.
@@ -140,7 +144,7 @@ int main(void) {
     put(syscopy, slurp(sys));
     check(!strcmp(slurp(syscopy),
                   "temp 0.30\nmode agent\nmax_steps 3\ncompact off\ncompact_pct 75\n"
-                  "mouse off\nunknown_key x\n"),
+                  "mcp off\nmouse off\nunknown_key x\n"),
           "save: system file unchanged");
 
     // A user file with '=' and comments parses too.
@@ -156,7 +160,8 @@ int main(void) {
     fclose(mf);
     check(strstr(buf, "mode plan") && strstr(buf, "mouse off") &&
           strstr(buf, "temp 0.2") && strstr(buf, "lang ru") &&
-          strstr(buf, "compact off") && strstr(buf, "compact_pct 75"),
+          strstr(buf, "compact off") && strstr(buf, "compact_pct 75") &&
+          strstr(buf, "mcp off"),
           "print: key value lines");
 
     // Two saves in a row leave no temp file behind.

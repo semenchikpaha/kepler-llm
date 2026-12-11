@@ -8,6 +8,7 @@
 #include "chat_config.h"
 #include "chat_ui.h"
 #include "lineedit.h"
+#include "mcp.h"
 #include "runtime.h"
 #include "think.h"
 #include "config.h"
@@ -112,6 +113,8 @@ typedef struct {
     ChatMode cmode;              // dialect detected from the model template
     const ChatTool *tools;
     int ntools;
+    McpSet *mcp;                 // configured stdio servers (may be NULL)
+    ChatTool *tools_owned;       // local + MCP declarations, rebuilt on /mode
     int allow_tools;             // --allow-tools: no approval prompt
     int max_steps;               // tool rounds per user turn
     unsigned approved;           // tools the user allowed for this session
@@ -144,22 +147,135 @@ static const char *mode_prompt(int m) {
 }
 
 // Bind the tool list to the mode. Call after loading the model and on /mode.
+// Chat mode has no tools, so it must not pay for the schemas in every prompt
+// (~500 tokens for the local set). Agent mode adds the configured MCP tools;
+// plan mode stays on the local read-only subset.
+static int local_tool(const char *name) {
+    AgentToolSet all = agent_tools(0);
+    for (int i = 0; i < all.n; i++)
+        if (!strcmp(all.v[i].name, name)) return 1;
+    return 0;
+}
+
 static void mode_bind(Chat *c) {
-    // Chat mode has no tools, so it must not pay for the schemas in every
-    // prompt (~500 tokens for the local set). Only agent and plan bind them.
-    if (c->mode == MODE_CHAT) {
-        c->tools = NULL;
-        c->ntools = 0;
-    } else {
+    free(c->tools_owned);
+    c->tools_owned = NULL;
+    c->tools = NULL;
+    c->ntools = 0;
+    if (c->mode != MODE_CHAT && !c->raw) {
         AgentToolSet s = agent_tools(c->mode == MODE_PLAN);
-        c->tools = s.v;
-        c->ntools = s.n;
+        int nm = c->mode == MODE_AGENT && c->mcp && c->cfg.mcp
+               ? mcp_tool_count(c->mcp) : 0;
+        ChatTool *v = calloc((size_t)(s.n + nm), sizeof *v);
+        if (v) {
+            int k = 0;
+            for (int i = 0; i < s.n; i++) v[k++] = s.v[i];
+            for (int i = 0; i < nm; i++) {
+                const McpTool *t = mcp_tool_at(c->mcp, i);
+                if (!t) continue;
+                v[k].name = t->name;
+                v[k].description = t->description ? t->description : "";
+                v[k].spec = t->schema ? t->schema : "{}";
+                k++;
+            }
+            c->tools_owned = v;
+            c->tools = v;
+            c->ntools = k;
+        }
     }
     if (ui_on()) cui_set_mode(g_cui, mode_name(c->mode));
 }
 
 static void hist_clear(Chat *c);
 static void mouse_set(int on);
+
+// ---- MCP servers -----------------------------------------------------------
+
+// Open the configured servers once, on demand. Nothing starts when the file
+// is missing or the feature is off, so a default session pays nothing.
+static void mcp_start(Chat *c) {
+    if (c->mcp || !c->cfg.mcp) return;
+    char path[1024];
+    char *err = NULL;
+    if (mcp_config_path(path, sizeof path) == 0 && access(path, F_OK) == 0)
+        c->mcp = mcp_open(path, &err);
+    if (err) { chat_log("[mcp: %s]\n", err); free(err); }
+}
+
+static void mcp_sync(Chat *c) {
+    if (!c->cfg.mcp) {
+        if (c->mcp) { mcp_close(c->mcp); c->mcp = NULL; }
+    } else if (!c->mcp && c->mode == MODE_AGENT) {
+        mcp_start(c);
+    }
+    mode_bind(c);
+}
+
+static void mcp_reload(Chat *c) {
+    if (c->mcp) { mcp_close(c->mcp); c->mcp = NULL; }
+    if (c->cfg.mcp) mcp_start(c);
+    mode_bind(c);
+}
+
+static void mcp_status(Chat *c) {
+    char path[1024];
+    int have = mcp_config_path(path, sizeof path) == 0;
+    if (have)
+        chat_log("[mcp: %s%s]\n", path, access(path, F_OK) == 0 ? "" : " (missing)");
+    if (!c->cfg.mcp)
+        chat_log("[mcp: %s]\n", trc("disabled", "выключен"));
+    if (!c->mcp) {
+        if (c->cfg.mcp && have && access(path, F_OK) == 0) {
+            /* the file exists but has no usable servers */
+            chat_log("[mcp: %s]\n", trc("no servers started", "серверы не запущены"));
+        } else if (c->cfg.mcp && mcp_have_program("engram")) {
+            chat_log("[mcp: %s]\n",
+                     trc("engram is installed but not configured — "
+                         "`/mcp add engram` enables it",
+                         "engram установлен, но не настроен — "
+                         "`/mcp add engram` включит его"));
+        } else if (c->cfg.mcp) {
+            chat_log("[mcp: %s]\n",
+                     trc("no servers configured; see `mcp.conf` next to chat.conf",
+                         "серверы не настроены; см. `mcp.conf` рядом с chat.conf"));
+        }
+        return;
+    }
+    for (int i = 0; i < mcp_server_count(c->mcp); i++) {
+        const char *name = mcp_server_name(c->mcp, i);
+        if (mcp_server_ok(c->mcp, i))
+            chat_log("[mcp] %s: %s, %d %s\n", name,
+                     trc("ok", "ок"), mcp_server_ntools(c->mcp, i),
+                     trc("tools", "инструментов"));
+        else
+            chat_log("[mcp] %s: %s %s\n", name,
+                     trc("failed —", "ошибка —"), mcp_server_error(c->mcp, i));
+    }
+}
+
+static void mcp_list_tools(Chat *c) {
+    if (!c->mcp || mcp_tool_count(c->mcp) == 0) {
+        chat_log("[mcp: %s]\n", trc("no tools", "инструментов нет"));
+        return;
+    }
+    for (int i = 0; i < mcp_tool_count(c->mcp); i++) {
+        const McpTool *t = mcp_tool_at(c->mcp, i);
+        if (t) chat_log("  %s\n", t->name);
+    }
+}
+
+// One short offer, only in the interactive REPL, and only when engram is on
+// PATH and no server is configured. Never starts anything by itself.
+static void mcp_offer(Chat *c) {
+    if (!c->cfg.mcp || c->mcp || !mcp_have_program("engram")) return;
+    char path[1024];
+    if (mcp_config_path(path, sizeof path) || access(path, F_OK) == 0) return;
+    chat_log("[mcp: %s]\n",
+             trc("engram is installed; `/mcp add engram` enables its tools "
+                 "(off by default)",
+                 "engram установлен; `/mcp add engram` включит его инструменты "
+                 "(по умолчанию выключено)"));
+}
 
 // Mode changes keep the running conversation: the KV cache and the history
 // stay as they are, and the next prompt announces the new tool set. Resetting
@@ -169,7 +285,7 @@ static void mode_switch(Chat *c, int m) {
     c->mode = m;
     c->warned_budget = 0;
     snprintf(c->cfg.mode, sizeof c->cfg.mode, "%s", mode_name(m));
-    mode_bind(c);
+    mcp_sync(c);
     if (c->started && c->n_hist > 0) c->mode_dirty = 1;
     chat_log("[%s=%s; %s]\n",
            trc("mode", "режим"), mode_name(m),
@@ -233,6 +349,7 @@ static void chat_apply_cfg(Chat *c) {
     int m = !strcmp(g->mode, "agent") ? MODE_AGENT
           : !strcmp(g->mode, "plan") ? MODE_PLAN : MODE_CHAT;
     mode_switch(c, m);
+    mcp_sync(c);                 // /set mcp on|off takes effect at once
     mouse_set(g->mouse);
     if (ui_on()) cui_set_lang(g_cui, g->lang);
 }
@@ -270,6 +387,7 @@ static void usage(const char *a0) {
 static char *read_message(Chat *c, const char *prompt, int tty);
 static void cfg_from_chat(Chat *c);
 static void chat_apply_cfg(Chat *c);
+static void mcp_sync(Chat *c);
 static int settings_panel(ChatConfig *c, Chat *chat, int *saved);
 static int model_picker(Chat *c, char *out, size_t cap);
 static int model_picker_startup(const char *dir, const char *current,
@@ -298,6 +416,7 @@ static void help(void) {
           "  /lang en|ru      язык интерфейса\n"
           "  /save [path]     сохранить диалог в JSON\n"
           "  /compact         сжать контекст перед следующим сообщением\n"
+          "  /mcp [status|tools|reload|on|off|add engram]  MCP-серверы\n"
           "  /session         суммарная статистика сессии\n"
           "  /settings        панель настроек (s — сохранить)\n"
           "  /set key value   изменить и сохранить настройку\n"
@@ -331,6 +450,7 @@ static void help(void) {
       "  /lang en|ru      interface language\n"
       "  /save [path]     write the conversation as JSON\n"
       "  /compact         compress the context on the next message\n"
+      "  /mcp [status|tools|reload|on|off|add engram]  MCP servers\n"
       "  /session         show cumulative session stats\n"
       "  /settings        open the settings panel (s saves)\n"
       "  /set key value   change one setting and save it\n"
@@ -921,6 +1041,9 @@ static void reexec_self(Chat *c, const char *model, int ctx) {
     snprintf(lb, sizeof lb, "%d", c->sp.repeat_last); av[n++] = "--repeat-last"; av[n++] = lb;
     snprintf(sb, sizeof sb, "%llu", (unsigned long long)c->sp.seed); av[n++] = "--seed"; av[n++] = sb;
     av[n] = NULL;
+    // Do not leave MCP children behind across the exec.
+    mcp_close(c->mcp);
+    c->mcp = NULL;
     term_restore();
     fflush(stdout); fflush(stderr);
     execv(g_exe, (char *const *)av);
@@ -1027,6 +1150,40 @@ static int handle_cmd(Chat *c, char *line) {
             c->force_compact = 1;
             chat_log("[the next message will compact the context]\n");
         }
+    } else if (!strcmp(cmd, "mcp")) {
+        char sub[32] = "", rest[512] = "";
+        if (*arg) sscanf(arg, "%31s %511[^\n]", sub, rest);
+        if (!*sub || !strcmp(sub, "status") || !strcmp(sub, "list")) {
+            mcp_status(c);
+        } else if (!strcmp(sub, "tools")) {
+            mcp_list_tools(c);
+        } else if (!strcmp(sub, "reload")) {
+            mcp_reload(c);
+            mcp_status(c);
+        } else if (!strcmp(sub, "on") || !strcmp(sub, "off")) {
+            cfg_from_chat(c);
+            c->cfg.mcp = !strcmp(sub, "on");
+            chatc_save(&c->cfg);
+            mcp_sync(c);
+            chat_log("[mcp %s]\n", c->cfg.mcp ? "on" : "off");
+        } else if (!strcmp(sub, "add")) {
+            if (strcmp(rest, "engram")) {
+                chat_log("[usage: /mcp add engram]\n");
+            } else {
+                char path[1024];
+                if (mcp_config_path(path, sizeof path)) {
+                    chat_log("[mcp: cannot resolve the config path]\n");
+                } else if (mcp_add_engram(path)) {
+                    chat_log("[mcp: cannot write %s]\n", path);
+                } else {
+                    chat_log("[mcp: engram added to %s]\n", path);
+                    mcp_reload(c);
+                    mcp_status(c);
+                }
+            }
+        } else {
+            chat_log("[usage: /mcp [status|tools|reload|on|off|add engram]]\n");
+        }
     } else if (!strcmp(cmd, "sys")) {
         free(c->sys); c->sys = *arg ? strdup(arg) : NULL;
         ctx_clear(c);
@@ -1093,7 +1250,7 @@ static int handle_cmd(Chat *c, char *line) {
         if (!key[0]) {
             chat_log("[usage: /set key value]  keys: mode temp top_k top_p min_p "
                    "repeat repeat_last n_predict think greedy stats allow_tools "
-                   "max_steps compact compact_pct mouse model ctx seed lang\n");
+                   "max_steps compact compact_pct mcp mouse model ctx seed lang\n");
             return 0;
         }
         // Pull live /temp, /mode, ... values into the struct first, so applying
@@ -1723,6 +1880,7 @@ static const SRow g_srows[] = {
     { "max_steps",   "tool rounds per turn", "раундов инструментов", 2, 0, 0, 0, 1, 64, 1 },
     { "compact",     "auto-compact context", "автосжатие контекста", 3, 0, 0, 0, 0, 0, 0 },
     { "compact_pct", "compact at % of ctx",  "сжатие при % контекста", 2, 0, 0, 0, 50, 99, 5 },
+    { "mcp",         "MCP tools (stdio)",    "MCP-инструменты (stdio)", 3, 0, 0, 0, 0, 0, 0 },
     { "mouse",       "mouse",                "мышь",              3, 0, 0, 0, 0, 0, 0 },
 };
 
@@ -1752,6 +1910,7 @@ static int *sbool(ChatConfig *c, const char *k) {
     if (!strcmp(k, "stats")) return &c->stats;
     if (!strcmp(k, "allow_tools")) return &c->allow_tools;
     if (!strcmp(k, "compact")) return &c->compact;
+    if (!strcmp(k, "mcp")) return &c->mcp;
     if (!strcmp(k, "mouse")) return &c->mouse;
     return NULL;
 }
@@ -2180,10 +2339,12 @@ static int tool_index(Chat *c, const char *name) {
     return -1;
 }
 
-// Dangerous tools (write/exec) ask first unless --allow-tools or the user
-// already chose "always" for that tool. Without a TTY the answer is no.
+// Dangerous tools (write/exec, and every MCP tool) ask first unless
+// --allow-tools or the user already chose "always" for that tool. Without a
+// TTY the answer is no.
 static int approve_tool(Chat *c, int idx, const char *name) {
-    if (!agent_tool_needs_approval(name)) return 1;
+    int danger = !local_tool(name) || agent_tool_needs_approval(name);
+    if (!danger) return 1;
     if (c->allow_tools) return 1;
     if (idx >= 0 && idx < 32 && (c->approved & (1u << idx))) return 1;
     if (!g_raw_on) {
@@ -2332,8 +2493,10 @@ static void run_turn(Chat *c, const char *line) {
                              name, mode_name(c->mode));
             } else if (!approve_tool(c, ti, name)) {
                 res = strdup("ERROR: the user denied this tool call.");
-            } else {
+            } else if (local_tool(name)) {
                 ok = agent_tool_run(name, tc.v[i].args, &res) == 0;
+            } else {
+                ok = mcp_call(c->mcp, name, tc.v[i].args, &res) == 0;
             }
             if (!res) res = strdup("ERROR: tool returned no result.");
             if (ok) {
@@ -2641,7 +2804,6 @@ int main(int argc, char **argv) {
         if (rt_chat_prompt(c.rt, probe, 1, pb, sizeof pb, 0) > 0)
             c.cmode = chat_detect_mode(pb);
     }
-    mode_bind(&c);
 
     if (c.raw && c.think) {
         fprintf(stderr, "chat: --think is ignored with --raw (no template to open it)\n");
@@ -2650,7 +2812,6 @@ int main(int argc, char **argv) {
     if (c.raw && c.mode != MODE_CHAT) {
         fprintf(stderr, "chat: --raw ignores the chat template; tools are unavailable in this turn\n");
         c.mode = MODE_CHAT;
-        mode_bind(&c);
     }
 
     int interactive = repl_forced || (!prompt && isatty(fileno(stdin)));
@@ -2660,8 +2821,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "chat: --mode %s needs the interactive REPL; this is one chat turn\n",
                 mode_name(c.mode));
         c.mode = MODE_CHAT;
-        mode_bind(&c);
     }
+
+    mcp_sync(&c);
+    if (interactive) mcp_offer(&c);
 
     if (!interactive) {
         char *text = prompt ? strdup(prompt) : read_all_stdin();
@@ -2687,6 +2850,8 @@ int main(int argc, char **argv) {
     hist_clear(&c);
     free(c.h_role); free(c.h_text);
     free(c.summary);
+    free(c.tools_owned);
+    mcp_close(c.mcp);
     free(c.sys); free(c.model);
     rt_free(c.rt);
     return exit_code;

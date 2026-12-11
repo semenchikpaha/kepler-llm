@@ -23,6 +23,7 @@ typedef struct {
     int  max_steps;
     int  compact;         // auto-compact the context when it nears the limit
     int  compact_pct;     // compact at this percentage of the context
+    int  mcp;             // allow configured MCP servers (stdio)
     int  mouse;           // click/wheel support at the prompt
     char lang[8];         // en | ru: interface language
 } ChatConfig;

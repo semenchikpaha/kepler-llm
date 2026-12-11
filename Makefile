@@ -59,6 +59,8 @@ AGENT_OBJ := src/agent_tools.o
 CHATCFG_OBJ := src/chat_config.o
 # Full-screen chat UI (transcript, palette, mouse); frontend-only.
 CHATUI_OBJ := src/chat_ui.o
+# MCP stdio client for agent mode; frontend-only.
+MCP_OBJ := src/mcp.o
 
 # ---- libkepler (stage 0) -----------------------------------------------
 # A shared/static library around the current Runtime. PIC objects are built
@@ -87,7 +89,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools tests/test_chat_config
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_mcp
 
 OPS_PTX := kernels/ops.ptx
 
@@ -206,6 +208,9 @@ tests/test_agent_tools: tests/test_agent_tools.c $(AGENT_OBJ)
 tests/test_chat_config: tests/test_chat_config.c $(CHATCFG_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+tests/test_mcp: tests/test_mcp.c $(MCP_OBJ)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 tests/test_repack_band: tests/test_repack_band.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $< $(OBJ_MODEL) $(OBJ_CORE) $(LDLIBS)
 
@@ -275,7 +280,7 @@ tools/sweep_model: tools/sweep_model.c $(OBJ_MODEL) $(OBJ_CORE)
 tools/tokenize: tools/tokenize.c $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/chat: tools/chat.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ)
+tools/chat: tools/chat.c $(OBJ_MODEL) $(OBJ_CORE) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ)
 	$(CC) $(CFLAGS) -DKEPLER_VERSION='"$(LIB_VERSION)"' -o $@ $^ $(LDLIBS)
 
 tools/serve: tools/serve.c tools/serve_http.c tools/serve_http.h $(OBJ_MODEL) $(OBJ_CORE)
@@ -396,7 +401,7 @@ tools/fuzz_json: tools/fuzz_json.c src/jsongram.c
 # CI installs valgrind and runs this target; a local run without the tool
 # stops with a clear message instead of silently doing nothing.
 MEMCHECK_TESTS := tests/test_chat tests/test_chat_config tests/test_lineedit \
-                  tests/test_agent_tools tests/test_think tests/test_jsongram \
+                  tests/test_agent_tools tests/test_mcp tests/test_think tests/test_jsongram \
                   tests/test_sampler
 memcheck: $(MEMCHECK_TESTS)
 	@command -v valgrind >/dev/null || { \
@@ -435,6 +440,7 @@ test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_lineedit
 	./tests/test_agent_tools
 	./tests/test_chat_config
+	./tests/test_mcp
 	$(PY) tests/test_chat_compact.py "$(MODEL)"
 	KLLM_MODEL="$(MODEL)" ./tests/test_config
 	./tests/test_sampler

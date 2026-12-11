@@ -1,0 +1,155 @@
+// test_mcp — the stdio MCP client against a fake server. No model needed.
+#include "mcp.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int failures = 0;
+
+static void check(int cond, const char *what) {
+    printf("%-58s %s\n", what, cond ? "OK" : "FAIL");
+    if (!cond) failures++;
+}
+
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (!f) { perror(path); exit(1); }
+    fputs(text, f);
+    fclose(f);
+}
+
+// Where tests/fake_mcp_server.py lives, from the test binary's own path.
+static void server_script(char *out, size_t cap, const char *argv0) {
+    char dir[1024];
+    if (argv0 && strchr(argv0, '/')) {
+        snprintf(dir, sizeof dir, "%s", argv0);
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = 0;
+            snprintf(out, cap, "%s/fake_mcp_server.py", dir);
+            if (access(out, R_OK) == 0) return;
+        }
+    }
+    snprintf(out, cap, "tests/fake_mcp_server.py");
+}
+
+// The command line is executed by /bin/sh, so quote the path.
+static int count_lines(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    int n = 0;
+    char b[4096];
+    while (fgets(b, sizeof b, f)) n++;
+    fclose(f);
+    return n;
+}
+
+int main(int argc, char **argv) {
+    (void)argc;
+    char dir[] = "/tmp/kepler-mcp-XXXXXX";
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
+
+    char script[1024], conf[1200], bad[1200], engram[1200];
+    server_script(script, sizeof script, argv[0]);
+    snprintf(conf, sizeof conf, "%s/mcp.conf", dir);
+    snprintf(bad, sizeof bad, "%s/bad.conf", dir);
+    snprintf(engram, sizeof engram, "%s/engram.conf", dir);
+
+    char cmd[1400];
+    snprintf(cmd, sizeof cmd, "fake python3 '%s'\n", script);
+    write_file(conf, cmd);
+    write_file(bad, "dead /bin/false\n");
+
+    char *err = NULL;
+    McpSet *set = mcp_open(conf, &err);
+    check(set != NULL && mcp_server_count(set) == 1, "open: one server");
+    check(mcp_server_ok(set, 0), "open: server initialized");
+    if (!mcp_server_ok(set, 0))
+        fprintf(stderr, "  server error: %s\n", mcp_server_error(set, 0));
+    check(mcp_server_ntools(set, 0) == 6, "tools/list: pagination collected all 6");
+    check(mcp_tool_count(set) == 6, "tools/list: flattened count");
+    check(mcp_owns(set, "fake_echo"), "name: exposed server_tool");
+    check(mcp_owns(set, "fake_do_thing"), "name: '-' sanitised to '_'");
+    check(!mcp_owns(set, "fake_do-thing"), "name: unsafe name is not exposed");
+    check(!mcp_owns(set, "read_file"), "name: local tools are not owned by MCP");
+
+    const McpTool *t = mcp_tool_at(set, 0);
+    check(t && t->name && t->schema && strstr(t->schema, "\"type\""),
+          "tool: schema text is kept");
+
+    char *out = NULL;
+    int rc = mcp_call(set, "fake_echo", "{\"text\":\"hello\"}", &out);
+    check(rc == 0 && out && strstr(out, "hello"), "call: echo returns the text");
+    free(out);
+
+    rc = mcp_call(set, "fake_do_thing", "{}", &out);
+    check(rc == 0 && out && strstr(out, "did it"), "call: sanitised name still routes");
+    free(out);
+
+    rc = mcp_call(set, "fake_fail", "{}", &out);
+    check(rc == -1 && out && strstr(out, "boom"), "call: isError becomes a failure");
+    free(out);
+
+    rc = mcp_call(set, "fake_big", "{}", &out);
+    check(rc == 0 && out && strlen(out) >= 20000, "call: a 20 KB reply is not truncated");
+    free(out);
+
+    rc = mcp_call(set, "fake_nope", "{}", &out);
+    check(rc == -1 && out && strstr(out, "no MCP tool"), "call: unknown tool explains itself");
+    free(out);
+
+    rc = mcp_call(set, "fake_crash", "{}", &out);
+    check(rc == -1 && out && out[0], "call: a crashing server returns an error");
+    free(out);
+
+    rc = mcp_call(set, "fake_echo", "{}", &out);
+    check(rc == -1 && out && out[0], "call: a dead server fails instead of hanging");
+    free(out);
+    mcp_close(set);
+
+    // A call that outlives the timeout must fail, not block the chat.
+    setenv("KLLM_MCP_CALL_MS", "300", 1);
+    err = NULL;
+    set = mcp_open(conf, &err);
+    check(set && mcp_server_ok(set, 0), "timeout: server is up");
+    rc = mcp_call(set, "fake_slow", "{}", &out);
+    check(rc == -1, "timeout: slow call is cut off");
+    free(out);
+    unsetenv("KLLM_MCP_CALL_MS");
+    mcp_close(set);
+
+    // A server that exits before initialize is kept with an explanation.
+    err = NULL;
+    set = mcp_open(bad, &err);
+    check(set && mcp_server_count(set) == 1 && !mcp_server_ok(set, 0) &&
+          mcp_server_error(set, 0)[0],
+          "open: a dead server is reported, not fatal");
+    mcp_close(set);
+    free(err);
+
+    err = NULL;
+    set = mcp_open("/tmp/kepler-no-such-mcp.conf", &err);
+    check(set == NULL && err && strstr(err, "cannot read"),
+          "open: missing file is not a crash");
+    free(err);
+
+    check(mcp_have_program("sh"), "detect: a program on PATH is found");
+    check(!mcp_have_program("kepler-no-such-program-xyz"),
+          "detect: a missing program is not found");
+    check(!mcp_conf_has(engram, "engram"), "add: starts empty");
+    check(mcp_add_engram(engram) == 0 && mcp_conf_has(engram, "engram"),
+          "add: engram line is written");
+    check(mcp_add_engram(engram) == 0 && count_lines(engram) == 1,
+          "add: adding twice stays idempotent");
+
+    write_file(engram, "other command");   // no trailing newline
+    check(mcp_add_engram(engram) == 0 && mcp_conf_has(engram, "engram") &&
+          count_lines(engram) == 2,
+          "add: a missing final newline is not glued");
+
+    printf("%s (%d failure(s))\n", failures ? "mcp: FAILED" : "mcp: all checks passed",
+           failures);
+    return failures ? 1 : 0;
+}
