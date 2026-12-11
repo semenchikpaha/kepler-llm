@@ -3,6 +3,7 @@
 #include "gpu.h"
 #include "kv_fmt.h"
 #include <ctype.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -345,14 +346,21 @@ static int type_layout(uint32_t t, int *vals, int *bytes) {
     }
 }
 
-static unsigned long long tensor_bytes(uint32_t type, const uint64_t *dims, uint32_t nd) {
+static int tensor_bytes(uint32_t type, const uint64_t *dims, uint32_t nd,
+                        unsigned long long *out) {
     int vals = 1, bytes = 4;
-    if (type_layout(type, &vals, &bytes)) return 0;
+    if (type_layout(type, &vals, &bytes)) { *out = 0; return 0; }
     unsigned long long numel = 1;
-    for (uint32_t i = 0; i < nd && i < 4; i++) numel *= dims[i];
-    if (!vals) return 0;
+    for (uint32_t i = 0; i < nd && i < 4; i++) {
+        if (dims[i] && numel > ULLONG_MAX / dims[i]) return -1;
+        numel *= dims[i];
+    }
+    if (!vals) { *out = 0; return 0; }
+    if (numel > ULLONG_MAX - (unsigned long long)vals + 1) return -1;
     unsigned long long blocks = (numel + (unsigned long long)vals - 1) / (unsigned long long)vals;
-    return blocks * (unsigned long long)bytes;
+    if (blocks > ULLONG_MAX / (unsigned long long)bytes) return -1;
+    *out = blocks * (unsigned long long)bytes;
+    return 0;
 }
 
 typedef struct {
@@ -459,7 +467,8 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
         for (uint32_t d = 0; d < nd; d++) dims[d] = ru64(&r);
         uint32_t type = ru32(&r);
         rskip(&r, 8);                       // data offset, not needed
-        unsigned long long nb = tensor_bytes(type, dims, nd);
+        unsigned long long nb = 0;
+        if (tensor_bytes(type, dims, nd, &nb)) { r.err = 1; break; }
         if (!strcmp(name, "token_embd.weight")) {
             if (nd >= 2) p.n_vocab = (int)dims[1];
             p.emb_bytes = nb;
