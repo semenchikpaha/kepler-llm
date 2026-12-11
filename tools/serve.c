@@ -44,11 +44,20 @@ int g_status = 0;             // HTTP status of the last reply, for logs
 // never extended, so a later request cannot re-send a stale continuation.
 static RtSnap *g_snap;
 static int g_snap_junk;              // requests since the snapshot stopped matching
+static int g_snap_tried_file;        // KLLM_SNAP_FILE was checked once
 
 static void snap_set(RtSnap *s) {
     if (!s) return;
     rt_snapshot_free(g_snap);
     g_snap = s;
+    // Opt-in persistence: restoring a prefix after a restart saves the whole
+    // prompt prefill, but writing the file costs 0.1-0.3 s on 4B, so keep it
+    // explicit. KLLM_SNAP_FILE alone is read-only (seed an existing cache).
+    const char *path = getenv("KLLM_SNAP_FILE");
+    const char *on = getenv("KLLM_SNAP_SAVE");
+    if (!path || !*path || !on || *on == '0' || *on == 'n' || *on == 'N') return;
+    if (rt_snapshot_save(s, path))
+        fprintf(stderr, "serve: snapshot save %s failed\n", path);
 }
 
 static uint64_t now_ns(void) {
@@ -514,6 +523,15 @@ static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_o
     }
 
     int cached = rt_reusable_prefix(rt, ids, n);
+    if (!g_snap && !g_snap_tried_file) {
+        g_snap_tried_file = 1;
+        const char *path = getenv("KLLM_SNAP_FILE");
+        if (path && *path) {
+            g_snap = rt_snapshot_load(rt, path);
+            if (!g_snap)
+                fprintf(stderr, "serve: snapshot %s ignored (missing or incompatible)\n", path);
+        }
+    }
     if (g_snap) {
         int sl = rt_snapshot_match(g_snap, ids, n);
         if (sl > cached) {

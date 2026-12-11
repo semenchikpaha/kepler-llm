@@ -67,6 +67,11 @@ int      rt_snapshot_len(const RtSnap *s);
 size_t   rt_snapshot_bytes(const RtSnap *s);
 // len if `ids[0..len)` matches the snapshot, else 0.
 int      rt_snapshot_match(const RtSnap *s, const int *ids, int n);
+// Persist a snapshot to a file, or read one back for this runtime. The file
+// carries a model/plan fingerprint and a payload checksum, so a snapshot from
+// another model, KV format or split is rejected instead of being restored.
+int      rt_snapshot_save(const RtSnap *s, const char *path);
+RtSnap  *rt_snapshot_load(const Runtime *rt, const char *path);
 int      rt_restore(Runtime *rt, const RtSnap *s);   // pos becomes len
 const float *rt_logits(Runtime *rt);
 

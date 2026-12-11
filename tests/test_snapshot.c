@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 #include <unistd.h>
 
 static int compare(const float *a, const float *b, int n, double *cos_out) {
@@ -43,7 +44,9 @@ int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
-    Runtime *rt = rt_new(path, 1024);
+    const char *ce = getenv("KLLM_TEST_CTX");
+    int ctx = ce ? atoi(ce) : 1024;
+    Runtime *rt = rt_new(path, ctx > 0 ? ctx : 1024);
     if (!rt) { fprintf(stderr, "load failed: %s\n", path); return 1; }
     if (!rt_gpu_active(rt)) { printf("  SKIP (CPU path has no snapshot support)\n"); rt_free(rt); return 0; }
     int kvb = kv_bits();
@@ -53,8 +56,9 @@ int main(int argc, char **argv) {
                        : kvb == 0 ? "f16" : kvb == 1 ? "q8" : "q4");
 
     int V = rt_n_vocab(rt);
-    float *ref = malloc((size_t)V * 4), *a = malloc((size_t)V * 4), *b = malloc((size_t)V * 4);
-    if (!ref || !a || !b) return 1;
+    float *ref = malloc((size_t)V * 4), *a = malloc((size_t)V * 4);
+    float *b = malloc((size_t)V * 4), *d = malloc((size_t)V * 4);
+    if (!ref || !a || !b || !d) return 1;
 
     static const int defH[] = { 24, 80, 200 };
     int H[16], nh = 0;
@@ -91,11 +95,65 @@ int main(int argc, char **argv) {
         if (rt_prefill(rt, ids + h, T)) { fprintf(stderr, "prefill T2 failed\n"); return 1; }
         memcpy(b, rt_logits(rt), (size_t)V * 4);
 
+        double need = kvb == 0 ? 0.999999 : 0.9999;
+
+        // Disk round-trip: the file must reproduce the in-memory snapshot.
+        char tmp[] = "/tmp/kepler-snap-XXXXXX";
+        int tfd = mkstemp(tmp);
+        double save_ms = 0, load_ms = 0, disk_cos = 0;
+        int disk_ok = 1;
+        if (tfd < 0) {
+            printf("  SKIP H=%d snapshot temp file\n", h);
+            disk_ok = 0;
+        } else {
+            close(tfd);
+            struct timespec s0, s1, s2;
+            clock_gettime(CLOCK_MONOTONIC, &s0);
+            int sv = rt_snapshot_save(snap, tmp);
+            clock_gettime(CLOCK_MONOTONIC, &s1);
+            RtSnap *ld = sv == 0 ? rt_snapshot_load(rt, tmp) : NULL;
+            clock_gettime(CLOCK_MONOTONIC, &s2);
+            save_ms = (s1.tv_sec - s0.tv_sec) * 1e3 + (s1.tv_nsec - s0.tv_nsec) / 1e6;
+            load_ms = (s2.tv_sec - s1.tv_sec) * 1e3 + (s2.tv_nsec - s1.tv_nsec) / 1e6;
+            disk_ok = sv == 0 && ld && rt_snapshot_len(ld) == h &&
+                      rt_snapshot_bytes(ld) == rt_snapshot_bytes(snap);
+            if (disk_ok) {
+                rt_reset(rt);
+                if (rt_restore(rt, ld) || rt_prefill(rt, ids + h, T)) disk_ok = 0;
+                else {
+                    memcpy(d, rt_logits(rt), (size_t)V * 4);
+                    double cd;
+                    int td = compare(ref, d, V, &cd);
+                    disk_cos = cd;
+                    disk_ok = td && cd >= need;
+                }
+            }
+            if (ld) rt_snapshot_free(ld);
+            if (disk_ok) {
+                // A flipped payload byte must fail the checksum, not restore.
+                FILE *cf = fopen(tmp, "r+b");
+                if (cf) {
+                    if (fseek(cf, -1, SEEK_END) == 0) {
+                        int ch = fgetc(cf);
+                        if (ch != EOF && fseek(cf, -1, SEEK_END) == 0)
+                            fputc(ch ^ 0xff, cf);
+                    }
+                    fclose(cf);
+                }
+                RtSnap *bad = rt_snapshot_load(rt, tmp);
+                if (bad) { rt_snapshot_free(bad); disk_ok = 0; }
+            }
+            unlink(tmp);
+            if (!disk_ok) { printf("  FAIL H=%d disk round-trip\n", h); fails++; }
+            printf("  disk H=%-4d save=%.1f ms load=%.1f ms (%.2f MB) cos=%.8f\n",
+                   h, save_ms, load_ms,
+                   (double)rt_snapshot_bytes(snap) / (1024.0 * 1024.0), disk_cos);
+        }
+
         double c1, c2, c3;
         int t1 = compare(ref, a, V, &c1);
         int t2 = compare(ref, b, V, &c2);
         int t3 = compare(a, b, V, &c3);
-        double need = kvb == 0 ? 0.999999 : 0.9999;
         int ok = t1 && t2 && t3 && c1 >= need && c2 >= need && c3 >= 0.999999;
 
         // A diverging prompt must not claim the prefix.
