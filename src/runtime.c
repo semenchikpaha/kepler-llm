@@ -926,10 +926,14 @@ int rt_prefill(Runtime *rt, const int *ids, int n) {
         // is batched. Overlapping the two measured slower on this Ivy Bridge +
         // GT 740M pair (host DRAM and GPU both bandwidth-bound), so keep the
         // simple serial chunks: CPU produces B hidden states, GPU runs them in
-        // one weight pass. KLLM_PREFILL_B tunes the chunk (1..QF_GEMV_MAXB).
-        int pb = 2;
+        // one weight pass. B=8 amortises the CPU prefix state work and matches
+        // the widest shared-memory batching kernel; narrower chunks (the old
+        // default of 2) left the GPU suffix doing 4x the arithmetic per row and
+        // made 4B hybrid prefill 6x slower than per-token. KLLM_PREFILL_B
+        // overrides it for measurements.
+        int pb = 8;
         { const char *e = getenv("KLLM_PREFILL_B");
-          if (e) { int v = atoi(e); if (v >= 1 && v <= QF_GEMV_MAXB) pb = v; } }
+          if (e) { int v = atoi(e); if (v >= 1 && v <= QF_PREFILL_CHUNK) pb = v; } }
         int done = 0;
         while (done < m) {
             int nb = m - done; if (nb > pb) nb = pb;

@@ -73,13 +73,37 @@ static int bb_ensure(const QwHparams *h) {
     return 0;
 }
 
-// Prefill GEMV width. Formats with a tiled kernel run one 64-column tile even
-// for a short tail: the buffers are BB_CAP wide and only the first `nb` rows are
-// consumed afterwards. Formats without a tile keep the shared-memory GEMV and
-// are sliced into its sweet-spot width, so a 64-row chunk never asks for a
-// non-existent B=64 kernel.
+// Prefill GEMV dispatch. A full 64-row chunk uses the tiled GEMM. Narrow
+// chunks (hybrid prefill, <=QF_PREFILL_CHUNK) use the shared-memory B kernels,
+// because a 64-row tile on 2-16 rows wastes most of the arithmetic. Formats
+// without a narrow kernel keep the tile; a missing .ptx would turn into B
+// single-row launches, which is worse than 64 rows. Formats without a tile at
+// all keep the shared-memory GEMV, sliced into its sweet-spot width.
+// Narrow-chunk batch width: Q4_K/Q5_K/Q6_K have a shared-memory B=8 kernel;
+// Q4_0 only ships B=2/B=4.
+static int prefill_narrow_b(qfmt_t f) {
+    switch (f) {
+    case QF_Q4K:
+    case QF_Q5K:
+    case QF_Q6K: return 8;
+    case QF_Q4:  return 4;
+    default:     return 0;
+    }
+}
+
 int gpu_prefill_gemv(GpuTensor *t, unsigned long long x, unsigned long long y, int nb) {
-    if (gpu_tile_available(t->fmt)) return gpu_gemv_b_dev(t, x, y, BB_CAP);
+    if (gpu_tile_available(t->fmt)) {
+        int cap = prefill_narrow_b(t->fmt);
+        if (cap && nb <= QF_PREFILL_CHUNK) {
+            for (int done = 0; done < nb; done += cap) {
+                int c = nb - done; if (c > cap) c = cap;
+                if (gpu_gemv_b_dev(t, x + (unsigned long long)done * t->K * 4,
+                                   y + (unsigned long long)done * t->M * 4, c)) return -1;
+            }
+            return 0;
+        }
+        return gpu_gemv_b_dev(t, x, y, BB_CAP);
+    }
     const int cap = 7;   // BB_CAP=7 was the old shared-memory optimum
     for (int done = 0; done < nb; done += cap) {
         int c = nb - done; if (c > cap) c = cap;
