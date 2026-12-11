@@ -79,11 +79,8 @@ static void kv_norm(KeplerConfig *c) {
     // A quantized V needs at least q8 K: K quantisation errors hit the scores.
     // q6 K is a quantized K, so it is allowed with any quantized V.
     if (!strcmp(c->kv_k, "f16") && strcmp(c->kv_v, "f16")) copy_str(c->kv_k, sizeof c->kv_k, "q8_0");
-    // q6 is a paired K+V mode (one kernel path, identical packing for both).
-    if (!strcmp(c->kv_k, "q6_0") || !strcmp(c->kv_v, "q6_0")) {
-        copy_str(c->kv_k, sizeof c->kv_k, "q6_0");
-        copy_str(c->kv_v, sizeof c->kv_v, "q6_0");
-    }
+    // K and V are stored independently: q6 on one side does not force the
+    // other, so q6 K with q8/q4 V (and q8 K with q6 V) is a valid mix.
 }
 
 static int kv_code(const char *s) {

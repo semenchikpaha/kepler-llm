@@ -1253,6 +1253,7 @@ _Q8_SRC = r"""
     .param .u32 nhead,
     .param .u32 nkv,
     .param .u32 vtype,
+    .param .u32 ktype,
     .param .f32 eps
 )
 {
@@ -1269,6 +1270,7 @@ _Q8_SRC = r"""
     ld.param.u32 %r2, [nhead];
     ld.param.u32 %r3, [nkv];
     ld.param.u32 %r30, [vtype];
+    ld.param.u32 %r31, [ktype];
     ld.param.u64 %rd32, [pos_ptr];
     ld.global.u32 %r4, [%rd32];
     mov.u32 %r5, %tid.x;
@@ -1278,7 +1280,8 @@ _Q8_SRC = r"""
     setp.ge.u32 %p12, %r6, %r2;
     setp.lt.u32 %p0, %r6, %r2;
     setp.ge.u32 %p14, %r30, 2;
-    setp.eq.u32 %p15, %r30, 3;
+    setp.eq.u32 %p15, %r31, 3;           // K is q6
+    setp.eq.u32 %p16, %r30, 3;           // V is q6
     @%p0 bra PQ8_Q;
     // ---- K head block ----
     ld.param.u64 %rd5, [k_ptr];
@@ -1437,7 +1440,7 @@ PQ8_NEXT:
 PQ8_RD:
     bar.sync 0;
     @!%p12 bra PQ8_END;
-    @%p15 bra PQ8_Q6;
+    @%p15 bra PQ8_K6;
 
     // ---- K: absmax over the row, quantize to int8 ----
     mov.f32 %f20, 0f00000000;
@@ -1507,12 +1510,15 @@ PQ8_QKD:
     bar.sync 0;
 
     // ---- V ----
+PQ8_VDISP:
+    setp.eq.u32 %p16, %r30, 3;           // V is q6 (K write may clobber p16)
     ld.param.u64 %rd15, [v_ptr];
     mul.lo.u32 %r11, %r10, %r0;          // kvh*hd
     mul.wide.u32 %rd16, %r11, 4;
     add.s64 %rd17, %rd15, %rd16;         // this kv head's v row
     mul.lo.u32 %r12, %r4, %r3;           // t*nkv
     add.u32 %r12, %r12, %r10;            // t*nkv + kvh
+    @%p16 bra PQ8_VQ6;
     @%p14 bra PQ8_VQ4B;
 
     // ---- q8 V: one scale per row, folded into the softmax weights ----
@@ -1672,12 +1678,12 @@ PQ8_VQ4L:
     st.global.u8 [%rd23], %r24;
     add.u32 %r21, %r21, 256;
     bra PQ8_VQ4L;
-    // ---- q6 K/V: 6 bits, one f32 scale per 32 values ----------------------
+    // ---- q6 K: 6 bits, one f32 scale per 32 values ------------------------
     // Layout per (pos, kv head), 3*hd/4 bytes:
     //   [0, hd/2)          low nibbles, value i at byte i/2 (low/high nibble)
     //   [hd/2, 3*hd/4)     high 2 bits, value i at byte hd/2 + i/4, bits 2*(i%4)
     // u = lo | hi<<4 in [0,63] stores the signed value u-32.
-PQ8_Q6:
+PQ8_K6:
     shr.u32 %r44, %r0, 5;                // nb = hd/32
     mul.lo.u32 %r45, %r4, %r3;           // t*nkv
     add.u32 %r45, %r45, %r10;            // + kvh
@@ -1693,8 +1699,19 @@ PQ8_Q6:
     mad.lo.u32 %r51, %r49, 4, %r50;
     ld.shared.f32 %f29, [%r51];
 """ + _q6_write("ks_ptr", "PQ6K", "kc_ptr", _Q6_SCALE_HINT, _Q6_PACK_HINT) + r"""
+    bra PQ8_VDISP;
 
-    // V: read the projected row straight from global
+    // ---- q6 V: same layout, independent of the K format ------------------
+PQ8_VQ6:
+    shr.u32 %r44, %r0, 5;                // nb = hd/32
+    mul.lo.u32 %r45, %r4, %r3;           // t*nkv
+    add.u32 %r45, %r45, %r10;            // + kvh
+    mul.lo.u32 %r46, %r0, 3;
+    shr.u32 %r46, %r46, 2;               // rowbytes = 3*hd/4
+    mul.lo.u32 %r47, %r45, %r46;         // row base
+    mad.lo.u32 %r48, %r45, %r44, %r7;    // scale index (t*nkv+kvh)*nb + block
+    shl.b32 %r49, %r7, 5;
+    add.u32 %r49, %r49, %r8;             // i = 32*block + lane
     ld.param.u64 %rd15, [v_ptr];
     mul.lo.u32 %r11, %r10, %r0;
     mul.wide.u32 %rd16, %r11, 4;
@@ -1703,6 +1720,7 @@ PQ8_Q6:
     add.s64 %rd19, %rd17, %rd18;
     ld.global.f32 %f29, [%rd19];
 """ + _q6_write("vs_ptr", "PQ6V", "vc_ptr", "", "") + r"""
+    bra PQ8_END;
 
 PQ8_END:
     ret;
@@ -1727,6 +1745,7 @@ PQ8_END:
     .param .u32 nhead,
     .param .u32 smax,
     .param .u32 vtype,
+    .param .u32 ktype,
     .param .f32 scale
 )
 {
@@ -1740,6 +1759,7 @@ PQ8_END:
     ld.param.u32 %r2, [rep];
     ld.param.u32 %r3, [nhead];
     ld.param.u32 %r30, [vtype];
+    ld.param.u32 %r31, [ktype];
     // pos0 == -1 means "read the scalar position from pos_ptr" (graph decode);
     // otherwise it is the base position of a batched prefill launch and the
     // token index comes from ctaid.y.
@@ -1763,7 +1783,8 @@ DQ8_POS:
 DQ8_H:
     div.u32 %r11, %r10, %r2;
     setp.ge.u32 %p14, %r30, 2;
-    setp.eq.u32 %p15, %r30, 3;
+    setp.eq.u32 %p15, %r31, 3;           // K is q6
+    setp.eq.u32 %p16, %r30, 3;           // V is q6
     ld.param.u64 %rd0, [q_ptr];
     ld.param.u32 %r56, [qstride];
     mul.wide.u32 %rd50, %r55, %r56;
@@ -1985,7 +2006,7 @@ DQ8_NORMD:
     // non-multiple-of-4 head dims keep the scalar loop below.
     and.b32 %r7, %r0, 3;
     setp.eq.u32 %p13, %r7, 0;
-    @%p15 bra DQ8_V6FAST;
+    @%p16 bra DQ8_V6FAST;
     @%p14 bra DQ8_VSC;
     @!%p13 bra DQ8_VSC;
     shl.b32 %r24, %r9, 2;
@@ -2049,7 +2070,7 @@ DQ8_V2:
     ld.global.f32 %f11, [%rd19];
     mul.wide.u32 %rd22, %r25, %r33;
     add.s64 %rd23, %rd8, %rd22;
-    @%p15 bra DQ8_V2Q6;
+    @%p16 bra DQ8_V2Q6;
     @%p14 bra DQ8_V2Q4;
     mul.wide.u32 %rd40, %r24, 1;
     add.s64 %rd41, %rd23, %rd40;
@@ -2251,6 +2272,7 @@ DQ8_V1D:
     .param .u32 nhead,
     .param .u32 smax,
     .param .u32 vtype,
+    .param .u32 ktype,
     .param .f32 scale,
     .param .u32 chunk
 )
@@ -2267,6 +2289,7 @@ DQ8_V1D:
     ld.param.u32 %r2, [rep];
     ld.param.u32 %r3, [nhead];
     ld.param.u32 %r30, [vtype];
+    ld.param.u32 %r31, [ktype];
     ld.param.u64 %rd32, [pos_ptr];
     ld.global.u32 %r4, [%rd32];
     ld.param.u32 %r50, [chunk];
@@ -2288,7 +2311,8 @@ DQ8_V1D:
 DQ8P_H:
     div.u32 %r11, %r10, %r2;             // kvh
     setp.ge.u32 %p14, %r30, 2;
-    setp.eq.u32 %p21, %r30, 3;
+    setp.eq.u32 %p21, %r31, 3;           // K is q6
+    setp.eq.u32 %p22, %r30, 3;           // V is q6
     mov.u32 %r15, shs;
     mad.lo.u32 %r15, %r8, %r50, %r15;    // this warp's score region
     setp.gt.u32 %p15, %r51, %r4;         // t0 > pos: nothing to do
@@ -2489,7 +2513,7 @@ DQ8P_V2:
     add.u32 %r61, %r25, %r51;
     mul.wide.u32 %rd22, %r61, %r33;
     add.s64 %rd23, %rd8, %rd22;
-    @%p21 bra DQ8P_V2Q6;
+    @%p22 bra DQ8P_V2Q6;
     @%p14 bra DQ8P_V2Q4;
     mul.wide.u32 %rd40, %r24, 1;
     add.s64 %rd41, %rd23, %rd40;

@@ -156,9 +156,9 @@ int gpu_ops_attn_prep_q8(unsigned long long q, unsigned long long k, unsigned lo
                          unsigned long long vc, unsigned long long vs,
                          unsigned long long qw, unsigned long long kw,
                          unsigned long long rope, unsigned long long pos_ptr, int hd, int nrot,
-                         int nhead, int nkv, int vtype, float eps) {
+                         int nhead, int nkv, int vtype, int ktype, float eps) {
     void *args[] = { &q, &k, &v, &kc, &ks, &vc, &vs, &qw, &kw, &rope,
-                     &pos_ptr, &hd, &nrot, &nhead, &nkv, &vtype, &eps };
+                     &pos_ptr, &hd, &nrot, &nhead, &nkv, &vtype, &ktype, &eps };
     return gpu_kernel_launch(fn_aprep8, (unsigned)(nhead + nkv), 1, 1, 256, 1, 1, 0, args);
 }
 
@@ -167,11 +167,11 @@ int gpu_ops_attn_decode_split_q8(unsigned long long q, unsigned long long kc, un
                                  unsigned long long part, unsigned long long ml,
                                  unsigned long long out, unsigned long long pos_ptr,
                                  int hd, int nkv, int rep, int nhead, int smax, int vtype,
-                                 float scale, int chunk) {
+                                 int ktype, float scale, int chunk) {
     unsigned nch = (unsigned)((smax + chunk - 1) / chunk);
     unsigned groups = (unsigned)((nhead + 7) / 8);
     void *a1[] = { &q, &kc, &ks, &vc, &vs, &part, &ml, &pos_ptr,
-                   &hd, &nkv, &rep, &nhead, &smax, &vtype, &scale, &chunk };
+                   &hd, &nkv, &rep, &nhead, &smax, &vtype, &ktype, &scale, &chunk };
     int rc = gpu_kernel_launch(fn_apart8, nch, groups, 1, 256, 1, 1, 0, a1);
     if (rc) return rc;
     unsigned nc = nch;
@@ -182,12 +182,12 @@ int gpu_ops_attn_decode_split_q8(unsigned long long q, unsigned long long kc, un
 int gpu_ops_attn_decode_q8(unsigned long long q, unsigned long long kc, unsigned long long ks,
                            unsigned long long vc, unsigned long long vs, unsigned long long out,
                            unsigned long long scores, unsigned long long pos_ptr, int hd, int nkv,
-                           int rep, int nhead, int smax, int vtype, float scale) {
+                           int rep, int nhead, int smax, int vtype, int ktype, float scale) {
     unsigned grid = (unsigned)((nhead + 7) / 8);
     unsigned pos0 = 0xffffffffu, zero = 0;
     void *args[] = { &q, &kc, &ks, &vc, &vs, &out, &scores, &pos_ptr,
                      &pos0, &zero, &zero, &zero,
-                     &hd, &nkv, &rep, &nhead, &smax, &vtype, &scale };
+                     &hd, &nkv, &rep, &nhead, &smax, &vtype, &ktype, &scale };
     return gpu_kernel_launch(fn_adec8, grid, 1, 1, 256, 1, 1, 0, args);
 }
 
@@ -200,7 +200,7 @@ int gpu_ops_attn_decode_q8_b(unsigned long long q, unsigned long long kc,
                              unsigned long long vs, unsigned long long out,
                              unsigned long long scores, int pos0,
                              int hd, int nkv, int rep, int nhead, int smax,
-                             int vtype, float scale, int ntok,
+                             int vtype, int ktype, float scale, int ntok,
                              unsigned long long qstride,
                              unsigned long long scstride,
                              unsigned long long ostride) {
@@ -210,7 +210,7 @@ int gpu_ops_attn_decode_q8_b(unsigned long long q, unsigned long long kc,
     unsigned long long dummy_pos = 0;   // unused: pos0 != -1 selects the batch path
     void *args[] = { &q, &kc, &ks, &vc, &vs, &out, &scores, &dummy_pos,
                      &p0, &qs, &ss, &os,
-                     &hd, &nkv, &rep, &nhead, &smax, &vtype, &scale };
+                     &hd, &nkv, &rep, &nhead, &smax, &vtype, &ktype, &scale };
     return gpu_kernel_launch(fn_adec8, grid, (unsigned)ntok, 1, 256, 1, 1, 0, args);
 }
 

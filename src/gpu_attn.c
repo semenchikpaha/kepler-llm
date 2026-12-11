@@ -24,7 +24,7 @@ void gpu_attn_decode_row(QwModel *m, QwGpu *G, int il) {
         gpu_ops_attn_prep_q8(dqg, dkk, dvv, G->d_kcache[il], G->d_kscale[il],
                              G->d_vcache[il], G->d_vscale[il],
                              GL->d_q_norm, GL->d_k_norm, G->d_rope,
-                             G->d_pos, D, h->n_rot, H, KVH, G->kv_vtype, h->eps);
+                             G->d_pos, D, h->n_rot, H, KVH, G->kv_vtype, G->kv_ktype, h->eps);
     }
     PMARK(P_GGEMV);
 
@@ -36,13 +36,13 @@ void gpu_attn_decode_row(QwModel *m, QwGpu *G, int il) {
         gpu_ops_attn_decode_q8(dqg, G->d_kcache[il], G->d_kscale[il],
                                G->d_vcache[il], G->d_vscale[il], G->d_out,
                                G->d_scores, G->d_pos, D, KVH, H / KVH, H, G->max_t,
-                               G->kv_vtype, 1.0f / sqrtf((float)D));
+                               G->kv_vtype, G->kv_ktype, 1.0f / sqrtf((float)D));
     } else {
         gpu_ops_attn_decode_split_q8(dqg, G->d_kcache[il], G->d_kscale[il],
                                      G->d_vcache[il], G->d_vscale[il],
                                      G->d_apart[il], G->d_aml[il], G->d_out,
                                      G->d_pos, D, KVH, H / KVH, H, G->max_t,
-                                     G->kv_vtype, 1.0f / sqrtf((float)D), G->kv_chunk);
+                                     G->kv_vtype, G->kv_ktype, 1.0f / sqrtf((float)D), G->kv_chunk);
     }
     PMARK(P_GOPS);
 }
@@ -77,7 +77,7 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
             gpu_ops_attn_prep_q8(qj, kj, vj, G->d_kcache[il], G->d_kscale[il],
                                  G->d_vcache[il], G->d_vscale[il],
                                  GL->d_q_norm, GL->d_k_norm, G->d_rope,
-                                 G->d_pos, D, h->n_rot, H, KVH, G->kv_vtype, h->eps);
+                                 G->d_pos, D, h->n_rot, H, KVH, G->kv_vtype, G->kv_ktype, h->eps);
         }
     }
 
@@ -107,13 +107,16 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
                                          G->d_vcache[il], G->d_vscale[il],
                                          G->d_apart[il], G->d_aml[il], oj,
                                          G->d_pos, D, KVH, H / KVH, H, G->max_t,
-                                         G->kv_vtype, scale, G->kv_chunk);
+                                         G->kv_vtype, G->kv_ktype, scale, G->kv_chunk);
         }
-    } else if (G->kv_vtype == 1 && D == 256 && H == 8 && KVH == 2 &&
+    } else if (G->kv_ktype == 1 && G->kv_vtype == 1 &&
+               D == 256 && H == 8 && KVH == 2 &&
                getenv("KLLM_ATTN_NOTILE") == NULL) {
-        // The tiled read-out stages K/V for both KV heads once per block and
-        // lets all eight head warps share it, so the chunk is one launch with
-        // grid.y rows. KLLM_ATTN_NOTILE=1 keeps the strided row kernel for A/B.
+        // The tiled read-out has a fixed q8/q8 layout: it stages K/V for both
+        // KV heads once per block and lets all eight head warps share it, so
+        // the chunk is one launch with grid.y rows. Mixed q6 formats fall
+        // through to the strided batched kernel. KLLM_ATTN_NOTILE=1 keeps the
+        // strided row kernel for A/B.
         gpu_ops_attn_prefill_tile(gpu_bb.q, G->d_kcache[il], G->d_kscale[il],
                                   G->d_vcache[il], G->d_vscale[il], gpu_bb.out,
                                   pos0, nb,
@@ -133,7 +136,7 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, int il, int nb, int pos0) {
                 G->d_vcache[il], G->d_vscale[il],
                 gpu_bb.out + (size_t)j0 * gpu_bb.dout * 4, G->d_scores,
                 pos0 + j0, D, KVH, H / KVH, H, G->max_t,
-                G->kv_vtype, scale, g, qstride, scstride, ostride);
+                G->kv_vtype, G->kv_ktype, scale, g, qstride, scstride, ostride);
         }
     }
     PMARK(P_GOPS);

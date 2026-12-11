@@ -443,6 +443,8 @@ test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_kl_err
 	./tests/test_kepler_cpp
 	./tests/test_prefill_b "$(MODEL)"
+	KLLM_KV_K=3 KLLM_KV_V=1 ./tests/test_prefill_b "$(MODEL)"
+	KLLM_KV_K=1 KLLM_KV_V=3 ./tests/test_prefill_b "$(MODEL)"
 	./tests/test_prefill_hyb "$(MODEL)"
 	KLLM_TEST_CTX=16384 ./tests/bench_prefill "$(MODEL)" 1509
 	./tests/test_longrun "$(MODEL)" 240

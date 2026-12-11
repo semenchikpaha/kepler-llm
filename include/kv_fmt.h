@@ -13,7 +13,7 @@ enum {
     KV_F16 = 0,   // f16 K and V
     KV_Q8  = 1,   // int8, one f32 per (token, kv head) per cache
     KV_Q4  = 2,   // packed 4-bit V, one f32 per 32 values
-    KV_Q6  = 3    // packed 6-bit K and V, one f32 per 32 values (paired)
+    KV_Q6  = 3    // packed 6-bit, one f32 per 32 values (K and V independent)
 };
 
 // Packed formats index one warp per 32-value block; the kernels are only
@@ -50,10 +50,12 @@ static inline void kv_normalize(int *kk, int *vv, size_t head_dim) {
     if (v < KV_F16 || v > KV_Q6) v = KV_Q8;
     if (k == KV_F16) v = KV_F16;                   // f16 K only pairs with f16 V
     else if (v == KV_F16) v = KV_Q8;
-    if (k == KV_Q6 || v == KV_Q6) { k = KV_Q6; v = KV_Q6; }
-    if ((v == KV_Q4 || v == KV_Q6) && !kv_block_supported(head_dim)) {
-        v = KV_Q8;
+    // K and V are stored independently: q6 K does not force q6 V, and V may
+    // stay q8/q4 next to a q6 K cache. The packed kernels only support
+    // head_dim 256, so each side falls back on its own.
+    if (!kv_block_supported(head_dim)) {
         if (k == KV_Q6) k = KV_Q8;
+        if (v == KV_Q4 || v == KV_Q6) v = KV_Q8;
     }
     *kk = k; *vv = v;
 }

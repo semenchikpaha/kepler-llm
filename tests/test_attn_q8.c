@@ -1,9 +1,10 @@
 // test_attn_q8.c — quantized KV cache vs the f16 path.
 //
-// K is int8 with a per-(token,head) scale; V is int8 or packed q4 (+8, two
-// nibbles per byte). q6 packs both K and V as 6-bit with one scale per 32
-// values (low nibbles + a 2-bit plane, 3*hd/4 bytes per row). No dp4a on
-// Kepler: bytes are unpacked with shifts/masks.
+// K is int8 with a per-(token,head) scale or packed q6; V is int8, packed q4
+// (+8, two nibbles per byte) or packed q6. q6 stores one scale per 32 values
+// (low nibbles + a 2-bit plane, 3*hd/4 bytes per row). K and V formats are
+// independent; the mixed cases below cover q6 K with q8 V and vice versa.
+// No dp4a on Kepler: bytes are unpacked with shifts/masks.
 // Acceptance: cosine similarity of the attention output vs f16 > 0.999; the
 // q4/q6 gates also check the kernel against a CPU quantizer so packing bugs
 // cannot hide behind the intrinsic quantization error.
@@ -113,7 +114,7 @@ typedef struct {
     unsigned long long d_rope, dq, dk, dv, dqw, dkw, dpos, dsc, dout;
 } Bufs;
 
-// kk: 0=f16, 1=q8. vv: 1=q8, 2=q4 (ignored when kk=0).
+// kk: 0=f16, 1=q8, 3=q6. vv: 1=q8, 2=q4, 3=q6 (ignored when kk=0).
 static void run_pipeline(const Bufs *b, int kk, int vv, int T,
                          const float *kraw, const float *vraw, const float *qlast,
                          float *out, int split) {
@@ -125,11 +126,12 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
         }
     } else {
         size_t vb = vv == 1 ? row : vv == 3 ? row * 3 / 4 : (row + 1) / 2;
-        size_t kb = vv == 3 ? row * 3 / 4 : row;
-        size_t nb = (vv == 2 || vv == 3) ? HD / 32 : 1;
+        size_t kb = kk == 3 ? row * 3 / 4 : row;
+        size_t knb = kk == 3 ? HD / 32 : 1;
+        size_t vnb = (vv == 2 || vv == 3) ? HD / 32 : 1;
         if (gpu_ops_alloc(kb, &dkc) || gpu_ops_alloc(vb, &dvc) ||
-            gpu_ops_alloc((size_t)SMAX * KVH * 4 * nb, &dks) ||
-            gpu_ops_alloc((size_t)SMAX * KVH * 4 * nb, &dvs)) {
+            gpu_ops_alloc((size_t)SMAX * KVH * 4 * knb, &dks) ||
+            gpu_ops_alloc((size_t)SMAX * KVH * 4 * vnb, &dvs)) {
             alloc_note("kv alloc"), _exit(1);
         }
     }
@@ -144,7 +146,8 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
                                    b->d_rope, b->dpos, HD, NROT, H, KVH, EPS);
         else {
             rc = gpu_ops_attn_prep_q8(b->dq, b->dk, b->dv, dkc, dks, dvc, dvs,
-                                      b->dqw, b->dkw, b->d_rope, b->dpos, HD, NROT, H, KVH, vv, EPS);
+                                      b->dqw, b->dkw, b->d_rope, b->dpos, HD, NROT,
+                                      H, KVH, vv, kk, EPS);
         }
         if (rc) { printf("prep: %s\n", gpu_last_error()); _exit(1); }
     }
@@ -164,13 +167,14 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
             alloc_note("part alloc"), _exit(1);
         }
         rc = gpu_ops_attn_decode_split_q8(b->dq, dkc, dks, dvc, dvs, dpart, dml, b->dout,
-                                          b->dpos, HD, KVH, H / KVH, H, smax_arg, vv,
+                                          b->dpos, HD, KVH, H / KVH, H, smax_arg, vv, kk,
                                           1.0f / sqrtf((float)HD), ch);
         gpu_stream_sync();          // partials are still in flight: free after
         gpu_ops_free(dpart); gpu_ops_free(dml);
     } else
         rc = gpu_ops_attn_decode_q8(b->dq, dkc, dks, dvc, dvs, b->dout, b->dsc,
-                                    b->dpos, HD, KVH, H / KVH, H, SMAX, vv, 1.0f / sqrtf((float)HD));
+                                    b->dpos, HD, KVH, H / KVH, H, SMAX, vv, kk,
+                                    1.0f / sqrtf((float)HD));
     if (rc) { printf("decode rc: %s\n", gpu_last_error()); _exit(1); }
     gpu_stream_sync();
     getf(b->dout, out, (size_t)H * HD);
@@ -234,6 +238,8 @@ int main(int argc, char **argv) {
         float *out_q8 = malloc((size_t)H * HD * 4);
         float *out_q4 = malloc((size_t)H * HD * 4);
         float *out_q6 = malloc((size_t)H * HD * 4);
+        float *out_k6v8 = malloc((size_t)H * HD * 4);
+        float *out_k8v6 = malloc((size_t)H * HD * 4);
         printf("T=%d f16/ref...\n", T); fflush(stdout);
         {
             float *_qg = malloc((size_t)H * HD * 2 * 4), *_ref = calloc((size_t)H * HD, 4);
@@ -275,7 +281,11 @@ int main(int argc, char **argv) {
         printf("T=%d q4...\n", T); fflush(stdout);
         run_pipeline(&b, 1, 2, T, kraw, vraw, qlast, out_q4, 1);
         printf("T=%d q6...\n", T); fflush(stdout);
-        run_pipeline(&b, 1, 3, T, kraw, vraw, qlast, out_q6, getenv("KLLM_NOSPLIT") ? 0 : 1);
+        run_pipeline(&b, 3, 3, T, kraw, vraw, qlast, out_q6, getenv("KLLM_NOSPLIT") ? 0 : 1);
+        printf("T=%d q6k/q8v...\n", T); fflush(stdout);
+        run_pipeline(&b, 3, 1, T, kraw, vraw, qlast, out_k6v8, getenv("KLLM_NOSPLIT") ? 0 : 1);
+        printf("T=%d q8k/q6v...\n", T); fflush(stdout);
+        run_pipeline(&b, 1, 3, T, kraw, vraw, qlast, out_k8v6, getenv("KLLM_NOSPLIT") ? 0 : 1);
 
         float *qg = malloc((size_t)H * HD * 2 * 4);
         getf(b.dq, qg, (size_t)H * HD * 2);
@@ -408,13 +418,19 @@ int main(int argc, char **argv) {
         double c8 = cosine(out_q8, out_f16, H * HD);
         double c4 = cosine(out_q4, out_f16, H * HD);
         double c6 = cosine(out_q6, out_f16, H * HD);
+        double c6k8 = cosine(out_k6v8, out_f16, H * HD);
+        double c8k6 = cosine(out_k8v6, out_f16, H * HD);
         double cf = cosine(out_f16, ref, H * HD);
         double cr8 = cosine(out_q8, ref, H * HD);
         double cr4 = cosine(out_q4, ref, H * HD);
         double cr6 = cosine(out_q6, ref, H * HD);
+        double cr6k8 = cosine(out_k6v8, ref, H * HD);
+        double cr8k6 = cosine(out_k8v6, ref, H * HD);
         printf("T=%-5d cos f16/ref=%.6f q8/f16=%.6f q4/f16=%.6f q6/f16=%.6f\n",
                T, cf, c8, c4, c6);
-        printf("        q8/ref=%.6f q4/ref=%.6f q6/ref=%.6f\n", cr8, cr4, cr6);
+        printf("        q6k/q8v=%.6f q8k/q6v=%.6f\n", c6k8, c8k6);
+        printf("        q8/ref=%.6f q4/ref=%.6f q6/ref=%.6f q6k8/ref=%.6f q8k6/ref=%.6f\n",
+               cr8, cr4, cr6, cr6k8, cr8k6);
         printf("        q4 4-bit limit/ref=%.6f  kernel/q4-limit=%.6f\n", cq4lim, c4kern);
         printf("        q6 6-bit limit/ref=%.6f  kernel/q6-limit=%.6f\n", c6lim, c6kern);
         printf("        q5 5-bit limit/ref=%.6f  q5/f16-out=%.6f (simulation)\n", c5lim, c5f16);
@@ -422,7 +438,8 @@ int main(int argc, char **argv) {
         // 0.99985-0.99989 from 511 to 40960 keys, so 0.9998 is a tight bar.
         if (cf < 0.999 || c8 < 0.999 || c4kern < 0.9998 || c6kern < 0.9998) fails++;
         free(kraw); free(vraw); free(kref); free(vref);
-        free(out_f16); free(out_q8); free(out_q4); free(out_q6); free(qg); free(ref);
+        free(out_f16); free(out_q8); free(out_q4); free(out_q6);
+        free(out_k6v8); free(out_k8v6); free(qg); free(ref);
     }
     printf("%s\n", fails ? "q8 attention FAIL" : "q8 attention OK");
     return fails ? 1 : 0;

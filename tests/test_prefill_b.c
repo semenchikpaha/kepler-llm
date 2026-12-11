@@ -36,7 +36,7 @@ static int compare(const float *a, const float *b, size_t n, double *cos_out, do
     return ia == ib;
 }
 
-// 0 = f16, 1 = 8-bit KV, 2 = 4-bit V. Quantised caches are discontinuous, so
+// 0 = f16, 1 = q8, 2 = packed q4/q6. Quantised caches are discontinuous, so
 // single-token and batched GEMV rounding (they use different kernel variants)
 // can cross a rounding boundary and amplify. f16 stays bit-comparable.
 static int kv_bits(void) {
@@ -67,8 +67,10 @@ int main(int argc, char **argv) {
     if (md_env) maxd = atof(md_env);
     const char *ke = getenv("KLLM_KV_K"), *ve = getenv("KLLM_KV_V");
     int kki = ke ? atoi(ke) : 1, vvi = ve ? atoi(ve) : 1;
-    const char *kvname = (kki == 3 && vvi == 3) ? "q6"
-                       : kvb == 0 ? "f16" : kvb == 1 ? "q8" : "q4";
+    static const char *kn[4] = { "f16", "q8", "q4", "q6" };
+    char kvname[24];
+    if (kvb == 0) snprintf(kvname, sizeof kvname, "%s", "f16");
+    else snprintf(kvname, sizeof kvname, "K=%s V=%s", kn[kki & 3], kn[vvi & 3]);
     printf("  kv=%s threshold=%.6f\n", kvname, need);
 
     size_t V = (size_t)m.hp.n_vocab;
