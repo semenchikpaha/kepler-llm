@@ -435,6 +435,7 @@ test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_lineedit
 	./tests/test_agent_tools
 	./tests/test_chat_config
+	$(PY) tests/test_chat_compact.py "$(MODEL)"
 	KLLM_MODEL="$(MODEL)" ./tests/test_config
 	./tests/test_sampler
 	./tests/test_embed "$(MODEL)"

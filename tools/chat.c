@@ -121,6 +121,12 @@ typedef struct {
     char **h_role, **h_text;
     int n_hist, cap_hist;
 
+    // context compaction: summary covers h_*[0, summary_upto)
+    char *summary;
+    int summary_upto;
+    int compactions;
+    int force_compact;           // /compact asks for one on the next turn
+
     // session totals
     long tot_read, tot_gen;
     double tot_ms, tot_dec_ms;
@@ -139,9 +145,16 @@ static const char *mode_prompt(int m) {
 
 // Bind the tool list to the mode. Call after loading the model and on /mode.
 static void mode_bind(Chat *c) {
-    AgentToolSet s = agent_tools(c->mode == MODE_PLAN);
-    c->tools = s.v;
-    c->ntools = s.n;
+    // Chat mode has no tools, so it must not pay for the schemas in every
+    // prompt (~500 tokens for the local set). Only agent and plan bind them.
+    if (c->mode == MODE_CHAT) {
+        c->tools = NULL;
+        c->ntools = 0;
+    } else {
+        AgentToolSet s = agent_tools(c->mode == MODE_PLAN);
+        c->tools = s.v;
+        c->ntools = s.n;
+    }
     if (ui_on()) cui_set_mode(g_cui, mode_name(c->mode));
 }
 
@@ -284,6 +297,7 @@ static void help(void) {
           "  /ctx <int>       перезапуск с другим размером контекста\n"
           "  /lang en|ru      язык интерфейса\n"
           "  /save [path]     сохранить диалог в JSON\n"
+          "  /compact         сжать контекст перед следующим сообщением\n"
           "  /session         суммарная статистика сессии\n"
           "  /settings        панель настроек (s — сохранить)\n"
           "  /set key value   изменить и сохранить настройку\n"
@@ -316,6 +330,7 @@ static void help(void) {
       "  /ctx <int>       reload with a different context size\n"
       "  /lang en|ru      interface language\n"
       "  /save [path]     write the conversation as JSON\n"
+      "  /compact         compress the context on the next message\n"
       "  /session         show cumulative session stats\n"
       "  /settings        open the settings panel (s saves)\n"
       "  /set key value   change one setting and save it\n"
@@ -342,6 +357,20 @@ static void hist_push(Chat *c, const char *role, const char *text) {
     c->h_role[c->n_hist] = strdup(role ? role : "");
     c->h_text[c->n_hist] = strdup(text ? text : "");
     if (c->h_role[c->n_hist] && c->h_text[c->n_hist]) c->n_hist++;
+}
+
+// Drop the live context and everything derived from it. Settings and the
+// loaded model stay. Used by /reset, /sys and the end of the session.
+static void ctx_clear(Chat *c) {
+    rt_reset(c->rt);
+    c->started = 0;
+    c->mode_dirty = 0;
+    hist_clear(c);
+    free(c->summary);
+    c->summary = NULL;
+    c->summary_upto = 0;
+    c->compactions = 0;
+    c->force_compact = 0;
 }
 
 static void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, double ttfb) {
@@ -612,6 +641,235 @@ static char *make_tool_prompt(Chat *c, const ChatMsg *msgs, int n) {
     return out;
 }
 
+// ---- context compaction ----------------------------------------------------
+// Each turn is appended to a live KV state, so the context grows until it is
+// full and the next prefill fails. Before that, fold the oldest messages into
+// a compact digest, keep the last few turns verbatim and rebuild the state
+// once. The digest is extractive: a small checkpoint asked to summarize its
+// own history is slow and can invent facts, while truncating is deterministic
+// and cheap. Repeated compactions roll the previous digest forward, so the
+// beginning of the conversation leaves a trace instead of being forgotten.
+
+#define COMPACT_KEEP_MSGS 8
+
+// Copy up to `budget` bytes of history [from,to) into a digest, extending the
+// previous one. Per-message slices are equal so every turn leaves a trace;
+// tool output (often a file dump) gets the shortest slice.
+static char *compact_digest(Chat *c, int from, int to, size_t budget) {
+    size_t old = c->summary ? strlen(c->summary) : 0;
+    size_t old_keep = old < budget / 2 ? old : budget / 2;
+    size_t msg_budget = budget > old_keep ? budget - old_keep : budget / 2;
+    size_t cap = old_keep + msg_budget + 256;
+    char *out = malloc(cap);
+    if (!out) return NULL;
+    size_t n = 0;
+    if (old_keep) {
+        // The tail of the previous digest is its most recent part.
+        memcpy(out, c->summary + (old - old_keep), old_keep);
+        n = old_keep;
+    }
+    int count = to > from ? to - from : 0;
+    if (count > 0) {
+        size_t per = msg_budget / (size_t)count;
+        if (per < 96) per = 96;
+        if (per > 600) per = 600;
+        for (int i = from; i < to && n + 64 < cap; i++) {
+            const char *role = c->h_role[i] && *c->h_role[i] ? c->h_role[i] : "?";
+            const char *txt = c->h_text[i] ? c->h_text[i] : "";
+            size_t lim = !strcmp(role, "tool") && per > 160 ? 160 : per;
+            int k = snprintf(out + n, cap - n, "\n%s: ", role);
+            if (k < 0 || (size_t)k >= cap - n) break;
+            n += (size_t)k;
+            size_t tl = strlen(txt), take = tl < lim ? tl : lim;
+            if (take > cap - n - 8) take = cap > n + 8 ? cap - n - 8 : 0;
+            memcpy(out + n, txt, take);
+            n += take;
+            if (take < tl && n + 4 < cap) { memcpy(out + n, " ...", 4); n += 4; }
+            out[n] = 0;
+        }
+    }
+    out[n] = 0;
+    return out;
+}
+
+// Render [system + digest] + history[keep_from..] + user. The caller feeds the
+// result into a freshly reset runtime.
+static char *compact_render(Chat *c, const char *summary, int keep_from,
+                            const char *user) {
+    const char *rules = mode_rules(c->mode);
+    int kept = c->n_hist - keep_from;
+    if (kept < 0) kept = 0;
+    ChatMsg *msgs = calloc((size_t)kept + 2, sizeof *msgs);
+    if (!msgs) return NULL;
+    size_t cap = 65536;
+    if (c->sys) cap += strlen(c->sys);
+    if (rules) cap += strlen(rules);
+    if (summary) cap += strlen(summary);
+    if (user) cap += strlen(user);
+    for (int i = keep_from; i < c->n_hist; i++)
+        cap += strlen(c->h_text[i] ? c->h_text[i] : "") + 32;
+    for (int i = 0; i < c->ntools; i++)
+        cap += strlen(c->tools[i].name ? c->tools[i].name : "") +
+               strlen(c->tools[i].description ? c->tools[i].description : "") +
+               strlen(c->tools[i].spec ? c->tools[i].spec : "") + 64;
+    char *sysbuf = malloc(cap), *out = malloc(cap);
+    if (!sysbuf || !out) { free(sysbuf); free(out); free(msgs); return NULL; }
+
+    size_t sn = 0;
+    sysbuf[0] = 0;
+    if (c->sys && *c->sys) {
+        int k = snprintf(sysbuf, cap, "%s", c->sys);
+        if (k > 0 && (size_t)k < cap) sn = (size_t)k;
+    }
+    if (rules) {
+        int k = snprintf(sysbuf + sn, cap - sn, "%s%s", sn ? "\n\n" : "", rules);
+        if (k > 0 && (size_t)k < cap - sn) sn += (size_t)k;
+    }
+    if (summary && *summary) {
+        int k = snprintf(sysbuf + sn, cap - sn,
+                         "%sEarlier conversation (compressed; keep the facts, "
+                         "file names and open tasks):%s", sn ? "\n\n" : "", summary);
+        if (k > 0 && (size_t)k < cap - sn) sn += (size_t)k;
+    }
+    int nm = 0;
+    if (sn) msgs[nm++] = (ChatMsg){ "system", sysbuf };
+    for (int i = keep_from; i < c->n_hist; i++)
+        msgs[nm++] = (ChatMsg){ c->h_role[i], c->h_text[i] };
+    if (user) msgs[nm++] = (ChatMsg){ "user", user };
+    if (chat_prompt_mode(msgs, nm, c->tools, c->ntools,
+                         c->cmode ? c->cmode : CHAT_MODE_QWEN,
+                         c->think, out, cap) < 0) {
+        free(sysbuf); free(out); free(msgs); return NULL;
+    }
+    free(sysbuf);
+    free(msgs);
+    return out;
+}
+
+// First history entry to keep verbatim: newest first, bounded by bytes and by
+// COMPACT_KEEP_MSGS. Never returns below summary_upto (already compressed).
+static int compact_keep_from(const Chat *c, size_t budget) {
+    int from = c->n_hist;
+    size_t bytes = 0;
+    for (int kept = 0; from > 0 && kept < COMPACT_KEEP_MSGS; kept++) {
+        size_t len = strlen(c->h_text[from - 1] ? c->h_text[from - 1] : "");
+        if (bytes + len > budget) break;
+        bytes += len;
+        from--;
+    }
+    if (from < c->summary_upto) from = c->summary_upto;
+    // A tool result without its call in front is meaningless; let the digest
+    // cover it instead of starting the kept window on a dangling response.
+    while (from < c->n_hist && c->h_role[from] && !strcmp(c->h_role[from], "tool"))
+        from++;
+    return from;
+}
+
+static int compact_tokens(Chat *c, const char *text) {
+    int ctx = rt_n_ctx(c->rt);
+    if (ctx <= 0) return -1;
+    int *ids = malloc(sizeof(int) * (size_t)ctx);
+    if (!ids) return -1;
+    int n = rt_encode(c->rt, text, ids, ctx);
+    free(ids);
+    return n;
+}
+
+// Build a compacted prompt for `user`, reset the runtime so generate() will
+// prefill it, and commit the new digest. Returns NULL when nothing fits (the
+// caller then falls back to the normal prompt). `after` is the new token count.
+static char *compact_build(Chat *c, const char *user, int *after) {
+    int ctx = rt_n_ctx(c->rt);
+    if (ctx <= 0) return NULL;
+    int before = rt_pos(c->rt);
+    size_t keep_bytes = (size_t)ctx * 4 * 35 / 100;
+    size_t sum_bytes = (size_t)ctx * 4 * 15 / 100;
+    if (keep_bytes < 256) keep_bytes = 256;
+    if (sum_bytes < 256) sum_bytes = 256;
+    int soft = ctx - ctx / 4;    // leave a quarter of the window for the reply
+    int hard = ctx * 80 / 100;   // still below the trigger, so no immediate refold
+    int drop_all = 0;
+
+    for (int attempt = 0; attempt < 6; attempt++) {
+        int target = attempt < 3 ? soft : hard;
+        int keep_from = drop_all ? c->n_hist : compact_keep_from(c, keep_bytes);
+        char *sum = compact_digest(c, c->summary_upto, keep_from, sum_bytes);
+        char *out = sum ? compact_render(c, sum, keep_from, user) : NULL;
+        int n = out ? compact_tokens(c, out) : -1;
+        // A rebuild that leaves more tokens than the live state is not a
+        // compaction; shrink the budgets and fold more instead.
+        if (out && n > 0 && n <= target && n < before) {
+            free(c->summary);
+            c->summary = sum;
+            c->summary_upto = keep_from;
+            c->compactions++;
+            rt_reset(c->rt);
+            c->started = 1;
+            c->mode_dirty = 0;
+            if (after) *after = n;
+            return out;
+        }
+        free(sum);
+        free(out);
+        if (keep_bytes > 256) keep_bytes = keep_bytes / 2 < 256 ? 256 : keep_bytes / 2;
+        else if (sum_bytes > 256) sum_bytes = sum_bytes / 2 < 256 ? 256 : sum_bytes / 2;
+        else if (!drop_all) drop_all = 1;
+        else break;
+    }
+    return NULL;
+}
+
+// Keep the tool responses fed back to the model inside the remaining window.
+// The limit is deliberately pessimistic (3 bytes per token): cutting a result
+// a little too eagerly is better than a prefill that does not fit. Turn
+// boundaries compact history, but a single large read can still overflow the
+// current turn, before the next boundary is reached.
+static void trim_tool_results(Chat *c, char **res, int n) {
+    if (n <= 0) return;
+    int ctx = rt_n_ctx(c->rt), pos = rt_pos(c->rt);
+    if (ctx <= 0) return;
+    int reserve = ctx / 10;
+    if (reserve < 64) reserve = 64;
+    long avail = (long)(ctx - pos - reserve) * 3;
+    if (avail < 0) avail = 0;
+    size_t total = 0;
+    for (int i = 0; i < n; i++) total += strlen(res[i] ? res[i] : "");
+    while ((long)total > avail) {
+        int big = -1;
+        size_t bl = 64;                 // do not bother trimming tiny strings
+        for (int i = 0; i < n; i++) {
+            size_t l = strlen(res[i] ? res[i] : "");
+            if (l > bl) { bl = l; big = i; }
+        }
+        if (big < 0) break;
+        size_t over = (size_t)((long)total - avail);
+        size_t want = bl > over + 64 ? bl - over : 64;
+        if (want >= bl) break;
+        static const char note[] = "\n[... tool output truncated to fit the context]";
+        char *nw = malloc(want + sizeof note);
+        if (!nw) break;
+        memcpy(nw, res[big], want);
+        memcpy(nw + want, note, sizeof note);
+        total = total - bl + strlen(nw);
+        free(res[big]);
+        res[big] = nw;
+    }
+    if ((long)total > avail) {
+        // Still over (many results, almost no window): hard-cap every one.
+        size_t each = avail > 0 ? (size_t)avail / (size_t)n : 0;
+        for (int i = 0; i < n; i++) {
+            size_t l = strlen(res[i] ? res[i] : "");
+            if (l <= each) continue;
+            char *nw = malloc(each + 1);
+            if (!nw) continue;
+            memcpy(nw, res[i], each);
+            nw[each] = 0;
+            free(res[i]);
+            res[i] = nw;
+        }
+    }
+}
+
 static void install_sigint(void) {
     struct sigaction sa; memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_sigint; sigemptyset(&sa.sa_mask); sa.sa_flags = 0;
@@ -713,6 +971,7 @@ static void session_stats(Chat *c) {
     chat_log("[session] turns=%d read=%ld tok decode=%ld tok wall=%.1f s",
            c->turns, c->tot_read, c->tot_gen, c->tot_ms / 1000.0);
     if (c->tot_dec_ms > 0) chat_log(" avg decode=%.1f tok/s", 1000.0 * c->tot_gen / c->tot_dec_ms);
+    if (c->compactions) chat_log(" compactions=%d", c->compactions);
     chat_log("\n");
 }
 
@@ -759,11 +1018,18 @@ static int handle_cmd(Chat *c, char *line) {
     if (!strcmp(cmd, "exit") || !strcmp(cmd, "quit")) return 1;
     else if (!strcmp(cmd, "help")) help();
     else if (!strcmp(cmd, "reset") || !strcmp(cmd, "clear")) {
-        rt_reset(c->rt); c->started = 0; c->mode_dirty = 0; hist_clear(c);
+        ctx_clear(c);
         chat_log("[context reset]\n");
+    } else if (!strcmp(cmd, "compact")) {
+        if (c->raw) chat_log("[raw mode has no chat context to compact]\n");
+        else if (c->n_hist == 0) chat_log("[nothing to compact]\n");
+        else {
+            c->force_compact = 1;
+            chat_log("[the next message will compact the context]\n");
+        }
     } else if (!strcmp(cmd, "sys")) {
         free(c->sys); c->sys = *arg ? strdup(arg) : NULL;
-        rt_reset(c->rt); c->started = 0; c->mode_dirty = 0; hist_clear(c);
+        ctx_clear(c);
         chat_log("[system %s; context reset]\n", c->sys ? "set" : "cleared");
     } else if (!strcmp(cmd, "model")) {
         if (!*arg) {
@@ -827,7 +1093,7 @@ static int handle_cmd(Chat *c, char *line) {
         if (!key[0]) {
             chat_log("[usage: /set key value]  keys: mode temp top_k top_p min_p "
                    "repeat repeat_last n_predict think greedy stats allow_tools "
-                   "max_steps mouse model ctx seed lang\n");
+                   "max_steps compact compact_pct mouse model ctx seed lang\n");
             return 0;
         }
         // Pull live /temp, /mode, ... values into the struct first, so applying
@@ -1455,6 +1721,8 @@ static const SRow g_srows[] = {
     { "stats",       "stats line",           "строка статистики", 3, 0, 0, 0, 0, 0, 0 },
     { "allow_tools", "tools without asking", "инструменты без спроса", 3, 0, 0, 0, 0, 0, 0 },
     { "max_steps",   "tool rounds per turn", "раундов инструментов", 2, 0, 0, 0, 1, 64, 1 },
+    { "compact",     "auto-compact context", "автосжатие контекста", 3, 0, 0, 0, 0, 0, 0 },
+    { "compact_pct", "compact at % of ctx",  "сжатие при % контекста", 2, 0, 0, 0, 50, 99, 5 },
     { "mouse",       "mouse",                "мышь",              3, 0, 0, 0, 0, 0, 0 },
 };
 
@@ -1474,6 +1742,7 @@ static int *sint(ChatConfig *c, const char *k) {
     if (!strcmp(k, "repeat_last")) return &c->repeat_last;
     if (!strcmp(k, "n_predict")) return &c->n_predict;
     if (!strcmp(k, "max_steps")) return &c->max_steps;
+    if (!strcmp(k, "compact_pct")) return &c->compact_pct;
     return NULL;
 }
 
@@ -1482,6 +1751,7 @@ static int *sbool(ChatConfig *c, const char *k) {
     if (!strcmp(k, "greedy")) return &c->greedy;
     if (!strcmp(k, "stats")) return &c->stats;
     if (!strcmp(k, "allow_tools")) return &c->allow_tools;
+    if (!strcmp(k, "compact")) return &c->compact;
     if (!strcmp(k, "mouse")) return &c->mouse;
     return NULL;
 }
@@ -1955,7 +2225,23 @@ static int approve_tool(Chat *c, int idx, const char *name) {
 // the reply so a tool call can be rendered as a card instead of raw markup.
 static void run_turn(Chat *c, const char *line) {
     warn_budget(c);
-    char *pre = make_turn_prompt(c, line, !c->started);
+    int ctx = rt_n_ctx(c->rt), pos = rt_pos(c->rt);
+    int compact = c->force_compact;
+    if (!compact && c->cfg.compact && !c->raw && ctx > 0 && pos > 0 &&
+        pos >= ctx * c->cfg.compact_pct / 100)
+        compact = 1;
+    c->force_compact = 0;
+    char *pre = NULL;
+    if (compact && !c->raw && c->n_hist > 0) {
+        int after = 0;
+        pre = compact_build(c, line, &after);
+        if (pre)
+            chat_log("[context compacted: %d -> %d tokens, %d messages in summary]\n",
+                     pos, after, c->summary_upto);
+        else
+            chat_log("[context compaction did not fit; using the full prompt]\n");
+    }
+    if (!pre) pre = make_turn_prompt(c, line, !c->started);
     if (!pre) { chat_log("[prompt too long]\n"); return; }
     hist_push(c, "user", line);
     ui_user_message(line);
@@ -2061,11 +2347,7 @@ static void run_turn(Chat *c, const char *line) {
                 ui_tool_line("\xe2\x9c\x97 %s", one[0] ? one : "failed");
             }
             free(sum);
-            hist_push(c, "tool", res);
-            results[nres] = res;
-            tmsgs[nres].role = "tool";
-            tmsgs[nres].content = res;
-            nres++;
+            results[nres++] = res;
         }
         chat_tool_calls_free(&tc);
 
@@ -2078,15 +2360,20 @@ static void run_turn(Chat *c, const char *line) {
                 const char *note =
                     "[tool budget for this turn is exhausted; answer the user now "
                     "without calling more tools.]";
-                results[nres] = strdup(note);
-                if (results[nres]) {
-                    hist_push(c, "tool", note);
-                    tmsgs[nres].role = "tool";
-                    tmsgs[nres].content = results[nres];
-                    nres++;
-                }
+                char *copy = strdup(note);
+                if (copy) results[nres++] = copy;
                 final_step = 1;
             }
+        }
+
+        // Large tool output must not overflow the window before the next
+        // turn's compaction can run: shrink the biggest results to what is
+        // left after the assistant call, then record the trimmed text.
+        trim_tool_results(c, results, nres);
+        for (int i = 0; i < nres; i++) {
+            hist_push(c, "tool", results[i]);
+            tmsgs[i].role = "tool";
+            tmsgs[i].content = results[i];
         }
 
         free(pre);
@@ -2399,6 +2686,7 @@ int main(int argc, char **argv) {
 
     hist_clear(&c);
     free(c.h_role); free(c.h_text);
+    free(c.summary);
     free(c.sys); free(c.model);
     rt_free(c.rt);
     return exit_code;
