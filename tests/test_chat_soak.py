@@ -100,9 +100,11 @@ def main():
                     "temp 0\n"
                     "think off\n"
                     "stats off\n")
+        logs = os.path.join(td, "logs")
         env = dict(os.environ)
         env["KLLM_CHAT_CONFIG"] = conf
         env["KLLM_CHAT_SYS_CONFIG"] = os.path.join(td, "missing.conf")
+        env["KLLM_CHAT_LOG_DIR"] = logs
         try:
             proc = subprocess.Popen(
                 [os.path.join(ROOT, "tools", "chat"), "--repl", "-m", model],
@@ -154,6 +156,18 @@ def main():
         reader.join(timeout=5)
         out = "".join(chunks)
 
+        # The journal keeps every message, so its size is the one place that
+        # may grow with the number of turns (on disk, not in RAM).
+        journal = []
+        try:
+            journal = [f for f in os.listdir(logs) if f.endswith(".jsonl")]
+        except OSError:
+            pass
+        journal_lines = 0
+        if journal:
+            with open(os.path.join(logs, journal[0]), encoding="utf-8") as f:
+                journal_lines = sum(1 for _ in f)
+
     elapsed = time.time() - t0
     folded = out.count("[context compacted:")
     skipped = out.count("[context compaction did not fit")
@@ -164,6 +178,9 @@ def main():
     # rebuild is sometimes refused until the live state grows. That is safe as
     # long as compaction still wins often enough to keep the window open.
     check(skipped <= folded, f"skips do not dominate (got {skipped} skipped)")
+    check(bool(journal), "the session journal was created")
+    check(journal_lines == 2 * turns,
+          f"the journal keeps every message (got {journal_lines}, want {2 * turns})")
 
     if len(samples) < 20:
         check(False, f"enough samples (got {len(samples)})")

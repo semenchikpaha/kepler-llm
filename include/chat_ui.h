@@ -76,6 +76,13 @@ void cui_append(ChatUI *u, CuiStyle st, const char *s, size_t n);
 void cui_break(ChatUI *u);                           // next append starts a block
 void cui_scroll(ChatUI *u, int lines);
 void cui_page(ChatUI *u, int dir);                   // -1 older, +1 newer
+int  cui_at_top(ChatUI *u);                          // scrolled to the oldest line
+int  cui_at_bottom(ChatUI *u);                       // at the newest line
+
+// Replace the transcript in one frame without painting intermediate states.
+// Used when a scrollback page is loaded from the session journal.
+void cui_batch_begin(ChatUI *u);
+void cui_batch_end(ChatUI *u);
 
 // Stored transcript size. The store is bounded (oldest blocks are dropped),
 // so a session left open for days does not grow without limit.

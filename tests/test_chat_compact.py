@@ -5,8 +5,12 @@ The chat keeps its KV state between turns, so the context grows until the
 window is full. This drives a short conversation with a small ctx and a low
 `compact_pct`, then checks that the old history was folded at least twice and
 that no turn failed with "context full". The history mixes long Cyrillic turns
-with short English ones and ends with `/save`, so the saved digest is also
-checked for valid UTF-8: the digest cuts by bytes and must not split a letter.
+with short English ones and ends with `/save`.
+
+The session journal holds every message even after compaction, so the save
+must contain the very first prompt and be valid UTF-8: the digest and the
+tool budget cut by bytes and must not split a letter. The save is also the
+check that the journal did not lose the compacted turns.
 
 Piped stdin makes the REPL use its plain (non-fullscreen) path, so no PTY is
 needed. A model is required:
@@ -37,7 +41,7 @@ def main():
         return 0
 
     prompts = [
-        "Name one color.", "Name one animal.", "Name one fruit.",
+        "ПЕРВЫЙ-ХОД: Name one color.", "Name one animal.", "Name one fruit.",
         "Name one city.", "Name one planet.", "Name one river.",
         # Long Cyrillic text: the digest cuts by bytes, so this exercises the
         # UTF-8 boundary adjustment. A naive cut would split a two-byte letter.
@@ -54,6 +58,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="kepler-compact-") as td:
         saved = os.path.join(td, "saved.json")
+        logs = os.path.join(td, "logs")
         lines = "\n".join(prompts) + f"\n/save {saved}\n/exit\n"
         conf = os.path.join(td, "chat.conf")
         with open(conf, "w", encoding="utf-8") as f:
@@ -66,6 +71,7 @@ def main():
         env = dict(os.environ)
         env["KLLM_CHAT_CONFIG"] = conf
         env["KLLM_CHAT_SYS_CONFIG"] = os.path.join(td, "missing.conf")
+        env["KLLM_CHAT_LOG_DIR"] = logs
         try:
             proc = subprocess.run(
                 [os.path.join(ROOT, "tools", "chat"), "--repl", "-m", model],
@@ -85,6 +91,18 @@ def main():
         except OSError as e:
             print(f"chat-compact-test: no save file: {e}")
 
+        # The journal lives in the temporary directory, so inspect it while
+        # that directory still exists.
+        journal = []
+        try:
+            journal = [f for f in os.listdir(logs) if f.endswith(".jsonl")]
+        except OSError:
+            pass
+        journal_lines = 0
+        if journal:
+            with open(os.path.join(logs, journal[0]), encoding="utf-8") as f:
+                journal_lines = sum(1 for _ in f)
+
     out = proc.stdout + proc.stderr
     folded = out.count("[context compacted:")
     skipped = out.count("[context compaction did not fit")
@@ -95,19 +113,26 @@ def main():
     check("[context compacted:" in out, "compaction is reported")
 
     ok_utf8 = False
-    digest = False
+    first_kept = False
+    count = 0
     if raw:
         try:
             txt = raw.decode("utf-8")
             msgs = json.loads(txt)["messages"]
-            digest = any(m["role"] == "system" and
-                         "compressed" in m["content"] for m in msgs)
+            count = len(msgs)
+            first_kept = any(m["role"] == "user" and
+                             "ПЕРВЫЙ-ХОД" in m["content"] for m in msgs)
             ok_utf8 = "\ufffd" not in txt
         except (UnicodeDecodeError, ValueError, KeyError):
             pass
     check(bool(raw), "the chat was saved")
     check(ok_utf8, "saved JSON is valid UTF-8")
-    check(not folded or digest, "the folded digest is in the save")
+    check(first_kept, "the save keeps messages that compaction folded away")
+    check(count >= 2 * len(prompts), f"the save has every message (got {count})")
+
+    check(bool(journal), "the session journal was created")
+    check(journal_lines >= 2 * len(prompts),
+          f"the journal has every message (got {journal_lines})")
 
     print(f"{failures} failure(s)")
     return 1 if failures else 0

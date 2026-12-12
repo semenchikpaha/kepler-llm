@@ -58,9 +58,11 @@ struct ChatUI {
 
     int scroll;
     int total;
+    int max_scroll;
     int view_h;
     int view_top;
 
+    int quiet;               // batch edit in progress: do not paint
     pthread_mutex_t mtx;
     pthread_t thr;
     int thr_on;
@@ -487,7 +489,7 @@ static void draw_center_row(Out *o, int row, int term_w, const char *s, const ch
 // ---- rendering ------------------------------------------------------------
 
 static void render_locked(ChatUI *u) {
-    if (!u->on) return;
+    if (!u->on || u->quiet) return;
     get_size(u);
 
     int w = u->w, h = u->h;
@@ -508,6 +510,7 @@ static void render_locked(ChatUI *u) {
     }
     u->total = vl.n;
     int max_scroll = vl.n > view_h ? vl.n - view_h : 0;
+    u->max_scroll = max_scroll;
     if (u->scroll < 0) u->scroll = 0;
     if (u->scroll > max_scroll) u->scroll = max_scroll;
     int start = vl.n - view_h - u->scroll;
@@ -1180,6 +1183,37 @@ void cui_page(ChatUI *u, int dir) {
     pthread_mutex_lock(&u->mtx);
     int page = u->view_h > 2 ? u->view_h - 2 : 1;
     u->scroll += dir < 0 ? page : -page;
+    render_locked(u);
+    pthread_mutex_unlock(&u->mtx);
+}
+
+int cui_at_top(ChatUI *u) {
+    if (!u) return 0;
+    pthread_mutex_lock(&u->mtx);
+    int top = u->max_scroll <= 0 || u->scroll >= u->max_scroll;
+    pthread_mutex_unlock(&u->mtx);
+    return top;
+}
+
+int cui_at_bottom(ChatUI *u) {
+    if (!u) return 0;
+    pthread_mutex_lock(&u->mtx);
+    int bottom = u->scroll <= 0;
+    pthread_mutex_unlock(&u->mtx);
+    return bottom;
+}
+
+void cui_batch_begin(ChatUI *u) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    u->quiet = 1;
+    pthread_mutex_unlock(&u->mtx);
+}
+
+void cui_batch_end(ChatUI *u) {
+    if (!u) return;
+    pthread_mutex_lock(&u->mtx);
+    u->quiet = 0;
     render_locked(u);
     pthread_mutex_unlock(&u->mtx);
 }

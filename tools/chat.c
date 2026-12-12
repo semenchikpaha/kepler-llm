@@ -10,6 +10,7 @@
 #include "lineedit.h"
 #include "mcp.h"
 #include "runtime.h"
+#include "session_log.h"
 #include "think.h"
 #include "config.h"
 #include <stdio.h>
@@ -134,6 +135,13 @@ typedef struct {
     long tot_read, tot_gen;
     double tot_ms, tot_dec_ms;
     int turns;
+
+    // full conversation journal and the page of it currently on screen
+    SessionLog *log;             // NULL when persistence is off or failed
+    int view_end;                // records [view_end - page, view_end) shown
+    int page;                    // records per scrollback page
+    int paged;                   // view is not the live tail
+    int repl;                    // the interactive loop is running
 } Chat;
 
 enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
@@ -328,6 +336,9 @@ static void cfg_from_chat(Chat *c) {
     g->max_steps = c->max_steps;
 }
 
+static void history_open(Chat *c);
+static void history_close(Chat *c);
+
 // Apply the settings struct to the live session. A mode change resets the
 // context, exactly like /mode.
 static void chat_apply_cfg(Chat *c) {
@@ -350,6 +361,8 @@ static void chat_apply_cfg(Chat *c) {
           : !strcmp(g->mode, "plan") ? MODE_PLAN : MODE_CHAT;
     mode_switch(c, m);
     mcp_sync(c);                 // /set mcp on|off takes effect at once
+    if (g->log) history_open(c); // /set log on|off takes effect at once
+    else history_close(c);
     mouse_set(g->mouse);
     if (ui_on()) cui_set_lang(g_cui, g->lang);
 }
@@ -477,6 +490,17 @@ static void hist_push(Chat *c, const char *role, const char *text) {
     c->h_role[c->n_hist] = strdup(role ? role : "");
     c->h_text[c->n_hist] = strdup(text ? text : "");
     if (c->h_role[c->n_hist] && c->h_text[c->n_hist]) c->n_hist++;
+    // The live window follows new messages; a page somebody scrolled back to
+    // stays where it is until the next turn calls history_live().
+    if (c->log) {
+        if (slog_append(c->log, role, text) == 0) {
+            if (!c->paged) c->view_end = slog_count(c->log);
+        } else {
+            slog_close(c->log);
+            c->log = NULL;
+            c->paged = 0;
+        }
+    }
 }
 
 // Forget the first `n` turns. Compaction folds them into the digest; keeping
@@ -1096,6 +1120,25 @@ static void jesc(FILE *f, const char *s) {
     }
 }
 
+typedef struct {
+    FILE *f;
+    int first;
+} SaveCtx;
+
+// One journal record as a JSON message. /save walks the whole journal, so a
+// compacted or scrolled-away turn is still in the export.
+static int save_visit(void *vp, const char *role, const char *text) {
+    SaveCtx *s = vp;
+    if (!s->first) fputc(',', s->f);
+    s->first = 0;
+    fputs("{\"role\":\"", s->f);
+    jesc(s->f, role ? role : "");
+    fputs("\",\"content\":\"", s->f);
+    jesc(s->f, text ? text : "");
+    fputs("\"}", s->f);
+    return 0;
+}
+
 static void save_chat(Chat *c, const char *path) {
     char def[64];
     if (!*path) {
@@ -1107,26 +1150,36 @@ static void save_chat(Chat *c, const char *path) {
     FILE *f = fopen(path, "w");
     if (!f) { perror(path); return; }
     fputs("{\"model\":\"", f); jesc(f, c->model ? c->model : ""); fputs("\",\"messages\":[", f);
-    int first = 1;
-    if (c->sys) { fputs("{\"role\":\"system\",\"content\":\"", f); jesc(f, c->sys); fputs("\"}", f); first = 0; }
-    // Compacted turns were dropped from h_*; keep their digest in the save.
-    if (c->summary && *c->summary) {
-        if (!first) fputc(',', f);
-        first = 0;
-        fputs("{\"role\":\"system\",\"content\":\"Earlier conversation "
-              "(compressed):\\n", f);
-        jesc(f, c->summary);
-        fputs("\"}", f);
-    }
-    for (int i = 0; i < c->n_hist; i++) {
-        if (!first) fputc(',', f);
-        first = 0;
-        fputs("{\"role\":\"", f); jesc(f, c->h_role[i]);
-        fputs("\",\"content\":\"", f); jesc(f, c->h_text[i]); fputs("\"}", f);
+    int first = 1, count = 0;
+    if (c->sys) { fputs("{\"role\":\"system\",\"content\":\"", f); jesc(f, c->sys); fputs("\"}", f); first = 0; count++; }
+    if (c->log && slog_count(c->log) > 0) {
+        SaveCtx s = { f, first };
+        slog_each(c->log, 0, -1, save_visit, &s);
+        first = s.first;
+        count += slog_count(c->log);
+    } else {
+        // No journal: at least keep what is still in memory, plus the digest
+        // of the turns compaction removed.
+        if (c->summary && *c->summary) {
+            if (!first) fputc(',', f);
+            first = 0;
+            fputs("{\"role\":\"system\",\"content\":\"Earlier conversation "
+                  "(compressed):\\n", f);
+            jesc(f, c->summary);
+            fputs("\"}", f);
+            count++;
+        }
+        for (int i = 0; i < c->n_hist; i++) {
+            if (!first) fputc(',', f);
+            first = 0;
+            fputs("{\"role\":\"", f); jesc(f, c->h_role[i]);
+            fputs("\",\"content\":\"", f); jesc(f, c->h_text[i]); fputs("\"}", f);
+            count++;
+        }
     }
     fputs("]}\n", f);
     fclose(f);
-    chat_log("[saved %s (%d messages)]\n", path, c->n_hist);
+    chat_log("[saved %s (%d messages)]\n", path, count);
 }
 
 static void session_stats(Chat *c) {
@@ -1134,6 +1187,7 @@ static void session_stats(Chat *c) {
            c->turns, c->tot_read, c->tot_gen, c->tot_ms / 1000.0);
     if (c->tot_dec_ms > 0) chat_log(" avg decode=%.1f tok/s", 1000.0 * c->tot_gen / c->tot_dec_ms);
     if (c->compactions) chat_log(" compactions=%d", c->compactions);
+    if (c->log) chat_log(" journal=%s (%d msgs)", slog_path(c->log), slog_count(c->log));
     chat_log("\n");
 }
 
@@ -1289,7 +1343,7 @@ static int handle_cmd(Chat *c, char *line) {
         if (!key[0]) {
             chat_log("[usage: /set key value]  keys: mode temp top_k top_p min_p "
                    "repeat repeat_last n_predict think greedy stats allow_tools "
-                   "max_steps compact compact_pct mcp mouse model ctx seed lang\n");
+                   "max_steps compact compact_pct mcp log mouse model ctx seed lang\n");
             return 0;
         }
         // Pull live /temp, /mode, ... values into the struct first, so applying
@@ -1463,6 +1517,132 @@ static void ui_tool_line(const char *fmt, ...) {
 
 static void ui_user_message(const char *s) {
     if (ui_on()) cui_note(g_cui, CUI_USER, "%s", s);
+}
+
+// ---- session journal and scrollback --------------------------------------
+
+#define HISTORY_PAGE_RECORDS 120
+#define HISTORY_TEXT_BYTES   1600
+
+static int history_page_records(const Chat *c) {
+    return c->page >= 2 ? c->page : HISTORY_PAGE_RECORDS;
+}
+
+// One journal record as a transcript block. Old tool output is shown as its
+// beginning: the full text stays in the file and in /save, but a scrollback
+// page must stay small enough to render instantly.
+static void history_note(const char *role, const char *text) {
+    CuiStyle st = CUI_ASSIST;
+    const char *label = "";
+    const char *body = text ? text : "";
+    char *owned = NULL;
+    if (!strcmp(role, "assistant")) {
+        const char *m = strstr(body, "<tool_call>");
+        if (!m) m = strstr(body, "<|tool_call|>");
+        if (m) {
+            size_t k = (size_t)(m - body);
+            owned = malloc(k + 64);
+            if (owned) {
+                memcpy(owned, body, k);
+                snprintf(owned + k, 64, "\n… [%s]", trc("tool call", "вызов инструмента"));
+                body = owned;
+            }
+        }
+    }
+    size_t cap = !strcmp(role, "tool") ? 600 : HISTORY_TEXT_BYTES;
+    if (strlen(body) > cap) {
+        size_t k = utf8_floor(body, cap);
+        char *t = malloc(k + 8);
+        if (t) {
+            memcpy(t, body, k);
+            memcpy(t + k, " …", 4);
+            free(owned);
+            owned = t;
+            body = t;
+        }
+    }
+    if (!strcmp(role, "user")) { st = CUI_USER; label = "❯ "; }
+    else if (!strcmp(role, "tool")) { st = CUI_TOOL; label = "⚙ "; }
+    cui_note(g_cui, st, "%s%s", label, body);
+    free(owned);
+}
+
+// Repaint the transcript from the journal, newest at the bottom. Called with
+// the UI idle: keys are only read between turns.
+static void history_render(Chat *c) {
+    if (!ui_on() || !c->log) return;
+    int n = slog_count(c->log);
+    int end = c->view_end > n ? n : c->view_end;
+    int start = end - history_page_records(c);
+    if (start < 0) start = 0;
+    cui_batch_begin(g_cui);
+    cui_clear(g_cui);
+    for (int i = start; i < end; i++) {
+        char *role = NULL, *text = NULL;
+        if (slog_read(c->log, i, &role, &text) == 0)
+            history_note(role ? role : "", text ? text : "");
+        free(role);
+        free(text);
+    }
+    cui_batch_end(g_cui);        // renders with scroll at 0: the seam is visible
+}
+
+static void history_open(Chat *c) {
+    if (!c->repl || c->log || !c->cfg.log) return;
+    c->log = slog_open(NULL);
+    if (!c->log) return;
+    const char *v = getenv("KLLM_CHAT_PAGE");
+    int page = v && *v ? atoi(v) : 0;
+    if (page >= 2 && page <= 5000) c->page = page;
+    c->paged = 0;
+    c->view_end = slog_count(c->log);
+}
+
+static void history_close(Chat *c) {
+    if (c->log) slog_close(c->log);
+    c->log = NULL;
+    c->paged = 0;
+}
+
+// Load one page older (-1) or newer (+1). Returns 1 when the transcript was
+// rebuilt, 0 when there is nothing in that direction.
+static int history_page(Chat *c, int dir) {
+    if (!c->log || !ui_on()) return 0;
+    int n = slog_count(c->log), page = history_page_records(c);
+    int end = c->view_end > n ? n : c->view_end;
+    if (dir < 0) {
+        if (end <= page) return 0;        // [0, end) is already all there is
+        end -= page;
+    } else {
+        if (end >= n) return 0;
+        end += page;
+        if (end > n) end = n;
+    }
+    c->view_end = end;
+    c->paged = end < n;
+    history_render(c);
+    return 1;
+}
+
+// Back to the live tail: called when a turn starts, so a page somebody left
+// on screen never swallows the new prompt.
+static void history_live(Chat *c) {
+    if (!c->log || !c->paged) return;
+    c->paged = 0;
+    c->view_end = slog_count(c->log);
+    history_render(c);
+}
+
+// A scroll reached an edge. Page only in the direction the user asked for:
+// a short page can be at both edges at once, and paging back and forth would
+// make PgUp/PgDn fight each other.
+static void history_after_scroll(Chat *c, int dir) {
+    if (!ui_on() || !c->log) return;
+    if (dir < 0) {
+        if (cui_at_top(g_cui)) history_page(c, -1);
+    } else if (c->paged && cui_at_bottom(g_cui)) {
+        history_page(c, +1);
+    }
 }
 
 static unsigned char g_in[4096];
@@ -1742,6 +1922,8 @@ static char *read_message_tty(Chat *c, const char *prompt) {
             int item = -1;
             CuiHit hit = cui_hit(g_cui, g_mouse_x, g_mouse_y, g_mouse_b,
                                  g_mouse_release, &item);
+            if (g_mouse_b & 64)
+                history_after_scroll(c, (g_mouse_b & 3) == 0 ? -1 : 1);
             if (hit == CUI_HIT_SETTINGS) {
                 open_settings(c);
             } else if (hit == CUI_HIT_PALETTE) {
@@ -1776,7 +1958,11 @@ static char *read_message_tty(Chat *c, const char *prompt) {
             continue;
         }
         if (r == KEY_PGUP || r == KEY_PGDN) {
-            if (ui_on()) cui_page(g_cui, r == KEY_PGUP ? -1 : 1);
+            int dir = r == KEY_PGUP ? -1 : 1;
+            if (ui_on()) {
+                cui_page(g_cui, dir);
+                history_after_scroll(c, dir);
+            }
             continue;
         }
         if (r == -2) {                       // Ctrl-C while editing: drop line
@@ -1920,6 +2106,7 @@ static const SRow g_srows[] = {
     { "compact",     "auto-compact context", "автосжатие контекста", 3, 0, 0, 0, 0, 0, 0 },
     { "compact_pct", "compact at % of ctx",  "сжатие при % контекста", 2, 0, 0, 0, 50, 99, 5 },
     { "mcp",         "MCP tools (stdio/HTTP)", "MCP-инструменты (stdio/HTTP)", 3, 0, 0, 0, 0, 0, 0 },
+    { "log",         "session journal",      "журнал сессии",     3, 0, 0, 0, 0, 0, 0 },
     { "mouse",       "mouse",                "мышь",              3, 0, 0, 0, 0, 0, 0 },
 };
 
@@ -1950,6 +2137,7 @@ static int *sbool(ChatConfig *c, const char *k) {
     if (!strcmp(k, "allow_tools")) return &c->allow_tools;
     if (!strcmp(k, "compact")) return &c->compact;
     if (!strcmp(k, "mcp")) return &c->mcp;
+    if (!strcmp(k, "log")) return &c->log;
     if (!strcmp(k, "mouse")) return &c->mouse;
     return NULL;
 }
@@ -2424,6 +2612,7 @@ static int approve_tool(Chat *c, int idx, const char *name) {
 // One user turn. In chat mode output streams as before; agent and plan buffer
 // the reply so a tool call can be rendered as a card instead of raw markup.
 static void run_turn(Chat *c, const char *line) {
+    history_live(c);
     warn_budget(c);
     int ctx = rt_n_ctx(c->rt), pos = rt_pos(c->rt);
     int compact = c->force_compact;
@@ -2606,6 +2795,8 @@ static void model_short_name(const char *path, char *out, size_t cap) {
 }
 
 static void repl(Chat *c) {
+    c->repl = 1;
+    history_open(c);
     int tty = term_raw();
     atexit(term_restore);
     if (tty) {
@@ -2886,6 +3077,7 @@ int main(int argc, char **argv) {
         repl(&c);
     }
 
+    history_close(&c);
     hist_clear(&c);
     free(c.h_role); free(c.h_text);
     free(c.summary);

@@ -1,0 +1,43 @@
+// session_log.h — append-only journal of one chat session.
+//
+// The full-screen chat keeps a bounded transcript in memory, but the
+// conversation itself should survive scrolling, compaction and the end of the
+// process. Every message is appended to a JSON Lines file as it is produced;
+// the UI reads older pages back on demand, and /save exports the whole log.
+//
+// Frontend-only: linked into tools/chat, not into libkepler.
+#ifndef KLLM_SESSION_LOG_H
+#define KLLM_SESSION_LOG_H
+
+#include <stdio.h>
+
+typedef struct SessionLog SessionLog;
+
+// Visit callback for slog_each. Return non-zero to stop the walk.
+typedef int (*SlogVisit)(void *ctx, const char *role, const char *text);
+
+// Create the journal under `dir` (created if needed), named after the current
+// time. Returns NULL when the directory or file cannot be opened; chat then
+// keeps working without persistence. Pass NULL for the default location.
+SessionLog *slog_open(const char *dir);
+void slog_close(SessionLog *l);
+
+const char *slog_path(const SessionLog *l);
+int slog_count(const SessionLog *l);
+
+// Append one message. Returns 0 on success; a failed journal is closed so the
+// caller can disable paging instead of retrying forever.
+int slog_append(SessionLog *l, const char *role, const char *text);
+
+// Read record `i` (0-based). Both outputs are malloc'd, caller frees. Returns
+// 0 on success, -1 when out of range or the line cannot be parsed.
+int slog_read(SessionLog *l, int i, char **role, char **text);
+
+// Walk records [from, to) in order. `to` may be -1 for "until the end".
+int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx);
+
+// Escape a string as JSON (without the surrounding quotes). Used to write the
+// journal and to export it as one JSON document.
+void slog_json_escape(FILE *f, const char *s);
+
+#endif
