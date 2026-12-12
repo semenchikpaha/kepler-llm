@@ -68,6 +68,42 @@ static int check(const char *name, const QTensor *t) {
     return (bitwise && exact_ok) ? 0 : 1;
 }
 
+// The prepared-activation path allows up to QF_PREFILL_CHUNK (16) rows and
+// splits them into QF_GEMV_MAXB (8) groups. A 9-row chunk used to leave a
+// 1-row tail, which reached the worker pool with x == NULL and crashed.
+// Exercise exactly that width and check every row against the single-row GEMV.
+static int check_prepared(const char *name, const QTensor *t) {
+    const int K = t->K, M = t->M, B = 9;
+    float *x = malloc((size_t)B * K * 4);
+    float *yp = malloc((size_t)B * M * 4);
+    float *ys = malloc((size_t)M * 4);
+    if (!x || !yp || !ys) { free(x); free(yp); free(ys); return 1; }
+    for (int j = 0; j < B; j++)
+        for (int i = 0; i < K; i++)
+            x[(size_t)j * K + i] = sinf((float)(i * 11 + j * 5) * 0.013f) * 0.8f;
+    const int k8 = t->ksc && (t->K % 256) == 0 &&
+                   (t->fmt == QF_Q4K || t->fmt == QF_Q5K || t->fmt == QF_Q6K);
+    if (!qf_act_prep(x, K, B, k8)) {
+        printf("  %-18s B=%d prepared path unavailable, skip\n", name, B);
+        free(x); free(yp); free(ys);
+        return 0;
+    }
+    if (!qf_gemv_cpu_b_pre(t, B, yp)) {
+        printf("  %-18s B=%d qf_gemv_cpu_b_pre refused, skip\n", name, B);
+        free(x); free(yp); free(ys);
+        return 0;
+    }
+    int bitwise = 1;
+    for (int j = 0; j < B; j++) {
+        qf_gemv_cpu(t, x + (size_t)j * K, ys);
+        if (memcmp(yp + (size_t)j * M, ys, (size_t)M * 4) != 0) bitwise = 0;
+    }
+    printf("  %-18s B=%d prepared bitwise=%s %s\n",
+           name, B, bitwise ? "yes" : "NO", bitwise ? "OK" : "FAIL");
+    free(x); free(yp); free(ys);
+    return bitwise ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
@@ -84,6 +120,8 @@ int main(int argc, char **argv) {
         fail |= check("recr.wqkv", &L->wqkv);
         fail |= check("recr.wgate", &L->wgate);
         fail |= check("recr.w_ssm_out", &L->w_ssm_out);
+        fail |= check_prepared("recr.wqkv", &L->wqkv);
+        fail |= check_prepared("recr.wgate", &L->wgate);
     }
     if (attn >= 0) {
         QwLayer *L = &m.layers[attn];
@@ -91,6 +129,8 @@ int main(int argc, char **argv) {
         fail |= check("attn.wo", &L->wo);
         fail |= check("attn.ffn_gate", &L->w_ffn_gate);
         fail |= check("attn.ffn_down", &L->w_ffn_down);
+        fail |= check_prepared("attn.wq", &L->wq);
+        fail |= check_prepared("attn.ffn_gate", &L->w_ffn_gate);
     }
     fail |= check("tok_embd", &m.tok_embd);
     printf("  batched CPU GEMV: %s\n", fail ? "FAIL" : "OK");

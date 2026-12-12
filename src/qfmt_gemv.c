@@ -1642,6 +1642,9 @@ static void gemv_run(const QTensor *t, const float *x, float *y, int use8) {
 // one output band run in parallel across the worker pool.
 // Run the batched row kernel over already-quantised activations. `X/S/U/FS`
 // use the layout quant8k_row/quant8_row fill.
+// Precondition: B >= 2. The worker pool has workers for the batch kernels
+// only; a B==1 job would take the single-row path with the float x, which is
+// NULL here. Callers must fold a one-row tail into a 2-row group instead.
 static void gemv_b_dispatch(const QTensor *t, int B, float *y,
                             const int8_t *X, const float *S,
                             const int32_t *U, const float *FS, int isa) {
@@ -1720,8 +1723,17 @@ int qf_gemv_cpu_b_pre(const QTensor *t, int B, float *y) {
     g_use_k8 = is_k8;
     pool_start();
     const int isa = qf_host_avx2() ? 2 : (qf_host_avx1() ? 1 : 0);
-    for (int off = 0; off < B; off += QF_GEMV_MAXB) {
+    for (int off = 0; off < B; ) {
         int nb = B - off > QF_GEMV_MAXB ? QF_GEMV_MAXB : B - off;
+        if (nb == 1) {
+            // The worker kernels have no B=1 form: gemv_b_dispatch passes
+            // x == NULL and the batch path expects X. B >= 2 is checked
+            // above, so only a tail can be 1; borrow one row from the
+            // previous group (it is recomputed with the same input) and
+            // emit a 2-row tail instead.
+            off--;
+            nb = 2;
+        }
         // U is int32_t* for the per-32 layout but int16_t* for q8_K (one
         // integer sum per 32 values), so the per-row stride differs.
         const int32_t *U = is_k8
@@ -1732,6 +1744,7 @@ int qf_gemv_cpu_b_pre(const QTensor *t, int B, float *y) {
                         g_bsc + (size_t)off * (is_k8 ? nsb : nbx),
                         U,
                         g_bfs + (size_t)off * nbx, isa);
+        off += nb;
     }
     return 1;
 }
