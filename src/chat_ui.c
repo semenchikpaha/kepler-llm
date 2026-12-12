@@ -34,6 +34,13 @@ typedef struct {
     size_t len, cap;
 } Block;
 
+// Bound the in-memory transcript. A chat left open for days must not grow
+// without limit, and the renderer re-wraps the whole transcript on every
+// streamed token, so a cap also keeps redraws linear in the visible history.
+#define CUI_MAX_BLOCKS       2000
+#define CUI_MAX_BYTES        (2u << 20)
+#define CUI_MAX_BLOCK_BYTES  (1u << 20)
+
 struct ChatUI {
     int on;
     int w, h;
@@ -259,7 +266,9 @@ static void block_reserve(Block *b, size_t extra) {
 // Strip control bytes and expand tabs: model output must never be able to
 // inject cursor control sequences into the screen.
 static void block_add(Block *b, const char *s, size_t n) {
+    if (b->len >= CUI_MAX_BLOCK_BYTES) return;
     for (size_t i = 0; i < n; i++) {
+        if (b->len >= CUI_MAX_BLOCK_BYTES) break;
         unsigned char c = (unsigned char)s[i];
         if (c == '\r') continue;
         if (c == '\t') {
@@ -281,7 +290,34 @@ static void block_add(Block *b, const char *s, size_t n) {
     }
 }
 
+static size_t transcript_bytes(const ChatUI *u) {
+    size_t n = 0;
+    for (int i = 0; i < u->nblk; i++) n += u->blk[i].len;
+    return n;
+}
+
+static void drop_first_locked(ChatUI *u) {
+    if (u->nblk <= 0) return;
+    free(u->blk[0].s);
+    u->nblk--;
+    if (u->nblk > 0)
+        memmove(&u->blk[0], &u->blk[1], sizeof(Block) * (size_t)u->nblk);
+    if (u->cur > 0) u->cur--;
+    else if (u->cur == 0) u->cur = -1;
+}
+
+// Called with u->mtx held, before a new block is appended.
+static void trim_locked(ChatUI *u) {
+    size_t bytes = transcript_bytes(u);
+    while (u->nblk >= CUI_MAX_BLOCKS ||
+           (bytes > CUI_MAX_BYTES && u->nblk > 1)) {
+        bytes -= u->blk[0].len;
+        drop_first_locked(u);
+    }
+}
+
 static int block_new(ChatUI *u, CuiStyle st) {
+    trim_locked(u);
     if (u->nblk == u->capblk) {
         int cap = u->capblk ? u->capblk * 2 : 32;
         Block *p = realloc(u->blk, sizeof *p * (size_t)cap);
@@ -451,6 +487,7 @@ static void draw_center_row(Out *o, int row, int term_w, const char *s, const ch
 // ---- rendering ------------------------------------------------------------
 
 static void render_locked(ChatUI *u) {
+    if (!u->on) return;
     get_size(u);
 
     int w = u->w, h = u->h;
@@ -866,6 +903,13 @@ static void *spinner_fn(void *arg) {
     return NULL;
 }
 
+// While the spinner owns the redraw timer, per-token renders are redundant and
+// make a long transcript progressively more expensive. If the thread could not
+// start, fall back to drawing on every change.
+static int spinner_draws(const ChatUI *u) {
+    return u->busy && u->thr_on;
+}
+
 // ---- public API -----------------------------------------------------------
 
 ChatUI *cui_new(void) {
@@ -886,6 +930,18 @@ void cui_free(ChatUI *u) {
     free(u->pcmd);
     pthread_mutex_destroy(&u->mtx);
     free(u);
+}
+
+void cui_usage(ChatUI *u, int *blocks, size_t *bytes) {
+    if (!u) {
+        if (blocks) *blocks = 0;
+        if (bytes) *bytes = 0;
+        return;
+    }
+    pthread_mutex_lock(&u->mtx);
+    if (blocks) *blocks = u->nblk;
+    if (bytes) *bytes = transcript_bytes(u);
+    pthread_mutex_unlock(&u->mtx);
 }
 
 int cui_start(ChatUI *u, const char *version, const char *model,
@@ -1010,7 +1066,9 @@ void cui_set_progress(ChatUI *u, long gen, double tps) {
     pthread_mutex_lock(&u->mtx);
     u->gen = gen;
     u->tps = tps;
-    render_locked(u);
+    // During generation the spinner redraws on a timer; re-wrapping the whole
+    // transcript per token would make a long session progressively slower.
+    if (!spinner_draws(u)) render_locked(u);
     pthread_mutex_unlock(&u->mtx);
 }
 
@@ -1084,7 +1142,7 @@ void cui_note(ChatUI *u, CuiStyle st, const char *fmt, ...) {
         u->cur = -1;
         u->scroll = 0;
     }
-    render_locked(u);
+    if (!spinner_draws(u)) render_locked(u);      // the spinner redraws during generation
     pthread_mutex_unlock(&u->mtx);
     free(buf);
 }
@@ -1098,7 +1156,7 @@ void cui_append(ChatUI *u, CuiStyle st, const char *s, size_t n) {
         u->cur = i;
     }
     if (i >= 0) block_add(&u->blk[i], s, n);
-    render_locked(u);
+    if (!spinner_draws(u)) render_locked(u);      // one redraw per spinner tick, not per token
     pthread_mutex_unlock(&u->mtx);
 }
 

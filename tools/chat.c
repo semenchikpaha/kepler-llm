@@ -479,6 +479,19 @@ static void hist_push(Chat *c, const char *role, const char *text) {
     if (c->h_role[c->n_hist] && c->h_text[c->n_hist]) c->n_hist++;
 }
 
+// Forget the first `n` turns. Compaction folds them into the digest; keeping
+// the strings would make a chat left open for days grow without bound.
+static void hist_drop_prefix(Chat *c, int n) {
+    if (n <= 0 || n > c->n_hist) return;
+    for (int i = 0; i < n; i++) { free(c->h_role[i]); free(c->h_text[i]); }
+    int left = c->n_hist - n;
+    if (left > 0) {
+        memmove(c->h_role, c->h_role + n, sizeof(char *) * (size_t)left);
+        memmove(c->h_text, c->h_text + n, sizeof(char *) * (size_t)left);
+    }
+    c->n_hist = left;
+}
+
 // Drop the live context and everything derived from it. Settings and the
 // loaded model stay. Used by /reset, /sys and the end of the session.
 static void ctx_clear(Chat *c) {
@@ -772,6 +785,13 @@ static char *make_tool_prompt(Chat *c, const ChatMsg *msgs, int n) {
 
 #define COMPACT_KEEP_MSGS 8
 
+// Back a byte cut off a UTF-8 continuation byte so a slice never ends inside a
+// multi-byte character. The digest and the tool budget both cut by bytes.
+static size_t utf8_floor(const char *s, size_t n) {
+    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+    return n;
+}
+
 // Copy up to `budget` bytes of history [from,to) into a digest, extending the
 // previous one. Per-message slices are equal so every turn leaves a trace;
 // tool output (often a file dump) gets the shortest slice.
@@ -784,9 +804,13 @@ static char *compact_digest(Chat *c, int from, int to, size_t budget) {
     if (!out) return NULL;
     size_t n = 0;
     if (old_keep) {
-        // The tail of the previous digest is its most recent part.
-        memcpy(out, c->summary + (old - old_keep), old_keep);
-        n = old_keep;
+        // The tail of the previous digest is its most recent part. Start on a
+        // character boundary: the budget is in bytes, not characters.
+        size_t start = old - old_keep;
+        while (start < old && ((unsigned char)c->summary[start] & 0xC0) == 0x80)
+            start++;
+        memcpy(out, c->summary + start, old - start);
+        n = old - start;
     }
     int count = to > from ? to - from : 0;
     if (count > 0) {
@@ -801,6 +825,7 @@ static char *compact_digest(Chat *c, int from, int to, size_t budget) {
             if (k < 0 || (size_t)k >= cap - n) break;
             n += (size_t)k;
             size_t tl = strlen(txt), take = tl < lim ? tl : lim;
+            if (take < tl) take = utf8_floor(txt, take);
             if (take > cap - n - 8) take = cap > n + 8 ? cap - n - 8 : 0;
             memcpy(out + n, txt, take);
             n += take;
@@ -921,7 +946,10 @@ static char *compact_build(Chat *c, const char *user, int *after) {
         if (out && n > 0 && n <= target && n < before) {
             free(c->summary);
             c->summary = sum;
-            c->summary_upto = keep_from;
+            // The digest now covers [0, keep_from): drop those strings so the
+            // history is bounded by the verbatim window, not by uptime.
+            hist_drop_prefix(c, keep_from);
+            c->summary_upto = 0;
             c->compactions++;
             rt_reset(c->rt);
             c->started = 1;
@@ -964,6 +992,7 @@ static void trim_tool_results(Chat *c, char **res, int n) {
         if (big < 0) break;
         size_t over = (size_t)((long)total - avail);
         size_t want = bl > over + 64 ? bl - over : 64;
+        want = utf8_floor(res[big], want);
         if (want >= bl) break;
         static const char note[] = "\n[... tool output truncated to fit the context]";
         char *nw = malloc(want + sizeof note);
@@ -980,10 +1009,11 @@ static void trim_tool_results(Chat *c, char **res, int n) {
         for (int i = 0; i < n; i++) {
             size_t l = strlen(res[i] ? res[i] : "");
             if (l <= each) continue;
-            char *nw = malloc(each + 1);
+            size_t cut = utf8_floor(res[i], each);
+            char *nw = malloc(cut + 1);
             if (!nw) continue;
-            memcpy(nw, res[i], each);
-            nw[each] = 0;
+            memcpy(nw, res[i], cut);
+            nw[cut] = 0;
             free(res[i]);
             res[i] = nw;
         }
@@ -1079,6 +1109,15 @@ static void save_chat(Chat *c, const char *path) {
     fputs("{\"model\":\"", f); jesc(f, c->model ? c->model : ""); fputs("\",\"messages\":[", f);
     int first = 1;
     if (c->sys) { fputs("{\"role\":\"system\",\"content\":\"", f); jesc(f, c->sys); fputs("\"}", f); first = 0; }
+    // Compacted turns were dropped from h_*; keep their digest in the save.
+    if (c->summary && *c->summary) {
+        if (!first) fputc(',', f);
+        first = 0;
+        fputs("{\"role\":\"system\",\"content\":\"Earlier conversation "
+              "(compressed):\\n", f);
+        jesc(f, c->summary);
+        fputs("\"}", f);
+    }
     for (int i = 0; i < c->n_hist; i++) {
         if (!first) fputc(',', f);
         first = 0;

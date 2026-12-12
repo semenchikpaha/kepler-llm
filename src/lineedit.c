@@ -89,9 +89,19 @@ void le_free(LineEdit *e) {
     memset(e, 0, sizeof *e);
 }
 
+// Keep recall bounded: a chat left open for days would otherwise keep every
+// submitted line until exit.
+#define LE_MAX_HIST 1000
+
 void le_add_history(LineEdit *e, const char *s) {
     if (!s || !*s) return;
     if (e->nhist > 0 && !strcmp(e->hist[e->nhist - 1], s)) return;
+    if (e->nhist >= LE_MAX_HIST) {
+        free(e->hist[0]);
+        memmove(e->hist, e->hist + 1, sizeof(char *) * (size_t)(e->nhist - 1));
+        e->nhist--;
+        if (e->hidx > 0) e->hidx--;
+    }
     if (e->nhist == e->hcap) {
         int c = e->hcap ? e->hcap * 2 : 16;
         char **p = realloc(e->hist, (size_t)c * sizeof *p);

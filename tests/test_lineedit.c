@@ -106,6 +106,17 @@ int main(void) {
     le_feed(&e, 0x04);              // Ctrl-D on empty = EOF
     check(e.eof, "Ctrl-D on an empty line is EOF");
 
+    // History is bounded: a session left open for days must not keep every
+    // submitted line forever.
+    char linebuf[32];
+    for (int i = 0; i < 1100; i++) {
+        snprintf(linebuf, sizeof linebuf, "line %d", i);
+        le_add_history(&e, linebuf);
+    }
+    check(e.nhist <= 1000, "history count is bounded");
+    check(!strcmp(e.hist[e.nhist - 1], "line 1099"), "newest history entry stays");
+    check(strcmp(e.hist[0], "line 0") != 0, "oldest history entry is dropped");
+
     le_free(&e);
     printf("\nlineedit: %s (%d failures)\n", failures ? "FAILED" : "all checks passed", failures);
     return failures ? 1 : 0;

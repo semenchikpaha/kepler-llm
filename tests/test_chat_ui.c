@@ -1,0 +1,63 @@
+// test_chat_ui — the transcript store stays bounded without a terminal.
+//
+// The full-screen chat keeps every rendered line in memory and re-wraps the
+// store on each redraw, so a session left open for days must drop old blocks
+// instead of growing forever. This test feeds far more text than the limits
+// and checks the counters. No model, no TTY: cui_start is never called, so
+// render_locked is a no-op.
+#include "chat_ui.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures = 0;
+
+// Mirror of the caps in src/chat_ui.c. The byte total may exceed the soft cap
+// by one block, because an append can grow the current block between trims.
+#define MAX_BLOCKS 2000
+#define MAX_BYTES  (2u << 20)
+#define MAX_SLACK  (MAX_BYTES + (1u << 20))
+
+static void check(int cond, const char *what) {
+    printf("%-62s %s\n", what, cond ? "OK" : "FAIL");
+    if (!cond) failures++;
+}
+
+int main(void) {
+    ChatUI *u = cui_new();
+    if (!u) { printf("cui_new failed\n"); return 1; }
+
+    // A short line repeated many times: the block count and byte total must
+    // both stay under the caps. 20000 * 2 KB is ~40 MB unbounded.
+    char chunk[2048];
+    memset(chunk, 'x', sizeof chunk - 1);
+    chunk[sizeof chunk - 1] = 0;
+    for (int i = 0; i < 20000; i++)
+        cui_note(u, CUI_NOTE, "%s", chunk);
+
+    int blocks = 0;
+    size_t bytes = 0;
+    cui_usage(u, &blocks, &bytes);
+    check(blocks > 0, "transcript is not empty");
+    check(blocks <= MAX_BLOCKS, "many notes keep the block count bounded");
+    check(bytes <= MAX_SLACK, "many notes keep the bytes bounded");
+
+    // One streaming answer that never ends is capped per block as well.
+    for (int i = 0; i < 4096; i++)
+        cui_append(u, CUI_ASSIST, chunk, strlen(chunk));
+    int blocks2 = 0;
+    size_t bytes2 = 0;
+    cui_usage(u, &blocks2, &bytes2);
+    check(blocks2 <= MAX_BLOCKS, "a huge streaming block keeps the block count bounded");
+    check(bytes2 <= MAX_SLACK, "a huge streaming block keeps the bytes bounded");
+    check(bytes2 >= bytes, "streaming did append something");
+
+    // Clearing really releases the blocks.
+    cui_clear(u);
+    cui_usage(u, &blocks, &bytes);
+    check(blocks == 0 && bytes == 0, "cui_clear drops the whole transcript");
+
+    cui_free(u);
+    printf("%d failure(s)\n", failures);
+    return failures ? 1 : 0;
+}

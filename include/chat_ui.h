@@ -77,6 +77,10 @@ void cui_break(ChatUI *u);                           // next append starts a blo
 void cui_scroll(ChatUI *u, int lines);
 void cui_page(ChatUI *u, int dir);                   // -1 older, +1 newer
 
+// Stored transcript size. The store is bounded (oldest blocks are dropped),
+// so a session left open for days does not grow without limit.
+void cui_usage(ChatUI *u, int *blocks, size_t *bytes);
+
 // Rendering and mouse hit-testing. CUI_HIT_PALETTE stores the visible item
 // index in *item; CUI_HIT_INPUT stores the visual column of the click.
 void cui_redraw(ChatUI *u);

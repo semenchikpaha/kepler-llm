@@ -89,11 +89,11 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_mcp
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_chat_ui tests/test_mcp
 
 OPS_PTX := kernels/ops.ptx
 
-.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test install uninstall drift ref baseline avx
+.PHONY: all kernels _kernels kernel-packs lint-packs clean benchmark test lint fuzz memcheck lib smoke python-test pull-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
 
 all: kernels $(BINS)
 
@@ -206,6 +206,9 @@ tests/test_agent_tools: tests/test_agent_tools.c $(AGENT_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_chat_config: tests/test_chat_config.c $(CHATCFG_OBJ)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_chat_ui: tests/test_chat_ui.c $(CHATUI_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tests/test_mcp: tests/test_mcp.c $(MCP_OBJ)
@@ -356,6 +359,15 @@ serve-test: all
 serve-tools-test: all
 	$(PY) tests/test_serve_tools.py "$(MODEL)" $(if $(SERVE_PORT),--port $(SERVE_PORT))
 
+# Long-run chat soak: many turns with compaction, watching RSS and fd count.
+# Local only (slow, needs a model): `make chat-soak TURNS=200`.
+chat-soak: all
+	$(PY) tests/test_chat_soak.py "$(MODEL)" $(TURNS)
+
+# Long-run HTTP soak: many generations against one server process.
+serve-soak: all
+	$(PY) tests/test_serve_soak.py "$(MODEL)" $(REQS)
+
 # Oldest CPU: SSE2 only. qfmt turns off its SSE4.1/SSSE3 helpers at runtime and
 # uses the scalar dot path, so one binary still runs everywhere.
 # Object files do not record their flags, so run it in a clean tree (or after
@@ -417,6 +429,10 @@ memcheck: $(MEMCHECK_TESTS)
 #   make test MODEL=/path/to/model.gguf
 MODEL ?= $(HOME)/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf
 
+# Size of the local soak runs (not part of `make test`).
+TURNS ?= 200
+REQS  ?= 120
+
 # Reproducible prefill/decode table for README and new hardware. Heavier than
 # `make test`: pass ARGS to trim it, e.g. make benchmark ARGS="--prompts 128 --gen 8".
 benchmark: tools/bench
@@ -440,6 +456,7 @@ test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_lineedit
 	./tests/test_agent_tools
 	./tests/test_chat_config
+	./tests/test_chat_ui
 	./tests/test_mcp
 	$(PY) tests/test_chat_compact.py "$(MODEL)"
 	KLLM_MODEL="$(MODEL)" ./tests/test_config
