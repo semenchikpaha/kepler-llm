@@ -203,7 +203,8 @@ static void mode_bind(Chat *c) {
 }
 
 static void hist_clear(Chat *c);
-static void sessions_command(Chat *c);
+static void sessions_command(Chat *c, const char *arg);
+static void sessions_auto_prune(Chat *c);
 static int resume_session(Chat *c, char *arg);
 static void snapshot_save(Chat *c);
 static void snapshot_maybe_save(Chat *c);
@@ -444,6 +445,7 @@ static void help(void) {
           "  /lang en|ru      язык интерфейса\n"
           "  /save [path]     сохранить диалог в JSON\n"
           "  /sessions        список сохранённых сессий\n"
+          "  /sessions clean [days]  старые сессии; с yes — удалить\n"
           "  /resume N|PATH   продолжить сессию из журнала\n"
           "  /compact         сжать контекст перед следующим сообщением\n"
           "  /mcp [status|tools|reload|on|off|add engram]  MCP-серверы\n"
@@ -480,6 +482,7 @@ static void help(void) {
       "  /lang en|ru      interface language\n"
       "  /save [path]     write the conversation as JSON\n"
       "  /sessions        list saved sessions\n"
+      "  /sessions clean [days]  list old sessions; add yes to delete\n"
       "  /resume N|PATH   continue a session from its journal\n"
       "  /compact         compress the context on the next message\n"
       "  /mcp [status|tools|reload|on|off|add engram]  MCP servers\n"
@@ -1356,7 +1359,7 @@ static int handle_cmd(Chat *c, char *line) {
     } else if (!strcmp(cmd, "save")) {
         save_chat(c, arg);
     } else if (!strcmp(cmd, "sessions")) {
-        sessions_command(c);
+        sessions_command(c, arg);
     } else if (!strcmp(cmd, "resume")) {
         resume_session(c, arg);
     } else if (!strcmp(cmd, "session")) {
@@ -1380,7 +1383,8 @@ static int handle_cmd(Chat *c, char *line) {
         if (!key[0]) {
             chat_log("[usage: /set key value]  keys: mode temp top_k top_p min_p "
                    "repeat repeat_last n_predict think greedy stats allow_tools "
-                   "max_steps compact compact_pct mcp log mouse model ctx seed lang\n");
+                   "max_steps compact compact_pct mcp log snap snap_every "
+                   "keep_days keep_mb keep_auto mouse model ctx seed lang\n");
             return 0;
         }
         // Pull live /temp, /mode, ... values into the struct first, so applying
@@ -1634,6 +1638,7 @@ static void history_open(Chat *c) {
     c->paged = 0;
     c->view_end = slog_count(c->log);
     journal_meta_write(c);
+    if (c->cfg.keep_auto) sessions_auto_prune(c);
 }
 
 static void history_close(Chat *c) {
@@ -1846,7 +1851,162 @@ static int session_list(SessionEntry **out) {
     return n;
 }
 
-static void sessions_command(Chat *c) {
+// ---- retention: /sessions clean -------------------------------------------
+
+typedef struct {
+    char path[PATH_MAX];
+    char name[NAME_MAX + 1];
+    time_t mtime;
+    long long bytes;
+} PruneEntry;
+
+static int prune_cmp(const void *a, const void *b) {
+    const PruneEntry *x = a, *y = b;
+    if (x->mtime != y->mtime) return x->mtime < y->mtime ? -1 : 1;
+    return strcmp(x->path, y->path);
+}
+
+// Remove whole sessions (journal + snapshot + meta), oldest first, by age
+// and/or by total size. The journal this process has open is never touched.
+// `yes` is the confirmation step: without it only the plan is printed.
+// `quiet` (automatic mode) skips the preview and prints only a summary when
+// something was actually removed.
+static void sessions_prune(Chat *c, int days, int mb, int yes, int quiet) {
+    char dir[PATH_MAX];
+    if (slog_default_dir(dir, sizeof dir) != 0) {
+        if (!quiet) chat_log("[sessions: %s]\n",
+                             trc("no journal directory",
+                                 "каталог журналов не найден"));
+        return;
+    }
+    DIR *d = opendir(dir);
+    if (!d) return;
+    const char *cur = c->log ? slog_path(c->log) : NULL;
+    PruneEntry *v = NULL;
+    int n = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        size_t l = strlen(e->d_name);
+        if (l < 7 || strcmp(e->d_name + l - 6, ".jsonl") != 0) continue;
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >=
+            (int)sizeof path) continue;
+        if (cur && !strcmp(path, cur)) continue;
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        long long bytes = st.st_size;
+        static const char *const ext[] = { ".kv", ".meta" };
+        for (int i = 0; i < 2; i++) {
+            char x[PATH_MAX + 8];
+            struct stat xs;
+            if (snprintf(x, sizeof x, "%s%s", path, ext[i]) < (int)sizeof x &&
+                stat(x, &xs) == 0 && S_ISREG(xs.st_mode))
+                bytes += xs.st_size;
+        }
+        if (n == cap) {
+            int nc = cap ? cap * 2 : 16;
+            PruneEntry *p = realloc(v, sizeof *p * (size_t)nc);
+            if (!p) break;
+            v = p;
+            cap = nc;
+        }
+        snprintf(v[n].path, sizeof v[n].path, "%s", path);
+        snprintf(v[n].name, sizeof v[n].name, "%s", e->d_name);
+        v[n].mtime = st.st_mtime;
+        v[n].bytes = bytes;
+        n++;
+    }
+    closedir(d);
+    if (n > 0) qsort(v, (size_t)n, sizeof *v, prune_cmp);
+    unsigned char *del = n > 0 ? calloc((size_t)n, 1) : NULL;
+    if (n > 0 && !del) { free(v); return; }
+
+    time_t now = time(NULL);
+    for (int i = 0; i < n; i++)
+        if (days > 0 && now - v[i].mtime > (time_t)days * 86400) del[i] = 1;
+    long long limit = mb > 0 ? (long long)mb << 20 : 0, remain = 0;
+    for (int i = 0; i < n; i++) if (!del[i]) remain += v[i].bytes;
+    for (int i = 0; i < n && limit > 0 && remain > limit; i++) {
+        if (del[i]) continue;
+        del[i] = 1;
+        remain -= v[i].bytes;
+    }
+    int cnt = 0;
+    long long freed = 0;
+    for (int i = 0; i < n; i++) if (del[i]) { cnt++; freed += v[i].bytes; }
+    long long freed_mb = (freed + 1048575) / 1048576;
+
+    if (cnt == 0) {
+        if (!quiet)
+            chat_log("[sessions: %s]\n",
+                     trc("nothing to remove", "нечего удалять"));
+    } else if (!yes) {
+        chat_log("[sessions: %d %s, %lld MB]\n", cnt,
+                 trc("to remove", "к удалению"), freed_mb);
+        int shown = 0;
+        for (int i = 0; i < n && shown < 10; i++) {
+            if (!del[i]) continue;
+            struct tm tm;
+            localtime_r(&v[i].mtime, &tm);
+            chat_log("  %04d-%02d-%02d %02d:%02d  %6lld MB  %s\n",
+                     tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                     tm.tm_hour, tm.tm_min,
+                     (v[i].bytes + 1048575) / 1048576, v[i].name);
+            shown++;
+        }
+        if (cnt > shown)
+            chat_log("  ... %d %s\n", cnt - shown, trc("more", "ещё"));
+        if (days > 0 && days != c->cfg.keep_days)
+            chat_log("[%s /sessions clean %d yes]\n",
+                     trc("delete with", "удалить:"), days);
+        else
+            chat_log("[%s]\n", trc("run /sessions clean yes to delete",
+                                   "удалить: /sessions clean yes"));
+    } else {
+        int removed = 0;
+        for (int i = 0; i < n; i++) {
+            if (!del[i]) continue;
+            static const char *const ext[] = { "", ".kv", ".meta" };
+            for (int k = 0; k < 3; k++) {
+                char x[PATH_MAX + 8];
+                if (snprintf(x, sizeof x, "%s%s", v[i].path, ext[k]) <
+                    (int)sizeof x)
+                    remove(x);
+            }
+            removed++;
+        }
+        chat_log("[sessions: %s %d, %lld MB]\n",
+                 trc("removed", "удалено"), removed, freed_mb);
+    }
+    free(del);
+    free(v);
+}
+
+static void sessions_auto_prune(Chat *c) {
+    sessions_prune(c, c->cfg.keep_days, c->cfg.keep_mb, 1, 1);
+}
+
+static void sessions_command(Chat *c, const char *arg) {
+    if (arg && !strncmp(arg, "clean", 5)) {
+        const char *p = arg + 5;
+        int yes = 0, days = -1;
+        while (*p) {
+            while (*p == ' ') p++;
+            if (!*p) break;
+            if (!strncmp(p, "yes", 3) && (p[3] == 0 || p[3] == ' ')) {
+                yes = 1;
+                p += 3;
+            } else if (*p >= '0' && *p <= '9') {
+                days = atoi(p);
+                while (*p >= '0' && *p <= '9') p++;
+            } else {
+                break;
+            }
+        }
+        if (days < 0) days = c->cfg.keep_days;
+        sessions_prune(c, days, c->cfg.keep_mb, yes, 0);
+        return;
+    }
     SessionEntry *v = NULL;
     int n = session_list(&v);
     char dir[PATH_MAX];
@@ -1990,6 +2150,7 @@ static void snapshot_save(Chat *c) {
     if (c->snap_off || !c->log) return;
     const char *e = getenv("KLLM_CHAT_SNAP");
     if (e && (*e == '0' || *e == 'n' || *e == 'N')) { c->snap_off = 1; return; }
+    if (!c->cfg.snap) return;
     RtSnap *s = rt_snapshot(c->rt);
     if (!s) return;              // CPU-only or OOM: prefill still works
     char *p = snap_path_for(slog_path(c->log));
@@ -2009,17 +2170,17 @@ static void snapshot_save(Chat *c) {
 // is the common way to test /resume), then every few turns; the process also
 // saves once on exit. A crash in between only costs a tail prefill, which is
 // exactly the no-snapshot path.
-static int snap_every_n(void) {
+static int snap_every_n(const Chat *c) {
     const char *v = getenv("KLLM_CHAT_SNAP_EVERY");
-    int n = v && *v ? atoi(v) : 4;
+    int n = v && *v ? atoi(v) : c->cfg.snap_every;
     if (n < 1) n = 1;
     if (n > 50) n = 50;
     return n;
 }
 
 static void snapshot_maybe_save(Chat *c) {
-    if (c->snap_off || !c->log) return;
-    int every = snap_every_n();
+    if (c->snap_off || !c->log || !c->cfg.snap) return;
+    int every = snap_every_n(c);
     if (c->turn_no > 2 && c->turn_no - c->snap_turn < every) return;
     snapshot_save(c);
 }

@@ -53,6 +53,13 @@ void chatc_defaults(ChatConfig *c) {
     c->compact_pct = 90;
     c->mcp = 1;
     c->log = 1;
+    c->snap = 1;
+    c->snap_every = 4;
+    // Large enough that a normal install never prunes; /sessions clean or an
+    // explicit keep_days/keep_mb decides what is old.
+    c->keep_days = 3650;
+    c->keep_mb = 102400;
+    c->keep_auto = 0;
     c->stats = 1;
     // Native text selection is more important than click/wheel for most
     // terminals; Ctrl+O turns mouse capture on for this session.
@@ -154,6 +161,17 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
         return parse_bool(val, &c->mcp);
     } else if (!strcmp(key, "log")) {
         return parse_bool(val, &c->log);
+    } else if (!strcmp(key, "snap")) {
+        return parse_bool(val, &c->snap);
+    } else if (!strcmp(key, "snap_every")) {
+        if (parse_int(val, 1, &c->snap_every)) return 1;
+        if (c->snap_every > 50) c->snap_every = 50;
+    } else if (!strcmp(key, "keep_days")) {
+        if (parse_int(val, 0, &c->keep_days)) return 1;
+    } else if (!strcmp(key, "keep_mb")) {
+        if (parse_int(val, 0, &c->keep_mb)) return 1;
+    } else if (!strcmp(key, "keep_auto")) {
+        return parse_bool(val, &c->keep_auto);
     } else if (!strcmp(key, "mouse")) {
         return parse_bool(val, &c->mouse);
     } else if (!strcmp(key, "lang") || !strcmp(key, "language")) {
@@ -258,6 +276,12 @@ int chatc_save(const ChatConfig *c) {
     bad |= fprintf(f, "compact %s\n", c->compact ? "on" : "off") < 0;
     bad |= fprintf(f, "compact_pct %d\n", c->compact_pct) < 0;
     bad |= fprintf(f, "mcp %s\n", c->mcp ? "on" : "off") < 0;
+    bad |= fprintf(f, "log %s\n", c->log ? "on" : "off") < 0;
+    bad |= fprintf(f, "snap %s\n", c->snap ? "on" : "off") < 0;
+    bad |= fprintf(f, "snap_every %d\n", c->snap_every) < 0;
+    bad |= fprintf(f, "keep_days %d\n", c->keep_days) < 0;
+    bad |= fprintf(f, "keep_mb %d\n", c->keep_mb) < 0;
+    bad |= fprintf(f, "keep_auto %s\n", c->keep_auto ? "on" : "off") < 0;
     bad |= fprintf(f, "mouse %s\n", c->mouse ? "on" : "off") < 0;
     bad |= fprintf(f, "lang %s\n", c->lang[0] ? c->lang : "en") < 0;
     if (fflush(f) || ferror(f)) bad = 1;
@@ -276,10 +300,14 @@ void chatc_print(FILE *f, const ChatConfig *c) {
             c->repeat_penalty, c->repeat_last, c->n_predict);
     if (c->seed_set) fprintf(f, "seed %llu\n", c->seed);
     fprintf(f, "think %s\nstats %s\ngreedy %s\nallow_tools %s\nmax_steps %d\n"
-               "compact %s\ncompact_pct %d\nmcp %s\nlog %s\nmouse %s\nlang %s\n",
+               "compact %s\ncompact_pct %d\nmcp %s\nlog %s\nsnap %s\n"
+               "snap_every %d\nkeep_days %d\nkeep_mb %d\nkeep_auto %s\n"
+               "mouse %s\nlang %s\n",
             c->think ? "on" : "off", c->stats ? "on" : "off",
             c->greedy ? "on" : "off", c->allow_tools ? "on" : "off",
             c->max_steps, c->compact ? "on" : "off", c->compact_pct,
             c->mcp ? "on" : "off", c->log ? "on" : "off",
+            c->snap ? "on" : "off", c->snap_every,
+            c->keep_days, c->keep_mb, c->keep_auto ? "on" : "off",
             c->mouse ? "on" : "off", c->lang[0] ? c->lang : "en");
 }

@@ -25,6 +25,11 @@ typedef struct {
     int  compact_pct;     // compact at this percentage of the context
     int  mcp;             // allow configured MCP servers (stdio)
     int  log;             // keep the full session journal on disk
+    int  snap;            // save the KV snapshot beside the journal
+    int  snap_every;      // turns between snapshots (1..50)
+    int  keep_days;       // prune sessions older than this (0 = no age limit)
+    int  keep_mb;         // prune when the session dir exceeds this (0 = off)
+    int  keep_auto;       // prune at journal open, no preview
     int  mouse;           // click/wheel support at the prompt
     char lang[8];         // en | ru: interface language
 } ChatConfig;

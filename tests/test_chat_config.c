@@ -118,6 +118,18 @@ int main(void) {
     check(chatc_set(&c, "compact_pct", "10") == 1 && c.compact_pct == 99,
           "set: compact threshold floor");
     check(chatc_set(&c, "lang", "ru") == 0 && !strcmp(c.lang, "ru"), "set: language");
+    check(chatc_set(&c, "snap", "off") == 0 && c.snap == 0,
+          "set: snapshot off");
+    check(chatc_set(&c, "snap_every", "9") == 0 && c.snap_every == 9,
+          "set: snapshot interval");
+    check(chatc_set(&c, "snap_every", "0") == 1 && c.snap_every == 9,
+          "set: zero interval rejected");
+    check(chatc_set(&c, "keep_days", "30") == 0 && c.keep_days == 30,
+          "set: keep_days");
+    check(chatc_set(&c, "keep_mb", "200") == 0 && c.keep_mb == 200,
+          "set: keep_mb");
+    check(chatc_set(&c, "keep_auto", "on") == 0 && c.keep_auto == 1,
+          "set: keep_auto");
     check(chatc_set(&c, "lang", "de") == 1 && !strcmp(c.lang, "ru"),
           "set: unknown language rejected");
     check(chatc_set(&c, "nope", "1") == 1, "set: unknown key rejected");
@@ -135,8 +147,16 @@ int main(void) {
     check(d.temp > 0.54f && d.temp < 0.56f && !strcmp(d.mode, "agent") &&
           d.seed_set && d.seed == 123456789u && !strcmp(d.model, c.model) &&
           !strcmp(d.lang, "ru") && d.compact == 1 && d.compact_pct == 99 &&
-          d.mcp == 1,
+          d.mcp == 1 && d.snap == 0 && d.snap_every == 9 &&
+          d.keep_days == 30 && d.keep_mb == 200 && d.keep_auto == 1,
           "reload: values round-trip (path with a space, seed, mode, compaction)");
+
+    // Fresh defaults: snapshot on, pruning configured but effectively off.
+    ChatConfig f;
+    chatc_defaults(&f);
+    check(f.snap == 1 && f.snap_every == 4, "defaults: snapshots on");
+    check(f.keep_days >= 3650 && f.keep_mb >= 102400 && f.keep_auto == 0,
+          "defaults: retention configured, automatic pruning off");
 
     // The system file must not be touched by a save.
     char syscopy[512];

@@ -15,7 +15,9 @@ re-encoding the whole tail. This drives the real chat over piped stdin with
    on exit, so the next /resume does not prefill a tail;
 5. `KLLM_CHAT_SNAP=0` keeps the journal but writes no snapshot at all;
 6. the journal gets a private `.meta` (model, ctx); `/sessions` shows it and
-   `/resume` warns when the current window is different.
+   `/resume` warns when the current window is different;
+7. `/sessions clean DAYS` previews old sessions (journal + kv + meta) and
+   `... DAYS yes` removes them; recent ones and the open journal survive.
 
 Needs a model, so it is a local check:
 
@@ -175,6 +177,38 @@ def main():
                 model, logs3, conf, f"/resume {j3}\n/exit\n")
             check("[resumed" in out and ", snapshot" not in out,
                   "snap=0 journal still resumes by prefill")
+
+        # Retention: /sessions clean removes whole old sessions, but only
+        # after confirmation and never the journal this process has open.
+        import time
+        logs4 = os.path.join(td, "logs-ret")
+        os.makedirs(logs4, exist_ok=True)
+        now = time.time()
+
+        def fake(name, age_days):
+            p = os.path.join(logs4, name)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write('{"role":"user","content":"old session"}\n')
+            with open(p + ".kv", "wb") as f:
+                f.write(b"x" * 4096)
+            with open(p + ".meta", "w", encoding="utf-8") as f:
+                f.write("version=x\nmodel=/m/x.gguf\nctx=2048\n")
+            for q in (p, p + ".kv", p + ".meta"):
+                os.utime(q, (now - age_days * 86400,) * 2)
+            return p
+
+        old = fake("chat-20260101-000000-1.jsonl", 40)
+        fresh = fake("chat-20260102-000000-2.jsonl", 2)
+        rc, out = run_chat(model, logs4, conf, "/sessions clean 30\n/exit\n")
+        check(rc == 0 and "to remove" in out, "clean previews old sessions")
+        check(os.path.basename(old) in out, "clean preview names the session")
+        check(os.path.exists(old + ".kv"), "clean preview deletes nothing")
+        rc, out = run_chat(
+            model, logs4, conf, "/sessions clean 30 yes\n/exit\n")
+        check(rc == 0 and "removed 1" in out, "clean yes removes one session")
+        check(not os.path.exists(old) and not os.path.exists(old + ".kv") and
+              not os.path.exists(old + ".meta"), "clean removes kv and meta too")
+        check(os.path.exists(fresh + ".kv"), "clean keeps recent sessions")
 
     print(f"{failures} failure(s)")
     return 1 if failures else 0
