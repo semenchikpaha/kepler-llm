@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
+#include <limits.h>
 #include <time.h>
 #include <unistd.h>
 #include <signal.h>
@@ -195,6 +196,8 @@ static void mode_bind(Chat *c) {
 }
 
 static void hist_clear(Chat *c);
+static void sessions_command(Chat *c);
+static int resume_session(Chat *c, char *arg);
 static void mouse_set(int on);
 
 // ---- MCP servers -----------------------------------------------------------
@@ -428,6 +431,8 @@ static void help(void) {
           "  /ctx <int>       перезапуск с другим размером контекста\n"
           "  /lang en|ru      язык интерфейса\n"
           "  /save [path]     сохранить диалог в JSON\n"
+          "  /sessions        список сохранённых сессий\n"
+          "  /resume N|PATH   продолжить сессию из журнала\n"
           "  /compact         сжать контекст перед следующим сообщением\n"
           "  /mcp [status|tools|reload|on|off|add engram]  MCP-серверы\n"
           "  /session         суммарная статистика сессии\n"
@@ -462,6 +467,8 @@ static void help(void) {
       "  /ctx <int>       reload with a different context size\n"
       "  /lang en|ru      interface language\n"
       "  /save [path]     write the conversation as JSON\n"
+      "  /sessions        list saved sessions\n"
+      "  /resume N|PATH   continue a session from its journal\n"
       "  /compact         compress the context on the next message\n"
       "  /mcp [status|tools|reload|on|off|add engram]  MCP servers\n"
       "  /session         show cumulative session stats\n"
@@ -481,15 +488,25 @@ static void hist_clear(Chat *c) {
     c->n_hist = 0;
 }
 
-static void hist_push(Chat *c, const char *role, const char *text) {
+// Add one message to the in-RAM window without touching the journal. /resume
+// uses this to rebuild the live history from a file it is already reading.
+static void hist_add(Chat *c, const char *role, const char *text) {
     if (c->n_hist == c->cap_hist) {
-        c->cap_hist = c->cap_hist ? c->cap_hist * 2 : 16;
-        c->h_role = realloc(c->h_role, sizeof(char *) * (size_t)c->cap_hist);
-        c->h_text = realloc(c->h_text, sizeof(char *) * (size_t)c->cap_hist);
+        int cap = c->cap_hist ? c->cap_hist * 2 : 16;
+        char **r = realloc(c->h_role, sizeof(char *) * (size_t)cap);
+        char **t = realloc(c->h_text, sizeof(char *) * (size_t)cap);
+        if (!r || !t) return;
+        c->h_role = r;
+        c->h_text = t;
+        c->cap_hist = cap;
     }
     c->h_role[c->n_hist] = strdup(role ? role : "");
     c->h_text[c->n_hist] = strdup(text ? text : "");
     if (c->h_role[c->n_hist] && c->h_text[c->n_hist]) c->n_hist++;
+}
+
+static void hist_push(Chat *c, const char *role, const char *text) {
+    hist_add(c, role, text);
     // The live window follows new messages; a page somebody scrolled back to
     // stays where it is until the next turn calls history_live().
     if (c->log) {
@@ -1322,6 +1339,10 @@ static int handle_cmd(Chat *c, char *line) {
         }
     } else if (!strcmp(cmd, "save")) {
         save_chat(c, arg);
+    } else if (!strcmp(cmd, "sessions")) {
+        sessions_command(c);
+    } else if (!strcmp(cmd, "resume")) {
+        resume_session(c, arg);
     } else if (!strcmp(cmd, "session")) {
         session_stats(c);
     } else if (!strcmp(cmd, "settings")) {
@@ -1645,6 +1666,322 @@ static void history_after_scroll(Chat *c, int dir) {
     }
 }
 
+// ---- saved sessions: /sessions and /resume -------------------------------
+
+typedef struct {
+    char path[PATH_MAX];
+    time_t mtime;
+    int msgs;
+    char preview[96];
+} SessionEntry;
+
+static int session_cmp(const void *a, const void *b) {
+    const SessionEntry *x = a, *y = b;
+    if (x->mtime != y->mtime) return x->mtime < y->mtime ? 1 : -1;
+    return strcmp(y->path, x->path);
+}
+
+// One line of the first message, clipped on a UTF-8 boundary. Journal entries
+// can hold a whole file dump; the picker needs a label, not a transcript.
+static void session_preview(char *dst, size_t cap, const char *src) {
+    size_t n = 0, limit = cap > 4 ? cap - 4 : cap;
+    int space = 0, clipped = 0;
+    const unsigned char *p = (const unsigned char *)(src ? src : "");
+    for (; *p; p++) {
+        unsigned char c = *p;
+        if (n >= limit) { clipped = 1; break; }
+        if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
+            if (!space) { dst[n++] = ' '; space = 1; }
+            continue;
+        }
+        dst[n++] = (char)c;
+        space = 0;
+    }
+    dst[n] = 0;
+    if (clipped) {
+        size_t cut = utf8_floor(dst, n);
+        memcpy(dst + cut, " …", 4);
+    }
+}
+
+static int session_list(SessionEntry **out) {
+    *out = NULL;
+    char dir[PATH_MAX];
+    if (slog_default_dir(dir, sizeof dir) != 0) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    SessionEntry *v = NULL;
+    int n = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        size_t l = strlen(e->d_name);
+        if (l < 7 || strcmp(e->d_name + l - 6, ".jsonl") != 0) continue;
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path)
+            continue;
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        int msgs = 0;
+        char *first = NULL;
+        if (slog_peek(path, &msgs, &first) != 0 || msgs <= 0) { free(first); continue; }
+        if (n == cap) {
+            int nc = cap ? cap * 2 : 16;
+            SessionEntry *p = realloc(v, sizeof *p * (size_t)nc);
+            if (!p) { free(first); break; }
+            v = p;
+            cap = nc;
+        }
+        SessionEntry *s = &v[n];
+        snprintf(s->path, sizeof s->path, "%s", path);
+        s->mtime = st.st_mtime;
+        s->msgs = msgs;
+        session_preview(s->preview, sizeof s->preview, first);
+        free(first);
+        n++;
+    }
+    closedir(d);
+    if (n > 1) qsort(v, (size_t)n, sizeof *v, session_cmp);
+    *out = v;
+    return n;
+}
+
+static void sessions_command(Chat *c) {
+    SessionEntry *v = NULL;
+    int n = session_list(&v);
+    char dir[PATH_MAX];
+    if (n <= 0) {
+        if (slog_default_dir(dir, sizeof dir) == 0)
+            chat_log("[sessions: %s %s]\n",
+                     trc("none saved in", "нет сохранённых в"), dir);
+        else
+            chat_log("[sessions: %s]\n",
+                     trc("no journal directory", "каталог журналов не найден"));
+        free(v);
+        return;
+    }
+    slog_default_dir(dir, sizeof dir);
+    chat_log("[sessions in %s]\n", dir);
+    for (int i = 0; i < n && i < 20; i++) {
+        struct tm tm;
+        localtime_r(&v[i].mtime, &tm);
+        chat_log("  %2d) %04d-%02d-%02d %02d:%02d  %5d %s  %s\n",
+                 i + 1, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                 tm.tm_hour, tm.tm_min, v[i].msgs,
+                 trc("msgs", "сообщ."), v[i].preview);
+    }
+    if (n > 20) chat_log("  ... %d %s\n", n - 20, trc("more", "ещё"));
+    chat_log("[%s]\n", trc("resume with /resume N or /resume PATH",
+                           "продолжить: /resume N или /resume PATH"));
+    free(v);
+}
+
+typedef struct { char *role, *text; } ResumeMsg;
+
+static void resume_free(ResumeMsg *m, int n) {
+    for (int i = 0; i < n; i++) { free(m[i].role); free(m[i].text); }
+}
+
+// Newest `max` records that fit `budget` bytes, returned in chronological
+// order. A lone oversized last message is still kept: dropping it would make
+// /resume silently lose the answer the user is looking at.
+static int resume_load(SessionLog *l, int n, int max, size_t budget, ResumeMsg *out) {
+    int got = 0;
+    size_t bytes = 0;
+    for (int i = n - 1; i >= 0 && got < max; i--) {
+        char *r = NULL, *t = NULL;
+        if (slog_read(l, i, &r, &t) != 0) { free(r); free(t); break; }
+        size_t len = strlen(t ? t : "");
+        if (got > 0 && bytes + len > budget) { free(r); free(t); break; }
+        out[got].role = r;
+        out[got].text = t;
+        got++;
+        bytes += len;
+    }
+    for (int a = 0, b = got - 1; a < b; a++, b--) {
+        ResumeMsg t = out[a]; out[a] = out[b]; out[b] = t;
+    }
+    // Starting on a tool result without its call confuses the model; fold it
+    // into the first kept turn instead.
+    int drop = 0;
+    while (drop < got - 1 && out[drop].role && !strcmp(out[drop].role, "tool")) drop++;
+    if (drop) {
+        resume_free(out, drop);
+        memmove(out, out + drop, sizeof *out * (size_t)(got - drop));
+        got -= drop;
+    }
+    return got;
+}
+
+// Render history [m, m+n) with the system prompt and the mode rules, then cut
+// the "assistant is next" header chat_prompt_mode() appends. The live KV after
+// a normal turn ends at <|im_end|>; the next turn supplies its own leading
+// newline, so keeping the header would leave an empty assistant turn.
+static char *render_resume(Chat *c, const ResumeMsg *m, int n) {
+    const char *rules = mode_rules(c->mode);
+    size_t cap = 65536;
+    if (c->sys) cap += strlen(c->sys);
+    if (rules) cap += strlen(rules);
+    for (int i = 0; i < n; i++) cap += strlen(m[i].text ? m[i].text : "") + 32;
+    for (int i = 0; i < c->ntools; i++)
+        cap += strlen(c->tools[i].name ? c->tools[i].name : "") +
+               strlen(c->tools[i].description ? c->tools[i].description : "") +
+               strlen(c->tools[i].spec ? c->tools[i].spec : "") + 64;
+    char *sysbuf = malloc(cap), *out = malloc(cap);
+    ChatMsg *msgs = calloc((size_t)n + 1, sizeof *msgs);
+    if (!sysbuf || !out || !msgs) {
+        free(sysbuf); free(out); free(msgs);
+        return NULL;
+    }
+    size_t sn = 0;
+    sysbuf[0] = 0;
+    if (c->sys && *c->sys)
+        sn += (size_t)snprintf(sysbuf + sn, cap - sn, "%s", c->sys);
+    if (rules)
+        sn += (size_t)snprintf(sysbuf + sn, cap - sn, "%s%s",
+                               sn ? "\n\n" : "", rules);
+    int nm = 0;
+    if (sn) msgs[nm++] = (ChatMsg){ "system", sysbuf };
+    for (int i = 0; i < n; i++) msgs[nm++] = (ChatMsg){ m[i].role, m[i].text };
+    int ok = chat_prompt_mode(msgs, nm, c->tools, c->ntools,
+                              c->cmode ? c->cmode : CHAT_MODE_QWEN,
+                              c->think, out, cap) >= 0;
+    free(sysbuf);
+    free(msgs);
+    if (!ok) { free(out); return NULL; }
+    char *last = NULL;
+    for (char *p = out; (p = strstr(p, "<|im_start|>assistant")) != NULL; p++)
+        last = p;
+    if (last) {
+        char *cut = last;
+        if (cut > out && cut[-1] == '\n') cut--;
+        *cut = 0;
+    } else {
+        size_t l = strlen(out);
+        while (l > 0 && out[l - 1] == '\n') out[--l] = 0;
+    }
+    return out;
+}
+
+static int resume_session(Chat *c, char *arg) {
+    if (!*arg) {
+        chat_log("[usage: /resume N|PATH   (see /sessions)]\n");
+        return 0;
+    }
+    char path[PATH_MAX] = "";
+    SessionEntry *v = NULL;
+    int nv = session_list(&v);
+    char *end = NULL;
+    long idx = strtol(arg, &end, 10);
+    if (end && *end == 0 && idx >= 1) {
+        if (idx > nv) {
+            chat_log("[resume: %s %ld; /sessions %s %d]\n",
+                     trc("no session", "нет сессии"), idx,
+                     trc("lists", "показывает"), nv);
+            free(v);
+            return 0;
+        }
+        snprintf(path, sizeof path, "%s", v[idx - 1].path);
+    } else {
+        struct stat st;
+        if (stat(arg, &st) == 0) {
+            snprintf(path, sizeof path, "%s", arg);
+        } else {
+            char dir[PATH_MAX];
+            if (slog_default_dir(dir, sizeof dir) != 0 ||
+                snprintf(path, sizeof path, "%s/%s", dir, arg) >= (int)sizeof path) {
+                chat_log("[resume: %s]\n", trc("bad path", "неверный путь"));
+                free(v);
+                return 0;
+            }
+        }
+    }
+    free(v);
+    if (c->log && !strcmp(slog_path(c->log), path)) {
+        chat_log("[resume: %s]\n", trc("this session is already open",
+                                       "эта сессия уже открыта"));
+        return 0;
+    }
+
+    SessionLog *l = slog_open_path(path);
+    if (!l) {
+        chat_log("[resume: %s %s]\n", trc("cannot open", "не удалось открыть"), path);
+        return 0;
+    }
+    int n = slog_count(l);
+    int ctx = rt_n_ctx(c->rt);
+    if (n <= 0) {
+        if (c->log) slog_close(c->log);
+        ctx_clear(c);
+        c->log = l;
+        c->view_end = 0;
+        c->paged = 0;
+        history_render(c);
+        chat_log("[resumed %s (0 msgs)]\n", path);
+        return 1;
+    }
+
+    int maxmsgs = 64;
+    size_t budget = ctx > 0 ? (size_t)ctx * 3 * 55 / 100 : 16384;
+    ResumeMsg *m = calloc((size_t)maxmsgs, sizeof *m);
+    if (!m) { slog_close(l); return 0; }
+    int got = resume_load(l, n, maxmsgs, budget, m);
+    if (got <= 0) {
+        free(m);
+        slog_close(l);
+        chat_log("[resume: %s]\n", trc("cannot read the journal", "не читается журнал"));
+        return 0;
+    }
+
+    int *ids = ctx > 0 ? malloc(sizeof(int) * (size_t)ctx) : NULL;
+    char *prompt = NULL;
+    int k = -1, keep = got;
+    if (ids) {
+        while (keep > 0) {
+            free(prompt);
+            prompt = render_resume(c, m + (got - keep), keep);
+            if (!prompt) { keep--; continue; }
+            k = rt_encode(c->rt, prompt, ids, ctx);
+            if (k > 0 && k < ctx && (!ctx || k <= ctx * 85 / 100)) break;
+            k = -1;
+            keep--;
+            while (keep > 0 && m[got - keep].role &&
+                   !strcmp(m[got - keep].role, "tool")) keep--;
+        }
+    }
+    free(prompt);
+    if (k <= 0) {
+        resume_free(m, got);
+        free(m);
+        free(ids);
+        slog_close(l);
+        chat_log("[resume: %s]\n", trc("the saved tail does not fit this context; "
+                                      "use /ctx with a larger window",
+                                      "хвост сессии не влезает в контекст; "
+                                      "увеличьте /ctx"));
+        return 0;
+    }
+
+    if (c->log) slog_close(c->log);
+    ctx_clear(c);
+    c->log = l;
+    for (int i = got - keep; i < got; i++)
+        hist_add(c, m[i].role, m[i].text);
+    int rc = rt_prefill(c->rt, ids, k);
+    c->started = rc == 0;
+    c->mode_dirty = 0;
+    c->view_end = n;
+    c->paged = 0;
+    history_render(c);
+    resume_free(m, got);
+    free(m);
+    free(ids);
+    if (rc != 0)
+        chat_log("[resume: %s]\n", trc("journal loaded, but context prefill failed",
+                                       "журнал загружен, но контекст не собран"));
+    chat_log("[resumed %s: %d msgs, %d kept, %d tokens]\n", path, n, keep, k);
+    return 1;
+}
+
 static unsigned char g_in[4096];
 static size_t g_in_n, g_in_i;
 
@@ -1815,6 +2152,8 @@ static const CuiCmd g_cmds[] = {
     { "/clear",    "drop the conversation", NULL, "очистить диалог" },
     { "/reset",    "drop the conversation and the cache", NULL, "очистить диалог и кэш" },
     { "/save",     "write the conversation as JSON", NULL, "сохранить диалог в JSON" },
+    { "/sessions", "list saved sessions", NULL, "список сохранённых сессий" },
+    { "/resume",   "continue a saved session", NULL, "продолжить сохранённую сессию" },
     { "/model",    "pick a model or reload a path", NULL, "выбрать модель или путь" },
     { "/ctx",      "reload with a different context size", NULL, "другой размер контекста" },
     { "/set",      "change one setting and save it", NULL, "изменить и сохранить настройку" },
@@ -1890,6 +2229,24 @@ static void pal_refresh(LineEdit *e, int force, int *psel) {
 
 // 1 = returned a command to run, 2 = filled the line and needs an argument.
 static int pal_exec(LineEdit *e, int sel, char **cmd) {
+    // A fully typed command beats the highlighted prefix match: /sessions
+    // must not run /session just because that entry sorts first.
+    const char *typed = e->buf ? e->buf : "";
+    size_t tl = e->len;
+    while (tl > 0 && (typed[tl - 1] == ' ' || typed[tl - 1] == '\t')) tl--;
+    if (tl > 0 && typed[0] == '/') {
+        for (int i = 0; i < NCMDS; i++) {
+            if (strlen(g_cmds[i].name) != tl ||
+                strncmp(g_cmds[i].name, typed, tl) != 0) continue;
+            if (!cmd_needs_arg(g_cmds[i].name)) {
+                *cmd = strdup(g_cmds[i].name);
+                return *cmd ? 1 : 0;
+            }
+            line_set(e, g_cmds[i].name);
+            le_feed(e, ' ');
+            return 2;
+        }
+    }
     if (sel < 0 || sel >= g_pal_n) return 0;
     const char *name = g_pal[sel].name;
     if (!cmd_needs_arg(name)) {

@@ -20,6 +20,8 @@ struct SessionLog {
     int broken;
 };
 
+static int parse_line(const char *line, char **role, char **text);
+
 static void json_escape(FILE *f, const char *s) {
     for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
         switch (*p) {
@@ -37,19 +39,28 @@ static void json_escape(FILE *f, const char *s) {
 
 void slog_json_escape(FILE *f, const char *s) { json_escape(f, s); }
 
-static const char *default_dir(void) {
+int slog_default_dir(char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
     const char *d = getenv("KLLM_CHAT_LOG_DIR");
-    if (d && *d) return d;
-    static char buf[PATH_MAX];
-    const char *xdg = getenv("XDG_DATA_HOME");
-    if (xdg && *xdg)
-        snprintf(buf, sizeof buf, "%s/kepler/sessions", xdg);
-    else {
-        const char *home = getenv("HOME");
-        if (!home || !*home) return NULL;
-        snprintf(buf, sizeof buf, "%s/.local/share/kepler/sessions", home);
+    if (d && *d) {
+        if (snprintf(out, cap, "%s", d) >= (int)cap) return -1;
+        return 0;
     }
-    return buf;
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (xdg && *xdg) {
+        if (snprintf(out, cap, "%s/kepler/sessions", xdg) >= (int)cap) return -1;
+        return 0;
+    }
+    const char *home = getenv("HOME");
+    if (!home || !*home) return -1;
+    if (snprintf(out, cap, "%s/.local/share/kepler/sessions", home) >= (int)cap)
+        return -1;
+    return 0;
+}
+
+static const char *default_dir(void) {
+    static char buf[PATH_MAX];
+    return slog_default_dir(buf, sizeof buf) == 0 ? buf : NULL;
 }
 
 // mkdir -p with private permissions; every component is attempted and an
@@ -101,6 +112,101 @@ void slog_close(SessionLog *l) {
 
 const char *slog_path(const SessionLog *l) { return l ? l->path : NULL; }
 int slog_count(const SessionLog *l) { return l ? l->n : 0; }
+
+// Record the byte offset of every complete line. A torn final append (no
+// newline) is not indexed: appending after it would glue two records together.
+static int index_scan(FILE *f, long **offp, int *np, off_t *complete,
+                      char **first_text) {
+    long *off = NULL;
+    int n = 0, cap = 0;
+    off_t end = 0;
+    char *line = NULL;
+    size_t lc = 0;
+    for (;;) {
+        off_t at = ftello(f);
+        if (at < 0 || at > LONG_MAX) { free(off); free(line); return -1; }
+        ssize_t got = getline(&line, &lc, f);
+        if (got < 0) break;
+        if (got == 0) continue;
+        if (line[got - 1] != '\n') break;
+        if (n == cap) {
+            int nc = cap ? cap * 2 : 64;
+            long *p = realloc(off, sizeof *p * (size_t)nc);
+            if (!p) { free(off); free(line); return -1; }
+            off = p;
+            cap = nc;
+        }
+        off[n++] = (long)at;
+        end = at + (off_t)got;
+        if (n == 1 && first_text) {
+            char *r = NULL, *t = NULL;
+            if (parse_line(line, &r, &t) == 0) *first_text = t;
+            free(r);
+        }
+    }
+    free(line);
+    *offp = off;
+    *np = n;
+    if (complete) *complete = end;
+    return 0;
+}
+
+SessionLog *slog_open_path(const char *path) {
+    if (!path || !*path) return NULL;
+    FILE *rf = fopen(path, "r");
+    if (!rf) return NULL;
+    long *off = NULL;
+    int n = 0;
+    off_t complete = 0;
+    if (index_scan(rf, &off, &n, &complete, NULL) != 0) {
+        fclose(rf);
+        free(off);
+        return NULL;
+    }
+    fclose(rf);
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) { free(off); return NULL; }
+    if ((off_t)st.st_size > complete && truncate(path, complete) != 0) {
+        free(off);
+        return NULL;
+    }
+    int fd = open(path, O_WRONLY | O_APPEND);
+    if (fd < 0) { free(off); return NULL; }
+    SessionLog *l = calloc(1, sizeof *l);
+    if (!l) { close(fd); free(off); return NULL; }
+    l->path = strdup(path);
+    l->fp = l->path ? fdopen(fd, "a") : NULL;
+    if (!l->fp) {
+        if (l->path) { close(fd); free(l->path); } else close(fd);
+        free(off);
+        free(l);
+        return NULL;
+    }
+    // fopen("a") starts its stream position at 0 even though writes go to the
+    // end; without this ftello() would report 0 and the first new record would
+    // be indexed at the wrong byte.
+    if (fseeko(l->fp, 0, SEEK_END) != 0) l->broken = 1;
+    l->off = off;
+    l->n = n;
+    l->cap = n;
+    return l;
+}
+
+int slog_peek(const char *path, int *count, char **first_text) {
+    if (count) *count = 0;
+    if (first_text) *first_text = NULL;
+    if (!path || !*path) return -1;
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    long *off = NULL;
+    int n = 0;
+    int rc = index_scan(f, &off, &n, NULL, first_text);
+    fclose(f);
+    free(off);
+    if (rc != 0) return -1;
+    if (count) *count = n;
+    return 0;
+}
 
 int slog_append(SessionLog *l, const char *role, const char *text) {
     if (!l || l->broken || !l->fp) return -1;

@@ -3,7 +3,8 @@
 // The full-screen chat keeps a bounded transcript in memory, but the
 // conversation itself should survive scrolling, compaction and the end of the
 // process. Every message is appended to a JSON Lines file as it is produced;
-// the UI reads older pages back on demand, and /save exports the whole log.
+// the UI reads older pages back on demand, /save exports the whole log, and
+// /sessions + /resume reopen a file so a later process can continue it.
 //
 // Frontend-only: linked into tools/chat, not into libkepler.
 #ifndef KLLM_SESSION_LOG_H
@@ -20,10 +21,23 @@ typedef int (*SlogVisit)(void *ctx, const char *role, const char *text);
 // time. Returns NULL when the directory or file cannot be opened; chat then
 // keeps working without persistence. Pass NULL for the default location.
 SessionLog *slog_open(const char *dir);
+
+// Reopen an existing journal for appending and rebuild its record index.
+// Returns NULL when the file cannot be read; /resume then keeps the current
+// session instead of half-switching.
+SessionLog *slog_open_path(const char *path);
 void slog_close(SessionLog *l);
 
 const char *slog_path(const SessionLog *l);
 int slog_count(const SessionLog *l);
+
+// Directory used by slog_open(NULL). Returns 0 and fills `out` when the
+// location can be resolved; /sessions lists the *.jsonl files there.
+int slog_default_dir(char *out, size_t cap);
+
+// Read-only summary for /sessions: number of complete records and a copy of
+// the first record's text (malloc'd, may be NULL). Does not modify the file.
+int slog_peek(const char *path, int *count, char **first_text);
 
 // Append one message. Returns 0 on success; a failed journal is closed so the
 // caller can disable paging instead of retrying forever.

@@ -121,7 +121,64 @@ int main(void) {
     }
     check(slog_count(l) == n + 2, "large record counted once");
 
+    char saved[600];
+    snprintf(saved, sizeof saved, "%s", slog_path(l));
     slog_close(l);
+
+    // /sessions reads a file without opening it for writing.
+    int peek_n = 0;
+    char *peek_first = NULL;
+    check(slog_peek(saved, &peek_n, &peek_first) == 0 && peek_n == n + 2 &&
+          peek_first && !strcmp(peek_first, "plain"),
+          "peek counts records and returns the first text");
+    free(peek_first);
+
+    // /resume reopens the same file and keeps appending after it.
+    SessionLog *lr = slog_open_path(saved);
+    check(lr != NULL && slog_count(lr) == n + 2, "open_path rebuilds the index");
+    if (lr) {
+        char *a = NULL, *b = NULL;
+        int read_ok = slog_read(lr, n + 1, &a, &b) == 0 && a && b && !strcmp(b, "after big");
+        free(a);
+        free(b);
+        int app_ok = slog_append(lr, "user", "resumed") == 0;
+        a = b = NULL;
+        int tail_ok = slog_read(lr, n + 2, &a, &b) == 0 && a && b && !strcmp(b, "resumed");
+        free(a);
+        free(b);
+        check(read_ok && app_ok && tail_ok && slog_count(lr) == n + 3,
+              "open_path keeps offsets and appends");
+        slog_close(lr);
+    }
+
+    // A crash between write() and the newline leaves a torn tail. The index
+    // must stop before it, and open_path must cut it so the next append is a
+    // whole record again.
+    char torn[600];
+    snprintf(torn, sizeof torn, "%s/torn.jsonl", dir);
+    FILE *tf = fopen(torn, "w");
+    if (tf) {
+        fputs("{\"role\":\"user\",\"content\":\"one\"}\n", tf);
+        fputs("{\"role\":\"assistant\",\"content\":\"torn", tf);
+        fclose(tf);
+        int tn = 0;
+        char *first = NULL;
+        check(slog_peek(torn, &tn, &first) == 0 && tn == 1,
+              "peek ignores a torn final line");
+        free(first);
+        SessionLog *lt = slog_open_path(torn);
+        int fix_ok = 0;
+        if (lt) {
+            char *x = NULL, *y = NULL;
+            fix_ok = slog_count(lt) == 1 &&
+                     slog_append(lt, "assistant", "two") == 0 &&
+                     slog_read(lt, 1, &x, &y) == 0 && x && y && !strcmp(y, "two");
+            free(x);
+            free(y);
+            slog_close(lt);
+        }
+        check(fix_ok, "open_path truncates a torn tail before appending");
+    }
 
     // A fresh journal in the same directory gets its own name.
     SessionLog *l2 = slog_open(dir);
