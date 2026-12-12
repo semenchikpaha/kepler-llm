@@ -13,7 +13,9 @@ re-encoding the whole tail. This drives the real chat over piped stdin with
    prefill and removes the stale snapshot instead of restoring wrong state;
 4. a session that exits with throttled saves still writes the final snapshot
    on exit, so the next /resume does not prefill a tail;
-5. `KLLM_CHAT_SNAP=0` keeps the journal but writes no snapshot at all.
+5. `KLLM_CHAT_SNAP=0` keeps the journal but writes no snapshot at all;
+6. the journal gets a private `.meta` (model, ctx); `/sessions` shows it and
+   `/resume` warns when the current window is different.
 
 Needs a model, so it is a local check:
 
@@ -87,6 +89,28 @@ def main():
               "snapshot written next to the journal")
         mode = stat.S_IMODE(os.stat(snap).st_mode) if os.path.exists(snap) else -1
         check(mode == 0o600, f"snapshot is private (mode {mode:o})")
+
+        meta = journal + ".meta"
+        check(os.path.exists(meta), "meta written next to the journal")
+        mode = stat.S_IMODE(os.stat(meta).st_mode) if os.path.exists(meta) else -1
+        check(mode == 0o600, f"meta is private (mode {mode:o})")
+        if os.path.exists(meta):
+            with open(meta, encoding="utf-8") as f:
+                mb = f.read()
+            check("ctx=2048" in mb and "model=" in mb, "meta names model and ctx")
+            check(os.path.basename(model) in mb, "meta records the model file")
+
+        rc, out = run_chat(model, logs, conf, "/sessions\n/exit\n")
+        check("ctx2048" in out, "/sessions shows model and ctx")
+
+        # A different window warns but still resumes by prefill/snapshot.
+        conf2 = os.path.join(td, "chat-1024.conf")
+        with open(conf2, "w", encoding="utf-8") as f:
+            f.write("ctx 1024\nn_predict 8\ntemp 0\nstats off\n")
+        rc, out = run_chat(
+            model, logs, conf2, f"/resume {journal}\n/exit\n")
+        check("[resume: saved with ctx 2048, now 1024]" in out,
+              "resume warns about a different ctx")
 
         rc, out = run_chat(
             model, logs, conf,

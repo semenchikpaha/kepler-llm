@@ -27,6 +27,7 @@
 #include <dirent.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <pthread.h>
 
 #ifndef KEPLER_VERSION
@@ -207,6 +208,8 @@ static int resume_session(Chat *c, char *arg);
 static void snapshot_save(Chat *c);
 static void snapshot_maybe_save(Chat *c);
 static void snapshot_forget(Chat *c);
+static void model_short_name(const char *path, char *out, size_t cap);
+static void journal_meta_write(Chat *c);
 static void mouse_set(int on);
 
 // ---- MCP servers -----------------------------------------------------------
@@ -1630,6 +1633,7 @@ static void history_open(Chat *c) {
     if (page >= 2 && page <= 5000) c->page = page;
     c->paged = 0;
     c->view_end = slog_count(c->log);
+    journal_meta_write(c);
 }
 
 static void history_close(Chat *c) {
@@ -1679,6 +1683,73 @@ static void history_after_scroll(Chat *c, int dir) {
     }
 }
 
+// ---- journal metadata ------------------------------------------------------
+
+// A tiny key=value file beside the journal: which model and window produced
+// it. /sessions prints it, /resume warns when the current model or window is
+// different (which explains a refused tail or an ignored snapshot). Journals
+// written before this file existed simply show nothing.
+
+typedef struct {
+    char model[PATH_MAX];
+    int ctx;
+    char version[32];
+} JournalMeta;
+
+static char *meta_path_for(const char *journal) {
+    if (!journal || !*journal) return NULL;
+    size_t n = strlen(journal) + 6;
+    char *p = malloc(n);
+    if (p) snprintf(p, n, "%s.meta", journal);
+    return p;
+}
+
+static int journal_meta_read(const char *journal, JournalMeta *m) {
+    memset(m, 0, sizeof *m);
+    m->ctx = -1;
+    char *p = meta_path_for(journal);
+    if (!p) return -1;
+    FILE *f = fopen(p, "r");
+    free(p);
+    if (!f) return -1;
+    char line[PATH_MAX + 40];
+    while (fgets(line, sizeof line, f)) {
+        char *e = line + strlen(line);
+        while (e > line && (e[-1] == '\n' || e[-1] == '\r')) *--e = 0;
+        if (!strncmp(line, "model=", 6))
+            snprintf(m->model, sizeof m->model, "%s", line + 6);
+        else if (!strncmp(line, "ctx=", 4))
+            m->ctx = atoi(line + 4);
+        else if (!strncmp(line, "version=", 8))
+            snprintf(m->version, sizeof m->version, "%s", line + 8);
+    }
+    fclose(f);
+    return 0;
+}
+
+static void journal_meta_write(Chat *c) {
+    if (!c->log) return;
+    char *p = meta_path_for(slog_path(c->log));
+    if (!p) return;
+    char model[PATH_MAX];
+    snprintf(model, sizeof model, "%s", c->model ? c->model : "");
+    char *nl = strchr(model, '\n');   // one field per line, so no newlines
+    if (nl) *nl = 0;
+    // 0600 from the first byte: the model path can name a private checkpoint.
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        FILE *f = fdopen(fd, "w");
+        if (f) {
+            fprintf(f, "version=%s\nmodel=%s\nctx=%d\n",
+                    KEPLER_VERSION, model, rt_n_ctx(c->rt));
+            fclose(f);
+        } else {
+            close(fd);
+        }
+    }
+    free(p);
+}
+
 // ---- saved sessions: /sessions and /resume -------------------------------
 
 typedef struct {
@@ -1686,6 +1757,7 @@ typedef struct {
     time_t mtime;
     int msgs;
     long snap_mb;                // 0 when there is no resume snapshot
+    char tag[64];                // "Qwen3.5-4B ctx2048" from the .meta file
     char preview[96];
 } SessionEntry;
 
@@ -1746,6 +1818,7 @@ static int session_list(SessionEntry **out) {
             cap = nc;
         }
         SessionEntry *s = &v[n];
+        memset(s, 0, sizeof *s);
         snprintf(s->path, sizeof s->path, "%s", path);
         s->mtime = st.st_mtime;
         s->msgs = msgs;
@@ -1754,6 +1827,15 @@ static int session_list(SessionEntry **out) {
         if (snprintf(kv, sizeof kv, "%s.kv", path) < (int)sizeof kv &&
             stat(kv, &ks) == 0 && S_ISREG(ks.st_mode) && ks.st_size > 0)
             s->snap_mb = (long)((ks.st_size + 1048575) / 1048576);
+        JournalMeta jm;
+        if (journal_meta_read(path, &jm) == 0) {
+            char mn[40] = "";
+            if (jm.model[0]) model_short_name(jm.model, mn, sizeof mn);
+            if (jm.ctx > 0)
+                snprintf(s->tag, sizeof s->tag, "%s ctx%d", mn, jm.ctx);
+            else
+                snprintf(s->tag, sizeof s->tag, "%s", mn);
+        }
         session_preview(s->preview, sizeof s->preview, first);
         free(first);
         n++;
@@ -1786,10 +1868,11 @@ static void sessions_command(Chat *c) {
         char kvm[20] = "";
         if (v[i].snap_mb > 0)
             snprintf(kvm, sizeof kvm, "  kv %ldM", v[i].snap_mb);
-        chat_log("  %2d) %04d-%02d-%02d %02d:%02d  %5d %s%s  %s\n",
+        chat_log("  %2d) %04d-%02d-%02d %02d:%02d  %5d %s%s%s%s  %s\n",
                  i + 1, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
                  tm.tm_hour, tm.tm_min, v[i].msgs,
-                 trc("msgs", "сообщ."), kvm, v[i].preview);
+                 trc("msgs", "сообщ."), kvm,
+                 v[i].tag[0] ? "  " : "", v[i].tag, v[i].preview);
     }
     if (n > 20) chat_log("  ... %d %s\n", n - 20, trc("more", "ещё"));
     chat_log("[%s]\n", trc("resume with /resume N or /resume PATH",
@@ -2051,10 +2134,28 @@ static int resume_session(Chat *c, char *arg) {
     }
     int n = slog_count(l);
     int ctx = rt_n_ctx(c->rt);
+    JournalMeta jm;
+    int have_meta = journal_meta_read(path, &jm) == 0;
+    if (have_meta) {
+        if (jm.ctx > 0 && jm.ctx != ctx)
+            chat_log("[resume: %s %d, %s %d]\n",
+                     trc("saved with ctx", "сохранена с ctx"), jm.ctx,
+                     trc("now", "сейчас"), ctx);
+        if (jm.model[0] && c->model && strcmp(jm.model, c->model)) {
+            char a[48], b[48];
+            model_short_name(jm.model, a, sizeof a);
+            model_short_name(c->model, b, sizeof b);
+            if (strcmp(a, b))
+                chat_log("[resume: %s %s, %s %s]\n",
+                         trc("saved with", "сохранена с"), a,
+                         trc("now", "сейчас"), b);
+        }
+    }
     if (n <= 0) {
         if (c->log) slog_close(c->log);
         ctx_clear(c);
         c->log = l;
+        if (!have_meta) journal_meta_write(c);
         c->view_end = 0;
         c->paged = 0;
         history_render(c);
@@ -2112,6 +2213,7 @@ static int resume_session(Chat *c, char *arg) {
     if (c->log) slog_close(c->log);
     ctx_clear(c);
     c->log = l;
+    if (!have_meta) journal_meta_write(c);
     for (int i = got - keep; i < got; i++)
         hist_add(c, m[i].role, m[i].text);
 
