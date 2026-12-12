@@ -17,6 +17,7 @@
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 // Last load/session failure, for callers that do not read stderr (libkepler).
 static char g_rt_error[256];
@@ -669,8 +670,13 @@ int rt_snapshot_save(const RtSnap *s, const char *path) {
     char *tmp = malloc(plen + 32);
     if (!tmp) return -1;
     snprintf(tmp, plen + 32, "%s.tmp.%ld", path, (long)getpid());
-    FILE *f = fopen(tmp, "wb");
-    if (!f) { free(tmp); return -1; }
+    // 0600 up front: a snapshot carries the token history of the conversation.
+    // mkstemp-style permissions matter here, so do not rely on the umask.
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) { free(tmp); return -1; }
+    (void)fchmod(fd, 0600);
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); remove(tmp); free(tmp); return -1; }
     if (fwrite(&h, sizeof h, 1, f) != 1) goto fail;
     uint64_t sum = 0xcbf29ce484222325ull;
     if (snap_put(f, s->hist, (size_t)s->n * sizeof(int), &sum) ||

@@ -14,6 +14,7 @@
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 static int compare(const float *a, const float *b, int n, double *cos_out) {
     double dot = 0, na = 0, nb = 0;
@@ -180,7 +181,11 @@ int main(int argc, char **argv) {
             // no temp behind, so a torn/partial cache can never survive.
             char tpath[sizeof tmp + 32];
             snprintf(tpath, sizeof tpath, "%s.tmp.%ld", tmp, (long)getpid());
+            unlink(tmp);   // let rt_snapshot_save create it, not mkstemp
             if (disk_ok && rt_snapshot_save(snap, tmp) != 0) disk_ok = 0;
+            struct stat st;
+            if (disk_ok && (stat(tmp, &st) != 0 || (st.st_mode & 0777) != 0600))
+                disk_ok = 0;
             if (disk_ok) {
                 RtSnap *again = rt_snapshot_load(rt, tmp);
                 if (!again || rt_snapshot_len(again) != h) disk_ok = 0;

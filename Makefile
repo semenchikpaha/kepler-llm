@@ -369,6 +369,10 @@ serve-tools-test: all
 chat-soak: all
 	$(PY) tests/test_chat_soak.py "$(MODEL)" $(TURNS)
 
+# /resume from a journal plus the KV snapshot beside it. Local only.
+chat-snapshot-test: all
+	$(PY) tests/test_chat_snapshot.py "$(MODEL)"
+
 # Long-run HTTP soak: many generations against one server process.
 serve-soak: all
 	$(PY) tests/test_serve_soak.py "$(MODEL)" $(REQS)
@@ -465,6 +469,7 @@ test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_session_log
 	./tests/test_mcp
 	$(PY) tests/test_chat_compact.py "$(MODEL)"
+	$(PY) tests/test_chat_snapshot.py "$(MODEL)"
 	KLLM_MODEL="$(MODEL)" ./tests/test_config
 	./tests/test_sampler
 	./tests/test_embed "$(MODEL)"

@@ -143,6 +143,12 @@ typedef struct {
     int page;                    // records per scrollback page
     int paged;                   // view is not the live tail
     int repl;                    // the interactive loop is running
+
+    // snapshot of the KV/recurrent state next to the journal, so a later
+    // /resume can skip most of the prefill
+    int snap_off;                // disabled by env, CPU-only or write errors
+    int snap_fail;               // consecutive failed saves
+    int turn_no, snap_turn;      // completed turns vs. the last saved snapshot
 } Chat;
 
 enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
@@ -198,6 +204,9 @@ static void mode_bind(Chat *c) {
 static void hist_clear(Chat *c);
 static void sessions_command(Chat *c);
 static int resume_session(Chat *c, char *arg);
+static void snapshot_save(Chat *c);
+static void snapshot_maybe_save(Chat *c);
+static void snapshot_forget(Chat *c);
 static void mouse_set(int on);
 
 // ---- MCP servers -----------------------------------------------------------
@@ -1251,6 +1260,10 @@ static int handle_cmd(Chat *c, char *line) {
     if (!strcmp(cmd, "exit") || !strcmp(cmd, "quit")) return 1;
     else if (!strcmp(cmd, "help")) help();
     else if (!strcmp(cmd, "reset") || !strcmp(cmd, "clear")) {
+        // The KV no longer follows the journal, so a saved snapshot would
+        // never match a later /resume of this file.
+        snapshot_forget(c);
+        c->snap_off = 1;
         ctx_clear(c);
         chat_log("[context reset]\n");
     } else if (!strcmp(cmd, "compact")) {
@@ -1672,6 +1685,7 @@ typedef struct {
     char path[PATH_MAX];
     time_t mtime;
     int msgs;
+    long snap_mb;                // 0 when there is no resume snapshot
     char preview[96];
 } SessionEntry;
 
@@ -1735,6 +1749,11 @@ static int session_list(SessionEntry **out) {
         snprintf(s->path, sizeof s->path, "%s", path);
         s->mtime = st.st_mtime;
         s->msgs = msgs;
+        char kv[PATH_MAX + 4];
+        struct stat ks;
+        if (snprintf(kv, sizeof kv, "%s.kv", path) < (int)sizeof kv &&
+            stat(kv, &ks) == 0 && S_ISREG(ks.st_mode) && ks.st_size > 0)
+            s->snap_mb = (long)((ks.st_size + 1048575) / 1048576);
         session_preview(s->preview, sizeof s->preview, first);
         free(first);
         n++;
@@ -1764,10 +1783,13 @@ static void sessions_command(Chat *c) {
     for (int i = 0; i < n && i < 20; i++) {
         struct tm tm;
         localtime_r(&v[i].mtime, &tm);
-        chat_log("  %2d) %04d-%02d-%02d %02d:%02d  %5d %s  %s\n",
+        char kvm[20] = "";
+        if (v[i].snap_mb > 0)
+            snprintf(kvm, sizeof kvm, "  kv %ldM", v[i].snap_mb);
+        chat_log("  %2d) %04d-%02d-%02d %02d:%02d  %5d %s%s  %s\n",
                  i + 1, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
                  tm.tm_hour, tm.tm_min, v[i].msgs,
-                 trc("msgs", "сообщ."), v[i].preview);
+                 trc("msgs", "сообщ."), kvm, v[i].preview);
     }
     if (n > 20) chat_log("  ... %d %s\n", n - 20, trc("more", "ещё"));
     chat_log("[%s]\n", trc("resume with /resume N or /resume PATH",
@@ -1784,9 +1806,11 @@ static void resume_free(ResumeMsg *m, int n) {
 // Newest `max` records that fit `budget` bytes, returned in chronological
 // order. A lone oversized last message is still kept: dropping it would make
 // /resume silently lose the answer the user is looking at.
-static int resume_load(SessionLog *l, int n, int max, size_t budget, ResumeMsg *out) {
+static int resume_load(SessionLog *l, int n, int max, size_t budget,
+                       ResumeMsg *out, int *full) {
     int got = 0;
     size_t bytes = 0;
+    if (full) *full = 0;
     for (int i = n - 1; i >= 0 && got < max; i--) {
         char *r = NULL, *t = NULL;
         if (slog_read(l, i, &r, &t) != 0) { free(r); free(t); break; }
@@ -1809,6 +1833,10 @@ static int resume_load(SessionLog *l, int n, int max, size_t budget, ResumeMsg *
         memmove(out, out + drop, sizeof *out * (size_t)(got - drop));
         got -= drop;
     }
+    // "Full" means this is the whole journal, not a tail cut by the message
+    // cap, the byte budget or a leading tool result. Only then does the live
+    // KV correspond to the journal's first token and a snapshot make sense.
+    if (full) *full = !drop && got == n;
     return got;
 }
 
@@ -1860,6 +1888,120 @@ static char *render_resume(Chat *c, const ResumeMsg *m, int n) {
         while (l > 0 && out[l - 1] == '\n') out[--l] = 0;
     }
     return out;
+}
+
+// ---- per-session KV snapshot ---------------------------------------------
+
+// The snapshot lives beside the journal: chat-....jsonl -> chat-....jsonl.kv.
+// It is a prefix of the token stream, not a copy of the transcript, so it is
+// only useful together with that exact journal file.
+static char *snap_path_for(const char *journal) {
+    if (!journal || !*journal) return NULL;
+    size_t n = strlen(journal) + 4;
+    char *p = malloc(n);
+    if (p) snprintf(p, n, "%s.kv", journal);
+    return p;
+}
+
+static void snapshot_save(Chat *c) {
+    if (c->snap_off || !c->log) return;
+    const char *e = getenv("KLLM_CHAT_SNAP");
+    if (e && (*e == '0' || *e == 'n' || *e == 'N')) { c->snap_off = 1; return; }
+    RtSnap *s = rt_snapshot(c->rt);
+    if (!s) return;              // CPU-only or OOM: prefill still works
+    char *p = snap_path_for(slog_path(c->log));
+    int rc = p ? rt_snapshot_save(s, p) : -1;
+    free(p);
+    rt_snapshot_free(s);
+    if (rc == 0) { c->snap_fail = 0; c->snap_turn = c->turn_no; return; }
+    if (++c->snap_fail >= 2) {
+        c->snap_off = 1;
+        chat_log("[snapshot: %s]\n", trc("disabled after write errors",
+                                          "отключён после ошибок записи"));
+    }
+}
+
+// A snapshot of a long 4B context is tens of megabytes, so rewriting it after
+// every turn would dominate a slow disk. Save the first turns (a short session
+// is the common way to test /resume), then every few turns; the process also
+// saves once on exit. A crash in between only costs a tail prefill, which is
+// exactly the no-snapshot path.
+static int snap_every_n(void) {
+    const char *v = getenv("KLLM_CHAT_SNAP_EVERY");
+    int n = v && *v ? atoi(v) : 4;
+    if (n < 1) n = 1;
+    if (n > 50) n = 50;
+    return n;
+}
+
+static void snapshot_maybe_save(Chat *c) {
+    if (c->snap_off || !c->log) return;
+    int every = snap_every_n();
+    if (c->turn_no > 2 && c->turn_no - c->snap_turn < every) return;
+    snapshot_save(c);
+}
+
+static void snapshot_forget(Chat *c) {
+    char *p = c->log ? snap_path_for(slog_path(c->log)) : NULL;
+    if (p) remove(p);
+    free(p);
+}
+
+// Rebuild the token ids the live session had after the last kept turn.
+//
+// The live path never encodes one long transcript: the first turn is encoded
+// with the system prompt, every later user/tool turn is encoded as
+// "\n" + chat_prompt_mode(...), and the assistant text is fed token by token
+// followed by EOS. Encoding the whole rendered prompt in one call tokenizes
+// the seams differently (a lone newline after <|im_end|> may merge or not), so
+// the KV snapshot would never match a multi-turn journal. Mirror the per-turn
+// pieces here; the model sees the same text, in the same chunking.
+static int resume_ids_chunked(Chat *c, const ResumeMsg *m, int keep,
+                              int *ids, int cap) {
+    if (!m || keep <= 0 || !ids || cap <= 0) return -1;
+    if (!m[0].role || strcmp(m[0].role, "user")) return -1;  // window seam
+    c->mode_dirty = 0;
+    int k = 0;
+    for (int i = 0; i < keep; ) {
+        const char *role = m[i].role ? m[i].role : "user";
+        char *piece = NULL;
+        if (!strcmp(role, "assistant")) {
+            size_t l = strlen(m[i].text ? m[i].text : "");
+            piece = malloc(l + 1);
+            if (!piece) return -1;
+            memcpy(piece, m[i].text ? m[i].text : "", l + 1);
+            i++;
+        } else if (!strcmp(role, "tool")) {
+            // Consecutive results share one envelope, as make_tool_prompt
+            // does in the live loop.
+            int j = i;
+            while (j < keep && m[j].role && !strcmp(m[j].role, "tool")) j++;
+            ChatMsg *tm = calloc((size_t)(j - i), sizeof *tm);
+            if (!tm) return -1;
+            for (int t = i; t < j; t++) {
+                tm[t - i].role = "tool";
+                tm[t - i].content = m[t].text ? m[t].text : "";
+            }
+            piece = make_tool_prompt(c, tm, j - i);
+            free(tm);
+            if (!piece) return -1;
+            i = j;
+        } else {
+            piece = make_turn_prompt(c, m[i].text ? m[i].text : "", i == 0);
+            if (!piece) return -1;
+            i++;
+        }
+        int n = rt_encode(c->rt, piece, ids + k, cap - k);
+        free(piece);
+        if (n < 0) return -1;
+        k += n;
+        if (!strcmp(role, "assistant")) {
+            int e = rt_eos(c->rt);
+            if (e < 0 || k >= cap) return -1;
+            ids[k++] = e;
+        }
+    }
+    return k;
 }
 
 static int resume_session(Chat *c, char *arg) {
@@ -1924,7 +2066,8 @@ static int resume_session(Chat *c, char *arg) {
     size_t budget = ctx > 0 ? (size_t)ctx * 3 * 55 / 100 : 16384;
     ResumeMsg *m = calloc((size_t)maxmsgs, sizeof *m);
     if (!m) { slog_close(l); return 0; }
-    int got = resume_load(l, n, maxmsgs, budget, m);
+    int full = 0;
+    int got = resume_load(l, n, maxmsgs, budget, m, &full);
     if (got <= 0) {
         free(m);
         slog_close(l);
@@ -1948,7 +2091,12 @@ static int resume_session(Chat *c, char *arg) {
                    !strcmp(m[got - keep].role, "tool")) keep--;
         }
     }
+    // Prefer the per-turn chunking of the live session, so a snapshot can
+    // match; fall back to the single-render ids when the window starts on
+    // an assistant message or the model has no EOS token.
+    int kc = k > 0 ? resume_ids_chunked(c, m + (got - keep), keep, ids, ctx) : -1;
     free(prompt);
+    if (kc > 0) k = kc;
     if (k <= 0) {
         resume_free(m, got);
         free(m);
@@ -1966,9 +2114,48 @@ static int resume_session(Chat *c, char *arg) {
     c->log = l;
     for (int i = got - keep; i < got; i++)
         hist_add(c, m[i].role, m[i].text);
-    int rc = rt_prefill(c->rt, ids, k);
+
+    // Restore the KV/recurrent prefix saved by the process that last used
+    // this journal. A snapshot may be older than the tail (it is taken after
+    // a whole turn), so it only has to be a prefix of the re-encoded prompt.
+    // A tail window that is not the whole journal cannot correspond to the
+    // journal's first token, so it neither restores nor overwrites a snapshot.
+    int full_window = full && keep == got;
+    int rc = -1, from_snap = 0;
+    char *kp = full_window ? snap_path_for(path) : NULL;
+    RtSnap *snap = kp ? rt_snapshot_load(c->rt, kp) : NULL;
+    free(kp);
+    if (snap) {
+        int sl = rt_snapshot_match(snap, ids, k);
+        if (sl > 0 && rt_restore(c->rt, snap) == 0) {
+            if (sl < k) {
+                if (rt_prefill(c->rt, ids + sl, k - sl) == 0) {
+                    rc = 0;
+                    from_snap = sl;
+                } else {
+                    rt_reset(c->rt);
+                }
+            } else {
+                rc = 0;
+                from_snap = sl;
+            }
+        }
+        // A stale or incompatible file only costs disk; drop it so the next
+        // turn writes a clean one.
+        if (from_snap == 0) snapshot_forget(c);
+        rt_snapshot_free(snap);
+    }
+    if (rc != 0) rc = rt_prefill(c->rt, ids, k);
+
     c->started = rc == 0;
     c->mode_dirty = 0;
+    // The journal changed, so snapshots are meaningful again even if an
+    // earlier /reset or compaction had turned them off in this process. A
+    // truncated window keeps them off: the live KV starts mid-journal, and
+    // saving it would only clobber the full-journal snapshot on disk.
+    c->snap_off = !full_window;
+    c->snap_fail = 0;
+    c->snap_turn = c->turn_no;
     c->view_end = n;
     c->paged = 0;
     history_render(c);
@@ -1978,7 +2165,14 @@ static int resume_session(Chat *c, char *arg) {
     if (rc != 0)
         chat_log("[resume: %s]\n", trc("journal loaded, but context prefill failed",
                                        "журнал загружен, но контекст не собран"));
-    chat_log("[resumed %s: %d msgs, %d kept, %d tokens]\n", path, n, keep, k);
+    if (from_snap > 0 && from_snap < k)
+        chat_log("[resumed %s: %d msgs, %d kept, %d tokens, snapshot %d + %d]\n",
+                 path, n, keep, k, from_snap, k - from_snap);
+    else if (from_snap > 0)
+        chat_log("[resumed %s: %d msgs, %d kept, %d tokens, snapshot]\n",
+                 path, n, keep, k);
+    else
+        chat_log("[resumed %s: %d msgs, %d kept, %d tokens]\n", path, n, keep, k);
     return 1;
 }
 
@@ -2970,6 +3164,7 @@ static int approve_tool(Chat *c, int idx, const char *name) {
 // the reply so a tool call can be rendered as a card instead of raw markup.
 static void run_turn(Chat *c, const char *line) {
     history_live(c);
+    c->turn_no++;
     warn_budget(c);
     int ctx = rt_n_ctx(c->rt), pos = rt_pos(c->rt);
     int compact = c->force_compact;
@@ -2981,10 +3176,15 @@ static void run_turn(Chat *c, const char *line) {
     if (compact && !c->raw && c->n_hist > 0) {
         int after = 0;
         pre = compact_build(c, line, &after);
-        if (pre)
+        if (pre) {
             chat_log("[context compacted: %d -> %d tokens, %d messages in summary]\n",
                      pos, after, c->summary_upto);
-        else
+            // Compaction replaces the journal's originals with a summary in
+            // the live KV, so a KV snapshot can no longer be matched against
+            // a /resume rebuilt from the journal tail.
+            snapshot_forget(c);
+            c->snap_off = 1;
+        } else
             chat_log("[context compaction did not fit; using the full prompt]\n");
     }
     if (!pre) pre = make_turn_prompt(c, line, !c->started);
@@ -3134,6 +3334,9 @@ static void run_turn(Chat *c, const char *line) {
 
     if (ui_on()) cui_break(g_cui);
     print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
+    // Let a later /resume restore this exact prefix instead of re-prefilling
+    // the whole tail. Failure is not fatal: prefill remains the fallback.
+    snapshot_maybe_save(c);
     free(pre);
     mouse_set(c->cfg.mouse);
 }
@@ -3192,6 +3395,9 @@ static void repl(Chat *c) {
         g_intr = 0;
         free(line);
     }
+    // Throttled saves leave the newest turns unsnapshotted; a clean exit is
+    // the best moment to write the final state. A no-op when nothing changed.
+    if (c->log && !c->snap_off && c->turn_no != c->snap_turn) snapshot_save(c);
     term_restore();
     if (g_cui) { cui_free(g_cui); g_cui = NULL; }
 }
