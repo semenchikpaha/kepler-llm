@@ -48,7 +48,7 @@ void chatc_defaults(ChatConfig *c) {
     c->repeat_penalty = 1.05f;
     c->repeat_last = 64;
     c->n_predict = 1024;
-    c->max_steps = 8;
+    c->max_steps = 0;
     c->compact = 1;
     c->compact_pct = 90;
     c->mcp = 1;
@@ -151,7 +151,7 @@ static int set_kv(ChatConfig *c, const char *key, const char *val) {
     } else if (!strcmp(key, "allow_tools")) {
         return parse_bool(val, &c->allow_tools);
     } else if (!strcmp(key, "max_steps")) {
-        return parse_int(val, 1, &c->max_steps);
+        return parse_int(val, 0, &c->max_steps);
     } else if (!strcmp(key, "compact")) {
         return parse_bool(val, &c->compact);
     } else if (!strcmp(key, "compact_pct")) {

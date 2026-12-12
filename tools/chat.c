@@ -9,9 +9,11 @@
 #include "chat_ui.h"
 #include "lineedit.h"
 #include "mcp.h"
+#include "remote.h"
 #include "runtime.h"
 #include "session_log.h"
 #include "think.h"
+#include "tool_guard.h"
 #include "config.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,6 +105,7 @@ static int chat_log(const char *fmt, ...) {
 
 typedef struct {
     Runtime *rt;
+    Remote *rem;                 // non-NULL: tokens come from a llama.cpp server
     SampleParams sp;
     int greedy, raw_greedy, think, raw, stats_on, show_all, npred, ctx;
     char *sys, *model;
@@ -119,7 +122,8 @@ typedef struct {
     McpSet *mcp;                 // configured MCP servers (stdio or HTTP)
     ChatTool *tools_owned;       // local + MCP declarations, rebuilt on /mode
     int allow_tools;             // --allow-tools: no approval prompt
-    int max_steps;               // tool rounds per user turn
+    int max_steps;               // hard ceiling on tool rounds; 0 = no ceiling
+    ToolGuard *guard;            // repeated-call detector, reset per user turn
     unsigned approved;           // tools the user allowed for this session
     ChatConfig cfg;              // settings file values (system + user)
 
@@ -153,6 +157,19 @@ typedef struct {
 } Chat;
 
 enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
+
+// Model identity and context size come from either the local runtime or the
+// remote engine. Keeping the two behind helpers avoids a second code path for
+// every status line and limit check.
+static int chat_ctx(const Chat *c) {
+    return c->rem ? remote_ctx(c->rem) : (c->rt ? rt_n_ctx(c->rt) : 0);
+}
+static int chat_pos(const Chat *c) {
+    return c->rem ? remote_pos(c->rem) : (c->rt ? rt_pos(c->rt) : 0);
+}
+static const char *chat_backend(const Chat *c) {
+    return c->rem ? "remote" : (c->rt && rt_gpu_active(c->rt) ? "gpu" : "cpu");
+}
 
 static const char *mode_name(int m) {
     return m == MODE_AGENT ? "agent" : m == MODE_PLAN ? "plan" : "chat";
@@ -366,7 +383,7 @@ static void chat_apply_cfg(Chat *c) {
     c->sp.min_p = g->min_p;
     c->sp.repeat_penalty = g->repeat_penalty;
     c->sp.repeat_last = g->repeat_last;
-    if (g->seed_set) { c->sp.seed = g->seed; rt_seed(c->rt, g->seed); }
+    if (g->seed_set) { c->sp.seed = g->seed; if (c->rt) rt_seed(c->rt, g->seed); }
     c->npred = g->n_predict;
     c->think = g->think;
     c->stats_on = g->stats;
@@ -406,7 +423,7 @@ static void usage(const char *a0) {
         "      --raw            no chat template\n"
         "      --mode M         chat | agent | plan (default chat)\n"
         "      --allow-tools    run tools without asking (agent mode; scripts)\n"
-        "      --max-steps N    tool rounds per turn (default 8)\n"
+        "      --max-steps N    hard ceiling on tool rounds per turn (default 0 = no ceiling)\n"
         "      --settings       open the settings panel and exit (no model needed)\n"
         "      --lang en|ru     interface language (also stored in chat.conf)\n"
         "      --repl           force the interactive loop even without a TTY\n"
@@ -551,7 +568,8 @@ static void hist_drop_prefix(Chat *c, int n) {
 // Drop the live context and everything derived from it. Settings and the
 // loaded model stay. Used by /reset, /sys and the end of the session.
 static void ctx_clear(Chat *c) {
-    rt_reset(c->rt);
+    if (c->rem) remote_reset(c->rem);
+    else rt_reset(c->rt);
     c->started = 0;
     c->mode_dirty = 0;
     hist_clear(c);
@@ -570,8 +588,8 @@ static void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, dou
     c->turns++;
     if (!c->stats_on) return;
 
-    size_t per = rt_kv_bytes_per_token(c->rt);
-    int pos = rt_pos(c->rt), ctx = rt_n_ctx(c->rt);
+    size_t per = c->rem ? 0 : rt_kv_bytes_per_token(c->rt);
+    int pos = chat_pos(c), ctx = chat_ctx(c);
     char msg[1024];
     int n = snprintf(msg, sizeof msg,
         "[stats] \xe2\x86\x91%d tok \xc2\xb7 %.1f t/s \xc2\xb7 "
@@ -584,7 +602,7 @@ static void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, dou
     if (ttfb >= 0 && n > 0 && (size_t)n < sizeof msg)
         snprintf(msg + n, sizeof msg - (size_t)n,
                  "\nfirst token %.0f ms \xc2\xb7 %s",
-                 ttfb, rt_gpu_active(c->rt) ? "gpu" : "cpu");
+                 ttfb, chat_backend(c));
     if (ui_on()) cui_note(g_cui, CUI_STATS, "%s", msg);
     else fprintf(stderr, "%s\n", msg);
 }
@@ -631,19 +649,99 @@ static const char *marker_find(const char *s) {
     return best;
 }
 
+// Shared token-to-screen state. The local decoder hands over one token at a
+// time; the remote engine hands over arbitrary pieces, but the filtering
+// (think blocks, held-back tool markup) must be identical so the agent loop
+// and transcript behave the same on both engines.
+typedef struct {
+    Chat *c;
+    int stream, hold_markup, stream_done, in_think;
+    int first_piece;
+    char *as; size_t an, ac;
+    size_t out_n;
+} Out;
+
+static void out_piece(Out *o, const char *piece, int pn) {
+    if (pn <= 0) return;
+    Chat *c = o->c;
+    if (o->stream && !o->first_piece) {
+        o->first_piece = 1;
+        ui_thinking_stop();              // prefill is over, tokens start now
+    }
+    if (think_is_open(piece, pn)) {
+        o->in_think = 1;
+        return;
+    }
+    if (think_is_close(piece, pn)) {
+        o->in_think = 0;
+        return;
+    }
+    if (o->in_think && !c->show_all) {
+        if (c->think) ui_stream(CUI_THINK, piece, (size_t)pn);
+        return;
+    }
+    if (o->an + (size_t)pn + 1 > o->ac) {
+        size_t nc = (o->an + (size_t)pn + 1) * 2;
+        char *p = realloc(o->as, nc);
+        if (!p) return;
+        o->as = p;
+        o->ac = nc;
+    }
+    memcpy(o->as + o->an, piece, (size_t)pn);
+    o->an += (size_t)pn;
+    o->as[o->an] = 0;
+
+    if (o->stream && o->hold_markup) {
+        // Stream the text up to a marker; once one appears, keep the rest
+        // for the parser so the call renders as a card.
+        const char *mk = marker_find(o->as + o->out_n);
+        if (mk) {
+            if ((size_t)(mk - o->as) > o->out_n) {
+                ui_write_out(o->as + o->out_n, (size_t)(mk - o->as) - o->out_n);
+                o->out_n = (size_t)(mk - o->as);
+            }
+            o->hold_markup = 0;
+            o->stream_done = 1;
+        } else {
+            size_t safe = o->an - marker_suffix_len(o->as, o->an);
+            if (safe > o->out_n) {
+                ui_write_out(o->as + o->out_n, safe - o->out_n);
+                o->out_n = safe;
+            }
+        }
+    } else if (o->stream && !o->stream_done) {
+        ui_write_out(piece, (size_t)pn);
+        o->out_n = o->an;
+    }
+}
+
+// Finish streaming: release a held-back tail that turned out to be plain text.
+static char *out_finish(Out *o, size_t *shown) {
+    if (o->stream && o->hold_markup && !o->stream_done &&
+        o->as && o->an > o->out_n) {
+        ui_write_out(o->as + o->out_n, o->an - o->out_n);
+        o->out_n = o->an;
+    }
+    *shown = o->out_n;
+    ui_thinking_stop();
+    if (!o->as) {
+        o->as = malloc(1);
+        if (o->as) o->as[0] = 0;
+    }
+    return o->as;
+}
+
 static int generate(Chat *c, const char *pre, int close_msg, int stream,
                     int hold_markup, char **asst, size_t *shown,
                     int *ptok, double *pms, int *gtok, double *gms, double *ttfb) {
     double t_all = now_ms();             // Enter -> first token, includes prefill
-    size_t out_n = 0;                    // bytes already streamed
     *shown = 0;
     if (feed_text(c->rt, pre, ptok, pms)) { ui_thinking_stop(); return -1; }
 
-    char *as = NULL; size_t an = 0, ac = 0;
-    int gen = 0, stream_done = 0;
+    Out o = { c, stream, hold_markup, 0, c->think, 0, NULL, 0, 0, 0 };
+    int gen = 0;
     double t0 = now_ms(), first = -1, last_foot = 0;
     int tok;
-    int in_think = c->think;  // при think=true открывающий тег уже в промпте
     while (c->npred <= 0 || gen < c->npred) {   // <=0: until EOS/context
         if (g_intr) break;
         // --greedy only lowers the temperature to 0, so the repetition penalty
@@ -654,52 +752,8 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
         char piece[512];
         if (rt_is_eog(c->rt, tok)) break;
         int pn = rt_piece(c->rt, tok, piece, (int)sizeof piece);
-        if (first < 0) {
-            first = kllm_dt_ms(t_all);
-            if (stream) ui_thinking_stop();   // prefill is over, tokens start now
-        }
-        if (pn > 0) {
-            if (think_is_open(piece, pn)) {
-                in_think = 1;
-            } else if (think_is_close(piece, pn)) {
-                in_think = 0;
-            } else if (in_think && !c->show_all) {
-                if (c->think) ui_stream(CUI_THINK, piece, (size_t)pn);
-            } else {
-                if (an + (size_t)pn + 1 > ac) {
-                    ac = (an + (size_t)pn + 1) * 2;
-                    as = realloc(as, ac);
-                }
-                if (as) {
-                    memcpy(as + an, piece, (size_t)pn); an += (size_t)pn; as[an] = 0;
-                    if (stream && hold_markup) {
-                        // Stream the text up to a marker; once one appears, keep
-                        // the rest for the parser so the call renders as a card.
-                        const char *mk = marker_find(as + out_n);
-                        if (mk) {
-                            if ((size_t)(mk - as) > out_n) {
-                                ui_write_out(as + out_n, (size_t)(mk - as) - out_n);
-                                out_n = (size_t)(mk - as);
-                            }
-                            // The call itself must go to the parser, not the
-                            // screen. Latch both flags: later pieces of the
-                            // message belong to the call and must not stream.
-                            hold_markup = 0;
-                            stream_done = 1;
-                        } else {
-                            size_t safe = an - marker_suffix_len(as, an);
-                            if (safe > out_n) {
-                                ui_write_out(as + out_n, safe - out_n);
-                                out_n = safe;
-                            }
-                        }
-                    } else if (stream && !stream_done) {
-                        ui_write_out(piece, (size_t)pn);
-                        out_n = an;     // everything up to here is on screen
-                    }
-                }
-            }
-        }
+        if (first < 0) first = kllm_dt_ms(t_all);
+        out_piece(&o, piece, pn);
         gen++;
         if (ui_on() && first >= 0) {
             double now = now_ms();
@@ -713,21 +767,57 @@ static int generate(Chat *c, const char *pre, int close_msg, int stream,
     *gms = kllm_dt_ms(t0);
     *gtok = gen;
     *ttfb = first;
-    if (stream && hold_markup && !stream_done && as && an > out_n) {
-        // Held-back tail was not a tool marker after all.
-        ui_write_out(as + out_n, an - out_n);
-        out_n = an;
-    }
-    *shown = out_n;
-    ui_thinking_stop();
+    *asst = out_finish(&o, shown);
     if (ui_on()) ui_footer_update(gen, *gms > 0 ? 1000.0 * gen / *gms : 0.0);
-    if (!as) { as = malloc(1); if (as) as[0] = 0; }
-    *asst = as;
 
     if (close_msg) {
         int e = rt_eos(c->rt);
         if (e >= 0 && rt_pos(c->rt) < rt_n_ctx(c->rt)) rt_feed(c->rt, e);
     }
+    return 0;
+}
+
+static int remote_sink(void *ud, const char *piece, size_t n) {
+    out_piece(ud, piece, (int)n);
+    return 0;
+}
+
+// Same contract as generate(), but the prompt chunk and the reply live in the
+// engine's own sequence. remote_generate appends <|im_end|> itself, so the
+// close_msg flag is implicit.
+static int generate_remote(Chat *c, const char *pre, int stream, int hold_markup,
+                           char **asst, size_t *shown,
+                           int *ptok, double *pms, int *gtok, double *gms,
+                           double *ttfb) {
+    double t0 = now_ms();
+    size_t out_n = 0;
+    *shown = 0;
+    Out o = { c, stream, hold_markup, 0, c->think, 0, NULL, 0, 0, 0 };
+    char err[256] = "";
+    char *raw = NULL;
+    int pt = 0, gt = 0;
+    double ppm = 0, ggm = 0, tf = -1;
+    float temp = (c->greedy || c->raw_greedy) ? 0.0f : c->sp.temp;
+    int rc = remote_generate(c->rem, pre, c->npred, temp, c->sp.top_k,
+                             c->sp.top_p, c->sp.min_p, c->sp.repeat_penalty,
+                             c->sp.repeat_last, c->sp.seed, remote_sink, &o,
+                             &raw, &pt, &gt, &ppm, &ggm, &tf, err, sizeof err);
+    free(raw);
+    double wall = kllm_dt_ms(t0);
+    if (rc) {
+        out_finish(&o, &out_n);           // keep whatever already streamed
+        free(o.as);
+        ui_thinking_stop();
+        if (err[0]) chat_log("[engine: %s]\n", err);
+        return -1;
+    }
+    // The server reports prompt/predicted timings in ms. Fall back to wall
+    // time so the stats line stays meaningful with a server that omits them.
+    if (ppm <= 0) ppm = wall;
+    if (ggm <= 0) ggm = wall;
+    *ptok = pt; *pms = ppm; *gtok = gt; *gms = ggm; *ttfb = tf;
+    *asst = out_finish(&o, shown);
+    if (ui_on()) ui_footer_update(gt, ggm > 0 ? 1000.0 * gt / ggm : 0.0);
     return 0;
 }
 
@@ -967,6 +1057,7 @@ static int compact_keep_from(const Chat *c, size_t budget) {
 }
 
 static int compact_tokens(Chat *c, const char *text) {
+    if (c->rem) return remote_token_count(c->rem, text);
     int ctx = rt_n_ctx(c->rt);
     if (ctx <= 0) return -1;
     int *ids = malloc(sizeof(int) * (size_t)ctx);
@@ -980,9 +1071,9 @@ static int compact_tokens(Chat *c, const char *text) {
 // prefill it, and commit the new digest. Returns NULL when nothing fits (the
 // caller then falls back to the normal prompt). `after` is the new token count.
 static char *compact_build(Chat *c, const char *user, int *after) {
-    int ctx = rt_n_ctx(c->rt);
+    int ctx = chat_ctx(c);
     if (ctx <= 0) return NULL;
-    int before = rt_pos(c->rt);
+    int before = chat_pos(c);
     size_t keep_bytes = (size_t)ctx * 4 * 35 / 100;
     size_t sum_bytes = (size_t)ctx * 4 * 15 / 100;
     if (keep_bytes < 256) keep_bytes = 256;
@@ -1007,7 +1098,8 @@ static char *compact_build(Chat *c, const char *user, int *after) {
             hist_drop_prefix(c, keep_from);
             c->summary_upto = 0;
             c->compactions++;
-            rt_reset(c->rt);
+            if (c->rem) remote_set_history(c->rem, out);
+            else rt_reset(c->rt);
             c->started = 1;
             c->mode_dirty = 0;
             if (after) *after = n;
@@ -1030,7 +1122,7 @@ static char *compact_build(Chat *c, const char *user, int *after) {
 // current turn, before the next boundary is reached.
 static void trim_tool_results(Chat *c, char **res, int n) {
     if (n <= 0) return;
-    int ctx = rt_n_ctx(c->rt), pos = rt_pos(c->rt);
+    int ctx = chat_ctx(c), pos = chat_pos(c);
     if (ctx <= 0) return;
     int reserve = ctx / 10;
     if (reserve < 64) reserve = 64;
@@ -1430,7 +1522,7 @@ static int handle_cmd(Chat *c, char *line) {
         c->sp.repeat_last = atoi(arg); chat_log("[repeat_last=%d]\n", c->sp.repeat_last);
     } else if (!strcmp(cmd, "seed")) {
         c->sp.seed = strtoull(arg, NULL, 10);
-        rt_seed(c->rt, c->sp.seed);
+        if (c->rt) rt_seed(c->rt, c->sp.seed);
         chat_log("[seed=%llu]\n", (unsigned long long)c->sp.seed);
     } else if (!strcmp(cmd, "think")) {
         c->think = !strcmp(arg, "on") || !strcmp(arg, "1");
@@ -1746,7 +1838,7 @@ static void journal_meta_write(Chat *c) {
         FILE *f = fdopen(fd, "w");
         if (f) {
             fprintf(f, "version=%s\nmodel=%s\nctx=%d\n",
-                    KEPLER_VERSION, model, rt_n_ctx(c->rt));
+                    KEPLER_VERSION, model, chat_ctx(c));
             fclose(f);
         } else {
             close(fd);
@@ -2147,7 +2239,7 @@ static char *snap_path_for(const char *journal) {
 }
 
 static void snapshot_save(Chat *c) {
-    if (c->snap_off || !c->log) return;
+    if (c->snap_off || !c->log || c->rem) return;   // remote has no local KV
     const char *e = getenv("KLLM_CHAT_SNAP");
     if (e && (*e == '0' || *e == 'n' || *e == 'N')) { c->snap_off = 1; return; }
     if (!c->cfg.snap) return;
@@ -2179,7 +2271,7 @@ static int snap_every_n(const Chat *c) {
 }
 
 static void snapshot_maybe_save(Chat *c) {
-    if (c->snap_off || !c->log || !c->cfg.snap) return;
+    if (c->snap_off || !c->log || !c->cfg.snap || c->rem) return;
     int every = snap_every_n(c);
     if (c->turn_no > 2 && c->turn_no - c->snap_turn < every) return;
     snapshot_save(c);
@@ -2249,6 +2341,10 @@ static int resume_ids_chunked(Chat *c, const ResumeMsg *m, int keep,
 }
 
 static int resume_session(Chat *c, char *arg) {
+    if (c->rem) {
+        chat_log("[resume: not available with a remote engine; use /reset]\n");
+        return 0;
+    }
     if (!*arg) {
         chat_log("[usage: /resume N|PATH   (see /sessions)]\n");
         return 0;
@@ -2916,7 +3012,7 @@ static const SRow g_srows[] = {
     { "greedy",      "greedy sampling",      "жадная выборка",    3, 0, 0, 0, 0, 0, 0 },
     { "stats",       "stats line",           "строка статистики", 3, 0, 0, 0, 0, 0, 0 },
     { "allow_tools", "tools without asking", "инструменты без спроса", 3, 0, 0, 0, 0, 0, 0 },
-    { "max_steps",   "tool rounds per turn", "раундов инструментов", 2, 0, 0, 0, 1, 64, 1 },
+    { "max_steps",   "tool rounds per turn", "раундов инструментов", 2, 0, 0, 0, 0, 1000000, 1 },
     { "compact",     "auto-compact context", "автосжатие контекста", 3, 0, 0, 0, 0, 0, 0 },
     { "compact_pct", "compact at % of ctx",  "сжатие при % контекста", 2, 0, 0, 0, 50, 99, 5 },
     { "mcp",         "MCP tools (stdio/HTTP)", "MCP-инструменты (stdio/HTTP)", 3, 0, 0, 0, 0, 0, 0 },
@@ -3091,6 +3187,7 @@ static int key_timeout(unsigned char *c, int ms) {
 typedef struct {
     char name[256];
     char path[1024];
+    char note[160];
     unsigned long long size;
 } PickModel;
 
@@ -3115,6 +3212,7 @@ static int pick_scan(const char *dir, const char *current) {
                 size_t n = strlen(e->d_name);
                 if (n < 6 || strcmp(e->d_name + n - 5, ".gguf")) continue;
                 PickModel *m = &g_pick[g_pick_n];
+                memset(m, 0, sizeof *m);
                 snprintf(m->name, sizeof m->name, "%s", e->d_name);
                 m->name[n - 5] = 0;
                 snprintf(m->path, sizeof m->path, "%s/%s", dir, e->d_name);
@@ -3126,17 +3224,49 @@ static int pick_scan(const char *dir, const char *current) {
         }
     }
     qsort(g_pick, (size_t)g_pick_n, sizeof g_pick[0], cmp_pick);
+    // Engines on this machine appear next to the local files. They are
+    // discovered by probing the usual llama.cpp ports, so a running server is
+    // usable without a flag; the list is capped and unreachable ports cost
+    // only a failed connect.
+    {
+        RemoteInfo ri[16];
+        int nr = remote_scan(ri, 16);
+        for (int i = 0; i < nr && g_pick_n < MAX_PICK_MODELS; i++) {
+            PickModel *m = &g_pick[g_pick_n++];
+            memset(m, 0, sizeof *m);
+            const char *b = strrchr(ri[i].model, '/');
+            b = b ? b + 1 : ri[i].model;
+            size_t bn = strlen(b);
+            if (bn > 5 && !strcmp(b + bn - 5, ".gguf")) bn -= 5;
+            if (bn) snprintf(m->name, sizeof m->name, "%.*s", (int)bn, b);
+            else snprintf(m->name, sizeof m->name, "llama.cpp engine");
+            snprintf(m->path, sizeof m->path, "%s", ri[i].url);
+            // Drop the scheme so the note names the endpoint, not the URL form.
+            const char *hostport = strstr(ri[i].url, "://");
+            hostport = hostport ? hostport + 3 : ri[i].url;
+            snprintf(m->note, sizeof m->note, "%s \xc2\xb7 ctx %d",
+                     hostport, ri[i].ctx);
+        }
+    }
     if (current && *current) {
         int found = 0;
         for (int i = 0; i < g_pick_n; i++)
             if (!strcmp(g_pick[i].path, current)) { found = 1; break; }
         if (!found && g_pick_n < MAX_PICK_MODELS) {
             memmove(&g_pick[1], &g_pick[0], sizeof g_pick[0] * (size_t)g_pick_n);
+            memset(&g_pick[0], 0, sizeof g_pick[0]);
             snprintf(g_pick[0].path, sizeof g_pick[0].path, "%s", current);
-            const char *b = strrchr(current, '/');
-            snprintf(g_pick[0].name, sizeof g_pick[0].name, "%s", b ? b + 1 : current);
-            char *dot = strrchr(g_pick[0].name, '.');
-            if (dot && dot != g_pick[0].name) *dot = 0;
+            int cur_engine = !strncmp(current, "llama://", 8) ||
+                             !strncmp(current, "http://", 7) ||
+                             !strncmp(current, "https://", 8);
+            if (cur_engine) {
+                snprintf(g_pick[0].name, sizeof g_pick[0].name, "%s", current);
+            } else {
+                const char *b = strrchr(current, '/');
+                snprintf(g_pick[0].name, sizeof g_pick[0].name, "%s", b ? b + 1 : current);
+                char *dot = strrchr(g_pick[0].name, '.');
+                if (dot && dot != g_pick[0].name) *dot = 0;
+            }
             struct stat st;
             g_pick[0].size = stat(current, &st) == 0 ? (unsigned long long)st.st_size : 0;
             g_pick_n++;
@@ -3146,8 +3276,12 @@ static int pick_scan(const char *dir, const char *current) {
         const PickModel *m = &g_pick[i];
         g_pick_cmd[i].name = m->name;
         g_pick_cmd[i].desc = NULL;
-        snprintf(g_pick_detail[i], sizeof g_pick_detail[i], "%s \xc2\xb7 %.1f GB",
-                 m->path, m->size / 1000000000.0);
+        if (m->note[0])
+            snprintf(g_pick_detail[i], sizeof g_pick_detail[i], "%s \xc2\xb7 %s",
+                     m->path, m->note);
+        else
+            snprintf(g_pick_detail[i], sizeof g_pick_detail[i], "%s \xc2\xb7 %.1f GB",
+                     m->path, m->size / 1000000000.0);
         g_pick_cmd[i].detail = g_pick_detail[i];
     }
     return g_pick_n;
@@ -3225,8 +3359,12 @@ static int model_picker(Chat *c, char *out, size_t cap) {
     }
     if (!ui_on() || !g_raw_on) {
         chat_log("[models in %s]\n", c->model_dir[0] ? c->model_dir : "~/models");
-        for (int i = 0; i < n; i++)
-            chat_log("  %2d) %s\n", i + 1, g_pick[i].name);
+        for (int i = 0; i < n; i++) {
+            if (g_pick[i].note[0])
+                chat_log("  %2d) %s  (%s)\n", i + 1, g_pick[i].name, g_pick[i].note);
+            else
+                chat_log("  %2d) %s\n", i + 1, g_pick[i].name);
+        }
         chat_log("[use /model PATH to choose one]\n");
         return 0;
     }
@@ -3428,8 +3566,9 @@ static int approve_tool(Chat *c, int idx, const char *name) {
 static void run_turn(Chat *c, const char *line) {
     history_live(c);
     c->turn_no++;
+    tool_guard_reset(c->guard);
     warn_budget(c);
-    int ctx = rt_n_ctx(c->rt), pos = rt_pos(c->rt);
+    int ctx = chat_ctx(c), pos = chat_pos(c);
     int compact = c->force_compact;
     if (!compact && c->cfg.compact && !c->raw && ctx > 0 && pos > 0 &&
         pos >= ctx * c->cfg.compact_pct / 100)
@@ -3469,8 +3608,12 @@ static void run_turn(Chat *c, const char *line) {
         // Release the mouse while tokens stream: the terminal's own wheel
         // scrollback keeps working and no reports pile up in the input buffer.
         mouse_set(0);
-        if (generate(c, pre, !c->raw, 1, hold_markup, &asst, &shown,
-                     &pt, &pms, &gt, &gms, &tf)) {
+        int grc = c->rem
+            ? generate_remote(c, pre, 1, hold_markup, &asst, &shown,
+                              &pt, &pms, &gt, &gms, &tf)
+            : generate(c, pre, !c->raw, 1, hold_markup, &asst, &shown,
+                       &pt, &pms, &gt, &gms, &tf);
+        if (grc) {
             chat_log("[error: context full? use /reset]\n");
             free(asst); free(pre);
             if (ui_on()) cui_break(g_cui);
@@ -3525,6 +3668,7 @@ static void run_turn(Chat *c, const char *line) {
             chat_log("[out of memory]\n");
             break;
         }
+        int loop_stop = 0;
         for (int i = 0; i < tc.n; i++) {
             const char *name = tc.v[i].name ? tc.v[i].name : "";
             char *sum = agent_tool_summary(name, tc.v[i].args);
@@ -3532,7 +3676,29 @@ static void run_turn(Chat *c, const char *line) {
             int ti = tool_index(c, name);
             char *res = NULL;
             int ok = 0;
-            if (ti < 0) {
+            const char *cached = NULL;
+            int cached_ok = 0;
+            char *gnote = NULL;
+            ToolGuardAction ga = tool_guard_begin(c->guard, name,
+                                                  tc.v[i].args ? tc.v[i].args : "",
+                                                  &cached, &cached_ok, &gnote);
+            if (ga == TOOL_GUARD_STOP) {
+                loop_stop = 1;
+                res = gnote ? gnote : strdup("ERROR: repeated tool call");
+                gnote = NULL;
+                ui_tool_line("\xe2\x9c\x97 repeated call; stopping the turn");
+            } else if (ga == TOOL_GUARD_REUSE) {
+                size_t rn = cached ? strlen(cached) : 0;
+                size_t nn = gnote ? strlen(gnote) : 0;
+                res = malloc(rn + nn + 1);
+                if (res) {
+                    if (rn) memcpy(res, cached, rn);
+                    if (nn) memcpy(res + rn, gnote, nn);
+                    res[rn + nn] = 0;
+                }
+                ok = cached_ok;
+                ui_tool_line("\xe2\x86\xbb cached result");
+            } else if (ti < 0) {
                 // A mode that did not offer the tool must not run it.
                 size_t need = strlen(name) + 64;
                 res = malloc(need);
@@ -3547,23 +3713,37 @@ static void run_turn(Chat *c, const char *line) {
                 ok = mcp_call(c->mcp, name, tc.v[i].args, &res) == 0;
             }
             if (!res) res = strdup("ERROR: tool returned no result.");
-            if (ok) {
-                ui_tool_line("\xe2\x9c\x93 ok");
-            } else {
-                char one[160];
-                size_t n = 0;
-                const char *e = res ? res : "";
-                while (e[n] && n + 1 < sizeof one && e[n] != '\n') { one[n] = e[n]; n++; }
-                one[n] = 0;
-                ui_tool_line("\xe2\x9c\x97 %s", one[0] ? one : "failed");
+            if (ga == TOOL_GUARD_RUN)
+                tool_guard_finish(c->guard, name, tc.v[i].args ? tc.v[i].args : "",
+                                  res, ok);
+            free(gnote);
+            if (ga == TOOL_GUARD_RUN || ga == TOOL_GUARD_REUSE) {
+                if (ok) {
+                    if (ga == TOOL_GUARD_REUSE) ui_tool_line("\xe2\x9c\x93 ok");
+                    else ui_tool_line("\xe2\x9c\x93 ok");
+                } else {
+                    char one[160];
+                    size_t n = 0;
+                    const char *e = res ? res : "";
+                    while (e[n] && n + 1 < sizeof one && e[n] != '\n') { one[n] = e[n]; n++; }
+                    one[n] = 0;
+                    ui_tool_line("\xe2\x9c\x97 %s", one[0] ? one : "failed");
+                }
             }
             free(sum);
             results[nres++] = res;
         }
         chat_tool_calls_free(&tc);
 
+        if (loop_stop) {
+            for (int i = 0; i < nres; i++) free(results[i]);
+            free(results); free(tmsgs);
+            chat_log("[agent stopped: repeated tool call with no progress]\n");
+            break;
+        }
+
         rounds++;
-        int stop_after = g_intr || rounds >= c->max_steps;
+        int stop_after = g_intr || (c->max_steps > 0 && rounds >= c->max_steps);
         if (stop_after) {
             if (g_intr) {
                 chat_log("[interrupted]\n");
@@ -3605,6 +3785,14 @@ static void run_turn(Chat *c, const char *line) {
 }
 
 static void model_short_name(const char *path, char *out, size_t cap) {
+    // An engine handle has no filename worth showing: keep host:port whole,
+    // otherwise the URL's "//" and the port's dots mangle it into "127.0.0".
+    if (path && (!strncmp(path, "llama://", 8) || !strncmp(path, "http://", 7) ||
+                 !strncmp(path, "https://", 8))) {
+        const char *hp = strstr(path, "://");
+        snprintf(out, cap, "%s", hp ? hp + 3 : path);
+        return;
+    }
     const char *b = path ? strrchr(path, '/') : NULL;
     b = b ? b + 1 : (path && *path ? path : "model");
     snprintf(out, cap, "%s", b);
@@ -3626,9 +3814,9 @@ static void repl(Chat *c) {
         g_cui = cui_new();
         char mname[128];
         model_short_name(c->model, mname, sizeof mname);
-        const char *backend = rt_gpu_active(c->rt) ? "gpu" : "cpu";
+        const char *backend = chat_backend(c);
         if (!g_cui || !cui_start(g_cui, KEPLER_VERSION, mname, backend,
-                                 mode_name(c->mode), rt_n_ctx(c->rt))) {
+                                 mode_name(c->mode), chat_ctx(c))) {
             g_ui_failed = 1;
             term_restore();
             tty = 0;
@@ -3641,7 +3829,7 @@ static void repl(Chat *c) {
 
     if (!tty) {
         chat_log("kepler-llm chat (%s, ctx %d, mode %s). /help for commands, /exit to quit.\n",
-               rt_gpu_active(c->rt) ? "gpu" : "cpu", rt_n_ctx(c->rt), mode_name(c->mode));
+               chat_backend(c), chat_ctx(c), mode_name(c->mode));
     }
     for (;;) {
         if (!tty) chat_log("\n");
@@ -3720,7 +3908,7 @@ int main(int argc, char **argv) {
     snprintf(c.model_dir, sizeof c.model_dir, "%s", kc.model_dir);
     sp_defaults(&c.sp);
     c.mode = MODE_CHAT;
-    c.max_steps = 8;
+    c.max_steps = 0;
     c.cmode = CHAT_MODE_QWEN;
     c.cfg = cfg;
     c.sp.temp = kc.temp;
@@ -3781,7 +3969,7 @@ int main(int argc, char **argv) {
             i++;
         }
         else if (!strcmp(a, "--allow-tools"))                   { c.allow_tools = 1; }
-        else if (!strcmp(a, "--max-steps"))                     { c.max_steps = atoi(v); if (c.max_steps < 1) c.max_steps = 8; i++; }
+        else if (!strcmp(a, "--max-steps"))                     { c.max_steps = atoi(v); if (c.max_steps < 0) c.max_steps = 0; i++; }
         else if (!strcmp(a, "--repl"))                          { repl_forced = 1; }
         else if (!strcmp(a, "--settings"))                      { settings_only = 1; }
         else if (!strcmp(a, "--lang")) {
@@ -3835,7 +4023,10 @@ int main(int argc, char **argv) {
         snprintf(c.cfg.model, sizeof c.cfg.model, "%s", picked);
         chatc_save(&c.cfg);            // remember the choice for the next start
     }
-    if (ctx <= 0) {
+    int is_engine = !strncmp(model, "llama://", 8) ||
+                    !strncmp(model, "http://", 7) ||
+                    !strncmp(model, "https://", 8);
+    if (!is_engine && ctx <= 0) {
         const char *gl = getenv("KLLM_GPU_LAYERS");
         if (gl && *gl) kc.n_gpu_layers = atoi(gl);
         kc.ctx = 0;
@@ -3843,22 +4034,38 @@ int main(int argc, char **argv) {
         ctx = kc.ctx;
     }
 
-    c.rt = rt_new(model, ctx);
-    if (!c.rt) { fprintf(stderr, "failed to load model\n"); return 1; }
-    install_sigint();          // after driver init, which may reset handlers
-    agent_tools_set_interrupt(&g_intr);
-    c.model = strdup(model);
-    c.ctx = ctx;
-    c.sys = sys ? strdup(sys) : NULL;
-    rt_seed(c.rt, c.sp.seed);
-
-    // Detect the model's own dialect once, exactly like serve does.
-    c.cmode = CHAT_MODE_GENERIC;
-    {
+    c.guard = tool_guard_new();
+    if (is_engine) {
+        char rerr[256] = "";
+        c.rem = remote_open(model, rerr, sizeof rerr);
+        if (!c.rem) {
+            fprintf(stderr, "chat: cannot use engine %s: %s\n", model,
+                    rerr[0] ? rerr : "unreachable");
+            return 1;
+        }
+        remote_set_interrupt(&g_intr);
+        c.ctx = remote_ctx(c.rem);       // the server owns the real window
+        c.cmode = CHAT_MODE_QWEN;        // remote prompts are ChatML
+    } else {
+        c.rt = rt_new(model, ctx);
+        if (!c.rt) { fprintf(stderr, "failed to load model\n"); return 1; }
+        c.ctx = ctx;
+        // Detect the model's own dialect once, exactly like serve does.
+        c.cmode = CHAT_MODE_GENERIC;
         ChatMsg probe[1] = { { "user", "hi" } };
         char pb[4096];
         if (rt_chat_prompt(c.rt, probe, 1, pb, sizeof pb, 0) > 0)
             c.cmode = chat_detect_mode(pb);
+    }
+    install_sigint();          // after driver init, which may reset handlers
+    agent_tools_set_interrupt(&g_intr);
+    c.model = strdup(model);
+    c.sys = sys ? strdup(sys) : NULL;
+    if (c.rt) rt_seed(c.rt, c.sp.seed);
+
+    if (is_engine && c.raw) {
+        fprintf(stderr, "chat: --raw is not available with a remote engine; using ChatML\n");
+        c.raw = 0;
     }
 
     if (c.raw && c.think) {
@@ -3890,8 +4097,12 @@ int main(int argc, char **argv) {
         int pt = 0, gt = 0; double pms = 0, gms = 0, ttfb = -1;
         char *asst = NULL;
         size_t shown = 0;
-        if (generate(&c, pre, 1, 1, 0, &asst, &shown,
-                     &pt, &pms, &gt, &gms, &ttfb)) {
+        int grc = c.rem
+            ? generate_remote(&c, pre, 1, 0, &asst, &shown,
+                              &pt, &pms, &gt, &gms, &ttfb)
+            : generate(&c, pre, 1, 1, 0, &asst, &shown,
+                       &pt, &pms, &gt, &gms, &ttfb);
+        if (grc) {
             fprintf(stderr, "generation failed (context full?)\n");
             exit_code = 1;
         } else {
@@ -3910,6 +4121,8 @@ int main(int argc, char **argv) {
     free(c.tools_owned);
     mcp_close(c.mcp);
     free(c.sys); free(c.model);
+    tool_guard_free(c.guard);
+    remote_close(c.rem);
     rt_free(c.rt);
     return exit_code;
 }

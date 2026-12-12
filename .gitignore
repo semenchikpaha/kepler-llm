@@ -81,5 +81,6 @@ tests/test_chat_ui
 tests/test_session_log
 tests/test_mcp
 tests/test_jstr
+tests/test_tool_guard
 tests/test_kepler_cpp
 tools/fuzz_jstr
