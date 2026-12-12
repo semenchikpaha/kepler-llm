@@ -431,6 +431,7 @@ MCP-серверы, автосжатие контекста, сериализа�
 | `KLLM_GBATCH=1/0` | форс GPU-батча prefill |
 | `KLLM_CPU_ACCURATE=1` | точный int16-путь CPU GEMV |
 | `KLLM_CPU_NO_SIMD=1` | скалярный путь CPU dot (без SSE4.1/SSSE3) |
+| `KLLM_THP=1` | `MADV_HUGEPAGE` на mmap весов (на i3-3217U эффекта не дал) |
 | `KLLM_HEADER_TIMEOUT=N` | сколько всего секунд даётся на чтение HTTP-заголовков (30) |
 | `KLLM_BODY_TIMEOUT=N` | сколько всего секунд даётся на чтение тела HTTP (120) |
 | `KLLM_HEAD_Q4=1` | Q4_0-копия tied LM-головы (opt-in, −137 МБ VRAM) |

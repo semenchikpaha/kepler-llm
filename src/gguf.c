@@ -94,6 +94,13 @@ int gguf_open(GgufFile *g, const char *path) {
             void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
             if (p != MAP_FAILED) {
                 g->data = p; g->size = (size_t)st.st_size; g->mmapped = 1;
+                // Opt-in: the weights are read in long sequential passes, so
+                // 2 MB pages could cut TLB misses. Measured neutral on the
+                // i3-3217U (0.8B and 4B, decode and prefill unchanged), so
+                // this stays off unless KLLM_THP=1 asks for it.
+                const char *thp = getenv("KLLM_THP");
+                if (thp && (*thp == '1' || *thp == 'y' || *thp == 'Y'))
+                    madvise(p, (size_t)st.st_size, MADV_HUGEPAGE);
                 qf_mapped_note(p, (size_t)st.st_size);
                 last_map = p; last_map_len = (size_t)st.st_size;
             }
