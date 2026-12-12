@@ -92,7 +92,7 @@ def main():
         return 0
 
     port = free_port()
-    env = dict(os.environ)
+    env = dict(os.environ, KLLM_PREFIX_DIR="off")
     err = tempfile.NamedTemporaryFile(
         prefix="kepler-serve-soak-", suffix=".log", delete=False, mode="w+")
     proc = subprocess.Popen(

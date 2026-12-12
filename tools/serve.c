@@ -25,6 +25,8 @@
 #include <stdarg.h>
 #include <math.h>
 #include <limits.h>
+#include <sys/stat.h>
+#include <dirent.h>
 
 #ifndef PORT
 #define PORT 11434
@@ -58,6 +60,121 @@ static void snap_set(RtSnap *s) {
     if (!path || !*path || !on || *on == '0' || *on == 'n' || *on == 'N') return;
     if (rt_snapshot_save(s, path))
         fprintf(stderr, "serve: snapshot save %s failed\n", path);
+}
+
+// ---- disk prefix cache -----------------------------------------------------
+//
+// KLLM_PREFIX_DIR (or --prefix-cache DIR) keeps the KV state at the end of
+// the system block: the system message plus the tool schemas. A new
+// conversation that starts with the same block restores that state instead
+// of re-encoding it, and the file survives a server restart. Names are
+// content-addressed by (model, ctx, block text); loading verifies the model
+// fingerprint and the exact token history, so a stale or colliding file just
+// falls back to a normal prefill.
+
+static const char *g_model_file;     // path from --model, part of the cache key
+static char g_pfx_dir[PATH_MAX];     // "" = prefix cache disabled
+
+static uint64_t fnv1a(uint64_t h, const void *p, size_t n) {
+    const unsigned char *s = p;
+    for (size_t i = 0; i < n; i++) { h ^= s[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+
+// Byte offset where the first user turn starts: everything before it is the
+// part shared by every conversation with these system/tools.
+static int prefix_cut(const char *text) {
+    if (!text || !*text) return 0;
+    const char *hit = !strncmp(text, "<|im_start|>", 12)
+                          ? strstr(text, "<|im_start|>user\n")
+                          : strstr(text, "user: ");
+    return hit && hit > text ? (int)(hit - text) : 0;
+}
+
+// Leading tokens of `ids` that belong to the prefix. Encoding the bytes alone
+// can differ from the full render at the seam; the common part is what is
+// guaranteed to be identical for the next conversation too.
+static int prefix_tokens(Runtime *rt, const char *text, int cut,
+                         const int *ids, int n) {
+    char *pre = malloc((size_t)cut + 1);
+    int *pi = malloc(sizeof(int) * (size_t)n);
+    if (!pre || !pi) { free(pre); free(pi); return 0; }
+    memcpy(pre, text, (size_t)cut);
+    pre[cut] = 0;
+    int sn = rt_encode(rt, pre, pi, n);
+    free(pre);
+    if (sn <= 0) { free(pi); return 0; }
+    int l = 0;
+    while (l < sn && l < n && pi[l] == ids[l]) l++;
+    free(pi);
+    return l;
+}
+
+// Default location: $XDG_CACHE_HOME/kepler/prefix (or ~/.cache/...). A value
+// of off/0/none disables the cache, anything else overrides the directory.
+static void prefix_cache_init(void) {
+    const char *e = getenv("KLLM_PREFIX_DIR");
+    if (e && (!*e || !strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "none")))
+        return;
+    if (e && *e) {
+        snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s", e);
+    } else {
+        const char *x = getenv("XDG_CACHE_HOME");
+        if (x && *x)
+            snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s/kepler/prefix", x);
+        else {
+            const char *h = getenv("HOME");
+            snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s/.cache/kepler/prefix",
+                     h && *h ? h : ".");
+        }
+    }
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof tmp, "%s", g_pfx_dir);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        mkdir(tmp, 0700);
+        *p = '/';
+    }
+    mkdir(tmp, 0700);
+}
+
+// Keep the directory bounded: one file per distinct system/tool block, oldest
+// removed first once there are more than `keep`.
+static void prefix_prune(const char *dir, int keep) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct ent { char path[PATH_MAX]; time_t t; };
+    struct ent *v = NULL;
+    int n = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strncmp(e->d_name, "pfx-", 4) != 0) continue;
+        size_t l = strlen(e->d_name);
+        if (l < 3 || strcmp(e->d_name + l - 3, ".kv") != 0) continue;
+        char p[PATH_MAX];
+        struct stat st;
+        if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p) continue;
+        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (n == cap) {
+            int nc = cap ? cap * 2 : 16;
+            struct ent *np = realloc(v, sizeof *v * (size_t)nc);
+            if (!np) break;
+            v = np;
+            cap = nc;
+        }
+        snprintf(v[n].path, sizeof v[n].path, "%s", p);
+        v[n].t = st.st_mtime;
+        n++;
+    }
+    closedir(d);
+    while (n > keep) {
+        int o = 0;
+        for (int i = 1; i < n; i++) if (v[i].t < v[o].t) o = i;
+        remove(v[o].path);
+        v[o] = v[--n];
+    }
+    free(v);
 }
 
 static uint64_t now_ns(void) {
@@ -548,6 +665,45 @@ static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_o
             if (++g_snap_junk >= 2) { rt_snapshot_free(g_snap); g_snap = NULL; g_snap_junk = 0; }
         }
     }
+    // Disk prefix cache: only when the live KV does not already cover the
+    // system block (first request after a restart, or a fresh conversation).
+    const char *pdir = g_pfx_dir[0] ? g_pfx_dir : NULL;
+    int pcut = 0, plen = 0;
+    char ppath[PATH_MAX];
+    ppath[0] = 0;
+    if (pdir && *pdir) {
+        pcut = prefix_cut(text);
+        if (pcut > 0) {
+            plen = prefix_tokens(rt, text, pcut, ids, n);
+            if (plen > 0) {
+                uint64_t h = 0xcbf29ce484222325ull;
+                const char *mf = g_model_file ? g_model_file : "";
+                h = fnv1a(h, mf, strlen(mf));
+                int ctx = rt_n_ctx(rt);
+                h = fnv1a(h, &ctx, sizeof ctx);
+                h = fnv1a(h, text, (size_t)pcut);
+                snprintf(ppath, sizeof ppath, "%s/pfx-%016llx.kv", pdir,
+                         (unsigned long long)h);
+                if (plen > cached) {
+                    struct stat st;
+                    if (stat(ppath, &st) == 0 && S_ISREG(st.st_mode)) {
+                        RtSnap *ps = rt_snapshot_load(rt, ppath);
+                        if (ps) {
+                            int ml = rt_snapshot_match(ps, ids, n);
+                            if (ml > cached && rt_restore(rt, ps) == 0)
+                                cached = ml;
+                            rt_snapshot_free(ps);
+                        } else {
+                            // Torn or from another build: drop it so this
+                            // request can rebuild a good one.
+                            remove(ppath);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    int cached_start = cached;   // tokens already resident when the call began
     if (!cached) rt_reset(rt);
     uint64_t prefill_t0 = now_ns();
     if (g_done) {
@@ -564,6 +720,26 @@ static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_o
     int stable = rt_stable_prompt_tokens(rt, text, ids, n);
     int snap_at = stable, can_snap = 1;
     if (cached > stable) { snap_at = cached; can_snap = 0; }
+    // Populate the disk cache while the next prefill passes the system block.
+    // Only at exactly that boundary: a longer snapshot would not match another
+    // conversation that shares the same system/tools.
+    if (plen > cached && plen < snap_at && ppath[0]) {
+        struct stat st;
+        if (stat(ppath, &st) != 0) {
+            if (rt_prefill(rt, ids + cached, plen - cached)) { free(ids); return -1; }
+            RtSnap *ps = rt_snapshot(rt);
+            if (ps) {
+                if (rt_snapshot_save(ps, ppath))
+                    fprintf(stderr, "serve: prefix cache save %s failed\n", ppath);
+                rt_snapshot_free(ps);
+                int keep = 32;
+                const char *ek = getenv("KLLM_PREFIX_KEEP");
+                if (ek && *ek && atoi(ek) > 0) keep = atoi(ek);
+                prefix_prune(pdir, keep);
+            }
+            cached = plen;
+        }
+    }
     if (snap_at > cached && rt_prefill(rt, ids + cached, snap_at - cached)) { free(ids); return -1; }
     // Keep the start of this prompt for the next request. Taken only under
     // the default single-threaded server (rt_snapshot copies RT state).
@@ -577,7 +753,7 @@ static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_o
     if (n > snap_at && rt_prefill(rt, ids + snap_at, n - snap_at)) { free(ids); return -1; }
     *ids_out = ids;
     gs->n = n;
-    gs->cached = cached;
+    gs->cached = cached_start;
     gs->prefill_ns = now_ns() - prefill_t0;
     return 0;
 }
@@ -1476,6 +1652,9 @@ int main(int argc, char **argv) {
                    "                     use 0.0.0.0 to expose the server on the LAN)\n"
                    "      --config FILE  alternate kepler.conf\n"
                    "      --chat-mode M  tool-call format: auto (default), qwen, json, generic\n"
+                   "      --prefix-cache DIR  keep the system+tools KV state across restarts\n"
+                   "                     (default $XDG_CACHE_HOME/kepler/prefix, 32 files;\n"
+                   "                     KLLM_PREFIX_DIR=off disables it)\n"
                    "  -h, --help         this text\n"
                    "\n"
                    "Endpoints: /api/generate /api/chat /api/embed /v1/chat/completions\n"
@@ -1511,6 +1690,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) { ctx = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--config") && i + 1 < argc) { i++; }
         else if (!strcmp(argv[i], "--chat-mode") && i + 1 < argc) { g_chat_auto = argv[++i]; }
+        else if (!strcmp(argv[i], "--prefix-cache") && i + 1 < argc) { setenv("KLLM_PREFIX_DIR", argv[++i], 1); }
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); return 1; }
     }
 
@@ -1538,6 +1718,8 @@ int main(int argc, char **argv) {
     g_rt = rt_new(model, ctx);
     if (!g_rt) { fprintf(stderr, "serve: failed to load model\n"); return 1; }
     g_ctx = ctx;
+    g_model_file = model;
+    prefix_cache_init();
     const char *base = strrchr(model, '/');
     g_model_name = base ? base + 1 : model;
     if (strcmp(g_chat_auto, "auto")) {
@@ -1554,8 +1736,9 @@ int main(int argc, char **argv) {
 
     int srv = srv_listen(host, port);
     if (srv < 0) { fprintf(stderr, "serve: cannot listen on %s:%d\n", host, port); rt_free(g_rt); return 1; }
-    fprintf(stderr, "serve: model=%s host=%s port=%d ctx=%d backend=%s\n",
-            g_model_name, host, port, ctx, rt_gpu_active(g_rt) ? "gpu" : "cpu");
+    fprintf(stderr, "serve: model=%s host=%s port=%d ctx=%d backend=%s prefix=%s\n",
+            g_model_name, host, port, ctx, rt_gpu_active(g_rt) ? "gpu" : "cpu",
+            g_pfx_dir[0] ? g_pfx_dir : "off");
 
     while (!g_done) {
         struct pollfd pfd = { srv, POLLIN, 0 };

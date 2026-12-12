@@ -151,7 +151,8 @@ def main():
     os.symlink(os.path.abspath(model), weird)
 
     port = free_port()
-    env = dict(os.environ, KLLM_HEADER_TIMEOUT="1", KLLM_BODY_TIMEOUT="2")
+    env = dict(os.environ, KLLM_HEADER_TIMEOUT="1", KLLM_BODY_TIMEOUT="2",
+               KLLM_PREFIX_DIR="off")
     proc = subprocess.Popen(
         [os.path.join(ROOT, "tools", "serve"), "-m", weird,
          "--port", str(port), "--ctx", "256"],

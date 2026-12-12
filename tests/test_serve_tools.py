@@ -120,7 +120,7 @@ def main():
     # A small context and no GPU: the test needs the tool path, not speed, and
     # a 2 GB card cannot hold the 4B weights twice while another server runs.
     # --port N runs the checks against an already loaded server instead.
-    env = dict(os.environ, KLLM_GPU_LAYERS="0")
+    env = dict(os.environ, KLLM_GPU_LAYERS="0", KLLM_PREFIX_DIR="off")
     srv = subprocess.Popen(
         [os.path.join(ROOT, "tools/serve"), "--model", model, "--port", str(port),
          "--ctx", os.environ.get("KLLM_TEST_CTX", "2048")] + sys.argv[2:],

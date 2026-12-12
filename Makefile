@@ -357,6 +357,7 @@ pull-test: tools/kepler
 serve-test: all
 	$(PY) tests/test_serve_http.py "$(MODEL)"
 	$(PY) tests/test_serve_snapshot.py "$(MODEL)"
+	$(PY) tests/test_serve_prefix_cache.py "$(MODEL)"
 
 # Tool calling on a real checkpoint (slow: a few generations on the GPU).
 # Pass an already loaded server with SERVE_PORT to skip the second copy of

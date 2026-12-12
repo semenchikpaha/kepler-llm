@@ -101,6 +101,7 @@ def wait_ready(port, proc, timeout=120.0):
 
 def start(model, port, env_extra):
     env = dict(os.environ, **env_extra)
+    env.setdefault("KLLM_PREFIX_DIR", "off")
     return subprocess.Popen(
         [os.path.join(ROOT, "tools", "serve"), "-m", model,
          "--port", str(port), "--ctx", "1024"],
