@@ -75,6 +75,10 @@ static void handle_signal(int s) { (void)s; g_done = 1; }
 
 #include "serve_http.h"
 
+#ifndef KEPLER_VERSION
+#define KEPLER_VERSION "0.1.5"
+#endif
+
 // {"logit_bias":{"1234":5.0,"Paris":-2}} — numeric keys are token ids,
 // non-numeric keys are encoded to ids. Bias is applied before top-k, so a
 // large positive value can lift an otherwise unlikely token into the window.
@@ -1589,22 +1593,40 @@ int main(int argc, char **argv) {
         g_status = 0;
 
         int rc = -1;
-        if (!strcmp(path, "/api/version") && method == 0)
-            rc = http_reply(c, 200, "OK", "{\"version\":\"0.0.1\"}\n");
-        else if (!strcmp(path, "/api/tags") && method == 0) {
-            char b[512]; snprintf(b, sizeof b, "{\"models\":[{\"name\":\"%s\"}]}\n", g_model_name);
+        if (!strcmp(path, "/api/version") && method == 0) {
+            char b[64];
+            snprintf(b, sizeof b, "{\"version\":\"%s\"}\n", KEPLER_VERSION);
             rc = http_reply(c, 200, "OK", b);
+        } else if (!strcmp(path, "/api/tags") && method == 0) {
+            char *b = NULL; size_t n = 0, cap = 0;
+            BUF_S(b, n, cap, "{\"models\":[{\"name\":\"");
+            json_escape_cat(&b, &n, &cap, g_model_name);
+            BUF_S(b, n, cap, "\"}]}\n");
+            BUF_C(b, n, cap, 0);
+            rc = b ? http_reply(c, 200, "OK", b) : -1;
+            free(b);
         } else if (!strcmp(path, "/api/show")) {
-            char b[1024];
-            snprintf(b, sizeof b,
-                "{\"model\":\"%s\",\"details\":{\"format\":\"gguf\",\"family\":\"qwen35\","
+            char *b = NULL; size_t n = 0, cap = 0;
+            BUF_S(b, n, cap, "{\"model\":\"");
+            json_escape_cat(&b, &n, &cap, g_model_name);
+            char tail[160];
+            snprintf(tail, sizeof tail,
+                "\",\"details\":{\"format\":\"gguf\",\"family\":\"qwen35\","
                 "\"families\":[\"qwen35\"]},\"model_info\":{\"general.architecture\":\"qwen35\","
                 "\"context_length\":%d},\"backend\":\"%s\"}\n",
-                g_model_name, g_ctx, rt_gpu_active(g_rt) ? "gpu" : "cpu");
-            rc = http_reply(c, 200, "OK", b);
+                g_ctx, rt_gpu_active(g_rt) ? "gpu" : "cpu");
+            BUF_S(b, n, cap, tail);
+            BUF_C(b, n, cap, 0);
+            rc = b ? http_reply(c, 200, "OK", b) : -1;
+            free(b);
         } else if (!strcmp(path, "/api/ps") && method == 0) {
-            char b[512]; snprintf(b, sizeof b, "{\"models\":[{\"name\":\"%s\",\"size\":0}]}\n", g_model_name);
-            rc = http_reply(c, 200, "OK", b);
+            char *b = NULL; size_t n = 0, cap = 0;
+            BUF_S(b, n, cap, "{\"models\":[{\"name\":\"");
+            json_escape_cat(&b, &n, &cap, g_model_name);
+            BUF_S(b, n, cap, "\",\"size\":0}]}\n");
+            BUF_C(b, n, cap, 0);
+            rc = b ? http_reply(c, 200, "OK", b) : -1;
+            free(b);
         } else if (!strcmp(path, "/api/embed") && method == 1)
             rc = handle_embed(c, body, blen, 0);
         else if (!strcmp(path, "/api/embeddings") && method == 1)

@@ -13,9 +13,11 @@ Needs a model, so it is a local check (CI skips it):
 """
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,6 +37,19 @@ def free_port():
     port = s.getsockname()[1]
     s.close()
     return port
+
+
+def lib_version():
+    """Read LIB_VERSION from the Makefile so a version bump does not break
+    this check. Returns None when it cannot be read."""
+    try:
+        with open(os.path.join(ROOT, "Makefile"), encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("LIB_VERSION"):
+                    return line.split(":=", 1)[1].strip()
+    except (OSError, IndexError):
+        pass
+    return None
 
 
 def exchange(port, raw, timeout=10.0):
@@ -129,10 +144,16 @@ def main():
         print("serve-test: no KLLM_MODEL, skipped")
         return 0
 
+    # The model's basename is echoed by /api/tags, /api/show and /api/ps.
+    # A quote and a backslash in it must come back as JSON, not break the body.
+    td = tempfile.mkdtemp(prefix="kllm-serve-name-")
+    weird = os.path.join(td, 'model-"q"\\x.gguf')
+    os.symlink(os.path.abspath(model), weird)
+
     port = free_port()
     env = dict(os.environ, KLLM_HEADER_TIMEOUT="1", KLLM_BODY_TIMEOUT="2")
     proc = subprocess.Popen(
-        [os.path.join(ROOT, "tools", "serve"), "-m", model,
+        [os.path.join(ROOT, "tools", "serve"), "-m", weird,
          "--port", str(port), "--ctx", "256"],
         cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
@@ -147,6 +168,25 @@ def main():
 
         status, body = get(port, "/api/version")
         check(status == 200 and b"version" in body, "GET /api/version is 200")
+        want_ver = lib_version()
+        try:
+            got_ver = json.loads(body)["version"]
+            check(bool(got_ver) and (want_ver is None or got_ver == want_ver),
+                  "/api/version reports the build version")
+        except (ValueError, KeyError, UnicodeDecodeError):
+            check(False, "/api/version reports the build version")
+
+        want = os.path.basename(weird)
+        for path, field in (("/api/tags", "models"), ("/api/ps", "models"),
+                            ("/api/show", None)):
+            status, body = get(port, path)
+            try:
+                obj = json.loads(body)
+                got = obj["model"] if field is None else obj[field][0]["name"]
+                ok = status == 200 and got == want
+            except (ValueError, KeyError, IndexError, UnicodeDecodeError):
+                ok = False
+            check(ok, f"{path} escapes a quoted model name")
 
         status, _ = get(port, "/definitely-not-here")
         check(status == 404, "unknown path is 404")
@@ -198,6 +238,7 @@ def main():
         except subprocess.TimeoutExpired:
             proc.kill()
         proc.stderr.close()
+        shutil.rmtree(td, ignore_errors=True)
 
     print(f"{failures} failure(s)")
     return 1 if failures else 0
