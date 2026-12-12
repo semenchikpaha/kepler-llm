@@ -91,7 +91,7 @@ SMB      ?= 3 4 5 6 7 8
 SMFMTS   ?= q4k q5k q6k
 SMRW     ?= 2:32
 
-BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_chat_ui tests/test_session_log tests/test_mcp
+BINS   := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/bench tests/test_fmt tests/test_matrix tests/test_gemv_b tests/test_gemv_cpu_b tests/test_isa tests/test_prefill_b tests/test_prefill_hyb tests/test_decode_cpu tests/test_offload tests/test_snapshot tests/test_sessions tests/test_kl_err tests/test_sampler tests/test_jsongram tests/test_chat tests/test_think tests/test_repack_band tests/test_embed tools/lint_ptx tests/test_logits tests/test_ops tests/test_attn tests/test_attn_q8 tests/test_gdn tools/bench_bw tools/sweep_model tools/budget tests/bench_prefill tests/test_longrun tests/test_llama_drift tests/test_untied tests/test_lineedit tests/test_agent_tools tests/test_chat_config tests/test_chat_ui tests/test_session_log tests/test_mcp tests/test_jstr
 
 OPS_PTX := kernels/ops.ptx
 
@@ -218,6 +218,9 @@ tests/test_session_log: tests/test_session_log.c $(SESSIONLOG_OBJ)
 
 tests/test_mcp: tests/test_mcp.c $(MCP_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_jstr: tests/test_jstr.c tools/serve_http.c
+	$(CC) $(CFLAGS) -Itools -o $@ $^ $(LDLIBS)
 
 tests/test_repack_band: tests/test_repack_band.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $< $(OBJ_MODEL) $(OBJ_CORE) $(LDLIBS)
@@ -408,9 +411,10 @@ lint: kernels $(BINS)
 
 # Parser fuzz: ASan/UBSan build of gguf.c and its only dependency. Kept out of
 # `make test` so the normal suite stays fast; run `make fuzz` manually.
-fuzz: tools/fuzz_gguf tools/fuzz_json
+fuzz: tools/fuzz_gguf tools/fuzz_json tools/fuzz_jstr
 	./tools/fuzz_gguf
 	./tools/fuzz_json
+	./tools/fuzz_jstr
 
 tools/fuzz_gguf: tools/fuzz_gguf.c src/gguf.c src/qfmt.c src/cpu_isa.c
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $^ $(LDLIBS)
@@ -418,13 +422,16 @@ tools/fuzz_gguf: tools/fuzz_gguf.c src/gguf.c src/qfmt.c src/cpu_isa.c
 tools/fuzz_json: tools/fuzz_json.c src/jsongram.c
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $^ $(LDLIBS)
 
+tools/fuzz_jstr: tools/fuzz_jstr.c tools/serve_http.c
+	$(CC) $(CFLAGS) -Itools -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $^ $(LDLIBS)
+
 # Memory check for the CPU-only frontend tests. Kept out of `make test`: a
 # model run under valgrind takes hours, while these seven finish in seconds.
 # CI installs valgrind and runs this target; a local run without the tool
 # stops with a clear message instead of silently doing nothing.
 MEMCHECK_TESTS := tests/test_chat tests/test_chat_config tests/test_lineedit \
                   tests/test_agent_tools tests/test_mcp tests/test_think tests/test_jsongram \
-                  tests/test_sampler
+                  tests/test_sampler tests/test_jstr
 memcheck: $(MEMCHECK_TESTS)
 	@command -v valgrind >/dev/null || { \
 	    echo "memcheck: valgrind is not installed"; exit 1; }
@@ -469,6 +476,7 @@ test: all tests/test_kepler_cpp tests/test_config
 	./tests/test_chat_ui
 	./tests/test_session_log
 	./tests/test_mcp
+	./tests/test_jstr
 	$(PY) tests/test_chat_compact.py "$(MODEL)"
 	$(PY) tests/test_chat_snapshot.py "$(MODEL)"
 	KLLM_MODEL="$(MODEL)" ./tests/test_config

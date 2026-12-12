@@ -125,6 +125,49 @@ void j_skip(J *j) {
         j->s++; }
 }
 
+// Four hex digits -> code point. Returns -1 on a non-hex byte, so malformed
+// input becomes U+FFFD instead of silently decoding as NUL (which truncated
+// the string at the first invalid escape).
+static int hex4(const char *s, unsigned *out) {
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return -1;
+        v = (v << 4) | (unsigned)d;
+    }
+    *out = v;
+    return 0;
+}
+
+static int utf8_put(char **bp, size_t *np, size_t *cp_, unsigned cp) {
+    char t[4];
+    int m;
+    if (cp < 0x80) { t[0] = (char)cp; m = 1; }
+    else if (cp < 0x800) {
+        t[0] = (char)(0xC0 | (cp >> 6)); t[1] = (char)(0x80 | (cp & 0x3F)); m = 2;
+    } else if (cp < 0x10000) {
+        t[0] = (char)(0xE0 | (cp >> 12)); t[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        t[2] = (char)(0x80 | (cp & 0x3F)); m = 3;
+    } else {
+        t[0] = (char)(0xF0 | (cp >> 18)); t[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        t[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); t[3] = (char)(0x80 | (cp & 0x3F)); m = 4;
+    }
+    if (*np + (size_t)m > *cp_) {
+        size_t nc = *cp_ ? *cp_ : 64;
+        while (*np + (size_t)m > nc) nc *= 2;
+        char *nb = realloc(*bp, nc);
+        if (!nb) return -1;
+        *bp = nb; *cp_ = nc;
+    }
+    memcpy(*bp + *np, t, (size_t)m);
+    *np += (size_t)m;
+    return 0;
+}
+
 char *j_str(J *j) {
     if (j_next(j) != '"') return NULL;
     char *b = NULL; size_t n = 0, cap = 0;
@@ -138,28 +181,33 @@ char *j_str(J *j) {
             else if (e == 'b') c = '\b'; else if (e == 'f') c = '\f'; else if (e == 'n') c = '\n';
             else if (e == 'r') c = '\r'; else if (e == 't') c = '\t';
             else if (e == 'u') {
-                unsigned int cp = 0;
+                unsigned cp;
                 if (j->s + 4 > j->end) { free(b); return NULL; }
-                char hb[5]; memcpy(hb, j->s, 4); hb[4] = 0; j->s += 4;
-                cp = (unsigned int)strtoul(hb, NULL, 16);
-                if (cp < 0x80) {
-                    if (n + 1 > cap) { cap = n + 1; b = realloc(b, cap); if (!b) return NULL; }
-                    b[n++] = (char)cp; continue;
+                if (hex4(j->s, &cp)) { cp = 0xFFFD; j->s += 4; }
+                else {
+                    j->s += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        unsigned lo;
+                        // A high surrogate must be followed by \uDC00..\uDFFF.
+                        if (j->s + 6 <= j->end && j->s[0] == '\\' && j->s[1] == 'u' &&
+                            !hex4(j->s + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            j->s += 6;
+                        } else cp = 0xFFFD;
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) cp = 0xFFFD;
                 }
-                else if (cp < 0x800) {
-                    if (n + 2 > cap) { cap = n + 2; b = realloc(b, cap); if (!b) return NULL; }
-                    b[n++] = (char)(0xC0 | (cp >> 6)); b[n++] = (char)(0x80 | (cp & 0x3F)); continue;
-                } else if ((cp < 0xD800 || cp >= 0xE000) && cp < 0x110000) {
-                    if (n + 3 > cap) { cap = n + 3; b = realloc(b, cap); if (!b) return NULL; }
-                    b[n++] = (char)(0xE0 | (cp >> 12)); b[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[n++] = (char)(0x80 | (cp & 0x3F)); continue;
-                } else { c = '?'; }
+                if (utf8_put(&b, &n, &cap, cp)) { free(b); return NULL; }
+                continue;
             }
         }
-        if (n + 1 > cap) { cap = n + 1; b = realloc(b, cap); if (!b) return NULL; }
+        if (n + 1 > cap) { cap = cap ? cap * 2 : 64; if (cap < n + 1) cap = n + 1;
+                           char *nb = realloc(b, cap); if (!nb) { free(b); return NULL; } b = nb; }
         b[n++] = c;
     }
-    if (n + 1 > cap) { cap = n + 1; b = realloc(b, cap); }
-    if (!b) { b = malloc(1); if (!b) return NULL; n = 0; }
+    if (n + 1 > cap) { cap = n + 1; }
+    char *nb = realloc(b, cap);
+    if (!nb) { free(b); return NULL; }
+    b = nb;
     b[n] = 0;
     return b;
 }
