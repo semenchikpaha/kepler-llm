@@ -26,7 +26,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1021,59 +1020,48 @@ static int sched_write_file(const char *dir, const char *name,
     return 0;
 }
 
-static int sched_open_lock(const char *dir, const char *name, int nb,
-                           const char *busy_msg, char **err) {
+static void *sched_open_lock(const char *dir, const char *name, int nb,
+                             const char *busy_msg, char **err) {
     if (sched_mkdir_p(dir) != 0) {
         int e = errno;
-        return sched_err(err, "ERROR: cannot create schedule directory: %s.",
-                         strerror(e));
+        sched_err(err, "ERROR: cannot create schedule directory: %s.",
+                  strerror(e));
+        return NULL;
     }
     char *path = kl_asprintf("%s/%s", dir, name);
-    if (!path) return sched_err(err, "ERROR: out of memory.");
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        int e = errno;
-        free(path);
-        return sched_err(err, "ERROR: cannot open schedule lock: %s.",
-                         strerror(e));
+    if (!path) {
+        sched_err(err, "ERROR: out of memory.");
+        return NULL;
     }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || fchmod(fd, 0600) != 0) {
-        close(fd);
-        free(path);
-        return sched_err(err, "ERROR: schedule lock is not a regular file.");
-    }
-    int flags = LOCK_EX | (nb ? LOCK_NB : 0);
-    for (;;) {
-        if (flock(fd, flags) == 0) break;
-        if (errno == EINTR) continue;
-        int e = errno;
-        close(fd);
-        free(path);
-        if (nb && (e == EWOULDBLOCK || e == EAGAIN))
-            return sched_err(err, "ERROR: %s", busy_msg);
-        return sched_err(err, "ERROR: cannot lock schedule store: %s.",
-                         strerror(e));
-    }
+    char why[256] = "";
+    void *lock = kl_file_lock(path, 1, nb, why, sizeof why);
     free(path);
-    return fd;
+    if (!lock) {
+        if (nb && busy_msg && strstr(why, "locked by another process"))
+            sched_err(err, "ERROR: %s", busy_msg);
+        else
+            sched_err(err, "ERROR: cannot lock schedule store: %s.", why);
+    }
+    return lock;
 }
 
-static int sched_lock_store(const char *dir, char **err) {
+static void *sched_lock_store(const char *dir, char **err) {
     return sched_open_lock(dir, "schedule.lock", 0, NULL, err);
 }
 
-int agent_schedule_daemon_lock(char **err) {
+void *agent_schedule_daemon_lock(char **err) {
     if (err) *err = NULL;
     char *dir = sched_dir();
-    if (!dir)
-        return sched_err(err, "ERROR: cannot locate schedule directory "
-                            "(set HOME, XDG_DATA_HOME or KEPLER_SCHEDULE_DIR).");
-    int fd = sched_open_lock(dir, "daemon.lock", 1,
-                             "another kepler schedule daemon is already "
-                             "running.", err);
+    if (!dir) {
+        sched_err(err, "ERROR: cannot locate schedule directory "
+                       "(set HOME, XDG_DATA_HOME or KEPLER_SCHEDULE_DIR).");
+        return NULL;
+    }
+    void *lock = sched_open_lock(dir, "daemon.lock", 1,
+                                 "another kepler schedule daemon is already "
+                                 "running.", err);
     free(dir);
-    return fd;
+    return lock;
 }
 
 // ---- strict JSONL parsing ---------------------------------------------------
@@ -1762,8 +1750,8 @@ static int store_new_job(char *title, char *message, char *cron, char *watch,
         return sched_err(err, "ERROR: cannot locate schedule directory "
                              "(set HOME, XDG_DATA_HOME or KEPLER_SCHEDULE_DIR).");
     }
-    int lock = sched_lock_store(dir, err);
-    if (lock < 0) {
+    void *lock = sched_lock_store(dir, err);
+    if (!lock) {
         free(dir); free(title); free(message); free(cron); free(watch);
         free(watch_sig); free(web); free(web_sig); free(event); free(event_sig);
         return -1;
@@ -1874,7 +1862,7 @@ static int store_new_job(char *title, char *message, char *cron, char *watch,
     if (id_out) *id_out = id;
     rc = 0;
 done:
-    close(lock);
+    kl_file_unlock(lock);
     free(dir);
     free(title);
     free(message);
@@ -2107,8 +2095,8 @@ int agent_schedule_cancel(long long id, int json, char **out, char **err) {
     if (!dir)
         return sched_err(err, "ERROR: cannot locate schedule directory "
                              "(set HOME, XDG_DATA_HOME or KEPLER_SCHEDULE_DIR).");
-    int lock = sched_lock_store(dir, err);
-    if (lock < 0) {
+    void *lock = sched_lock_store(dir, err);
+    if (!lock) {
         free(dir);
         return -1;
     }
@@ -2165,7 +2153,7 @@ int agent_schedule_cancel(long long id, int json, char **out, char **err) {
     free(title);
     rc = 0;
 done:
-    close(lock);
+    kl_file_unlock(lock);
     free(dir);
     return rc;
 }
@@ -2342,8 +2330,8 @@ int agent_schedule_run_ex(long long now, AgentScheduleRunStats *stats, int json,
     if (!dir)
         return sched_err(err, "ERROR: cannot locate schedule directory "
                              "(set HOME, XDG_DATA_HOME or KEPLER_SCHEDULE_DIR).");
-    int lock = sched_lock_store(dir, err);
-    if (lock < 0) {
+    void *lock = sched_lock_store(dir, err);
+    if (!lock) {
         free(dir);
         return -1;
     }
@@ -2610,7 +2598,7 @@ done:
     kl_buf_free(&outb);
     jobs_free(&list);
     hist_free(&hist);
-    close(lock);
+    kl_file_unlock(lock);
     free(dir);
     return rc;
 }

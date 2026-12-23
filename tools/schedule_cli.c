@@ -949,8 +949,8 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     }
 
     char *err = NULL;
-    int lock = agent_schedule_daemon_lock(&err);
-    if (lock < 0) {
+    void *lock = agent_schedule_daemon_lock(&err);
+    if (!lock) {
         api_err(err);
         free(err);
         return 1;
@@ -958,8 +958,8 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     // Hold the queue worker lock for the daemon lifetime so explicit one-shot
     // `kepler queue run` workers do not race us. If another worker already
     // owns it, keep serving reminders and report why the queue is disabled.
-    int qlock = agent_queue_worker_lock(&err);
-    if (qlock < 0) {
+    void *qlock = agent_queue_worker_lock(&err);
+    if (!qlock) {
         const char *qs = err ? err : "unknown error";
         if (!strncmp(qs, "ERROR: ", 7)) qs += 7;
         fprintf(stderr, "kepler daemon: queue disabled: %s\n", qs);
@@ -970,8 +970,8 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     if (agent_schedule_path(&path, &err) != 0) {
         api_err(err);
         free(err);
-        if (qlock >= 0) close(qlock);
-        close(lock);
+        if (qlock) kl_file_unlock(qlock);
+        kl_file_unlock(lock);
         return 1;
     }
     SchedSpeakQueue *speakq = NULL;
@@ -980,8 +980,8 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         if (!speakq) {
             cli_err("cannot start the speech queue");
             free(path);
-            if (qlock >= 0) close(qlock);
-            close(lock);
+            if (qlock) kl_file_unlock(qlock);
+            kl_file_unlock(lock);
             return 1;
         }
     }
@@ -1002,8 +1002,8 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         cli_err("cannot install signal handlers: %s", strerror(errno));
         schedule_speak_queue_free(speakq);
         free(path);
-        if (qlock >= 0) close(qlock);
-        close(lock);
+        if (qlock) kl_file_unlock(qlock);
+        kl_file_unlock(lock);
         return 1;
     }
     long pid = (long)getpid();
@@ -1025,7 +1025,7 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     pthread_t qthr;
     DaemonQueueArg qarg = { json };
     int qstarted = 0;
-    if (qlock >= 0) {
+    if (qlock) {
         agent_queue_set_cancel_flag(&g_queue_cancel);
         sigset_t block, oldmask;
         sigemptyset(&block);
@@ -1089,14 +1089,14 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         pthread_join(qthr, NULL);
         agent_queue_set_cancel_flag(NULL);
         if (g_queue_rc) rc = 1;
-    } else if (qlock >= 0) {
+    } else if (qlock) {
         agent_queue_set_cancel_flag(NULL);
     }
     schedule_speak_queue_free(speakq);
     sd_notify_send("STOPPING=1");
     free(path);
     free(err);
-    if (qlock >= 0) close(qlock);
-    close(lock);
+    if (qlock) kl_file_unlock(qlock);
+    kl_file_unlock(lock);
     return rc;
 }

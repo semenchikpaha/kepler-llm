@@ -2196,17 +2196,17 @@ int main(void) {
     {   // daemon lock and foreground loop
         setenv("KEPLER_SCHEDULE_DIR", daemondir, 1);
         char *lerr = NULL;
-        int fd1 = agent_schedule_daemon_lock(&lerr);
-        ok(fd1 >= 0 && !lerr, "daemon: first lock acquisition succeeds");
+        void *fd1 = agent_schedule_daemon_lock(&lerr);
+        ok(fd1 && !lerr, "daemon: first lock acquisition succeeds");
         free(lerr); lerr = NULL;
-        int fd2 = agent_schedule_daemon_lock(&lerr);
-        ok(fd2 < 0 && lerr && has(lerr, "another kepler schedule daemon"),
+        void *fd2 = agent_schedule_daemon_lock(&lerr);
+        ok(!fd2 && lerr && has(lerr, "another kepler schedule daemon"),
            "daemon: second lock reports an already-running daemon");
         free(lerr); lerr = NULL;
-        if (fd1 >= 0) close(fd1);
-        int fd3 = agent_schedule_daemon_lock(&lerr);
-        ok(fd3 >= 0, "daemon: lock can be re-acquired after release");
-        if (fd3 >= 0) close(fd3);
+        if (fd1) kl_file_unlock(fd1);
+        void *fd3 = agent_schedule_daemon_lock(&lerr);
+        ok(fd3 != NULL, "daemon: lock can be re-acquired after release");
+        if (fd3) kl_file_unlock(fd3);
         free(lerr); lerr = NULL;
 
         char *badloop[] = { "--interval", "0s" };
@@ -2222,7 +2222,7 @@ int main(void) {
            has(err, "another kepler schedule daemon is already running"),
            "daemon: CLI refuses to start while the lock is held");
         free(out); free(err); out = err = NULL;
-        if (fd1 >= 0) close(fd1);
+        if (fd1) kl_file_unlock(fd1);
         free(lerr); lerr = NULL;
 
         setenv("KEPLER_SCHEDULE_DIR", daemon2, 1);
@@ -2264,7 +2264,7 @@ int main(void) {
             int held = 0;
             if (fired) {
                 char *derr = NULL;
-                held = agent_schedule_daemon_lock(&derr) < 0 && derr &&
+                held = agent_schedule_daemon_lock(&derr) == NULL && derr &&
                        has(derr, "already running");
                 free(derr);
             }

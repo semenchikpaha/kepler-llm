@@ -285,10 +285,17 @@ void *kl_file_lock(const char *path, int exclusive, int nonblock,
     }
     return (void *)h;
 #else
-    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         if (err && cap) snprintf(err, cap, "open %s: %s", path,
                                  strerror(errno));
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        fchmod(fd, 0600) != 0) {
+        close(fd);
+        if (err && cap) snprintf(err, cap, "%s is not a regular lock file", path);
         return NULL;
     }
     int op = (exclusive ? LOCK_EX : LOCK_SH) | (nonblock ? LOCK_NB : 0);

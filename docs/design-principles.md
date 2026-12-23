@@ -128,14 +128,16 @@ capabilities, а не на россыпь проверок `sm` по коду.
   транспорт), `kl_thread_start`/`kl_thread_join`/
   `kl_thread_free`, `kl_mutex_*`/`kl_cond_*` с монотонным timed wait,
   `kl_dir_create_p`
-  (mkdir -p с проверкой компонентов), `kl_file_lock/unlock` поверх
-  `flock`/`LockFileEx`, `kl_write_file_atomic` (tmp+fsync+rename/
+  (mkdir -p с проверкой компонентов), `kl_file_lock/unlock` (opaque-токен
+  поверх `flock`/`LockFileEx`; на POSIX `O_NOFOLLOW` + проверка regular-file
+  и режима `0600`), `kl_write_file_atomic` (tmp+fsync+rename/
   `MoveFileEx`), а также `kl_dl_open/sym/close/suffix` поверх
   `dlopen`/`LoadLibraryA`): им уже пользуются
   autotune-кэш, поиск overlay-профилей, `kepler debug paths`, загрузка
-  CUDA-драйвера и memory-плагинов. Новые холодные вызовы не должны
-  заводить собственные `getenv("HOME")`/`readlink("/proc/self/exe")`/
-  `dlopen`.
+  CUDA-драйвера и memory-плагинов, блокировки schedule/queue-хранилищ и
+  daemon/worker-локи. Новые холодные вызовы не должны заводить
+  собственные `getenv("HOME")`/`readlink("/proc/self/exe")`/`dlopen`/
+  `flock`.
 - Windows: `nvcuda.dll`, `%LOCALAPPDATA%`/`%APPDATA%`, WDDM TDR (чанки и
   восстановление после потери контекста), LLP64-типы.
 - PTX-паки — внешние данные рядом с бинарником; основные бинарники и

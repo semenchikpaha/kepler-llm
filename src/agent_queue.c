@@ -27,7 +27,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -571,58 +570,48 @@ static int q_write_file(const char *dir, const char *name,
     return 0;
 }
 
-static int q_open_lock(const char *dir, const char *name, int nb,
-                       const char *busy_msg, char **err) {
+static void *q_open_lock(const char *dir, const char *name, int nb,
+                         const char *busy_msg, char **err) {
     if (q_mkdir_p(dir) != 0) {
         int e = errno;
-        return q_err(err, "ERROR: cannot create queue directory: %s.",
-                     strerror(e));
+        q_err(err, "ERROR: cannot create queue directory: %s.",
+              strerror(e));
+        return NULL;
     }
     char *path = kl_asprintf("%s/%s", dir, name);
-    if (!path) return q_err(err, "ERROR: out of memory.");
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        int e = errno;
-        free(path);
-        return q_err(err, "ERROR: cannot open queue lock: %s.", strerror(e));
+    if (!path) {
+        q_err(err, "ERROR: out of memory.");
+        return NULL;
     }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || fchmod(fd, 0600) != 0) {
-        close(fd);
-        free(path);
-        return q_err(err, "ERROR: queue lock is not a regular file.");
-    }
-    int flags = LOCK_EX | (nb ? LOCK_NB : 0);
-    for (;;) {
-        if (flock(fd, flags) == 0) break;
-        if (errno == EINTR) continue;
-        int e = errno;
-        close(fd);
-        free(path);
-        if (nb && (e == EWOULDBLOCK || e == EAGAIN))
-            return q_err(err, "ERROR: %s", busy_msg);
-        return q_err(err, "ERROR: cannot lock queue store: %s.",
-                     strerror(e));
-    }
+    char why[256] = "";
+    void *lock = kl_file_lock(path, 1, nb, why, sizeof why);
     free(path);
-    return fd;
+    if (!lock) {
+        if (nb && busy_msg && strstr(why, "locked by another process"))
+            q_err(err, "ERROR: %s", busy_msg);
+        else
+            q_err(err, "ERROR: cannot lock queue store: %s.", why);
+    }
+    return lock;
 }
 
-static int q_lock_store(const char *dir, char **err) {
+static void *q_lock_store(const char *dir, char **err) {
     return q_open_lock(dir, "queue.lock", 0, NULL, err);
 }
 
-int agent_queue_worker_lock(char **err) {
+void *agent_queue_worker_lock(char **err) {
     if (err) *err = NULL;
     char *dir = queue_dir();
-    if (!dir)
-        return q_err(err, "ERROR: cannot locate queue directory "
-                          "(set HOME, XDG_DATA_HOME or KEPLER_QUEUE_DIR).");
-    int fd = q_open_lock(dir, "worker.lock", 1,
-                         "another kepler queue worker is already running.",
-                         err);
+    if (!dir) {
+        q_err(err, "ERROR: cannot locate queue directory "
+                   "(set HOME, XDG_DATA_HOME or KEPLER_QUEUE_DIR).");
+        return NULL;
+    }
+    void *lock = q_open_lock(dir, "worker.lock", 1,
+                             "another kepler queue worker is already running.",
+                             err);
     free(dir);
-    return fd;
+    return lock;
 }
 
 // ---- strict JSONL parsing ---------------------------------------------------
@@ -2010,8 +1999,8 @@ static int queue_insert_task(QueueTask *t, long long due, int max_attempts,
         return q_err(err, "ERROR: cannot locate queue directory "
                           "(set HOME, XDG_DATA_HOME or KEPLER_QUEUE_DIR).");
     }
-    int lock = q_lock_store(dir, err);
-    if (lock < 0) {
+    void *lock = q_lock_store(dir, err);
+    if (!lock) {
         free(dir);
         task_free(t);
         return -1;
@@ -2019,7 +2008,7 @@ static int queue_insert_task(QueueTask *t, long long due, int max_attempts,
     TaskList list;
     int rc = -1;
     if (load_tasks(dir, &list, err) != 0) {
-        close(lock);
+        kl_file_unlock(lock);
         free(dir);
         task_free(t);
         return -1;
@@ -2113,7 +2102,7 @@ done_not_pushed:
     task_free(t);
 done:
     tasks_free(&list);
-    close(lock);
+    kl_file_unlock(lock);
     free(dir);
     return rc;
 }
@@ -2458,8 +2447,8 @@ int agent_queue_cancel(long long id, int json, char **out, char **err) {
     if (!dir)
         return q_err(err, "ERROR: cannot locate queue directory "
                           "(set HOME, XDG_DATA_HOME or KEPLER_QUEUE_DIR).");
-    int lock = q_lock_store(dir, err);
-    if (lock < 0) {
+    void *lock = q_lock_store(dir, err);
+    if (!lock) {
         free(dir);
         return -1;
     }
@@ -2516,7 +2505,7 @@ int agent_queue_cancel(long long id, int json, char **out, char **err) {
     free(cmd);
     rc = 0;
 done:
-    close(lock);
+    kl_file_unlock(lock);
     free(dir);
     return rc;
 }
@@ -2668,8 +2657,8 @@ int agent_queue_clear(int json, char **out, char **err) {
     if (!dir)
         return q_err(err, "ERROR: cannot locate queue directory "
                           "(set HOME, XDG_DATA_HOME or KEPLER_QUEUE_DIR).");
-    int lock = q_lock_store(dir, err);
-    if (lock < 0) {
+    void *lock = q_lock_store(dir, err);
+    if (!lock) {
         free(dir);
         return -1;
     }
@@ -2713,7 +2702,7 @@ int agent_queue_clear(int json, char **out, char **err) {
     tasks_free(&list);
     rc = 0;
 done:
-    close(lock);
+    kl_file_unlock(lock);
     free(dir);
     return rc;
 }
@@ -2736,11 +2725,11 @@ int agent_queue_path(char **out, char **err) {
 
 static int scan_next_due(const char *dir, long long *next_out, char **err) {
     *next_out = 0;
-    int lock = q_lock_store(dir, err);
-    if (lock < 0) return -1;
+    void *lock = q_lock_store(dir, err);
+    if (!lock) return -1;
     TaskList list;
     if (load_tasks(dir, &list, err) != 0) {
-        close(lock);
+        kl_file_unlock(lock);
         return -1;
     }
     long long next = 0;
@@ -2749,7 +2738,7 @@ static int scan_next_due(const char *dir, long long *next_out, char **err) {
         if (next == 0 || list.v[i].due < next) next = list.v[i].due;
     }
     tasks_free(&list);
-    close(lock);
+    kl_file_unlock(lock);
     *next_out = next;
     return 0;
 }
@@ -2767,12 +2756,12 @@ static int queue_run_impl(long long now, int max_tasks, int json,
     if (!dir)
         return q_err(err, "ERROR: cannot locate queue directory "
                           "(set HOME, XDG_DATA_HOME or KEPLER_QUEUE_DIR).");
-    int wlock = -1;
+    void *wlock = NULL;
     if (!held_lock) {
         wlock = q_open_lock(dir, "worker.lock", 1,
                             "another kepler queue worker is already running.",
                             err);
-        if (wlock < 0) {
+        if (!wlock) {
             free(dir);
             return -1;
         }
@@ -2785,10 +2774,10 @@ static int queue_run_impl(long long now, int max_tasks, int json,
     // Recover tasks left "running" by a crashed worker. Holding worker.lock
     // proves no live worker owns them.
     {
-        int lock = q_lock_store(dir, err);
-        if (lock < 0) goto done;
+        void *lock = q_lock_store(dir, err);
+        if (!lock) goto done;
         TaskList list;
-        if (load_tasks(dir, &list, err) != 0) { close(lock); goto done; }
+        if (load_tasks(dir, &list, err) != 0) { kl_file_unlock(lock); goto done; }
         int changed = 0;
         for (int i = 0; i < list.n; i++) {
             QueueTask *t = &list.v[i];
@@ -2799,7 +2788,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             if (!cmd) {
                 free(cmd);
                 tasks_free(&list);
-                close(lock);
+                kl_file_unlock(lock);
                 q_err(err, "ERROR: out of memory.");
                 goto done;
             }
@@ -2824,7 +2813,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
                 (!json && kl_buf_s(&human, ns) != 0)) {
                 free(ns);
                 tasks_free(&list);
-                close(lock);
+                kl_file_unlock(lock);
                 q_err(err, "ERROR: out of memory.");
                 goto done;
             }
@@ -2834,19 +2823,19 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         }
         if (changed && write_tasks(&list, dir, err) != 0) {
             tasks_free(&list);
-            close(lock);
+            kl_file_unlock(lock);
             goto done;
         }
         tasks_free(&list);
-        close(lock);
+        kl_file_unlock(lock);
     }
 
     while (st.ran < max_tasks) {
         if (g_q_cancel_flag && *g_q_cancel_flag) break;
-        int lock = q_lock_store(dir, err);
-        if (lock < 0) goto done;
+        void *lock = q_lock_store(dir, err);
+        if (!lock) goto done;
         TaskList list;
-        if (load_tasks(dir, &list, err) != 0) { close(lock); goto done; }
+        if (load_tasks(dir, &list, err) != 0) { kl_file_unlock(lock); goto done; }
         QueueTask *pick = NULL;
         for (int i = 0; i < list.n; i++) {
             QueueTask *t = &list.v[i];
@@ -2857,13 +2846,13 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         }
         if (!pick) {
             tasks_free(&list);
-            close(lock);
+            kl_file_unlock(lock);
             break;
         }
         char *cmd = task_label(pick);
         if (!cmd) {
             tasks_free(&list);
-            close(lock);
+            kl_file_unlock(lock);
             q_err(err, "ERROR: out of memory.");
             goto done;
         }
@@ -2874,7 +2863,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         if (!pick->status) {
             free(cmd);
             tasks_free(&list);
-            close(lock);
+            kl_file_unlock(lock);
             q_err(err, "ERROR: out of memory.");
             goto done;
         }
@@ -2897,7 +2886,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             write_tasks(&list, dir, err) != 0) {
             free(cmd);
             tasks_free(&list);
-            close(lock);
+            kl_file_unlock(lock);
             goto done;
         }
         // Keep a private copy of the command/agent arguments for the child:
@@ -2919,12 +2908,12 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             write_tasks(&list, dir, NULL);
             free(cmd);
             tasks_free(&list);
-            close(lock);
+            kl_file_unlock(lock);
             q_err(err, "ERROR: out of memory.");
             goto done;
         }
         tasks_free(&list);
-        close(lock);
+        kl_file_unlock(lock);
         st.ran++;
 
         int exit_code = 127;
@@ -2976,14 +2965,14 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         }
 
         lock = q_lock_store(dir, err);
-        if (lock < 0) {
+        if (!lock) {
             agent_result_free(&ares);
             free(output); free(error); free(cmd);
             goto done;
         }
         if (load_tasks(dir, &list, err) != 0) {
             agent_result_free(&ares);
-            close(lock);
+            kl_file_unlock(lock);
             free(output); free(error); free(cmd);
             goto done;
         }
@@ -2996,7 +2985,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
                     goto run_oom;
             }
             tasks_free(&list);
-            close(lock);
+            kl_file_unlock(lock);
             agent_result_free(&ares);
             free(output);
             free(error);
@@ -3026,12 +3015,12 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             cur->updated = now;
             if (write_tasks(&list, dir, err) != 0) {
                 tasks_free(&list);
-                close(lock);
+                kl_file_unlock(lock);
                 free(cmd);
                 goto done;
             }
             tasks_free(&list);
-            close(lock);
+            kl_file_unlock(lock);
             agent_result_free(&ares);
             free(cmd);
             continue;
@@ -3108,12 +3097,12 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             free(parent_path);
             free(parent_rec);
             tasks_free(&list);
-            close(lock);
+            kl_file_unlock(lock);
             free(cmd);
             goto done;
         }
         tasks_free(&list);
-        close(lock);
+        kl_file_unlock(lock);
         if (parent_rec && parent_path)
             slog_append_path(parent_path, "task_result", parent_rec);
         free(parent_path);
@@ -3123,7 +3112,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         continue;
 run_oom:
         tasks_free(&list);
-        close(lock);
+        kl_file_unlock(lock);
         free(cmd);
         free(output);
         free(error);
@@ -3163,7 +3152,7 @@ done:
         if (stats) *stats = st;
     }
     kl_buf_free(&human);
-    if (wlock >= 0) close(wlock);
+    if (wlock) kl_file_unlock(wlock);
     free(dir);
     return rc;
 }
