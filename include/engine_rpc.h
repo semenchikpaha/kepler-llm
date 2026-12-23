@@ -16,6 +16,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "kl_platform.h"
 #include "sampler.h"
 
 #define ERPC_MAGIC        0x4350524bu   // "KRPC" in little-endian bytes
@@ -127,7 +128,7 @@ int erpc_decode_header(const unsigned char in[ERPC_HEADER_BYTES], ErpcHeader *ou
                        char *err, size_t errcap);
 
 // Write one complete frame. Returns 0 on success, -1 with err set.
-int erpc_write_frame(int fd, uint16_t type, uint32_t flags, uint32_t request_id,
+int erpc_write_frame(KlSocket fd, uint16_t type, uint32_t flags, uint32_t request_id,
                      const void *payload, uint32_t payload_len,
                      char *err, size_t errcap);
 
@@ -136,7 +137,7 @@ int erpc_write_frame(int fd, uint16_t type, uint32_t flags, uint32_t request_id,
 //   1  a frame was read
 //   0  clean end of stream before the next header
 //  -1  I/O error, truncated frame, or malformed header (err describes it)
-int erpc_read_frame(int fd, ErpcHeader *out, void **payload,
+int erpc_read_frame(KlSocket fd, ErpcHeader *out, void **payload,
                     char *err, size_t errcap);
 
 // Payload builders. Writers never partially apply a value: once `err` is set

@@ -31,11 +31,62 @@ int  gpu_mem_info(unsigned long long *free_b, unsigned long long *total_b);
 // launch kernels on the same device). -1 before gpu_init() created one.
 int  gpu_bind_thread(void);
 int  gpu_device_name(char *out, int cap);
+// PCI bus id of the current slot's device ("0000:01:00.0"), or "unknown".
+int  gpu_device_pci(char *out, int cap);
 // Compute capability as major*10+minor (e.g. 30, 86) and SM count. Falls back
 // to the build-time KLLM_SM when the driver does not expose attributes.
 int  gpu_device_caps(int *sm, int *n_sm);
+// Stored per-slot hardware identity (no context switch); -1 for an uninitialized slot.
+int  gpu_slot_caps(int slot, int *sm, int *n_sm);
 // Driver version number reported by cuDriverGetVersion (0 when unknown).
 int  gpu_driver_version(void);
+// Normalize a device name to a card profile id ("gt-740m"), or NULL for a
+// generic card. Built-in profiles are checked first, then trusted data-only
+// overlays from /etc/kepler/profiles.d and the user config dir. KLLM_PROFILE=
+// generic/off disables profile matching; KLLM_PROFILE=<id> is an explicit
+// debug override (built-in ids are still rejected on a different sm / SM
+// count). KLLM_PROFILES=off disables external overlays; KLLM_PROFILES_DIR
+// overrides the trusted overlay search path. Pure: no driver call.
+const char *gpu_profile_for_device(const char *gpu_name, int sm, int n_sm);
+// Apply only trusted overlay rows for profile_id to the current slot.
+int  gpu_apply_overlay_plan(const char *profile_id);
+// Count healthy trusted overlay files and rows that extend profile_id.
+int  gpu_profile_overlay_stats(const char *profile_id, int *rows, int *files);
+// Current slot's profile id, or "generic" when none matches. Returns 0 on success.
+int  gpu_current_profile(char *out, size_t cap);
+// Launch-plan cache envelope: every field must match before cached rows apply.
+// The envelope is local-machine state (includes GPU, PCI, SM count, driver,
+// kernel-pack hash, schema and platform), unlike published card profiles.
+#define GPU_CACHE_SCHEMA 2
+typedef struct {
+    int schema;
+    char platform[16];
+    char gpu[128];
+    char pci[32];
+    int sm, n_sm;
+    int driver;
+    char kernel_hash[32];
+    char profile[48];
+} GpuCacheIdentity;
+int  gpu_cache_identity(GpuCacheIdentity *out);   // current slot + selected PTX pack
+// Read-only explanation of the current slot's tuning state for doctor/debug.
+#define GPU_TUNING_CACHE_ABSENT   0
+#define GPU_TUNING_CACHE_VALID    1
+#define GPU_TUNING_CACHE_REJECTED -1
+typedef struct {
+    GpuCacheIdentity id;
+    char kernel_dir[4096];
+    char cache_path[1024];
+    int cache_state;        // absent / valid / rejected (stale, foreign, bad)
+    int cache_rules;        // healthy rule count when cache_state == VALID
+    int builtin_rows;       // built-in plan rows for this card profile
+    int overlay_rows;       // trusted external overlay rows for this profile
+    int overlay_files;      // trusted overlay files that matched this profile
+    int kernel_candidates;  // trusted kernel manifest entries in this build
+    char default_kernel[48];// fallback candidate id for rows without explicit id
+    int profile_forced;     // KLLM_PROFILE explicitly selected the profile id
+} GpuTuningReport;
+int  gpu_tuning_report(GpuTuningReport *out);
 // Autotune cache path: $KLLM_AUTOTUNE_FILE, else
 // ${XDG_CACHE_HOME:-~/.cache}/kepler/autotune-<gpu>-<driver>-<sm>.json.
 // The pure variant formats a path for an explicit device tuple.
@@ -93,11 +144,28 @@ int  gpu_set_launch_fmt(qfmt_t f, int R, int W);
 int  gpu_gemv_cfg(GpuTensor *g, int R, int W,
                   unsigned long long xdev, unsigned long long ydev);
 int  gpu_set_launch_shape(qfmt_t f, int M, int K, int R, int W);
+// Same as gpu_set_launch_shape, but select a trusted kernel candidate by id
+// from include/kernel_manifest.h. Unknown/incompatible ids are rejected.
+int  gpu_set_launch_shape_kernel(qfmt_t f, int M, int K, int R, int W,
+                                 const char *kernel_id);
+// Candidate id stored on a tuned shape rule, or NULL when the format default
+// applies (or no rule exists for this shape).
+const char *gpu_shape_kernel(qfmt_t f, int M, int K);
 int  gpu_apply_launch_plan(void);   // include/launch_plan.h + autotune cache -> shape rules
+// Apply only built-in rows for an explicit profile id to the current slot.
+int  gpu_apply_builtin_plan(const char *profile_id);
 // Parse one autotune JSON cache and apply its rules. Returns applied count,
 // -1 when the file is unreadable/malformed or belongs to another sm/driver.
+// This legacy entry point does not validate the full envelope; production
+// loading goes through gpu_load_launch_cache_for().
 int  gpu_load_launch_cache(const char *path, int sm, int driver);
+// Strict envelope-checked cache load (schema/gpu/pci/sm/n_sm/driver/platform/
+// kernel_hash). Returns applied rule count, or -1 when the cache is stale,
+// foreign or malformed. Nothing is applied unless the whole file is valid.
+int  gpu_load_launch_cache_for(const char *path, const GpuCacheIdentity *want);
 void gpu_clear_shapes(void);
+// Current slot's per-format launch config and shape rule session key.
+int  gpu_get_launch_fmt(qfmt_t f, int *R, int *W);
 // Launch config a shape would use, or NULL for the per-format default.
 const char *gpu_shape_cfg(qfmt_t f, int M, int K, int *R, int *W);
 const char *gpu_last_error(void);

@@ -3,6 +3,7 @@
 // control socket of `chat --daemon`; start/restart exec the sibling `chat`
 // binary either in the foreground or detached with a log next to the socket.
 #define _POSIX_C_SOURCE 200809L
+#include "kl_platform.h"
 #include "chatd_cli.h"
 #include "chatd_proto.h"
 #include "kepler_internal.h"
@@ -269,14 +270,7 @@ static int chatd_mkdir_parent(const char *file) {
     char *slash = strrchr(dir, '/');
     if (!slash || slash == dir) return 0;
     *slash = 0;
-    for (char *p = dir + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        if (mkdir(dir, 0700) != 0 && errno != EEXIST) return -1;
-        *p = '/';
-    }
-    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return -1;
-    return 0;
+    return kl_dir_create_p(dir, 0700, NULL, 0);
 }
 
 static int chatd_start_run(KeplerConfig *c, const ChatdStartOpts *o,

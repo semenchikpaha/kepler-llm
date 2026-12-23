@@ -1,19 +1,15 @@
 // update_check.c — see include/update_check.h.
 #define _DEFAULT_SOURCE
+#include "kl_platform.h"
 #include "update_check.h"
 #include "clocksub.h"
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -112,35 +108,6 @@ int update_version_normalize(const char *in, char *out, size_t cap) {
 
 // ---- child processes ------------------------------------------------------
 
-static void capture_add(char *out, size_t cap, size_t *used,
-                         const char *buf, size_t n) {
-    if (!out || cap < 2 || *used >= cap - 1) return;
-    size_t take = n;
-    if (take > cap - 1 - *used) take = cap - 1 - *used;
-    memcpy(out + *used, buf, take);
-    *used += take;
-}
-
-// After the child has exited, whatever it wrote is already in the pipe. Drain
-// all of it (not just the first block) without waiting.
-static void capture_drain(int fd, char *out, size_t cap, size_t *used) {
-    for (;;) {
-        struct pollfd p = { fd, POLLIN, 0 };
-        int pr = poll(&p, 1, 0);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (pr == 0) break;
-        if (!(p.revents & (POLLIN | POLLHUP | POLLERR))) break;
-        char buf[4096];
-        ssize_t n = read(fd, buf, sizeof buf);
-        if (n > 0) { capture_add(out, cap, used, buf, (size_t)n); continue; }
-        if (n < 0 && errno == EINTR) continue;
-        break;
-    }
-}
-
 // Run argv with stdout+stderr captured. Returns child exit status (0 ok), or
 // 124 on timeout, 127 when the executable was not found, -1 on spawn error.
 static int run_capture(char *const argv[], int timeout_ms,
@@ -148,88 +115,23 @@ static int run_capture(char *const argv[], int timeout_ms,
     if (out && cap) out[0] = 0;
     if (outn) *outn = 0;
     if (exited_ok) *exited_ok = 0;
-    int pfd[2];
-    if (pipe(pfd) != 0) return -1;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
+    KlProcessSpec spec = { 0 };
+    spec.argv = (const char *const *)argv;
+    spec.timeout_ms = timeout_ms;
+    KlProcessResult res;
+    char perr[160] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0)
         return -1;
+    if (out && cap) {
+        size_t n = res.out_len < cap - 1 ? res.out_len : cap - 1;
+        if (n && res.out) memcpy(out, res.out, n);
+        out[n] = 0;
+        if (outn) *outn = n;
     }
-    if (pid == 0) {
-        close(pfd[0]);
-        int nullfd = open("/dev/null", O_RDONLY);
-        if (nullfd >= 0) { dup2(nullfd, STDIN_FILENO); close(nullfd); }
-        dup2(pfd[1], STDOUT_FILENO);
-        dup2(pfd[1], STDERR_FILENO);
-        close(pfd[1]);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    close(pfd[1]);
-
-    size_t used = 0;
-    int fd = pfd[0];
-    int status = 0, done = 0, timed_out = 0, io_err = 0;
-    long long deadline = kllm_mono_ms() + timeout_ms;
-    while (!done) {
-        if (!done) {
-            pid_t r = waitpid(pid, &status, WNOHANG);
-            if (r == pid) done = 1;
-            else if (r < 0 && errno != EINTR) { io_err = 1; break; }
-        }
-        if (!done) {
-            long long left = deadline - kllm_mono_ms();
-            if (left <= 0) { timed_out = 1; break; }
-            if (fd >= 0) {
-                struct pollfd p = { fd, POLLIN, 0 };
-                int pr = poll(&p, 1, (int)(left > 100 ? 100 : left));
-                if (pr < 0) {
-                    if (errno == EINTR) continue;
-                    io_err = 1;
-                    break;
-                }
-                if (pr > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
-                    char buf[4096];
-                    ssize_t n = read(fd, buf, sizeof buf);
-                    if (n > 0) {
-                        capture_add(out, cap, &used, buf, (size_t)n);
-                    } else if (n == 0) {
-                        close(fd);
-                        fd = -1;
-                    } else if (errno != EINTR && errno != EAGAIN &&
-                               errno != EWOULDBLOCK) {
-                        close(fd);
-                        fd = -1;
-                    }
-                }
-            } else {
-                struct timespec ts = { 0, 10 * 1000 * 1000 };
-                nanosleep(&ts, NULL);
-            }
-        } else if (fd >= 0) {
-            capture_drain(fd, out, cap, &used);
-            close(fd);
-            fd = -1;
-        }
-    }
-    if (timed_out || io_err) {
-        kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
-        if (fd >= 0) close(fd);
-        if (out && cap) out[used] = 0;
-        if (outn) *outn = used;
-        return timed_out ? 124 : -1;
-    }
-    if (fd >= 0) close(fd);
-    if (out && cap) out[used] = 0;
-    if (outn) *outn = used;
-    if (WIFEXITED(status)) {
-        int rc = WEXITSTATUS(status);
-        if (exited_ok && rc == 0) *exited_ok = 1;
-        return rc;
-    }
-    return -1;
+    int rc = res.timed_out ? 124 : res.exit_code;
+    if (exited_ok && !res.timed_out && res.exit_code == 0) *exited_ok = 1;
+    kl_process_result_free(&res);
+    return rc;
 }
 
 static int fetch_url_raw(const char *url, char *body, size_t cap,
@@ -322,9 +224,9 @@ static void *check_worker(void *arg) {
     char latest[64] = "", err[128] = "";
     if (update_check_fetch(latest, sizeof latest, err, sizeof err) == 0 &&
         update_version_cmp(latest, uc->current) > 0) {
-        pthread_mutex_lock(&uc->mtx);
+        kl_mutex_lock(uc->mtx);
         snprintf(uc->latest, sizeof uc->latest, "%s", latest);
-        pthread_mutex_unlock(&uc->mtx);
+        kl_mutex_unlock(uc->mtx);
         if (uc->notify) uc->notify(uc->ctx, latest);
     }
     return NULL;
@@ -334,7 +236,8 @@ int update_check_start(UpdateCheck *uc, const char *current,
                        UpdateCheckNotify notify, void *ctx) {
     if (!uc) return -1;
     memset(uc, 0, sizeof *uc);
-    if (pthread_mutex_init(&uc->mtx, NULL) != 0) return -1;
+    uc->mtx = kl_mutex_new();
+    if (!uc->mtx) return -1;
     uc->inited = 1;
     const char *off = getenv("KLLM_UPDATE_CHECK");
     if (off && (!strcmp(off, "0") || !strcmp(off, "off") ||
@@ -343,7 +246,8 @@ int update_check_start(UpdateCheck *uc, const char *current,
     snprintf(uc->current, sizeof uc->current, "%s", current ? current : "0");
     uc->notify = notify;
     uc->ctx = ctx;
-    if (pthread_create(&uc->thr, NULL, check_worker, uc) != 0) return -1;
+    uc->thr = kl_thread_start(check_worker, uc, NULL, 0);
+    if (!uc->thr) return -1;
     uc->started = 1;
     return 0;
 }
@@ -351,22 +255,25 @@ int update_check_start(UpdateCheck *uc, const char *current,
 void update_check_stop(UpdateCheck *uc) {
     if (!uc || !uc->inited) return;
     if (uc->started) {
-        pthread_join(uc->thr, NULL);
+        kl_thread_join(uc->thr, NULL, 0);
+        kl_thread_free(uc->thr);
+        uc->thr = NULL;
         uc->started = 0;
     }
-    pthread_mutex_destroy(&uc->mtx);
+    kl_mutex_free(uc->mtx);
+    uc->mtx = NULL;
     uc->inited = 0;
 }
 
 int update_check_target(UpdateCheck *uc, char *out, size_t cap) {
     if (!uc || !uc->inited || !out || cap == 0) return 0;
     int found = 0;
-    pthread_mutex_lock(&uc->mtx);
+    kl_mutex_lock(uc->mtx);
     if (uc->latest[0]) {
         snprintf(out, cap, "%s", uc->latest);
         found = 1;
     }
-    pthread_mutex_unlock(&uc->mtx);
+    kl_mutex_unlock(uc->mtx);
     return found;
 }
 
@@ -379,9 +286,7 @@ static int detect_prefix(char *out, size_t cap) {
         return 0;
     }
     char exe[4096] = "";
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (n > 0) {
-        exe[n] = 0;
+    if (kl_platform_self_exe(exe, sizeof exe) == 0) {
         const char *suf = "/lib/kepler-llm/bin/";
         char *p = strstr(exe, suf);
         if (p) {
@@ -452,96 +357,46 @@ int update_install(const char *version, char *err, size_t errcap) {
     // fixes reach updates whose release tag predates them) with the target
     // tag and the detected prefix. Output is captured so a failure can be
     // explained.
-    int pfd[2];
-    if (pipe(pfd) != 0) {
+    char env_ver[128], env_ref[128], env_prefix[2112];
+    snprintf(env_ver, sizeof env_ver, "KEPLER_VERSION=%s", tag);
+    snprintf(env_ref, sizeof env_ref, "KEPLER_REF=%s", tag);
+    snprintf(env_prefix, sizeof env_prefix, "PREFIX=%s", prefix);
+    const char *env_set[] = {
+        env_ver, env_ref, "KEPLER_PREBUILT=1", env_prefix, NULL
+    };
+    const char *env_unset[] = { "KEPLER_TARBALL", NULL };
+    const char *argv[] = { "sh", script, NULL };
+    KlProcessSpec spec = { 0 };
+    spec.argv = argv;
+    spec.env_set = env_set;
+    spec.env_unset = env_unset;
+    spec.timeout_ms = INSTALL_TIMEOUT_MS;
+    spec.max_output = CAPTURE_MAX;
+    KlProcessResult res;
+    char perr[160] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) {
+        if (err && errcap) snprintf(err, errcap, "cannot start the installer");
         unlink(script);
         rmdir(tmp);
-        if (err && errcap) snprintf(err, errcap, "cannot create a pipe");
         return -1;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]); close(pfd[1]);
-        unlink(script); rmdir(tmp);
-        if (err && errcap) snprintf(err, errcap, "cannot start the installer");
-        return -1;
-    }
-    if (pid == 0) {
-        close(pfd[0]);
-        int nullfd = open("/dev/null", O_RDONLY);
-        if (nullfd >= 0) { dup2(nullfd, STDIN_FILENO); close(nullfd); }
-        dup2(pfd[1], STDOUT_FILENO);
-        dup2(pfd[1], STDERR_FILENO);
-        close(pfd[1]);
-        setenv("KEPLER_VERSION", tag, 1);
-        setenv("KEPLER_REF", tag, 1);
-        setenv("KEPLER_PREBUILT", "1", 1);
-        setenv("PREFIX", prefix, 1);
-        unsetenv("KEPLER_TARBALL");
-        char *argv[] = { "sh", script, NULL };
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    close(pfd[1]);
-
-    char out[CAPTURE_MAX];
-    size_t used = 0;
-    int status = 0, done = 0, timed_out = 0, io_err = 0;
-    int fd = pfd[0];
-    long long deadline = kllm_mono_ms() + INSTALL_TIMEOUT_MS;
-    while (!done) {
-        if (!done) {
-            pid_t r = waitpid(pid, &status, WNOHANG);
-            if (r == pid) done = 1;
-            else if (r < 0 && errno != EINTR) { io_err = 1; break; }
-        }
-        if (!done) {
-            long long left = deadline - kllm_mono_ms();
-            if (left <= 0) { timed_out = 1; break; }
-            struct pollfd p = { fd, POLLIN, 0 };
-            int pr = poll(&p, 1, (int)(left > 100 ? 100 : left));
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                io_err = 1;
-                break;
-            }
-            if (pr > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
-                char buf[4096];
-                ssize_t n = read(fd, buf, sizeof buf);
-                if (n > 0) {
-                    capture_add(out, sizeof out, &used, buf, (size_t)n);
-                } else if (n == 0) {
-                    close(fd);
-                    fd = -1;
-                } else if (errno != EINTR && errno != EAGAIN &&
-                           errno != EWOULDBLOCK) {
-                    close(fd);
-                    fd = -1;
-                }
-            }
-        } else if (fd >= 0) {
-            capture_drain(fd, out, sizeof out, &used);
-            close(fd);
-            fd = -1;
-        }
-    }
-    if (fd >= 0) close(fd);
-    if (timed_out || io_err) {
-        kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
-    }
-    out[used] = 0;
-    int ok = !timed_out && !io_err && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    int ok = !res.timed_out && res.exit_code == 0;
     if (!ok && err && errcap) {
-        char *last = out;
-        for (char *p = out; *p; p++)
+        const char *out = res.out ? res.out : "";
+        const char *last = out;
+        for (const char *p = out; *p; p++)
             if (*p == '\n' && p[1]) last = p + 1;
         size_t l = strlen(last);
-        while (l > 0 && (last[l - 1] == '\n' || last[l - 1] == '\r')) last[--l] = 0;
-        snprintf(err, errcap, "%s", timed_out ? "installer timed out"
-                                              : io_err ? "installer I/O failed"
-                                              : l ? last : "installer failed");
+        char line[256];
+        if (l >= sizeof line) l = sizeof line - 1;
+        memcpy(line, last, l);
+        line[l] = 0;
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
+            line[--l] = 0;
+        snprintf(err, errcap, "%s", res.timed_out ? "installer timed out"
+                                                  : l ? line : "installer failed");
     }
+    kl_process_result_free(&res);
     unlink(script);
     rmdir(tmp);
     return ok ? 0 : -1;

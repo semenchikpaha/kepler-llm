@@ -51,6 +51,34 @@ static inline size_t kv_scale_bytes(int kind, size_t head_dim) {
     }
 }
 
+// Paged KV pools use a single packed row per token: f32 rows hold
+// [n_kv_head][head_dim] floats; q8 rows hold n_kv_head f32 scales followed by
+// n_kv_head*head_dim int8 values, padded to 4 bytes. Shared by the paged
+// model path and the CPU paged-attention reference so the two cannot drift.
+enum {
+    KV_PAGED_F32 = 0,
+    KV_PAGED_Q8  = 1
+};
+
+// Bytes of one paged KV row, or 0 for invalid geometry/overflow.
+static inline size_t kv_paged_row_bytes(int paged_kind, size_t n_kv_head,
+                                        size_t head_dim) {
+    if (!n_kv_head || !head_dim) return 0;
+    if (n_kv_head > (size_t)-1 / head_dim) return 0;
+    const size_t data = n_kv_head * head_dim;
+    if (paged_kind == KV_PAGED_F32) {
+        if (data > (size_t)-1 / sizeof(float)) return 0;
+        return data * sizeof(float);
+    }
+    if (paged_kind != KV_PAGED_Q8) return 0;
+    if (n_kv_head > (size_t)-1 / sizeof(float)) return 0;
+    const size_t scales = n_kv_head * sizeof(float);
+    if (data > (size_t)-1 - scales) return 0;
+    const size_t raw = scales + data;
+    if (raw > (size_t)-1 - 3) return 0;
+    return (raw + 3) & ~(size_t)3;
+}
+
 // Apply the pairing and hardware fallbacks the GPU path uses. The inputs are
 // storage codes; the outputs are the codes actually allocated.
 static inline void kv_normalize(int *kk, int *vv, size_t head_dim) {

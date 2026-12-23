@@ -686,11 +686,11 @@ int main(void) {
            "recover: simulate tasks left running by a crashed worker");
 
         char *lerr = NULL;
-        int lfd = agent_queue_worker_lock(&lerr);
-        ok(lfd >= 0 && !lerr, "recover: worker lock acquisition succeeds");
+        void *lfd = agent_queue_worker_lock(&lerr);
+        ok(lfd != NULL && !lerr, "recover: worker lock acquisition succeeds");
         free(lerr); lerr = NULL;
-        int lfd2 = agent_queue_worker_lock(&lerr);
-        ok(lfd2 < 0 && lerr && has(lerr, "another kepler queue worker"),
+        void *lfd2 = agent_queue_worker_lock(&lerr);
+        ok(lfd2 == NULL && lerr && has(lerr, "another kepler queue worker"),
            "recover: second worker lock reports busy");
         free(lerr); lerr = NULL;
         AgentQueueRunStats st;
@@ -698,10 +698,10 @@ int main(void) {
            has(err, "another kepler queue worker is already running"),
            "recover: run refuses while worker lock is held");
         free(out); free(err); out = err = NULL;
-        if (lfd >= 0) close(lfd);
+        if (lfd) kl_file_unlock(lfd);
         lfd = agent_queue_worker_lock(&lerr);
-        ok(lfd >= 0, "recover: worker lock released and reacquired");
-        if (lfd >= 0) close(lfd);
+        ok(lfd != NULL, "recover: worker lock released and reacquired");
+        if (lfd) kl_file_unlock(lfd);
         free(lerr); lerr = NULL;
 
         ok(agent_queue_run(now + 50, 0, 0, &st, &out, &err) == 0 && out &&
@@ -1074,10 +1074,10 @@ int main(void) {
             int qheld = 0;
             if (ran) {
                 char *qerr = NULL;
-                int qfd = agent_queue_worker_lock(&qerr);
-                qheld = qfd < 0 && qerr &&
+                void *qfd = agent_queue_worker_lock(&qerr);
+                qheld = qfd == NULL && qerr &&
                         has(qerr, "another kepler queue worker is already running");
-                if (qfd >= 0) close(qfd);
+                if (qfd) kl_file_unlock(qfd);
                 free(qerr);
             }
             ok(qheld, "daemon: running child holds the queue worker lock");
@@ -1250,11 +1250,11 @@ int main(void) {
         setenv("KEPLER_QUEUE_DIR", daemonq2, 1);
         setenv("KEPLER_SCHEDULE_DIR", daemons2, 1);
         char *lerr = NULL;
-        int lfd = agent_queue_worker_lock(&lerr);
-        ok(lfd >= 0 && !lerr, "daemon-busy: parent acquires queue worker lock");
+        void *lfd = agent_queue_worker_lock(&lerr);
+        ok(lfd != NULL && !lerr, "daemon-busy: parent acquires queue worker lock");
         free(lerr); lerr = NULL;
         char dout[] = "/tmp/kqueue-daemon2-XXXXXX";
-        int dofd = lfd >= 0 ? mkstemp(dout) : -1;
+        int dofd = lfd ? mkstemp(dout) : -1;
         ok(dofd >= 0, "daemon-busy: create capture file");
         if (dofd >= 0) {
             fflush(stdout);
@@ -1264,7 +1264,8 @@ int main(void) {
                 dup2(dofd, STDOUT_FILENO);
                 dup2(dofd, STDERR_FILENO);
                 close(dofd);
-                if (lfd >= 0) close(lfd);
+                // The inherited lock fd stays open in the child until exit;
+                // the parent still owns and releases the lock.
                 char *args[] = { "--interval", "1", "--json" };
                 _exit(schedule_daemon_cmd(3, args, 0));
             }
@@ -1312,10 +1313,10 @@ int main(void) {
             free(cout);
             unlink(dout);
         }
-        if (lfd >= 0) close(lfd);
+        if (lfd) kl_file_unlock(lfd);
         lfd = agent_queue_worker_lock(&lerr);
-        ok(lfd >= 0, "daemon-busy: queue worker lock reacquires after release");
-        if (lfd >= 0) close(lfd);
+        ok(lfd != NULL, "daemon-busy: queue worker lock reacquires after release");
+        if (lfd) kl_file_unlock(lfd);
         free(lerr); lerr = NULL;
     }
 

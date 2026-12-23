@@ -1,18 +1,10 @@
 // chat_engine.c — discovery and control requests for the resident engine.
 #include "chat_engine.h"
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
+#include "kl_platform.h"
 #include <limits.h>
-#include <netinet/in.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <unistd.h>
 
 static void json_esc(char *dst, size_t cap, const char *src) {
     size_t n = 0;
@@ -67,11 +59,11 @@ static int json_str(const char *json, const char *key, char *out, size_t cap) {
     return 1;
 }
 
-static int send_all(int fd, const char *p, size_t n) {
+static int send_all(KlSocket fd, const char *p, size_t n) {
+    char err[128];
     while (n) {
-        ssize_t w = write(fd, p, n);
-        if (w < 0) { if (errno == EINTR) continue; return -1; }
-        if (!w) return -1;
+        long w = kl_socket_write(fd, p, n, err, sizeof err);
+        if (w <= 0) return -1;
         p += w;
         n -= (size_t)w;
     }
@@ -83,17 +75,18 @@ static int send_all(int fd, const char *p, size_t n) {
 static int engine_http(int port, const char *method, const char *path,
                        const char *body, int timeout_s, char *resp, size_t cap) {
     if (cap) resp[0] = 0;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    struct timeval tv = { timeout_s, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons((unsigned short)port);
-    if (connect(fd, (struct sockaddr *)&a, sizeof a)) { close(fd); return -1; }
+    int timeout_ms = 0;
+    if (timeout_s > 0)
+        timeout_ms = timeout_s > INT_MAX / 1000 ? INT_MAX : timeout_s * 1000;
+    KlSocket fd = KL_SOCKET_INVALID;
+    char err[256];
+    if (kl_socket_tcp_connect(&fd, "127.0.0.1", port, timeout_ms, err,
+                              sizeof err))
+        return -1;
+    if (kl_socket_set_timeout(fd, timeout_ms, err, sizeof err)) {
+        kl_socket_close(fd);
+        return -1;
+    }
 
     size_t blen = body ? strlen(body) : 0;
     char head[1024];
@@ -102,7 +95,7 @@ static int engine_http(int port, const char *method, const char *path,
         "Content-Length: %zu\r\nConnection: close\r\n\r\n", method, path, blen);
     if (n < 0 || n >= (int)sizeof head ||
         send_all(fd, head, (size_t)n) || (blen && send_all(fd, body, blen))) {
-        close(fd);
+        kl_socket_close(fd);
         return -1;
     }
     // Keep the headers and as much of the body as `cap` allows, but read the
@@ -112,22 +105,21 @@ static int engine_http(int port, const char *method, const char *path,
     size_t raw_cap = 4096;
     if (raw_cap < cap + 512) raw_cap = cap + 512;
     char *raw = malloc(raw_cap);
-    if (!raw) { close(fd); return -1; }
+    if (!raw) { kl_socket_close(fd); return -1; }
     for (;;) {
         char junk[4096];
-        ssize_t r;
+        long r;
         if (rn + 1 < raw_cap) {
             size_t room = raw_cap - 1 - rn;
             if (room > sizeof junk) room = sizeof junk;
-            r = read(fd, raw + rn, room);
+            r = kl_socket_read(fd, raw + rn, room, err, sizeof err);
             if (r > 0) rn += (size_t)r;
         } else {
-            r = read(fd, junk, sizeof junk);
+            r = kl_socket_read(fd, junk, sizeof junk, err, sizeof err);
         }
-        if (r < 0) { if (errno == EINTR) continue; break; }
-        if (!r) break;
+        if (r <= 0) break;
     }
-    close(fd);
+    kl_socket_close(fd);
     raw[rn] = 0;
     if (!rn) { free(raw); return -1; }
     const char *sep = strstr(raw, "\r\n\r\n");
@@ -144,10 +136,11 @@ static int engine_http(int port, const char *method, const char *path,
 static void registry_port(int *pid_out, int *port_out) {
     *pid_out = 0;
     *port_out = 0;
-    const char *home = getenv("HOME");
-    if (!home || !*home) home = ".";
-    char path[1200];
-    if (snprintf(path, sizeof path, "%s/.local/share/kepler/engine.json", home) >=
+    char dir[PATH_MAX];
+    if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", dir, sizeof dir))
+        return;
+    char path[PATH_MAX + 32];
+    if (snprintf(path, sizeof path, "%s/engine.json", dir) >=
         (int)sizeof path)
         return;
     FILE *f = fopen(path, "r");
@@ -175,7 +168,7 @@ int chat_engine_running(char *model_dir, size_t md_cap) {
     } else {
         int pid = 0;
         registry_port(&pid, &port);
-        if (pid <= 0 || kill((pid_t)pid, 0) != 0) return 0;
+        if (pid <= 0 || !kl_process_exists((long)pid)) return 0;
     }
     if (port <= 0 || port > 65535) return 0;
     char resp[8192];

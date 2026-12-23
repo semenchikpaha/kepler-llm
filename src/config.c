@@ -3,6 +3,7 @@
 #include "gpu.h"
 #include "kv_fmt.h"
 #include "kl_util.h"
+#include "kl_platform.h"
 #include <ctype.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -271,52 +272,55 @@ int kc_load_default(KeplerConfig *c) {
 }
 
 static void mkdir_parents(const char *path) {
-    char tmp[600];
+    char tmp[1024];
     snprintf(tmp, sizeof tmp, "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0; mkdir(tmp, 0755); *p = '/';
-    }
+    char *slash = strrchr(tmp, '/');
+    if (!slash || slash == tmp) return;
+    *slash = 0;
+    kl_dir_create_p(tmp, 0755, NULL, 0);
+}
+
+static int kc_write_body(FILE *f, void *ctx) {
+    const KeplerConfig *c = ctx;
+    int bad = 0;
+    bad |= fprintf(f, "# kepler.conf — inference engine settings\n\n") < 0;
+    bad |= fprintf(f, "[model]\n") < 0;
+    bad |= fprintf(f, "dir = %s\n", c->model_dir) < 0;
+    bad |= fprintf(f, "file = %s\n", c->model) < 0;
+    if (c->ctx > 0) bad |= fprintf(f, "ctx = %d\n", c->ctx) < 0;
+    else bad |= fprintf(f, "ctx = auto\n") < 0;
+    bad |= fprintf(f, "backend = %s\n", c->backend) < 0;
+    bad |= fprintf(f, "n_gpu_layers = %d\n", c->n_gpu_layers) < 0;
+    bad |= fprintf(f, "kv_k = %s\n", c->kv_k) < 0;
+    bad |= fprintf(f, "kv_v = %s\n", c->kv_v) < 0;
+    bad |= fprintf(f, "flash = %d\n", c->flash) < 0;
+    bad |= fprintf(f, "\n[runtime]\n") < 0;
+    bad |= fprintf(f, "threads = %d\n", c->threads) < 0;
+    bad |= fprintf(f, "reserve_mb = %d\n", c->reserve_mb) < 0;
+    bad |= fprintf(f, "seed = %llu\n", c->seed) < 0;
+    bad |= fprintf(f, "place = %s\n", c->place[0] ? c->place : "auto") < 0;
+    bad |= fprintf(f, "\n[sampling]\n") < 0;
+    bad |= fprintf(f, "temperature = %.2f\n", c->temp) < 0;
+    bad |= fprintf(f, "top_k = %d\n", c->top_k) < 0;
+    bad |= fprintf(f, "top_p = %.2f\n", c->top_p) < 0;
+    bad |= fprintf(f, "min_p = %.2f\n", c->min_p) < 0;
+    bad |= fprintf(f, "repeat_penalty = %.3f\n", c->repeat_penalty) < 0;
+    bad |= fprintf(f, "repeat_last = %d\n", c->repeat_last) < 0;
+    bad |= fprintf(f, "n_predict = %d\n", c->n_predict) < 0;
+    bad |= fprintf(f, "\n[server]\n") < 0;
+    bad |= fprintf(f, "host = %s\n", c->host) < 0;
+    bad |= fprintf(f, "port = %d\n", c->port) < 0;
+    return bad ? -1 : 0;
 }
 
 int kc_save(const KeplerConfig *c, const char *path) {
     mkdir_parents(path);
-    char tmp[640];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
-    if (!f) { perror(tmp); return -1; }
-    int bad = 0;
-    fprintf(f, "# kepler.conf — inference engine settings\n\n");
-    fprintf(f, "[model]\n");
-    fprintf(f, "dir = %s\n", c->model_dir);
-    fprintf(f, "file = %s\n", c->model);
-    if (c->ctx > 0) fprintf(f, "ctx = %d\n", c->ctx);
-    else fprintf(f, "ctx = auto\n");
-    fprintf(f, "backend = %s\n", c->backend);
-    fprintf(f, "n_gpu_layers = %d\n", c->n_gpu_layers);
-    fprintf(f, "kv_k = %s\n", c->kv_k);
-    fprintf(f, "kv_v = %s\n", c->kv_v);
-    fprintf(f, "flash = %d\n", c->flash);
-    fprintf(f, "\n[runtime]\n");
-    fprintf(f, "threads = %d\n", c->threads);
-    fprintf(f, "reserve_mb = %d\n", c->reserve_mb);
-    fprintf(f, "seed = %llu\n", c->seed);
-    fprintf(f, "place = %s\n", c->place[0] ? c->place : "auto");
-    fprintf(f, "\n[sampling]\n");
-    fprintf(f, "temperature = %.2f\n", c->temp);
-    fprintf(f, "top_k = %d\n", c->top_k);
-    fprintf(f, "top_p = %.2f\n", c->top_p);
-    fprintf(f, "min_p = %.2f\n", c->min_p);
-    fprintf(f, "repeat_penalty = %.3f\n", c->repeat_penalty);
-    fprintf(f, "repeat_last = %d\n", c->repeat_last);
-    fprintf(f, "n_predict = %d\n", c->n_predict);
-    fprintf(f, "\n[server]\n");
-    fprintf(f, "host = %s\n", c->host);
-    fprintf(f, "port = %d\n", c->port);
-    if (fflush(f) || ferror(f)) bad = 1;
-    if (fclose(f)) bad = 1;
-    if (bad) { unlink(tmp); return -1; }
-    if (rename(tmp, path)) { unlink(tmp); return -1; }
+    char err[256];
+    if (kl_write_file_atomic(path, kc_write_body, (void *)c,
+                             err, sizeof err) != 0) {
+        fprintf(stderr, "kepler.conf: %s\n", err);
+        return -1;
+    }
     return 0;
 }
 

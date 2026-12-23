@@ -1,5 +1,6 @@
 // agent_tools.c — local tools and argument parsing for the interactive chat.
 // This is frontend code: it links into tools/chat and its test, not libkepler.
+#include "kl_platform.h"
 #include "agent_tools.h"
 #include "agent_tools_internal.h"
 #include "calc.h"
@@ -1135,19 +1136,7 @@ static int format_extracted_lines(const char *path, const char *txt, size_t len,
 #define PDF_RENDER_TIMEOUT_MS 20000
 
 static int mkdir_p_0700(const char *path) {
-    char tmp[PATH_MAX];
-    if (!path || !*path || strlen(path) >= sizeof tmp) return -1;
-    snprintf(tmp, sizeof tmp, "%s", path);
-    size_t len = strlen(tmp);
-    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = 0;
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
-        *p = '/';
-    }
-    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
-    return 0;
+    return kl_dir_create_p(path, 0700, NULL, 0);
 }
 
 static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t n) {

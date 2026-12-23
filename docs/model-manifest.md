@@ -264,6 +264,7 @@ Audio-проектор Gemma 4 (`gemma4a`); звук подаётся через
 
 ```sh
 tools/model_info DIR            # манифест, статус семейства, наличие файлов
+kepler debug manifest DIR       # схема ключей: неизвестные/чужие/типы (--json)
 tools/model_info --scan DIR     # все kepler.json под каталогом
 tools/model_info --list         # какие семейства и статусы знает сборка
 tools/onnx_probe --ops GRAPH    # покрытие операторов CPU/GPU для графа

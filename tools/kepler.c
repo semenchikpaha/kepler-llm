@@ -22,6 +22,7 @@
 // Instances are tracked in ~/.local/share/kepler/runs/<name>.json and logs
 // live next to them.
 #define _GNU_SOURCE
+#include "kl_platform.h"
 #include "config.h"
 #include "gpu.h"
 #include "qfmt.h"
@@ -92,7 +93,7 @@ static void help(FILE *f) {
 "  ask    TEXT...            one prompt through the running chatd service\n"
 "  planner [--month YYYY-MM] [--out FILE] [--open]  visual HTML dashboard\n"
 "  planner --serve [--port N]             interactive loopback planner UI\n"
-"  debug  paths|config|agents  resolved paths, effective config, agent modes\n"
+"  debug  paths|config|agents|tuning|formats|ops|providers|resolve|manifest  paths/config, modes, GPU tuning, format/op/provider contracts, binding resolver, manifest schema\n"
 "  ps                       what is running: engine, servers, model slots\n"
 "  stop   [name|all|engine] stop one model, the engine, or everything\n"
 "  config [show|init|set k v|path]\n"
@@ -405,6 +406,28 @@ static void print_devices(void) {
                gpu_last_error()[0] ? gpu_last_error() : "CUDA init failed");
 }
 
+// Card profile, selected PTX pack and autotune cache status. Read-only:
+// doctor must explain what the runtime would do without loading kernels.
+static void print_tuning(void) {
+    GpuTuningReport r;
+    if (gpu_tuning_report(&r) != 0) return;
+    printf("  tuning:   profile %s%s, sm_%d, %d SM, pci %s\n",
+           r.id.profile, r.profile_forced ? " (KLLM_PROFILE)" : "",
+           r.id.sm, r.id.n_sm, r.id.pci);
+    printf("  pack:     %s (hash %s), %d built-in + %d overlay plan row(s)\n",
+           r.kernel_dir, r.id.kernel_hash, r.builtin_rows, r.overlay_rows);
+    printf("  kernels:  %d trusted candidate(s), default %s\n",
+           r.kernel_candidates,
+           r.default_kernel[0] ? r.default_kernel : "(none)");
+    const char *cs = r.cache_state == GPU_TUNING_CACHE_VALID ? "valid" :
+                     r.cache_state == GPU_TUNING_CACHE_REJECTED ? "ignored (stale/foreign/bad)" :
+                     "not written yet";
+    printf("  cache:    %s — %s", r.cache_path[0] ? r.cache_path : "(no path)", cs);
+    if (r.cache_state == GPU_TUNING_CACHE_VALID)
+        printf(" (%d rule%s)", r.cache_rules, r.cache_rules == 1 ? "" : "s");
+    printf("\n");
+}
+
 static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
     KeplerConfig kc = *c0;
     const char *ge = getenv("KLLM_GPU_LAYERS");
@@ -448,6 +471,7 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
         // No model (or an unreadable one): still report the host and the
         // device, which is what people run `doctor` for on a new machine.
         print_devices();
+        print_tuning();
         if (path) {
             fprintf(stderr, "kepler: cannot read %s\n", path);
             free(path);
@@ -458,6 +482,7 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
     }
 
     print_devices();
+    print_tuning();
 
     printf("  model:    %s, %d layers (%d attn + %d recurrent), hidden %d, ffn %d, vocab %d\n",
            pl.arch, pl.n_layer, pl.n_layer_full, pl.n_layer_recr, pl.n_embd, pl.n_ff, pl.n_vocab);
@@ -603,8 +628,8 @@ static int cmd_use(KeplerConfig *c, const char *arg) {
 }
 
 int main(int argc, char **argv) {
-    ssize_t el = readlink("/proc/self/exe", g_exe, sizeof g_exe - 1);
-    if (el > 0) g_exe[el] = 0; else snprintf(g_exe, sizeof g_exe, "%s", argv[0]);
+    if (kl_platform_self_exe(g_exe, sizeof g_exe) != 0)
+        snprintf(g_exe, sizeof g_exe, "%s", argv[0]);
 
     KeplerConfig c;
     kc_defaults(&c);

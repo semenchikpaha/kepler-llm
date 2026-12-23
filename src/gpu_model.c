@@ -533,10 +533,7 @@ void qw_gpu_release_host(QwModel *m, const QwGpu *g) {
 // Bytes of one token row in a paged KV pool: f32 rows hold [nkv][hd] floats;
 // packed q8 rows hold nkv f32 scales followed by nkv*hd int8, padded to 4.
 static size_t paged_kv_row_bytes(const QwHparams *h, int kind) {
-    size_t nkv = (size_t)h->n_head_kv, hd = (size_t)h->head_dim;
-    if (kind == 0) return nkv * hd * 4;
-    size_t raw = nkv * 4 + nkv * hd;
-    return (raw + 3) & ~(size_t)3;
+    return kv_paged_row_bytes(kind, (size_t)h->n_head_kv, (size_t)h->head_dim);
 }
 
 // Opt-in paged KV state (KLLM_PAGED=1). Phase 1 keeps the paged path to a

@@ -10,7 +10,7 @@
 #define KLLM_UPDATE_CHECK_H
 
 #include <stddef.h>
-#include <pthread.h>
+#include "kl_platform.h"
 
 #define UPDATE_CHECK_REPO "semenchikpaha/kepler-llm"
 
@@ -34,8 +34,8 @@ int update_check_fetch(char *out, size_t cap, char *err, size_t errcap);
 // newer release exists, and may safely update the chat UI from there.
 typedef void (*UpdateCheckNotify)(void *ctx, const char *latest);
 typedef struct {
-    pthread_t thr;
-    pthread_mutex_t mtx;
+    KlThread *thr;
+    KlMutex *mtx;
     int inited;
     int started;
     char current[64];

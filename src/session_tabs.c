@@ -1,6 +1,7 @@
 // session_tabs.c — persisted session tabs, queues, parked approvals and the
 // background session runtime launcher. See include/session_tabs.h.
 #define _GNU_SOURCE
+#include "kl_platform.h"
 #include "session_tabs.h"
 #include "session_log.h"
 #include "kl_util.h"
@@ -661,9 +662,7 @@ static char *chat_bin(void) {
     const char *env = getenv("KEPLER_CHAT_BIN");
     if (env && *env) return strdup(env);
     char exe[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (n > 0) {
-        exe[n] = 0;
+    if (kl_platform_self_exe(exe, sizeof exe) == 0) {
         char *slash = strrchr(exe, '/');
         if (slash) {
             *slash = 0;

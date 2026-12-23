@@ -11,6 +11,7 @@
 // known family should be describable and checkable without opening the graph.
 #include "families.h"
 #include "manifest.h"
+#include "manifest_schema.h"
 #include "model_dir.h"
 
 #include <dirent.h>
@@ -55,6 +56,13 @@ static void manifest_dir(const char *arg, const char *mpath, char *out, size_t c
     out[d] = 0;
 }
 
+static void print_diag(void *ctx, const KllmManifestDiag *d) {
+    (void)ctx;
+    printf("  %-7s %s: %s\n", d->level ? d->level : "warning",
+           d->key ? d->key : "(manifest)",
+           d->message ? d->message : "");
+}
+
 // 0 when the manifest is readable and its named files exist.
 static int inspect(const char *arg, int verbose) {
     char mpath[1024];
@@ -87,6 +95,11 @@ static int inspect(const char *arg, int verbose) {
         } else if (kind && *kind && fam && *fam) {
             printf("  status   unknown family (see --list)\n");
         }
+    }
+
+    if (verbose) {
+        const char *expected = kind && *kind ? kind : NULL;
+        kllm_manifest_check(&m, expected, print_diag, NULL);
     }
 
     char dir[1024];

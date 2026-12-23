@@ -1,0 +1,2135 @@
+// kl_platform.c — see kl_platform.h.
+#include "kl_platform.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <afunix.h>
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#include <process.h>
+#else
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <limits.h>
+
+static long long platform_mono_ms(void);
+#endif
+
+const char *kl_platform_name(void) {
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__linux__)
+    return "linux";
+#elif defined(__APPLE__)
+    return "macos";
+#else
+    return "unknown";
+#endif
+}
+
+long kl_process_id(void) {
+#if defined(_WIN32)
+    return (long)GetCurrentProcessId();
+#else
+    return (long)getpid();
+#endif
+}
+
+int kl_process_exists(long pid) {
+    if (pid <= 0) return 0;
+#if defined(_WIN32)
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                           (DWORD)pid);
+    if (!h) return 0;
+    DWORD code = 0;
+    int alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+#else
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+#endif
+}
+
+char kl_path_list_sep(void) {
+#if defined(_WIN32)
+    return ';';
+#else
+    return ':';
+#endif
+}
+
+int kl_path_is_abs(const char *p) {
+    if (!p || !*p) return 0;
+#if defined(_WIN32)
+    return (isalpha((unsigned char)p[0]) && p[1] == ':') ||
+           p[0] == '\\' || p[0] == '/';
+#else
+    return p[0] == '/';
+#endif
+}
+
+static int join(char *out, size_t cap, const char *base, const char *app,
+                const char *tail) {
+    if (!out || cap == 0 || !base || !*base || !app || !*app) return -1;
+#if defined(_WIN32)
+    const char sep = '\\';
+#else
+    const char sep = '/';
+#endif
+    int n;
+    if (tail && *tail)
+        n = snprintf(out, cap, "%s%c%s%c%s", base, sep, app, sep, tail);
+    else
+        n = snprintf(out, cap, "%s%c%s", base, sep, app);
+    return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+
+static int app_dir_posix(KllmAppDir which, const char *app, char *out,
+                         size_t cap) {
+    static const char *env_names[] = {
+        "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"
+    };
+    static const char *home_tails[] = {
+        ".local/share", ".cache", ".config", ".local/state"
+    };
+    if ((int)which < 0 || which > KLLM_APPDIR_STATE) return -1;
+    const char *xdg = getenv(env_names[which]);
+    if (xdg && *xdg) return join(out, cap, xdg, app, NULL);
+    const char *home = getenv("HOME");
+    if (home && *home) {
+        char base[2048];
+        int n = snprintf(base, sizeof base, "%s/%s", home, home_tails[which]);
+        if (n <= 0 || (size_t)n >= sizeof base) return -1;
+        return join(out, cap, base, app, NULL);
+    }
+    if (which == KLLM_APPDIR_CACHE) {
+        char base[256];
+        snprintf(base, sizeof base, "/tmp/%s-%ld", app, (long)getuid());
+        int n = snprintf(out, cap, "%s", base);
+        return n > 0 && (size_t)n < cap ? 0 : -1;
+    }
+    return join(out, cap, ".", app, NULL);
+}
+
+static int app_dir_windows(KllmAppDir which, const char *app, char *out,
+                           size_t cap) {
+    if ((int)which < 0 || which > KLLM_APPDIR_STATE) return -1;
+    static const char *env_names[] = {
+        "LOCALAPPDATA", "LOCALAPPDATA", "APPDATA", "LOCALAPPDATA"
+    };
+    static const char *tails[] = {
+        NULL, "cache", NULL, "state"
+    };
+    const char *base = getenv(env_names[which]);
+    if (!base || !*base) {
+        const char *home = getenv("USERPROFILE");
+        if ((which == KLLM_APPDIR_CACHE || which == KLLM_APPDIR_STATE) &&
+            home && *home) {
+            char local[2048];
+            int n = snprintf(local, sizeof local, "%s\\AppData\\Local", home);
+            if (n <= 0 || (size_t)n >= sizeof local) return -1;
+            return join(out, cap, local, app, tails[which]);
+        }
+        return -1;
+    }
+    return join(out, cap, base, app, tails[which]);
+}
+
+int kl_platform_app_dir(KllmAppDir which, const char *app, char *out,
+                        size_t cap) {
+    if (!out || cap == 0 || !app || !*app) return -1;
+#if defined(_WIN32)
+    return app_dir_windows(which, app, out, cap);
+#else
+    return app_dir_posix(which, app, out, cap);
+#endif
+}
+
+int kl_platform_tmp_dir(char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+#if defined(_WIN32)
+    const char *v = getenv("TEMP");
+    if (!v || !*v) v = getenv("TMP");
+    if (!v || !*v) v = ".";
+#else
+    const char *v = getenv("TMPDIR");
+    if (!v || !*v) v = "/tmp";
+#endif
+    int n = snprintf(out, cap, "%s", v);
+    return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+
+int kl_platform_self_exe(char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+#if defined(_WIN32)
+    DWORD n = GetModuleFileNameA(NULL, out, (DWORD)cap);
+    if (n == 0 || (size_t)n >= cap) return -1;
+    out[n] = 0;
+    return 0;
+#else
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n <= 0) {
+#if defined(__APPLE__)
+        /* macOS has no /proc; callers fall back to argv[0]. */
+#endif
+        return -1;
+    }
+    buf[n] = 0;
+    int m = snprintf(out, cap, "%s", buf);
+    return m > 0 && (size_t)m < cap ? 0 : -1;
+#endif
+}
+
+void *kl_dl_open(const char *path, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "empty library path");
+        return NULL;
+    }
+#if defined(_WIN32)
+    HMODULE h = LoadLibraryA(path);
+    if (!h) {
+        DWORD e = GetLastError();
+        if (err && cap) snprintf(err, cap, "LoadLibrary(%s) failed: %lu",
+                                 path, (unsigned long)e);
+        return NULL;
+    }
+    return (void *)h;
+#else
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        const char *de = dlerror();
+        if (err && cap) snprintf(err, cap, "%s", de ? de : "dlopen failed");
+        return NULL;
+    }
+    return h;
+#endif
+}
+
+void *kl_dl_sym(void *lib, const char *name) {
+    if (!lib || !name || !*name) return NULL;
+#if defined(_WIN32)
+    return (void *)GetProcAddress((HMODULE)lib, name);
+#else
+    return dlsym(lib, name);
+#endif
+}
+
+void kl_dl_close(void *lib) {
+    if (!lib) return;
+#if defined(_WIN32)
+    FreeLibrary((HMODULE)lib);
+#else
+    dlclose(lib);
+#endif
+}
+
+const char *kl_dl_error(void) {
+#if defined(_WIN32)
+    static char buf[64];
+    snprintf(buf, sizeof buf, "error %lu", (unsigned long)GetLastError());
+    return buf;
+#else
+    const char *de = dlerror();
+    return de ? de : "";
+#endif
+}
+
+const char *kl_dl_suffix(void) {
+#if defined(_WIN32)
+    return ".dll";
+#elif defined(__APPLE__)
+    return ".dylib";
+#else
+    return ".so";
+#endif
+}
+
+void *kl_file_lock(const char *path, int exclusive, int nonblock,
+                   char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "empty lock path");
+        return NULL;
+    }
+#if defined(_WIN32)
+    HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err && cap) snprintf(err, cap, "open %s failed: %lu", path,
+                                 (unsigned long)GetLastError());
+        return NULL;
+    }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0) |
+                  (nonblock ? LOCKFILE_FAIL_IMMEDIATELY : 0);
+    if (!LockFileEx(h, flags, 0, MAXDWORD, MAXDWORD, &ov)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        if (err && cap) {
+            if (nonblock && (e == ERROR_LOCK_VIOLATION ||
+                             e == ERROR_SHARING_VIOLATION))
+                snprintf(err, cap, "%s is locked by another process", path);
+            else
+                snprintf(err, cap, "lock %s failed: %lu", path,
+                         (unsigned long)e);
+        }
+        return NULL;
+    }
+    return (void *)h;
+#else
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        if (err && cap) snprintf(err, cap, "open %s: %s", path,
+                                 strerror(errno));
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        fchmod(fd, 0600) != 0) {
+        close(fd);
+        if (err && cap) snprintf(err, cap, "%s is not a regular lock file", path);
+        return NULL;
+    }
+    int op = (exclusive ? LOCK_EX : LOCK_SH) | (nonblock ? LOCK_NB : 0);
+    for (;;) {
+        if (flock(fd, op) == 0) break;
+        if (errno == EINTR) continue;
+        int e = errno;
+        close(fd);
+        if (err && cap) {
+            if (nonblock && (e == EWOULDBLOCK || e == EAGAIN))
+                snprintf(err, cap, "%s is locked by another process", path);
+            else
+                snprintf(err, cap, "lock %s: %s", path, strerror(e));
+        }
+        return NULL;
+    }
+    int *tok = malloc(sizeof *tok);
+    if (!tok) {
+        flock(fd, LOCK_UN);
+        close(fd);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    *tok = fd;
+    return tok;
+#endif
+}
+
+void kl_file_unlock(void *lock) {
+    if (!lock) return;
+#if defined(_WIN32)
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    UnlockFileEx((HANDLE)lock, 0, MAXDWORD, MAXDWORD, &ov);
+    CloseHandle((HANDLE)lock);
+#else
+    int *tok = lock;
+    flock(*tok, LOCK_UN);
+    close(*tok);
+    free(tok);
+#endif
+}
+
+int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
+                         char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path || !write) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid atomic-write argument");
+        return -1;
+    }
+    static unsigned counter;
+#if defined(_WIN32)
+    unsigned long pid = (unsigned long)_getpid();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    unsigned seq = ++counter;
+    size_t plen = strlen(path);
+    size_t tcap = plen + 48;
+    char *tmp = malloc(tcap);
+    if (!tmp) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    snprintf(tmp, tcap, "%s.tmp.%lu.%u", path, pid, seq);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        if (err && cap) snprintf(err, cap, "open %s: %s", tmp,
+                                 strerror(errno));
+        free(tmp);
+        return -1;
+    }
+    int bad = write(f, ctx) != 0;
+    if (fflush(f) != 0 || ferror(f)) bad = 1;
+#if defined(_WIN32)
+    if (!bad && _commit(_fileno(f)) != 0) bad = 1;
+#else
+    if (!bad && fsync(fileno(f)) != 0) bad = 1;
+#endif
+    if (fclose(f) != 0) bad = 1;
+    if (bad) {
+        if (err && cap) snprintf(err, cap, "write %s failed", tmp);
+        unlink(tmp);
+        free(tmp);
+        return -1;
+    }
+#if defined(_WIN32)
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+        if (err && cap) snprintf(err, cap, "replace %s failed: %lu", path,
+                                 (unsigned long)GetLastError());
+        DeleteFileA(tmp);
+        free(tmp);
+        return -1;
+    }
+#else
+    if (rename(tmp, path) != 0) {
+        if (err && cap) snprintf(err, cap, "replace %s: %s", path,
+                                 strerror(errno));
+        unlink(tmp);
+        free(tmp);
+        return -1;
+    }
+#endif
+    free(tmp);
+    return 0;
+}
+
+static int dir_is_directory(const char *path) {
+#if defined(_WIN32)
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+int kl_dir_create_p(const char *path, int mode, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "empty directory path");
+        return -1;
+    }
+    char *tmp = strdup(path);
+    if (!tmp) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    size_t len = strlen(tmp);
+    while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\'))
+        tmp[--len] = 0;
+    size_t start = 0;
+#if defined(_WIN32)
+    if (len >= 2 && tmp[1] == ':') start = 2;
+    if (len >= 3 && (tmp[2] == '/' || tmp[2] == '\\')) start = 3;
+#endif
+    for (char *p = tmp + start; ; p++) {
+        int sep = *p == '/' || *p == '\\';
+        if (*p && !sep) continue;
+        char saved = *p;
+        *p = 0;
+        if (tmp[0] && !dir_is_directory(tmp)) {
+#if defined(_WIN32)
+            int rc = _mkdir(tmp);
+#else
+            int rc = mkdir(tmp, (mode_t)mode);
+#endif
+            if (rc != 0 && errno != EEXIST) {
+                int e = errno;
+                if (err && cap) snprintf(err, cap, "create %s: %s", tmp,
+                                         strerror(e));
+                free(tmp);
+                return -1;
+            }
+            if (!dir_is_directory(tmp)) {
+                if (err && cap) snprintf(err, cap, "%s exists and is not a directory", tmp);
+                free(tmp);
+                return -1;
+            }
+        }
+        *p = saved;
+        if (saved == 0) break;
+    }
+    free(tmp);
+    return 0;
+}
+
+// ---- stream sockets -------------------------------------------------------
+#if defined(_WIN32)
+static int socket_ensure_init(char *err, size_t cap) {
+    static LONG state = 0; // 0 = not started, 1 = ready, -1 = failed
+    LONG cur = InterlockedCompareExchange(&state, 0, 0);
+    if (cur == 1) return 0;
+    if (cur == -1) {
+        if (err && cap) snprintf(err, cap, "Winsock initialization failed");
+        return -1;
+    }
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        InterlockedExchange(&state, -1);
+        if (err && cap) snprintf(err, cap, "WSAStartup failed");
+        return -1;
+    }
+    InterlockedExchange(&state, 1);
+    return 0;
+}
+
+static void socket_set_err(char *err, size_t cap, const char *what) {
+    if (err && cap)
+        snprintf(err, cap, "%s failed: %lu", what,
+                 (unsigned long)WSAGetLastError());
+}
+
+int kl_socket_tcp_connect(KlSocket *out, const char *host, int port,
+                          int timeout_ms, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !host || !*host || port <= 0 || port > 65535) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid connect arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    if (socket_ensure_init(err, cap)) return -1;
+    char portstr[16];
+    snprintf(portstr, sizeof portstr, "%d", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, portstr, &hints, &res);
+    if (gai != 0) {
+        if (err && cap)
+            snprintf(err, cap, "resolve %s: %s", host, gai_strerrorA(gai));
+        return -1;
+    }
+    unsigned long long start = GetTickCount64();
+    int last_err = 0;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET) {
+            last_err = WSAGetLastError();
+            continue;
+        }
+        u_long nonblock = 1;
+        ioctlsocket(s, FIONBIO, &nonblock);
+        int rc = connect(s, ai->ai_addr, (int)ai->ai_addrlen);
+        int ce = rc == 0 ? 0 : WSAGetLastError();
+        if (rc != 0 && (ce == WSAEWOULDBLOCK || ce == WSAEINPROGRESS ||
+                        ce == WSAEINTR)) {
+            unsigned long long elapsed = GetTickCount64() - start;
+            if (timeout_ms <= 0 || elapsed >= (unsigned long long)timeout_ms) {
+                ce = WSAETIMEDOUT;
+            } else {
+                unsigned long long remain = (unsigned long long)timeout_ms - elapsed;
+                fd_set wfds;
+                FD_ZERO(&wfds);
+                FD_SET(s, &wfds);
+                struct timeval tv;
+                tv.tv_sec = (long)(remain / 1000);
+                tv.tv_usec = (long)((remain % 1000) * 1000);
+                int sel = select(0, NULL, &wfds, NULL, &tv);
+                if (sel > 0 && FD_ISSET(s, &wfds)) {
+                    int soerr = 0;
+                    int slen = (int)sizeof soerr;
+                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr,
+                                   &slen) == 0 && soerr == 0)
+                        ce = 0;
+                    else
+                        ce = soerr ? soerr : WSAGetLastError();
+                } else if (sel == 0) {
+                    ce = WSAETIMEDOUT;
+                } else {
+                    ce = WSAGetLastError();
+                }
+            }
+        }
+        if (ce == 0) {
+            nonblock = 0;
+            ioctlsocket(s, FIONBIO, &nonblock);
+            *out = (KlSocket)s;
+            freeaddrinfo(res);
+            return 0;
+        }
+        last_err = ce;
+        closesocket(s);
+        if (timeout_ms > 0 &&
+            GetTickCount64() - start >= (unsigned long long)timeout_ms)
+            break;
+    }
+    freeaddrinfo(res);
+    if (err && cap)
+        snprintf(err, cap, "connect %s:%d failed: %d", host, port, last_err);
+    return -1;
+}
+
+int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
+                            char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid connect arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    if (socket_ensure_init(err, cap)) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) {
+        if (err && cap) snprintf(err, cap, "socket path too long: %s", path);
+        return -1;
+    }
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    unsigned long long start = GetTickCount64();
+    for (;;) {
+        SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (s == INVALID_SOCKET) {
+            socket_set_err(err, cap, "socket");
+            return -1;
+        }
+        if (connect(s, (struct sockaddr *)&sa, sizeof sa) == 0) {
+            *out = (KlSocket)s;
+            return 0;
+        }
+        int e = WSAGetLastError();
+        closesocket(s);
+        unsigned long long elapsed = GetTickCount64() - start;
+        if (timeout_ms <= 0 || elapsed >= (unsigned long long)timeout_ms) {
+            if (err && cap)
+                snprintf(err, cap, "connect %s failed: %d", path, e);
+            return -1;
+        }
+        Sleep(20);
+    }
+}
+
+int kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
+                           char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid listen arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    if (socket_ensure_init(err, cap)) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) {
+        if (err && cap) snprintf(err, cap, "socket path too long: %s", path);
+        return -1;
+    }
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    DeleteFileA(path);
+    SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) {
+        socket_set_err(err, cap, "socket");
+        return -1;
+    }
+    if (bind(s, (struct sockaddr *)&sa, sizeof sa) != 0 ||
+        listen(s, backlog > 0 ? backlog : 16) != 0) {
+        socket_set_err(err, cap, "bind/listen");
+        closesocket(s);
+        return -1;
+    }
+    *out = (KlSocket)s;
+    return 0;
+}
+
+int kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || listener == KL_SOCKET_INVALID) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid accept arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    for (;;) {
+        SOCKET s = accept((SOCKET)listener, NULL, NULL);
+        if (s != INVALID_SOCKET) {
+            *out = (KlSocket)s;
+            return 0;
+        }
+        if (WSAGetLastError() == WSAEINTR) continue;
+        socket_set_err(err, cap, "accept");
+        return -1;
+    }
+}
+
+int kl_socket_poll(KlSocketPoll *items, int n, int timeout_ms,
+                   char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!items || n < 0) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid poll arguments");
+        return -1;
+    }
+    if (n == 0) return 0;
+    WSAPOLLFD *pf = calloc((size_t)n, sizeof *pf);
+    if (!pf) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        pf[i].fd = (SOCKET)items[i].sock;
+        pf[i].events = 0;
+        if (items[i].events & KL_SOCKET_POLL_READ) pf[i].events |= POLLRDNORM;
+        items[i].revents = 0;
+    }
+    int rc;
+    for (;;) {
+        rc = WSAPoll(pf, (ULONG)n, timeout_ms);
+        if (rc >= 0) break;
+        if (WSAGetLastError() == WSAEINTR) continue;
+        socket_set_err(err, cap, "WSAPoll");
+        free(pf);
+        return -1;
+    }
+    if (rc > 0) {
+        for (int i = 0; i < n; i++) {
+            if (pf[i].revents & (POLLRDNORM | POLLIN))
+                items[i].revents |= KL_SOCKET_POLL_READ;
+            if (pf[i].revents & POLLHUP)
+                items[i].revents |= KL_SOCKET_POLL_HUP;
+            if (pf[i].revents & (POLLERR | POLLNVAL))
+                items[i].revents |= KL_SOCKET_POLL_ERR;
+        }
+    }
+    free(pf);
+    return rc;
+}
+
+long kl_socket_read(KlSocket s, void *buf, size_t n, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID || (!buf && n)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket read arguments");
+        return -1;
+    }
+    if (n == 0) return 0;
+    if (n > (size_t)INT_MAX) n = (size_t)INT_MAX;
+    for (;;) {
+        int r = recv((SOCKET)s, (char *)buf, (int)n, 0);
+        if (r > 0) return (long)r;
+        if (r == 0) return 0;
+        int e = WSAGetLastError();
+        if (e == WSAEINTR) continue;
+        if (err && cap) snprintf(err, cap, "socket read failed: %d", e);
+        return -1;
+    }
+}
+
+long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
+                     size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID || (!buf && n)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket write arguments");
+        return -1;
+    }
+    if (n == 0) return 0;
+    if (n > (size_t)INT_MAX) n = (size_t)INT_MAX;
+    for (;;) {
+        int r = send((SOCKET)s, (const char *)buf, (int)n, 0);
+        if (r > 0) return (long)r;
+        if (r == 0) {
+            if (err && cap) snprintf(err, cap, "%s", "socket write returned zero");
+            return -1;
+        }
+        int e = WSAGetLastError();
+        if (e == WSAEINTR) continue;
+        if (err && cap) snprintf(err, cap, "socket write failed: %d", e);
+        return -1;
+    }
+}
+
+int kl_socket_shutdown(KlSocket s) {
+    if (s == KL_SOCKET_INVALID) return -1;
+    return shutdown((SOCKET)s, SD_BOTH) == 0 ? 0 : -1;
+}
+
+int kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket endpoint");
+        return -1;
+    }
+    DWORD tv = timeout_ms > 0 ? (DWORD)timeout_ms : 0;
+    if (setsockopt((SOCKET)s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv,
+                   sizeof tv) != 0 ||
+        setsockopt((SOCKET)s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv,
+                   sizeof tv) != 0) {
+        if (err && cap) snprintf(err, cap, "socket timeout failed: %d",
+                                 WSAGetLastError());
+        return -1;
+    }
+    return 0;
+}
+
+void kl_socket_close(KlSocket s) {
+    if (s != KL_SOCKET_INVALID) closesocket((SOCKET)s);
+}
+#else
+int kl_socket_tcp_connect(KlSocket *out, const char *host, int port,
+                          int timeout_ms, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !host || !*host || port <= 0 || port > 65535) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid connect arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    char portstr[16];
+    snprintf(portstr, sizeof portstr, "%d", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, portstr, &hints, &res);
+    if (gai != 0) {
+        if (err && cap)
+            snprintf(err, cap, "resolve %s: %s", host, gai_strerror(gai));
+        return -1;
+    }
+    long long start = platform_mono_ms();
+    int last_err = 0;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) {
+            last_err = errno;
+            continue;
+        }
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int rc;
+        do {
+            rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        } while (rc < 0 && errno == EINTR);
+        int ce = rc == 0 ? 0 : errno;
+        if (rc != 0 && (ce == EINPROGRESS || ce == EINTR)) {
+            long long elapsed = platform_mono_ms() - start;
+            if (timeout_ms <= 0 || elapsed >= timeout_ms) {
+                ce = ETIMEDOUT;
+            } else {
+                long long remain = timeout_ms - elapsed;
+                struct pollfd pf = { .fd = fd, .events = POLLOUT };
+                int pr;
+                do {
+                    pr = poll(&pf, 1, remain > INT_MAX ? INT_MAX : (int)remain);
+                } while (pr < 0 && errno == EINTR);
+                if (pr > 0) {
+                    int soerr = 0;
+                    socklen_t slen = sizeof soerr;
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 &&
+                        soerr == 0)
+                        ce = 0;
+                    else
+                        ce = soerr ? soerr : errno;
+                } else if (pr == 0) {
+                    ce = ETIMEDOUT;
+                } else {
+                    ce = errno;
+                }
+            }
+        }
+        if (ce == 0) {
+            if (flags >= 0) (void)fcntl(fd, F_SETFL, flags);
+            *out = (KlSocket)fd;
+            freeaddrinfo(res);
+            return 0;
+        }
+        last_err = ce;
+        close(fd);
+        if (timeout_ms > 0 && platform_mono_ms() - start >= timeout_ms)
+            break;
+    }
+    freeaddrinfo(res);
+    if (err && cap)
+        snprintf(err, cap, "connect %s:%d: %s", host, port,
+                 strerror(last_err ? last_err : ECONNREFUSED));
+    return -1;
+}
+
+int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
+                            char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid connect arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) {
+        if (err && cap) snprintf(err, cap, "socket path too long: %s", path);
+        return -1;
+    }
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    long long start = platform_mono_ms();
+    for (;;) {
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) {
+            if (err && cap) snprintf(err, cap, "socket failed: %s",
+                                     strerror(errno));
+            return -1;
+        }
+        if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) {
+            *out = (KlSocket)fd;
+            return 0;
+        }
+        int e = errno;
+        close(fd);
+        long long elapsed = platform_mono_ms() - start;
+        if (timeout_ms <= 0 || elapsed >= timeout_ms) {
+            if (err && cap)
+                snprintf(err, cap, "connect %s: %s", path, strerror(e));
+            return -1;
+        }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+}
+
+int kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
+                           char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid listen arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) {
+        if (err && cap) snprintf(err, cap, "socket path too long: %s", path);
+        return -1;
+    }
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (err && cap) snprintf(err, cap, "socket failed: %s", strerror(errno));
+        return -1;
+    }
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0 ||
+        listen(fd, backlog > 0 ? backlog : 16) != 0) {
+        int e = errno;
+        close(fd);
+        unlink(path);
+        if (err && cap) snprintf(err, cap, "bind %s: %s", path, strerror(e));
+        return -1;
+    }
+    (void)chmod(path, 0600);
+    *out = (KlSocket)fd;
+    return 0;
+}
+
+int kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || listener == KL_SOCKET_INVALID) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid accept arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    for (;;) {
+        int fd = accept((int)listener, NULL, NULL);
+        if (fd >= 0) {
+            *out = (KlSocket)fd;
+            return 0;
+        }
+        if (errno == EINTR) continue;
+        if (err && cap) snprintf(err, cap, "accept failed: %s", strerror(errno));
+        return -1;
+    }
+}
+
+int kl_socket_poll(KlSocketPoll *items, int n, int timeout_ms,
+                   char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!items || n < 0) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid poll arguments");
+        return -1;
+    }
+    if (n == 0) return 0;
+    struct pollfd *pf = calloc((size_t)n, sizeof *pf);
+    if (!pf) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        pf[i].fd = (int)items[i].sock;
+        pf[i].events = 0;
+        if (items[i].events & KL_SOCKET_POLL_READ) pf[i].events |= POLLIN;
+        items[i].revents = 0;
+    }
+    int rc;
+    for (;;) {
+        rc = poll(pf, (nfds_t)n, timeout_ms);
+        if (rc >= 0) break;
+        if (errno == EINTR) continue;
+        if (err && cap) snprintf(err, cap, "poll failed: %s", strerror(errno));
+        free(pf);
+        return -1;
+    }
+    if (rc > 0) {
+        for (int i = 0; i < n; i++) {
+            if (pf[i].revents & POLLIN)
+                items[i].revents |= KL_SOCKET_POLL_READ;
+            if (pf[i].revents & POLLHUP)
+                items[i].revents |= KL_SOCKET_POLL_HUP;
+            if (pf[i].revents & (POLLERR | POLLNVAL))
+                items[i].revents |= KL_SOCKET_POLL_ERR;
+        }
+    }
+    free(pf);
+    return rc;
+}
+
+long kl_socket_read(KlSocket s, void *buf, size_t n, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID || (!buf && n)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket read arguments");
+        return -1;
+    }
+    if (n == 0) return 0;
+    for (;;) {
+        ssize_t r = read((int)s, buf, n);
+        if (r >= 0) return (long)r;
+        if (errno == EINTR) continue;
+        if (err && cap) snprintf(err, cap, "socket read failed: %s",
+                                 strerror(errno));
+        return -1;
+    }
+}
+
+long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
+                     size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID || (!buf && n)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket write arguments");
+        return -1;
+    }
+    if (n == 0) return 0;
+    for (;;) {
+        ssize_t r = send((int)s, buf, n, MSG_NOSIGNAL);
+        if (r >= 0) return (long)r;
+        if (errno == EINTR) continue;
+        if (err && cap) snprintf(err, cap, "socket write failed: %s",
+                                 strerror(errno));
+        return -1;
+    }
+}
+
+int kl_socket_shutdown(KlSocket s) {
+    if (s == KL_SOCKET_INVALID) return -1;
+    return shutdown((int)s, SHUT_RDWR) == 0 ? 0 : -1;
+}
+
+int kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket endpoint");
+        return -1;
+    }
+    struct timeval tv;
+    tv.tv_sec = timeout_ms > 0 ? timeout_ms / 1000 : 0;
+    tv.tv_usec = timeout_ms > 0 ? (timeout_ms % 1000) * 1000 : 0;
+    if (setsockopt((int)s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0 ||
+        setsockopt((int)s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0) {
+        if (err && cap) snprintf(err, cap, "socket timeout failed: %s",
+                                 strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+void kl_socket_close(KlSocket s) {
+    if (s != KL_SOCKET_INVALID) close((int)s);
+}
+#endif
+
+// ---- threads --------------------------------------------------------------
+#if defined(_WIN32)
+struct KlThread {
+    HANDLE handle;
+    int joined;
+};
+
+typedef struct {
+    KlThreadFn fn;
+    void *arg;
+} PlatformThreadStart;
+
+static DWORD WINAPI platform_thread_entry(LPVOID p) {
+    PlatformThreadStart *st = (PlatformThreadStart *)p;
+    KlThreadFn fn = st->fn;
+    void *arg = st->arg;
+    free(st);
+    fn(arg);
+    return 0;
+}
+
+KlThread *kl_thread_start(KlThreadFn fn, void *arg, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!fn) {
+        if (err && cap) snprintf(err, cap, "%s", "thread function is NULL");
+        return NULL;
+    }
+    KlThread *t = calloc(1, sizeof *t);
+    PlatformThreadStart *st = malloc(sizeof *st);
+    if (!t || !st) {
+        free(t);
+        free(st);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    st->fn = fn;
+    st->arg = arg;
+    t->handle = CreateThread(NULL, 0, platform_thread_entry, st, 0, NULL);
+    if (!t->handle) {
+        if (err && cap) snprintf(err, cap, "CreateThread failed: %lu",
+                                 (unsigned long)GetLastError());
+        free(st);
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+int kl_thread_join(KlThread *t, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!t) {
+        if (err && cap) snprintf(err, cap, "%s", "thread handle is NULL");
+        return -1;
+    }
+    if (t->joined) return 0;
+    DWORD rc = WaitForSingleObject(t->handle, INFINITE);
+    if (rc != WAIT_OBJECT_0) {
+        if (err && cap) snprintf(err, cap, "WaitForSingleObject failed: %lu",
+                                 (unsigned long)GetLastError());
+        return -1;
+    }
+    CloseHandle(t->handle);
+    t->handle = NULL;
+    t->joined = 1;
+    return 0;
+}
+
+void kl_thread_detach(KlThread *t) {
+    if (!t) return;
+    if (!t->joined && t->handle) CloseHandle(t->handle);
+    t->handle = NULL;
+    t->joined = 1;
+    free(t);
+}
+
+void kl_thread_free(KlThread *t) {
+    if (!t) return;
+    if (!t->joined) (void)kl_thread_join(t, NULL, 0);
+    if (t->handle) CloseHandle(t->handle);
+    free(t);
+}
+#else
+struct KlThread {
+    pthread_t tid;
+    int joined;
+};
+
+KlThread *kl_thread_start(KlThreadFn fn, void *arg, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!fn) {
+        if (err && cap) snprintf(err, cap, "%s", "thread function is NULL");
+        return NULL;
+    }
+    KlThread *t = calloc(1, sizeof *t);
+    if (!t) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    int rc = pthread_create(&t->tid, NULL, fn, arg);
+    if (rc != 0) {
+        if (err && cap) snprintf(err, cap, "pthread_create failed: %s",
+                                 strerror(rc));
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+int kl_thread_join(KlThread *t, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!t) {
+        if (err && cap) snprintf(err, cap, "%s", "thread handle is NULL");
+        return -1;
+    }
+    if (t->joined) return 0;
+    int rc = pthread_join(t->tid, NULL);
+    if (rc != 0) {
+        if (err && cap) snprintf(err, cap, "pthread_join failed: %s",
+                                 strerror(rc));
+        return -1;
+    }
+    t->joined = 1;
+    return 0;
+}
+
+void kl_thread_detach(KlThread *t) {
+    if (!t) return;
+    if (!t->joined) (void)pthread_detach(t->tid);
+    t->joined = 1;
+    free(t);
+}
+
+void kl_thread_free(KlThread *t) {
+    if (!t) return;
+    if (!t->joined) (void)kl_thread_join(t, NULL, 0);
+    free(t);
+}
+#endif
+
+#if defined(_WIN32)
+struct KlMutex { CRITICAL_SECTION cs; };
+struct KlCond { CONDITION_VARIABLE cv; };
+
+KlMutex *kl_mutex_new(void) {
+    KlMutex *m = malloc(sizeof *m);
+    if (!m) return NULL;
+    InitializeCriticalSection(&m->cs);
+    return m;
+}
+void kl_mutex_free(KlMutex *m) {
+    if (!m) return;
+    DeleteCriticalSection(&m->cs);
+    free(m);
+}
+void kl_mutex_lock(KlMutex *m) {
+    if (m) EnterCriticalSection(&m->cs);
+}
+void kl_mutex_unlock(KlMutex *m) {
+    if (m) LeaveCriticalSection(&m->cs);
+}
+KlCond *kl_cond_new(void) {
+    KlCond *c = malloc(sizeof *c);
+    if (!c) return NULL;
+    InitializeConditionVariable(&c->cv);
+    return c;
+}
+void kl_cond_free(KlCond *c) { free(c); }
+void kl_cond_wait(KlCond *c, KlMutex *m) {
+    if (c && m) SleepConditionVariableCS(&c->cv, &m->cs, INFINITE);
+}
+int kl_cond_wait_until(KlCond *c, KlMutex *m, long long mono_deadline_ms) {
+    if (!c || !m) return 0;
+    DWORD ms = INFINITE;
+    if (mono_deadline_ms > 0) {
+        ULONGLONG now = GetTickCount64();
+        if ((ULONGLONG)mono_deadline_ms <= now) ms = 0;
+        else {
+            ULONGLONG d = (ULONGLONG)mono_deadline_ms - now;
+            ms = d > 0x7fffffffULL ? 0x7fffffffUL : (DWORD)d;
+        }
+    }
+    BOOL ok = SleepConditionVariableCS(&c->cv, &m->cs, ms);
+    return ok ? 1 : 0;
+}
+void kl_cond_broadcast(KlCond *c) {
+    if (c) WakeAllConditionVariable(&c->cv);
+}
+#else
+struct KlMutex { pthread_mutex_t mu; };
+struct KlCond { pthread_cond_t cv; };
+
+static long long platform_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+KlMutex *kl_mutex_new(void) {
+    KlMutex *m = malloc(sizeof *m);
+    if (!m) return NULL;
+    if (pthread_mutex_init(&m->mu, NULL) != 0) { free(m); return NULL; }
+    return m;
+}
+void kl_mutex_free(KlMutex *m) {
+    if (!m) return;
+    pthread_mutex_destroy(&m->mu);
+    free(m);
+}
+void kl_mutex_lock(KlMutex *m) {
+    if (m) pthread_mutex_lock(&m->mu);
+}
+void kl_mutex_unlock(KlMutex *m) {
+    if (m) pthread_mutex_unlock(&m->mu);
+}
+KlCond *kl_cond_new(void) {
+    KlCond *c = malloc(sizeof *c);
+    if (!c) return NULL;
+    pthread_condattr_t ca;
+    if (pthread_condattr_init(&ca) != 0) { free(c); return NULL; }
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    if (pthread_cond_init(&c->cv, &ca) != 0) {
+        pthread_condattr_destroy(&ca);
+        free(c);
+        return NULL;
+    }
+    pthread_condattr_destroy(&ca);
+    return c;
+}
+void kl_cond_free(KlCond *c) {
+    if (!c) return;
+    pthread_cond_destroy(&c->cv);
+    free(c);
+}
+void kl_cond_wait(KlCond *c, KlMutex *m) {
+    if (c && m) pthread_cond_wait(&c->cv, &m->mu);
+}
+int kl_cond_wait_until(KlCond *c, KlMutex *m, long long mono_deadline_ms) {
+    if (!c || !m) return 0;
+    if (mono_deadline_ms <= 0) {
+        pthread_cond_wait(&c->cv, &m->mu);
+        return 1;
+    }
+    if (mono_deadline_ms <= platform_mono_ms()) return 0;
+    struct timespec ts;
+    ts.tv_sec = (time_t)(mono_deadline_ms / 1000);
+    ts.tv_nsec = (long)(mono_deadline_ms % 1000) * 1000000L;
+    int rc = pthread_cond_timedwait(&c->cv, &m->mu, &ts);
+    return rc == ETIMEDOUT ? 0 : 1;
+}
+void kl_cond_broadcast(KlCond *c) {
+    if (c) pthread_cond_broadcast(&c->cv);
+}
+#endif
+
+#if defined(_WIN32)
+static int proc_env_listed(const char *name, size_t nlen,
+                           const char *const *list) {
+    if (!list) return 0;
+    for (int i = 0; list[i]; i++) {
+        const char *eq = strchr(list[i], '=');
+        size_t l = eq ? (size_t)(eq - list[i]) : strlen(list[i]);
+        if (l == nlen && !_strnicmp(list[i], name, nlen)) return 1;
+    }
+    return 0;
+}
+
+static char *build_env_block(const char *const *set, const char *const *unset) {
+    size_t cap = 4096, len = 0;
+    char *blk = malloc(cap);
+    if (!blk) return NULL;
+    LPCH env = GetEnvironmentStringsA();
+    if (!env) { free(blk); return NULL; }
+    for (LPCCH p = env; *p; p += strlen(p) + 1) {
+        size_t klen;
+        if (proc_env_listed(p, klen, unset) || proc_env_listed(p, klen, set))
+            continue;
+        size_t n = strlen(p) + 1;
+        if (len + n + 1 > cap) {
+            while (len + n + 1 > cap) cap *= 2;
+            char *nb = realloc(blk, cap);
+            if (!nb) { FreeEnvironmentStringsA(env); free(blk); return NULL; }
+            blk = nb;
+        }
+        memcpy(blk + len, p, n);
+        len += n;
+    }
+    FreeEnvironmentStringsA(env);
+    if (set) {
+        for (int i = 0; set[i]; i++) {
+            size_t n = strlen(set[i]) + 1;
+            if (len + n + 1 > cap) {
+                while (len + n + 1 > cap) cap *= 2;
+                char *nb = realloc(blk, cap);
+                if (!nb) { free(blk); return NULL; }
+                blk = nb;
+            }
+            memcpy(blk + len, set[i], n);
+            len += n;
+        }
+    }
+    blk[len++] = 0;
+    return blk;
+}
+
+static int proc_cmdline_append(char **buf, size_t *len, size_t *cap,
+                               const char *arg) {
+    size_t need = strlen(arg) * 2 + 4;
+    if (*len + need > *cap) {
+        size_t nc = *cap ? *cap * 2 : 256;
+        while (nc < *len + need) nc *= 2;
+        char *nb = realloc(*buf, nc);
+        if (!nb) return -1;
+        *buf = nb; *cap = nc;
+    }
+    if (*len) (*buf)[(*len)++] = ' ';
+    (*buf)[(*len)++] = '"';
+    for (const char *p = arg; *p; p++) {
+        if (*p == '"' || *p == '\\') (*buf)[(*len)++] = '\\';
+        (*buf)[(*len)++] = *p;
+    }
+    (*buf)[(*len)++] = '"';
+    (*buf)[*len] = 0;
+    return 0;
+}
+
+int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
+                           char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!spec || !res || !spec->argv || !spec->argv[0] || !*spec->argv[0]) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid process specification");
+        return -1;
+    }
+    memset(res, 0, sizeof *res);
+    res->exit_code = -1;
+    size_t maxout = spec->max_output ? spec->max_output : 128 * 1024;
+    char *cmd = NULL;
+    size_t cmdlen = 0, cmdcap = 0;
+    for (int i = 0; spec->argv[i]; i++)
+        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
+            free(cmd);
+            if (err && cap) snprintf(err, cap, "%s", "out of memory");
+            return -1;
+        }
+    char *envblk = (spec->env_set || spec->env_unset)
+        ? build_env_block(spec->env_set, spec->env_unset) : NULL;
+    HANDLE rd = NULL, wr = NULL, nul = INVALID_HANDLE_VALUE;
+    if (!CreatePipe(&rd, &wr, NULL, 0)) {
+        if (err && cap) snprintf(err, cap, "CreatePipe failed: %lu",
+                                 (unsigned long)GetLastError());
+        free(cmd); free(envblk);
+        return -1;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                      NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                             envblk, NULL, &si, &pi);
+    DWORD ce = ok ? 0 : GetLastError();
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    CloseHandle(wr);
+    free(cmd); free(envblk);
+    if (!ok) {
+        CloseHandle(rd);
+        if (err && cap) snprintf(err, cap, "CreateProcess failed: %lu",
+                                 (unsigned long)ce);
+        return -1;
+    }
+    res->out = malloc(maxout + 1);
+    if (!res->out) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(rd);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    DWORD wait_ms = spec->timeout_ms > 0 ? (DWORD)(spec->timeout_ms < 0 ? 0 : spec->timeout_ms) : INFINITE;
+    DWORD wr_rc = WaitForSingleObject(pi.hProcess, wait_ms);
+    if (wr_rc == WAIT_TIMEOUT) {
+        res->timed_out = 1;
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 1000);
+    }
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL)) break;
+        if (!avail) {
+            if (res->timed_out || WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+                if (!PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) || !avail) break;
+            } else {
+                Sleep(5);
+                continue;
+            }
+        }
+        char buf[4096];
+        DWORD want = avail < sizeof buf ? avail : (DWORD)sizeof buf;
+        DWORD got = 0;
+        if (!ReadFile(rd, buf, want, &got, NULL) || !got) break;
+        size_t keep = got;
+        if (res->out_len < maxout) {
+            size_t room = maxout - res->out_len;
+            if (keep > room) keep = room;
+            memcpy(res->out + res->out_len, buf, keep);
+            res->out_len += keep;
+        }
+    }
+    DWORD ec = 0;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    res->exit_code = res->timed_out ? 124 : (int)ec;
+    res->out[res->out_len] = 0;
+    CloseHandle(rd);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+
+struct KlChild {
+    HANDLE process;
+    long   pid;
+    int    exited;
+};
+
+static int platform_socket_pair(KlSocket out[2], char *err, size_t cap) {
+    if (socket_ensure_init(err, cap)) return -1;
+    out[0] = out[1] = KL_SOCKET_INVALID;
+    SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (l == INVALID_SOCKET) {
+        if (err && cap) snprintf(err, cap, "socket failed: %d", WSAGetLastError());
+        return -1;
+    }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    if (bind(l, (struct sockaddr *)&a, sizeof a) != 0 ||
+        listen(l, 1) != 0) {
+        if (err && cap) snprintf(err, cap, "socket pair bind failed: %d",
+                                 WSAGetLastError());
+        closesocket(l);
+        return -1;
+    }
+    int alen = sizeof a;
+    if (getsockname(l, (struct sockaddr *)&a, &alen) != 0) {
+        if (err && cap) snprintf(err, cap, "getsockname failed: %d",
+                                 WSAGetLastError());
+        closesocket(l);
+        return -1;
+    }
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (c == INVALID_SOCKET || connect(c, (struct sockaddr *)&a, alen) != 0) {
+        if (err && cap) snprintf(err, cap, "socket pair connect failed: %d",
+                                 WSAGetLastError());
+        if (c != INVALID_SOCKET) closesocket(c);
+        closesocket(l);
+        return -1;
+    }
+    SOCKET s = accept(l, NULL, NULL);
+    int ae = s == INVALID_SOCKET ? WSAGetLastError() : 0;
+    closesocket(l);
+    if (s == INVALID_SOCKET) {
+        if (err && cap) snprintf(err, cap, "socket pair accept failed: %d", ae);
+        closesocket(c);
+        return -1;
+    }
+    out[0] = c;
+    out[1] = s;
+    return 0;
+}
+
+KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
+                               char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (parent_sock) *parent_sock = KL_SOCKET_INVALID;
+    if (!spec || !parent_sock || !spec->argv || !spec->argv[0] ||
+        !*spec->argv[0] ||
+        (spec->socket_arg && !*spec->socket_arg)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid child specification");
+        return NULL;
+    }
+    KlSocket sv[2];
+    if (platform_socket_pair(sv, err, cap) != 0) return NULL;
+    if (!SetHandleInformation((HANDLE)sv[1], HANDLE_FLAG_INHERIT,
+                              HANDLE_FLAG_INHERIT)) {
+        if (err && cap) snprintf(err, cap, "SetHandleInformation failed: %lu",
+                                 (unsigned long)GetLastError());
+        closesocket(sv[0]); closesocket(sv[1]);
+        return NULL;
+    }
+    char *cmd = NULL;
+    size_t cmdlen = 0, cmdcap = 0;
+    for (int i = 0; spec->argv[i]; i++)
+        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
+            free(cmd);
+            closesocket(sv[0]); closesocket(sv[1]);
+            if (err && cap) snprintf(err, cap, "%s", "out of memory");
+            return NULL;
+        }
+    if (spec->socket_arg) {
+        char hval[32];
+        snprintf(hval, sizeof hval, "%llu",
+                 (unsigned long long)(uintptr_t)sv[1]);
+        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->socket_arg) != 0 ||
+            proc_cmdline_append(&cmd, &cmdlen, &cmdcap, hval) != 0) {
+            free(cmd);
+            closesocket(sv[0]); closesocket(sv[1]);
+            if (err && cap) snprintf(err, cap, "%s", "out of memory");
+            return NULL;
+        }
+    }
+    char *envblk = (spec->env_set || spec->env_unset)
+        ? build_env_block(spec->env_set, spec->env_unset) : NULL;
+    if ((spec->env_set || spec->env_unset) && !envblk) {
+        free(cmd);
+        closesocket(sv[0]); closesocket(sv[1]);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    STARTUPINFOEXA six;
+    PROCESS_INFORMATION pi;
+    memset(&six, 0, sizeof six);
+    memset(&pi, 0, sizeof pi);
+    six.StartupInfo.cb = sizeof six;
+    HANDLE inherit[1] = { (HANDLE)sv[1] };
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = malloc(attr_size);
+    int have_attrs = attrs &&
+        InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) &&
+        UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  inherit, sizeof inherit, NULL, NULL);
+    if (!have_attrs) {
+        if (attrs) {
+            DeleteProcThreadAttributeList(attrs);
+            free(attrs);
+        }
+        free(cmd); free(envblk);
+        closesocket(sv[0]); closesocket(sv[1]);
+        if (err && cap) snprintf(err, cap, "process attribute setup failed: %lu",
+                                 (unsigned long)GetLastError());
+        return NULL;
+    }
+    six.lpAttributeList = attrs;
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE,
+                             EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                             envblk, NULL, &six.StartupInfo, &pi);
+    DWORD ce = ok ? 0 : GetLastError();
+    DeleteProcThreadAttributeList(attrs);
+    free(attrs);
+    free(cmd); free(envblk);
+    closesocket(sv[1]);
+    if (!ok) {
+        closesocket(sv[0]);
+        if (err && cap) snprintf(err, cap, "CreateProcess failed: %lu",
+                                 (unsigned long)ce);
+        return NULL;
+    }
+    CloseHandle(pi.hThread);
+    KlChild *ch = calloc(1, sizeof *ch);
+    if (!ch) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 1000);
+        CloseHandle(pi.hProcess);
+        closesocket(sv[0]);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    ch->process = pi.hProcess;
+    ch->pid = (long)pi.dwProcessId;
+    *parent_sock = sv[0];
+    return ch;
+}
+
+long kl_child_pid(const KlChild *child) {
+    return child ? child->pid : -1;
+}
+
+int kl_child_poll(KlChild *child) {
+    if (!child) return -1;
+    if (child->exited) return 1;
+    DWORD rc = WaitForSingleObject(child->process, 0);
+    if (rc == WAIT_OBJECT_0) { child->exited = 1; return 1; }
+    if (rc == WAIT_TIMEOUT) return 0;
+    return -1;
+}
+
+int kl_child_wait(KlChild *child, int timeout_ms) {
+    if (!child) return -1;
+    if (child->exited) return 1;
+    DWORD ms = timeout_ms > 0 ? (DWORD)timeout_ms : INFINITE;
+    DWORD rc = WaitForSingleObject(child->process, ms);
+    if (rc == WAIT_OBJECT_0) { child->exited = 1; return 1; }
+    if (rc == WAIT_TIMEOUT) return 0;
+    return -1;
+}
+
+void kl_child_terminate(KlChild *child, int hard) {
+    (void)hard;
+    if (child && !child->exited && child->process)
+        TerminateProcess(child->process, 1);
+}
+
+void kl_child_free(KlChild *child) {
+    if (!child) return;
+    if (child->process) CloseHandle(child->process);
+    free(child);
+}
+#else
+extern char **environ;
+
+static char *proc_env_lookup(const char *const *list, const char *name,
+                             size_t nlen, int *found) {
+    *found = 0;
+    if (!list) return NULL;
+    for (int i = 0; list[i]; i++) {
+        const char *eq = strchr(list[i], '=');
+        size_t l = eq ? (size_t)(eq - list[i]) : strlen(list[i]);
+        if (l == nlen && !strncmp(list[i], name, nlen)) {
+            *found = 1;
+            return strdup(list[i]);
+        }
+    }
+    return NULL;
+}
+
+static int proc_env_name_in(const char *name, size_t nlen,
+                            const char *const *list) {
+    if (!list) return 0;
+    for (int i = 0; list[i]; i++) {
+        if (strlen(list[i]) == nlen && !strncmp(list[i], name, nlen)) return 1;
+    }
+    return 0;
+}
+
+static char **build_envp(const char *const *set, const char *const *unset) {
+    size_t n = 0, cap = 32;
+    char **envp = malloc(cap * sizeof *envp);
+    if (!envp) return NULL;
+    for (char **e = environ; e && *e; e++) {
+        const char *eq = strchr(*e, '=');
+        size_t klen = eq ? (size_t)(eq - *e) : strlen(*e);
+        if (proc_env_name_in(*e, klen, unset)) continue;
+        int overridden = 0;
+        if (set) {
+            for (int i = 0; set[i]; i++) {
+                const char *seq = strchr(set[i], '=');
+                size_t sl = seq ? (size_t)(seq - set[i]) : strlen(set[i]);
+                if (sl == klen && !strncmp(set[i], *e, klen)) {
+                    overridden = 1;
+                    break;
+                }
+            }
+        }
+        if (overridden) continue;
+        if (n + 2 >= cap) {
+            cap *= 2;
+            char **ne = realloc(envp, cap * sizeof *ne);
+            if (!ne) goto fail;
+            envp = ne;
+        }
+        envp[n] = strdup(*e);
+        if (!envp[n]) goto fail;
+        n++;
+    }
+    if (set) {
+        for (int i = 0; set[i]; i++) {
+            if (n + 2 >= cap) {
+                cap *= 2;
+                char **ne = realloc(envp, cap * sizeof *ne);
+                if (!ne) goto fail;
+                envp = ne;
+            }
+            envp[n] = strdup(set[i]);
+            if (!envp[n]) goto fail;
+            n++;
+        }
+    }
+    envp[n] = NULL;
+    return envp;
+fail:
+    for (size_t i = 0; i < n; i++) free(envp[i]);
+    free(envp);
+    return NULL;
+}
+
+int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
+                           char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!spec || !res || !spec->argv || !spec->argv[0] || !*spec->argv[0]) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid process specification");
+        return -1;
+    }
+    memset(res, 0, sizeof *res);
+    res->exit_code = -1;
+    size_t maxout = spec->max_output ? spec->max_output : 128 * 1024;
+    char **envp = (spec->env_set || spec->env_unset)
+        ? build_envp(spec->env_set, spec->env_unset) : NULL;
+    if ((spec->env_set || spec->env_unset) && !envp) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    res->out = malloc(maxout + 1);
+    if (!res->out) {
+        free(envp);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        if (err && cap) snprintf(err, cap, "pipe failed: %s", strerror(errno));
+        free(envp); free(res->out); res->out = NULL;
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (err && cap) snprintf(err, cap, "fork failed: %s", strerror(errno));
+        close(pfd[0]); close(pfd[1]);
+        free(envp); free(res->out); res->out = NULL;
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        int nullfd = open("/dev/null", O_RDONLY);
+        if (nullfd >= 0) { dup2(nullfd, STDIN_FILENO); close(nullfd); }
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        if (envp) environ = envp;
+        execvp(spec->argv[0], (char *const *)spec->argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    int fd = pfd[0];
+    int status = 0, done = 0;
+    long long deadline = spec->timeout_ms > 0
+        ? platform_mono_ms() + spec->timeout_ms : 0;
+    while (!done) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) done = 1;
+        else if (r < 0 && errno != EINTR) break;
+        if (fd >= 0) {
+            int wait = 50;
+            if (deadline) {
+                long long left = deadline - platform_mono_ms();
+                if (left <= 0 && !done) { res->timed_out = 1; break; }
+                if (left < wait) wait = (int)(left < 0 ? 0 : left);
+            }
+            struct pollfd p = { fd, POLLIN, 0 };
+            int pr = poll(&p, 1, wait);
+            if (pr > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                char buf[4096];
+                ssize_t n = read(fd, buf, sizeof buf);
+                if (n > 0) {
+                    size_t keep = (size_t)n;
+                    if (res->out_len < maxout) {
+                        size_t room = maxout - res->out_len;
+                        if (keep > room) keep = room;
+                        memcpy(res->out + res->out_len, buf, keep);
+                        res->out_len += keep;
+                    }
+                } else if (n == 0) {
+                    close(fd); fd = -1;
+                } else if (errno != EINTR && errno != EAGAIN &&
+                           errno != EWOULDBLOCK) {
+                    close(fd); fd = -1;
+                }
+            }
+        } else if (!done) {
+            if (deadline && platform_mono_ms() >= deadline) {
+                res->timed_out = 1;
+                break;
+            }
+            struct timespec ts = { 0, 10 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (res->timed_out) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+    if (fd >= 0) {
+        for (;;) {
+            char buf[4096];
+            ssize_t n = read(fd, buf, sizeof buf);
+            if (n > 0) {
+                size_t keep = (size_t)n;
+                if (res->out_len < maxout) {
+                    size_t room = maxout - res->out_len;
+                    if (keep > room) keep = room;
+                    memcpy(res->out + res->out_len, buf, keep);
+                    res->out_len += keep;
+                }
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        close(fd);
+    }
+    res->out[res->out_len] = 0;
+    if (res->timed_out) res->exit_code = 124;
+    else if (WIFEXITED(status)) res->exit_code = WEXITSTATUS(status);
+    else res->exit_code = -1;
+    if (envp) {
+        for (char **e = envp; *e; e++) free(*e);
+        free(envp);
+    }
+    return 0;
+}
+
+struct KlChild {
+    pid_t pid;
+    int   exited;
+    int   status;
+};
+
+KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
+                               char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (parent_sock) *parent_sock = KL_SOCKET_INVALID;
+    if (!spec || !parent_sock || !spec->argv || !spec->argv[0] ||
+        !*spec->argv[0] ||
+        (spec->socket_arg && !*spec->socket_arg)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid child specification");
+        return NULL;
+    }
+    int nargs = 0;
+    while (spec->argv[nargs]) nargs++;
+    size_t extra = spec->socket_arg ? 2 : 0;
+    char **argv = malloc(((size_t)nargs + extra + 1) * sizeof *argv);
+    if (!argv) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    for (int i = 0; i < nargs; i++) argv[i] = (char *)spec->argv[i];
+    if (spec->socket_arg) {
+        argv[nargs] = (char *)spec->socket_arg;
+        argv[nargs + 1] = (char *)"3";
+    }
+    argv[nargs + (int)extra] = NULL;
+    int want_env = spec->env_set || spec->env_unset;
+    char **envp = want_env ? build_envp(spec->env_set, spec->env_unset) : NULL;
+    if (want_env && !envp) {
+        free(argv);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        if (err && cap) snprintf(err, cap, "socketpair failed: %s",
+                                 strerror(errno));
+        free(argv);
+        if (envp) {
+            for (char **e = envp; *e; e++) free(*e);
+            free(envp);
+        }
+        return NULL;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        close(sv[0]); close(sv[1]);
+        free(argv);
+        if (envp) {
+            for (char **e = envp; *e; e++) free(*e);
+            free(envp);
+        }
+        if (err && cap) snprintf(err, cap, "fork failed: %s", strerror(e));
+        return NULL;
+    }
+    if (pid == 0) {
+        close(sv[0]);
+        if (sv[1] != 3) {
+            if (dup2(sv[1], 3) < 0) _exit(127);
+            close(sv[1]);
+        }
+        if (envp) execve(argv[0], argv, envp);
+        else execv(argv[0], argv);
+        _exit(127);
+    }
+    close(sv[1]);
+    free(argv);
+    if (envp) {
+        for (char **e = envp; *e; e++) free(*e);
+        free(envp);
+    }
+    KlChild *ch = calloc(1, sizeof *ch);
+    if (!ch) {
+        close(sv[0]);
+        kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    ch->pid = pid;
+    *parent_sock = sv[0];
+    return ch;
+}
+
+long kl_child_pid(const KlChild *child) {
+    return child ? (long)child->pid : -1;
+}
+
+int kl_child_poll(KlChild *child) {
+    if (!child) return -1;
+    if (child->exited) return 1;
+    int st = 0;
+    pid_t r;
+    do {
+        r = waitpid(child->pid, &st, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+    if (r == child->pid) {
+        child->exited = 1;
+        child->status = st;
+        return 1;
+    }
+    if (r == 0) return 0;
+    return -1;
+}
+
+int kl_child_wait(KlChild *child, int timeout_ms) {
+    if (!child) return -1;
+    if (child->exited) return 1;
+    long long deadline = timeout_ms > 0
+        ? platform_mono_ms() + timeout_ms : 0;
+    for (;;) {
+        int r = kl_child_poll(child);
+        if (r != 0) return r;
+        if (deadline && platform_mono_ms() >= deadline) return 0;
+        struct timespec ts = { 0, 10 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+}
+
+void kl_child_terminate(KlChild *child, int hard) {
+    if (!child || child->exited) return;
+    kill(child->pid, hard ? SIGKILL : SIGTERM);
+}
+
+void kl_child_free(KlChild *child) {
+    free(child);
+}
+#endif
+
+void kl_process_result_free(KlProcessResult *res) {
+    if (!res) return;
+    free(res->out);
+    memset(res, 0, sizeof *res);
+}
+
+static int dir_name_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+int kl_dir_list(const char *path, const char *suffix, int regular_only,
+                KlDirList *out, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out) {
+        if (err && cap) snprintf(err, cap, "%s", "directory list output is NULL");
+        return -1;
+    }
+    out->names = NULL;
+    out->count = 0;
+    if (!path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "empty directory path");
+        return -1;
+    }
+    size_t slen = suffix ? strlen(suffix) : 0;
+#if defined(_WIN32)
+    size_t plen = strlen(path);
+    char *pat = malloc(plen + 3);
+    if (!pat) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    snprintf(pat, plen + 3, "%s/*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    free(pat);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err && cap) snprintf(err, cap, "open directory %s failed: %lu",
+                                 path, (unsigned long)GetLastError());
+        return -1;
+    }
+    size_t n = 0, acap = 0;
+    char **names = NULL;
+    do {
+        const char *nm = fd.cFileName;
+        if (!strcmp(nm, ".") || !strcmp(nm, "..")) continue;
+        size_t l = strlen(nm);
+        if (slen && (l < slen || strcmp(nm + l - slen, suffix))) continue;
+        if (regular_only &&
+            (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY |
+                                    FILE_ATTRIBUTE_REPARSE_POINT)))
+            continue;
+        if (n == acap) {
+            size_t na = acap ? acap * 2 : 16;
+            char **nn = realloc(names, na * sizeof *nn);
+            if (!nn) break;
+            names = nn; acap = na;
+        }
+        names[n] = strdup(nm);
+        if (!names[n]) break;
+        n++;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(path);
+    if (!d) {
+        if (err && cap) snprintf(err, cap, "open directory %s: %s", path,
+                                 strerror(errno));
+        return -1;
+    }
+    size_t n = 0, acap = 0;
+    char **names = NULL;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        const char *nm = e->d_name;
+        if (!strcmp(nm, ".") || !strcmp(nm, "..")) continue;
+        size_t l = strlen(nm);
+        if (slen && (l < slen || strcmp(nm + l - slen, suffix))) continue;
+        if (regular_only) {
+            char full[4096];
+            int pn = snprintf(full, sizeof full, "%s/%s", path, nm);
+            struct stat st;
+            if (pn <= 0 || (size_t)pn >= sizeof full ||
+                lstat(full, &st) != 0 || !S_ISREG(st.st_mode))
+                continue;
+        }
+        if (n == acap) {
+            size_t na = acap ? acap * 2 : 16;
+            char **nn = realloc(names, na * sizeof *nn);
+            if (!nn) break;
+            names = nn; acap = na;
+        }
+        names[n] = strdup(nm);
+        if (!names[n]) break;
+        n++;
+    }
+    closedir(d);
+#endif
+    if (n > 1) qsort(names, n, sizeof *names, dir_name_cmp);
+    out->names = names;
+    out->count = n;
+    return 0;
+}
+
+void kl_dir_list_free(KlDirList *list) {
+    if (!list) return;
+    for (size_t i = 0; i < list->count; i++) free(list->names[i]);
+    free(list->names);
+    list->names = NULL;
+    list->count = 0;
+}

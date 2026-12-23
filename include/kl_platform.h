@@ -1,0 +1,253 @@
+// kl_platform.h — the cold-path platform seam.
+//
+// Paths, directory roots and the executable location used to be spelled out
+// with POSIX assumptions in several cold callers (debug CLI, tuning cache,
+// card-profile search, kernel pack lookup). Windows is a first-class target
+// even though Linux is the reference build today, so those rules live here
+// with one implementation per platform. Nothing in the hot GPU loop calls
+// these helpers.
+#ifndef KLLM_KL_PLATFORM_H
+#define KLLM_KL_PLATFORM_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+// "windows", "linux", "macos" or "unknown".
+const char *kl_platform_name(void);
+
+// ';' on Windows, ':' elsewhere: separator in KLLM_PROFILES_DIR.
+char kl_path_list_sep(void);
+
+// 1 for an absolute path on this platform ("/" on POSIX; "/x", "\\x" or
+// "C:\x"/"C:/x" on Windows).
+int kl_path_is_abs(const char *p);
+
+typedef enum {
+    KLLM_APPDIR_DATA = 0,   // user data: ~/.local/share/kepler, %LOCALAPPDATA%\kepler
+    KLLM_APPDIR_CACHE,      // autotune/cache: ~/.cache/kepler, %LOCALAPPDATA%\kepler\cache
+    KLLM_APPDIR_CONFIG,     // config/overlays: ~/.config/kepler, %APPDATA%\kepler
+    KLLM_APPDIR_STATE       // logs/state: ~/.local/state/kepler, %LOCALAPPDATA%\kepler\state
+} KllmAppDir;
+
+// <base>/<app> for a per-user directory. `app` must be non-empty. XDG
+// overrides win on POSIX; on Windows the platform env vars win. The cache
+// falls back to <tmp>/<app>-<uid> when no home is set; other kinds fall back
+// to ".". Returns 0 on success, -1 on bad arguments or truncation.
+int kl_platform_app_dir(KllmAppDir which, const char *app, char *out,
+                        size_t cap);
+
+// User temporary directory (TMPDIR on POSIX, TEMP/TMP on Windows, "/tmp"
+// fallback on POSIX; "." on Windows when neither variable is set).
+int kl_platform_tmp_dir(char *out, size_t cap);
+
+// Process id of the current process (for scratch/lock names and diagnostics).
+long kl_process_id(void);
+// Non-destructive liveness probe for a process id (1 = alive, 0 = gone).
+int  kl_process_exists(long pid);
+
+// Absolute path of the running executable, or -1 when it cannot be resolved
+// (the caller may fall back to argv[0]). No shell, no PATH search.
+int kl_platform_self_exe(char *out, size_t cap);
+
+// Create `path` and any missing parents (mkdir -p). `mode` is the POSIX mode
+// (e.g. 0755 or 0700); it is ignored on Windows. Returns 0 on success or -1
+// with a concrete reason in err (also when a component exists but is not a
+// directory).
+int kl_dir_create_p(const char *path, int mode, char *err, size_t cap);
+
+// ---- directory listing ----------------------------------------------------
+// List entry names of `path`, optionally filtered by a required suffix (e.g.
+// ".json"; NULL keeps all) and optionally restricted to regular files (symlinks
+// and special files are skipped). Names are sorted bytewise so overlay/profile
+// and pack-hash iteration is deterministic. Returns 0 on success or -1 with a
+// concrete reason in err (including a missing/unreadable directory). Free with
+// kl_dir_list_free().
+typedef struct {
+    char **names;
+    size_t count;
+} KlDirList;
+
+int  kl_dir_list(const char *path, const char *suffix, int regular_only,
+                 KlDirList *out, char *err, size_t cap);
+void kl_dir_list_free(KlDirList *list);
+
+// ---- child processes ------------------------------------------------------
+// Run an argv program without a shell, capturing merged stdout+stderr.
+// `argv` is NULL-terminated (argv[0] required); `env_set` optionally lists
+// "KEY=VALUE" overrides applied on top of the inherited environment, and
+// `env_unset` lists variable names removed first. timeout_ms <= 0 waits
+// without a timeout; max_output == 0 keeps up to 128 KiB (extra bytes are
+// drained, not buffered). Returns 0 when the child was started and waited for
+// (inspect exit_code/timed_out), or -1 on infrastructure failure with a
+// concrete reason in err. A missing executable exits with code 127; a timeout
+// kills the child and reports exit_code 124 and timed_out = 1.
+typedef struct {
+    const char *const *argv;
+    const char *const *env_set;
+    const char *const *env_unset;
+    int timeout_ms;
+    size_t max_output;
+} KlProcessSpec;
+
+typedef struct {
+    int exit_code;
+    int timed_out;
+    char *out;
+    size_t out_len;
+} KlProcessResult;
+
+int  kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
+                            char *err, size_t cap);
+void kl_process_result_free(KlProcessResult *res);
+
+// ---- stream sockets -------------------------------------------------------
+// Local (Unix-domain) stream endpoints for the engine transport. KlSocket is
+// a POSIX file descriptor or a Windows SOCKET; KL_SOCKET_INVALID is closed.
+// kl_socket_local_connect retries every 20 ms until timeout_ms elapses (a
+// freshly spawned worker may not have bound yet); timeout_ms <= 0 makes one
+// attempt. kl_socket_local_listen removes a stale path and binds with 0600
+// permissions where the platform supports them. read/write retry EINTR and
+// return the transferred byte count, 0 for clean EOF on read, or -1 with a
+// concrete reason in err.
+#if defined(_WIN32)
+typedef uintptr_t KlSocket;
+#define KL_SOCKET_INVALID ((KlSocket)~(uintptr_t)0)
+#else
+typedef int KlSocket;
+#define KL_SOCKET_INVALID ((KlSocket)-1)
+#endif
+
+int  kl_socket_tcp_connect(KlSocket *out, const char *host, int port,
+                           int timeout_ms, char *err, size_t cap);
+int  kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
+                             char *err, size_t cap);
+int  kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
+                            char *err, size_t cap);
+int  kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap);
+// Wait for readiness on one or more endpoints. Each item sets `events` and
+// receives `revents` using KL_SOCKET_POLL_*; timeout_ms < 0 waits forever, 0
+// polls immediately. Returns the number of ready items, 0 on timeout, or -1
+// with a concrete reason in err. EINTR is retried internally.
+#define KL_SOCKET_POLL_READ (1u << 0)
+#define KL_SOCKET_POLL_HUP  (1u << 1)
+#define KL_SOCKET_POLL_ERR  (1u << 2)
+typedef struct {
+    KlSocket sock;
+    unsigned events;
+    unsigned revents;
+} KlSocketPoll;
+
+int  kl_socket_poll(KlSocketPoll *items, int n, int timeout_ms,
+                    char *err, size_t cap);
+long kl_socket_read(KlSocket s, void *buf, size_t n, char *err, size_t cap);
+long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
+                     size_t cap);
+int  kl_socket_shutdown(KlSocket s);
+// Bound blocking reads/writes on a stream endpoint; timeout_ms <= 0 clears
+// the bound (wait forever). Returns 0 or -1 with a concrete reason in err.
+int  kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap);
+void kl_socket_close(KlSocket s);
+
+// Long-lived supervised child connected to the parent by a fresh local stream
+// socket pair. `argv` is NULL-terminated; `env_set`/`env_unset` behave like
+// KlProcessSpec. The seam appends the child endpoint descriptor to argv as
+// `<socket_arg> <value>` when `socket_arg` is non-NULL (on POSIX the value is
+// always fd 3; on Windows it is the inherited SOCKET handle in decimal).
+// Returns an opaque child handle and fills *parent_sock with the other
+// endpoint (owned by the caller), or NULL with a concrete reason in err.
+typedef struct KlChild KlChild;
+
+typedef struct {
+    const char *const *argv;
+    const char *socket_arg;
+    const char *const *env_set;
+    const char *const *env_unset;
+} KlChildSpec;
+
+KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
+                               char *err, size_t cap);
+long kl_child_pid(const KlChild *child);
+// Probe without blocking: 1 when the child has exited (and is reaped), 0 when
+// it is still running, -1 on a platform wait error.
+int  kl_child_poll(KlChild *child);
+// Wait up to timeout_ms (>0) or indefinitely (<=0). Returns 1 on exit,
+// 0 on timeout, -1 on a platform wait error. Exit is idempotent.
+int  kl_child_wait(KlChild *child, int timeout_ms);
+// Request termination: graceful (SIGTERM / TerminateProcess) or forced
+// (SIGKILL / TerminateProcess). Best-effort; use kl_child_wait to reap.
+void kl_child_terminate(KlChild *child, int hard);
+// Release the handle without killing or waiting (use after exit or stop).
+void kl_child_free(KlChild *child);
+
+// ---- threads --------------------------------------------------------------
+// Joinable worker threads for cold/background work. kl_thread_start launches
+// `fn(arg)` and returns an opaque handle (NULL with a concrete reason in err).
+// kl_thread_join waits for the worker and returns 0 (idempotent); free the
+// handle with kl_thread_free, which joins first when needed.
+typedef struct KlThread KlThread;
+typedef void *(*KlThreadFn)(void *arg);
+
+KlThread *kl_thread_start(KlThreadFn fn, void *arg, char *err, size_t cap);
+int  kl_thread_join(KlThread *t, char *err, size_t cap);
+// Release a fire-and-forget worker without waiting. The thread keeps running
+// and owns its own resources; the handle is freed immediately.
+void kl_thread_detach(KlThread *t);
+void kl_thread_free(KlThread *t);
+
+// ---- mutexes and condition variables -------------------------------------
+// Opaque synchronization primitives for cold/worker coordination. Timed waits
+// use the monotonic clock (same base as kl_mono_ms()); a deadline <= 0 waits
+// without a timeout. kl_cond_wait_until returns 1 when woken or 0 on timeout.
+// The caller holds the mutex while waiting; the mutex is reacquired on return.
+typedef struct KlMutex KlMutex;
+typedef struct KlCond KlCond;
+
+KlMutex *kl_mutex_new(void);
+void kl_mutex_free(KlMutex *m);
+void kl_mutex_lock(KlMutex *m);
+void kl_mutex_unlock(KlMutex *m);
+
+KlCond *kl_cond_new(void);
+void kl_cond_free(KlCond *c);
+void kl_cond_wait(KlCond *c, KlMutex *m);
+int  kl_cond_wait_until(KlCond *c, KlMutex *m, long long mono_deadline_ms);
+void kl_cond_broadcast(KlCond *c);
+
+// ---- dynamic libraries ----------------------------------------------------
+// Thin wrappers over dlopen/dlsym/dlclose (POSIX) and
+// LoadLibraryA/GetProcAddress/FreeLibrary (Windows). Callers still spell the
+// library name for their backend ("libcuda.so.1" / "nvcuda.dll"); these
+// helpers only remove the platform API split and report concrete errors.
+
+// Open a shared library with local symbol visibility. Returns NULL on failure
+// and writes a short reason into err (when err && cap).
+void *kl_dl_open(const char *path, char *err, size_t cap);
+// Resolve one symbol, or NULL when absent.
+void *kl_dl_sym(void *lib, const char *name);
+void kl_dl_close(void *lib);
+// Last error text from the platform loader, or "" when none.
+const char *kl_dl_error(void);
+// Shared-library suffix for this platform: ".so", ".dll" or ".dylib".
+const char *kl_dl_suffix(void);
+
+// ---- advisory file locks --------------------------------------------------
+// Whole-file advisory lock used by single-writer state (autotune cache,
+// schedules, queues, journals). Opens/creates `path` and locks it. Returns an
+// opaque token, or NULL on failure with a concrete reason in err.
+// `exclusive` selects write vs read lock; `nonblock` fails instead of waiting.
+void *kl_file_lock(const char *path, int exclusive, int nonblock,
+                   char *err, size_t cap);
+void kl_file_unlock(void *lock);
+
+// ---- atomic file replacement ----------------------------------------------
+// Writes a sibling temporary file, flushes/fsyncs it and renames it over
+// `path`, so readers never see a partial file. The callback returns 0 on
+// success; a non-zero result or any I/O failure removes the temporary file
+// and leaves the old `path` untouched. Parent directories are the caller's
+// responsibility. Returns 0 on success, -1 on failure (err filled when set).
+typedef int (*KlAtomicWriteFn)(FILE *f, void *ctx);
+int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
+                         char *err, size_t cap);
+
+#endif

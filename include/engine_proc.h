@@ -9,15 +9,15 @@
 #define KEPLER_ENGINE_PROC_H
 
 #include <stddef.h>
-#include <sys/types.h>
 #include "engine_client.h"
 
 typedef struct {
-    pid_t         pid;
+    long          pid;
+    KlChild      *child;
     EngineClient *client;
 } EngineProc;
 
-// Start `worker_exe --fd 3` with a fresh socketpair and wait until it answers
+// Start `worker_exe --fd <child endpoint>` with a fresh socket pair and wait until it answers
 // PING (or fails). Returns NULL with `err` set on exec/startup failure; the
 // child is reaped in that case.
 EngineProc *engine_proc_spawn(const char *worker_exe, int ready_timeout_ms,

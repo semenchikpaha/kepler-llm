@@ -1,0 +1,604 @@
+// test_platform — the cold-path platform seam: platform name, path rules,
+// per-user app dirs and executable resolution. Linux is the reference build;
+// the same helpers carry the Windows branches.
+#include "kl_platform.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#if !defined(_WIN32)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
+
+static int fails;
+static void check(int ok, const char *what) {
+    printf("%-62s %s\n", what, ok ? "OK" : "FAIL");
+    if (!ok) fails++;
+}
+
+static int atomic_ok(FILE *f, void *ctx) {
+    const char *s = ctx;
+    return fputs(s, f) < 0 ? -1 : 0;
+}
+
+static int atomic_fail(FILE *f, void *ctx) {
+    (void)ctx;
+    fputs("partial", f);
+    return -1;
+}
+
+static void *thread_worker(void *arg) {
+    int *v = arg;
+    *v = 42;
+    return NULL;
+}
+
+int main(void) {
+    const char *name = kl_platform_name();
+    check(name && (!strcmp(name, "linux") || !strcmp(name, "windows") ||
+                   !strcmp(name, "macos") || !strcmp(name, "unknown")),
+          "platform name is one of the documented ids");
+    check(kl_process_id() > 0, "process id is positive");
+    check(kl_process_exists(kl_process_id()) == 1,
+          "process liveness probe sees the current process");
+    check(kl_process_exists(0) == 0 && kl_process_exists(-1) == 0,
+          "process liveness probe rejects non-positive ids");
+#if defined(_WIN32)
+    check(kl_path_list_sep() == ';', "Windows uses ';' in path lists");
+    check(kl_path_is_abs("C:\\kepler") && kl_path_is_abs("/x") &&
+          kl_path_is_abs("\\\\server\\share"), "Windows absolute paths");
+    check(!kl_path_is_abs("profiles") && !kl_path_is_abs("C:rel") &&
+          !kl_path_is_abs(""), "Windows relative paths are rejected");
+#else
+    check(kl_path_list_sep() == ':', "POSIX uses ':' in path lists");
+    check(kl_path_is_abs("/etc/kepler") && !kl_path_is_abs("profiles") &&
+          !kl_path_is_abs("") && !kl_path_is_abs(NULL),
+          "POSIX absolute path rule");
+#endif
+
+    char old_xdg[512] = "", old_home[512] = "";
+    const char *xdg = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    if (xdg) snprintf(old_xdg, sizeof old_xdg, "%s", xdg);
+    if (home) snprintf(old_home, sizeof old_home, "%s", home);
+
+    char out[512];
+    setenv("HOME", "/home/tester", 1);
+    unsetenv("XDG_DATA_HOME");
+    unsetenv("XDG_CONFIG_HOME");
+    unsetenv("XDG_CACHE_HOME");
+    unsetenv("XDG_STATE_HOME");
+#if !defined(_WIN32)
+    check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/home/tester/.local/share/kepler"),
+          "data dir: HOME/.local/share/kepler");
+    check(kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/home/tester/.cache/kepler"),
+          "cache dir: HOME/.cache/kepler");
+    check(kl_platform_app_dir(KLLM_APPDIR_CONFIG, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/home/tester/.config/kepler"),
+          "config dir: HOME/.config/kepler");
+    check(kl_platform_app_dir(KLLM_APPDIR_STATE, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/home/tester/.local/state/kepler"),
+          "state dir: HOME/.local/state/kepler");
+
+    setenv("XDG_DATA_HOME", "/xdg/data", 1);
+    setenv("XDG_CACHE_HOME", "/xdg/cache", 1);
+    setenv("XDG_CONFIG_HOME", "/xdg/config", 1);
+    setenv("XDG_STATE_HOME", "/xdg/state", 1);
+    check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/xdg/data/kepler") &&
+          kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/xdg/cache/kepler") &&
+          kl_platform_app_dir(KLLM_APPDIR_CONFIG, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/xdg/config/kepler") &&
+          kl_platform_app_dir(KLLM_APPDIR_STATE, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/xdg/state/kepler"),
+          "XDG overrides win for every app dir");
+    unsetenv("XDG_DATA_HOME");
+    unsetenv("XDG_CACHE_HOME");
+    unsetenv("XDG_CONFIG_HOME");
+    unsetenv("XDG_STATE_HOME");
+
+    unsetenv("HOME");
+    check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "./kepler"),
+          "without HOME, non-cache dirs fall back to the current directory");
+    char expect[128];
+    snprintf(expect, sizeof expect, "/tmp/kepler-%ld", (long)getuid());
+    check(kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, expect),
+          "without HOME, cache falls back to a per-uid temp dir");
+#endif
+
+    check(kl_platform_app_dir(KLLM_APPDIR_DATA, "", out, sizeof out) == -1 &&
+          kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", NULL, 0) == -1 &&
+          kl_platform_app_dir((KllmAppDir)99, "kepler", out, sizeof out) == -1,
+          "bad app-dir arguments are rejected");
+    check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, 4) == -1,
+          "truncating app dir returns -1");
+
+    setenv("TMPDIR", "/var/tmp/test-tmp", 1);
+    check(kl_platform_tmp_dir(out, sizeof out) == 0 &&
+          !strcmp(out, "/var/tmp/test-tmp"),
+          "TMPDIR overrides the temp directory");
+    unsetenv("TMPDIR");
+#if !defined(_WIN32)
+    check(kl_platform_tmp_dir(out, sizeof out) == 0 && !strcmp(out, "/tmp"),
+          "temp dir falls back to /tmp");
+    char exe[4096], real[4096];
+    ssize_t n = readlink("/proc/self/exe", real, sizeof real - 1);
+    if (n > 0) {
+        real[n] = 0;
+        check(kl_platform_self_exe(exe, sizeof exe) == 0 &&
+              !strcmp(exe, real), "self_exe matches /proc/self/exe");
+    }
+#endif
+    check(kl_platform_tmp_dir(NULL, 0) == -1 && kl_platform_self_exe(NULL, 0) == -1,
+          "bad temp/exe arguments are rejected");
+
+    // Dynamic-library seam: concrete loader errors and a real symbol lookup.
+    char dl_err[256] = "untouched";
+    check(kl_dl_open("", dl_err, sizeof dl_err) == NULL && dl_err[0] &&
+          kl_dl_open(NULL, dl_err, sizeof dl_err) == NULL,
+          "empty library path fails with a concrete error");
+    check(kl_dl_open("/definitely/no/such/libkepler-test.so", dl_err,
+                     sizeof dl_err) == NULL && dl_err[0],
+          "missing library reports the loader error");
+    check(kl_dl_sym(NULL, "x") == NULL && kl_dl_sym((void *)1, NULL) == NULL,
+          "bad symbol lookup arguments return NULL");
+    const char *sfx = kl_dl_suffix();
+    check(sfx && sfx[0] == '.',
+          "shared-library suffix is reported");
+#if defined(__linux__)
+    void *libc = kl_dl_open("libc.so.6", dl_err, sizeof dl_err);
+    check(libc != NULL, "dynamic-library seam opens libc");
+    if (libc) {
+        typedef size_t (*strlen_fn)(const char *);
+        strlen_fn f = (strlen_fn)kl_dl_sym(libc, "strlen");
+        check(f && f("kepler") == 6, "dynamic-library seam resolves and calls strlen");
+        check(kl_dl_sym(libc, "no_such_symbol_kepler") == NULL,
+              "missing symbol resolves to NULL");
+        kl_dl_close(libc);
+    }
+    (void)kl_dl_error();
+#endif
+    kl_dl_close(NULL);
+
+    // Advisory whole-file locks: one exclusive holder, wait/fail semantics.
+    char lockpath[256];
+    snprintf(lockpath, sizeof lockpath, "/tmp/kepler-lock-test-%ld.lock",
+             (long)getpid());
+    unlink(lockpath);
+    char lerr[256] = "";
+    void *lk = kl_file_lock(lockpath, 1, 0, lerr, sizeof lerr);
+    check(lk != NULL, "file lock creates and acquires a lock file");
+    char lerr2[256] = "";
+    void *lk2 = kl_file_lock(lockpath, 1, 1, lerr2, sizeof lerr2);
+    check(lk2 == NULL && lerr2[0] && strstr(lerr2, "locked"),
+          "second non-blocking exclusive lock reports the holder");
+    if (lk2) kl_file_unlock(lk2);
+    kl_file_unlock(lk);
+    lk = kl_file_lock(lockpath, 1, 1, lerr, sizeof lerr);
+    check(lk != NULL, "lock is released after unlock");
+    kl_file_unlock(lk);
+    lk = kl_file_lock(lockpath, 0, 1, lerr, sizeof lerr);
+    check(lk != NULL, "shared lock succeeds when uncontended");
+    kl_file_unlock(lk);
+    unlink(lockpath);
+    check(kl_file_lock("", 1, 1, lerr, sizeof lerr) == NULL && lerr[0],
+          "empty lock path fails with a concrete error");
+    kl_file_unlock(NULL);
+
+    // Directory listing seam: suffix filter, regular-only and sorted order.
+    {
+        char base[256], f1[300], f2[300], f3[300], sub[300], lnk[300];
+        snprintf(base, sizeof base, "/tmp/kepler-list-test-%ld", (long)getpid());
+        kl_dir_create_p(base, 0700, NULL, 0);
+        snprintf(f1, sizeof f1, "%s/b.json", base);
+        snprintf(f2, sizeof f2, "%s/a.json", base);
+        snprintf(f3, sizeof f3, "%s/c.txt", base);
+        snprintf(sub, sizeof sub, "%s/dir.json", base);
+        snprintf(lnk, sizeof lnk, "%s/z.json", base);
+        kl_dir_create_p(sub, 0700, NULL, 0);
+        FILE *lf;
+        lf = fopen(f1, "wb"); if (lf) fclose(lf);
+        lf = fopen(f2, "wb"); if (lf) fclose(lf);
+        lf = fopen(f3, "wb"); if (lf) fclose(lf);
+        symlink(f2, lnk);
+        KlDirList dl;
+        char derr2[256] = "";
+        int lrc = kl_dir_list(base, ".json", 1, &dl, derr2, sizeof derr2);
+        check(lrc == 0 && dl.count == 2 && !strcmp(dl.names[0], "a.json") &&
+              !strcmp(dl.names[1], "b.json"),
+              "dir list filters suffix/regular files and sorts names");
+        kl_dir_list_free(&dl);
+        check(kl_dir_list(base, NULL, 0, &dl, derr2, sizeof derr2) == 0 &&
+              dl.count == 5,
+              "dir list without filters includes files, symlinks and subdirectories");
+        kl_dir_list_free(&dl);
+        derr2[0] = 0;
+        check(kl_dir_list("/definitely/no/such/dir", NULL, 0, &dl, derr2,
+                          sizeof derr2) == -1 && derr2[0],
+              "dir list reports a missing directory");
+        check(kl_dir_list(base, NULL, 0, NULL, derr2, sizeof derr2) == -1,
+              "dir list rejects a NULL output");
+        check(kl_dir_list("", NULL, 0, &dl, derr2, sizeof derr2) == -1,
+              "dir list rejects an empty path");
+        unlink(lnk);
+        unlink(f1); unlink(f2); unlink(f3);
+        rmdir(sub); rmdir(base);
+        kl_dir_list_free(NULL);
+    }
+
+    // Child-process seam: argv without shell, captured output, exit status,
+    // environment overrides/unset, timeout and missing executable.
+    {
+        const char *av_ok[] = { "/bin/sh", "-c", "printf out; exit 3", NULL };
+        KlProcessSpec ps = { 0 };
+        ps.argv = av_ok;
+        ps.timeout_ms = 3000;
+        KlProcessResult pr;
+        char perr[256] = "";
+        int rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.exit_code == 3 && !pr.timed_out && pr.out &&
+              !strcmp(pr.out, "out"),
+              "process capture returns output and exit status");
+        kl_process_result_free(&pr);
+
+        setenv("KEPLER_PROC_TEST", "leak", 1);
+        const char *av_env[] = {
+            "/bin/sh", "-c",
+            "printf '%s/%s/%s' \"$FOO\" \"${BAR-}\" \"${KEPLER_PROC_TEST-}\"",
+            NULL
+        };
+        const char *env_set[] = { "FOO=bar", "KEPLER_PROC_TEST=kept", NULL };
+        const char *env_unset[] = { "BAR", NULL };
+        ps.argv = av_env;
+        ps.env_set = env_set;
+        ps.env_unset = env_unset;
+        perr[0] = 0;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.exit_code == 0 && pr.out &&
+              !strcmp(pr.out, "bar//kept"),
+              "process capture applies env overrides and unsets");
+        kl_process_result_free(&pr);
+        unsetenv("KEPLER_PROC_TEST");
+        ps.env_set = NULL;
+        ps.env_unset = NULL;
+
+        const char *av_missing[] = { "definitely-no-such-kepler-exe", NULL };
+        ps.argv = av_missing;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.exit_code == 127,
+              "missing executable reports exit code 127");
+        kl_process_result_free(&pr);
+
+        const char *av_sleep[] = { "/bin/sh", "-c", "sleep 5", NULL };
+        ps.argv = av_sleep;
+        ps.timeout_ms = 120;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.timed_out == 1 && pr.exit_code == 124,
+              "process timeout kills the child and reports 124");
+        kl_process_result_free(&pr);
+
+        ps.argv = NULL;
+        ps.timeout_ms = 0;
+        check(kl_process_run_capture(&ps, &pr, perr, sizeof perr) == -1 &&
+              perr[0], "process capture rejects a missing argv");
+        kl_process_result_free(&pr);
+        kl_process_result_free(NULL);
+    }
+
+#if !defined(_WIN32)
+    // Supervised child seam: socket pair inheritance, env overrides, wait and
+    // termination.
+    {
+        const char *av_child[] = {
+            "/bin/sh", "-c",
+            "printf '%s/%s' \"$KLLM_CHILD_ENV\" \"${KLLM_CHILD_UNSET-}\" >&3",
+            NULL
+        };
+        const char *env_set[] = { "KLLM_CHILD_ENV=hello", NULL };
+        const char *env_unset[] = { "KLLM_CHILD_UNSET", NULL };
+        setenv("KLLM_CHILD_UNSET", "leak", 1);
+        KlChildSpec cs = { 0 };
+        cs.argv = av_child;
+        cs.socket_arg = "--ignored";
+        cs.env_set = env_set;
+        cs.env_unset = env_unset;
+        KlSocket ps = KL_SOCKET_INVALID;
+        char cerr[256] = "";
+        KlChild *ch = kl_child_spawn_socket(&cs, &ps, cerr, sizeof cerr);
+        check(ch != NULL && ps != KL_SOCKET_INVALID && kl_child_pid(ch) > 0,
+              "child spawn creates a connected socket pair");
+        if (ch && ps != KL_SOCKET_INVALID) {
+            char buf[32] = "";
+            char rerr[128] = "";
+            long n = kl_socket_read(ps, buf, sizeof buf - 1, rerr, sizeof rerr);
+            check(n == 6 && !memcmp(buf, "hello/", 6),
+                  "child inherits endpoint at fd 3 and sees env overrides");
+            check(kl_child_wait(ch, 3000) == 1 && kl_child_poll(ch) == 1,
+                  "child wait reaps the exited process");
+            check(kl_child_wait(ch, 0) == 1, "child wait is idempotent");
+            kl_socket_close(ps);
+        }
+        unsetenv("KLLM_CHILD_UNSET");
+        kl_child_free(ch);
+
+        const char *av_sl[] = { "/bin/sleep", "5", NULL };
+        KlChildSpec ss = { 0 };
+        ss.argv = av_sl;
+        KlSocket ps2 = KL_SOCKET_INVALID;
+        KlChild *sl = kl_child_spawn_socket(&ss, &ps2, NULL, 0);
+        check(sl != NULL, "child spawn without socket arg works");
+        if (sl) {
+            check(kl_child_wait(sl, 50) == 0, "child wait reports timeout");
+            kl_child_terminate(sl, 1);
+            check(kl_child_wait(sl, 3000) == 1,
+                  "forced termination is reaped by wait");
+            kl_child_free(sl);
+        }
+        kl_socket_close(ps2);
+        check(kl_child_spawn_socket(NULL, &ps2, cerr, sizeof cerr) == NULL &&
+              cerr[0], "child spawn rejects a missing specification");
+    }
+#endif
+
+    // TCP connect seam: loopback handshake with a timeout, I/O through the
+    // shared socket helpers, and concrete errors for bad/refused endpoints.
+#if !defined(_WIN32)
+    {
+        int ls = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = 0;
+        int bound = ls >= 0 && bind(ls, (struct sockaddr *)&a, sizeof a) == 0 &&
+                    listen(ls, 4) == 0;
+        socklen_t alen = sizeof a;
+        if (bound && getsockname(ls, (struct sockaddr *)&a, &alen)) bound = 0;
+        int port = bound ? ntohs(a.sin_port) : 0;
+        check(bound && port > 0, "TCP test listener binds an ephemeral port");
+        if (bound) {
+            KlSocket cs = KL_SOCKET_INVALID;
+            char terr[256] = "";
+            int rc = kl_socket_tcp_connect(&cs, "127.0.0.1", port, 1000, terr,
+                                           sizeof terr);
+            check(rc == 0 && cs != KL_SOCKET_INVALID,
+                  "TCP connect reaches a loopback listener");
+            int as = accept(ls, NULL, NULL);
+            check(as >= 0, "TCP listener accepts the seam connection");
+            if (rc == 0 && as >= 0) {
+                check(kl_socket_write(cs, "tcp", 3, terr, sizeof terr) == 3,
+                      "TCP socket write transfers the payload");
+                char tb[8] = "";
+                long n = kl_socket_read((KlSocket)as, tb, sizeof tb, terr,
+                                        sizeof terr);
+                check(n == 3 && !memcmp(tb, "tcp", 3),
+                      "TCP socket read receives the payload");
+            }
+            if (as >= 0) close(as);
+            kl_socket_close(cs);
+            close(ls);
+            terr[0] = 0;
+            check(kl_socket_tcp_connect(&cs, "127.0.0.1", port, 200, terr,
+                                        sizeof terr) == -1 && terr[0],
+                  "TCP connect to a closed port reports a concrete error");
+        } else if (ls >= 0) {
+            close(ls);
+        }
+        char terr[256] = "";
+        check(kl_socket_tcp_connect(NULL, "127.0.0.1", 1, 100, terr,
+                                    sizeof terr) == -1 && terr[0] &&
+              kl_socket_tcp_connect(&(KlSocket){0}, "", 1, 100, terr,
+                                    sizeof terr) == -1 &&
+              kl_socket_tcp_connect(&(KlSocket){0}, "127.0.0.1", 0, 100, terr,
+                                    sizeof terr) == -1,
+              "TCP connect rejects bad arguments");
+    }
+#endif
+
+    // Stream-socket seam: stale-path cleanup, listen/accept/connect, I/O and
+    // concrete errors for a missing endpoint or an overlong path.
+    {
+        char spath[256];
+        snprintf(spath, sizeof spath, "/tmp/kepler-sock-test-%ld.sock",
+                 (long)getpid());
+        unlink(spath);
+        FILE *sf = fopen(spath, "wb");
+        if (sf) fclose(sf);
+        KlSocket ls = KL_SOCKET_INVALID, cs = KL_SOCKET_INVALID;
+        KlSocket as = KL_SOCKET_INVALID;
+        char serr[256] = "";
+        int rc = kl_socket_local_listen(&ls, spath, 4, serr, sizeof serr);
+        check(rc == 0 && ls != KL_SOCKET_INVALID,
+              "local socket listen replaces a stale path and binds");
+        rc = kl_socket_local_connect(&cs, spath, 500, serr, sizeof serr);
+        check(rc == 0 && cs != KL_SOCKET_INVALID,
+              "local socket connect reaches the listener");
+        rc = kl_socket_accept(ls, &as, serr, sizeof serr);
+        check(rc == 0 && as != KL_SOCKET_INVALID,
+              "local socket accept returns a connected endpoint");
+        KlSocketPoll pp[2] = {
+            { .sock = as, .events = KL_SOCKET_POLL_READ },
+            { .sock = cs, .events = KL_SOCKET_POLL_READ },
+        };
+        serr[0] = 0;
+        check(kl_socket_poll(pp, 2, 20, serr, sizeof serr) == 0 &&
+              pp[0].revents == 0 && pp[1].revents == 0,
+              "socket poll reports a timeout when no endpoint is ready");
+        check(kl_socket_write(cs, "ping", 4, serr, sizeof serr) == 4,
+              "socket write transfers the payload");
+        serr[0] = 0;
+        check(kl_socket_poll(pp, 2, 1000, serr, sizeof serr) >= 1 &&
+              (pp[0].revents & KL_SOCKET_POLL_READ),
+              "socket poll wakes on readable accepted endpoint");
+        char sbuf[16] = "";
+        check(kl_socket_read(as, sbuf, sizeof sbuf, serr, sizeof serr) == 4 &&
+              !memcmp(sbuf, "ping", 4),
+              "socket read receives the payload");
+        check(kl_socket_shutdown(cs) == 0, "socket shutdown succeeds");
+        check(kl_socket_read(as, sbuf, sizeof sbuf, serr, sizeof serr) == 0,
+              "socket read reports clean EOF after peer shutdown");
+        kl_socket_close(cs); kl_socket_close(as); kl_socket_close(ls);
+        unlink(spath);
+
+        serr[0] = 0;
+        check(kl_socket_local_connect(&cs, spath, 0, serr, sizeof serr) == -1 &&
+              serr[0], "connect to a missing socket reports a concrete error");
+        char longpath[300];
+        memset(longpath, 'x', sizeof longpath - 1);
+        longpath[sizeof longpath - 1] = 0;
+        serr[0] = 0;
+        check(kl_socket_local_listen(&ls, longpath, 4, serr, sizeof serr) == -1 &&
+              serr[0], "listen rejects an overlong socket path");
+        serr[0] = 0;
+        check(kl_socket_accept(KL_SOCKET_INVALID, &as, serr, sizeof serr) == -1 &&
+              serr[0], "accept rejects an invalid listener");
+        serr[0] = 0;
+        check(kl_socket_read(KL_SOCKET_INVALID, sbuf, 1, serr, sizeof serr) == -1 &&
+              serr[0] && kl_socket_write(KL_SOCKET_INVALID, "x", 1, serr,
+                                         sizeof serr) == -1,
+              "socket I/O rejects an invalid endpoint");
+        check(kl_socket_shutdown(KL_SOCKET_INVALID) == -1,
+              "shutdown rejects an invalid endpoint");
+        serr[0] = 0;
+        check(kl_socket_poll(NULL, 1, 0, serr, sizeof serr) == -1 && serr[0],
+              "socket poll rejects missing items");
+        kl_socket_close(KL_SOCKET_INVALID);
+    }
+
+    // Thread seam: start, idempotent join, handle free and bad arguments.
+    {
+        int value = 0;
+        char terr[256] = "";
+        KlThread *th = kl_thread_start(thread_worker, &value, terr, sizeof terr);
+        check(th != NULL, "thread start launches a worker");
+        if (th) {
+            check(kl_thread_join(th, terr, sizeof terr) == 0 && value == 42,
+                  "thread join waits for the worker and observes its result");
+            check(kl_thread_join(th, terr, sizeof terr) == 0,
+                  "thread join is idempotent");
+            kl_thread_free(th);
+        }
+        terr[0] = 0;
+        check(kl_thread_start(NULL, NULL, terr, sizeof terr) == NULL &&
+              terr[0], "thread start rejects a NULL function");
+        terr[0] = 0;
+        check(kl_thread_join(NULL, terr, sizeof terr) == -1 && terr[0],
+              "thread join rejects a NULL handle");
+        kl_thread_free(NULL);
+
+        volatile int seen = 0;
+        KlThread *dth = kl_thread_start(thread_worker, (int *)&seen, terr,
+                                        sizeof terr);
+        check(dth != NULL, "thread start for detach launches a worker");
+        if (dth) {
+            kl_thread_detach(dth);
+            for (int i = 0; i < 200 && !seen; i++) usleep(5000);
+            check(seen == 42,
+                  "detached thread keeps running after handle release");
+        }
+        kl_thread_detach(NULL);
+    }
+
+    // Mutex/condvar seam: lock/unlock and a monotonic timed wait.
+    KlMutex *mu = kl_mutex_new();
+    KlCond *cv = kl_cond_new();
+    check(mu && cv, "mutex/cond primitives allocate");
+    if (mu && cv) {
+        kl_mutex_lock(mu);
+        int woken = kl_cond_wait_until(cv, mu, 1);
+        check(woken == 0, "timed wait returns 0 after the deadline");
+        kl_mutex_unlock(mu);
+        kl_cond_broadcast(cv);
+    }
+    kl_cond_free(cv);
+    kl_mutex_free(mu);
+    kl_mutex_lock(NULL); kl_mutex_unlock(NULL); kl_cond_broadcast(NULL);
+    kl_cond_free(NULL); kl_mutex_free(NULL);
+
+    // Directory creation seam: nested parents, idempotence, and a concrete
+    // error when a path component is a regular file.
+    char dbase[256], dnested[512], dfile[512];
+    snprintf(dbase, sizeof dbase, "/tmp/kepler-dir-test-%ld", (long)getpid());
+    snprintf(dnested, sizeof dnested, "%s/a/b/c", dbase);
+    snprintf(dfile, sizeof dfile, "%s/file", dbase);
+    char derr[256] = "";
+    check(kl_dir_create_p(dnested, 0700, derr, sizeof derr) == 0,
+          "nested directory tree is created");
+    struct stat dst;
+    check(stat(dnested, &dst) == 0 && S_ISDIR(dst.st_mode),
+          "created directory exists as a directory");
+    check(kl_dir_create_p(dnested, 0700, derr, sizeof derr) == 0,
+          "creating an existing directory succeeds");
+    check(kl_dir_create_p("/", 0755, derr, sizeof derr) == 0,
+          "root path is accepted");
+    FILE *df = fopen(dfile, "wb");
+    if (df) { fputs("x", df); fclose(df); }
+    derr[0] = 0;
+    check(kl_dir_create_p(dfile, 0700, derr, sizeof derr) == -1 && derr[0],
+          "regular file cannot be used as a directory");
+    derr[0] = 0;
+    check(kl_dir_create_p("", 0700, derr, sizeof derr) == -1 && derr[0] &&
+          kl_dir_create_p(NULL, 0700, derr, sizeof derr) == -1,
+          "empty directory path fails with a concrete error");
+    unlink(dfile);
+    rmdir(dnested);
+    char up[strlen(dnested) + 1];
+    snprintf(up, sizeof up, "%s", dnested);
+    for (;;) {
+        char *sl = strrchr(up, '/');
+        if (!sl) break;
+        *sl = 0;
+        rmdir(up);
+        if (!strcmp(up, dbase)) break;
+    }
+    rmdir(dbase);
+
+    // Atomic replacement: success, overwrite, and a failed writer preserving
+    // the previous contents.
+    char apath[256];
+    snprintf(apath, sizeof apath, "/tmp/kepler-atomic-test-%ld.txt",
+             (long)getpid());
+    unlink(apath);
+    char aerr[256] = "";
+    check(kl_write_file_atomic(apath, atomic_ok, (void *)"hello", aerr,
+                               sizeof aerr) == 0,
+          "atomic write creates a new file");
+    char abuf[128] = "";
+    FILE *af = fopen(apath, "rb");
+    if (af) { size_t n = fread(abuf, 1, sizeof abuf - 1, af); abuf[n] = 0; fclose(af); }
+    check(!strcmp(abuf, "hello"), "atomic write stores the full content");
+    check(kl_write_file_atomic(apath, atomic_ok, (void *)"world!", aerr,
+                               sizeof aerr) == 0,
+          "atomic write replaces an existing file");
+    abuf[0] = 0;
+    af = fopen(apath, "rb");
+    if (af) { size_t n = fread(abuf, 1, sizeof abuf - 1, af); abuf[n] = 0; fclose(af); }
+    check(!strcmp(abuf, "world!"), "replacement content is visible whole");
+    check(kl_write_file_atomic(apath, atomic_fail, NULL, aerr,
+                               sizeof aerr) != 0 && aerr[0],
+          "failed writer reports an error");
+    abuf[0] = 0;
+    af = fopen(apath, "rb");
+    if (af) { size_t n = fread(abuf, 1, sizeof abuf - 1, af); abuf[n] = 0; fclose(af); }
+    check(!strcmp(abuf, "world!"), "failed writer leaves the old file intact");
+    check(kl_write_file_atomic("", atomic_ok, NULL, aerr, sizeof aerr) == -1 &&
+          kl_write_file_atomic(apath, NULL, NULL, aerr, sizeof aerr) == -1,
+          "atomic write rejects bad arguments");
+    unlink(apath);
+
+    if (old_xdg[0]) setenv("XDG_DATA_HOME", old_xdg, 1);
+    if (old_home[0]) setenv("HOME", old_home, 1);
+
+    printf(fails ? "test_platform: %d failure(s)\n" : "test_platform: all checks passed\n",
+           fails);
+    return fails ? 1 : 0;
+}

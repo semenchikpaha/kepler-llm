@@ -106,6 +106,137 @@ int main(void) {
         unlink(conf);
     }
 
+    snprintf(cmd, sizeof cmd, "%s debug tuning --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"available\"") &&
+       (strstr(out, "\"available\":false") ||
+        (strstr(out, "\"profile\":") && strstr(out, "\"kernel_hash\":") &&
+         strstr(out, "\"cache_state\":") && strstr(out, "\"builtin_rows\":") &&
+         strstr(out, "\"overlay_rows\":") && strstr(out, "\"overlay_files\":") &&
+         strstr(out, "\"kernel_candidates\":") &&
+         strstr(out, "\"default_kernel\":"))),
+       "debug tuning --json explains profile, pack and cache");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug tuning", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && (strstr(out, "tuning unavailable") ||
+       (strstr(out, "profile") && strstr(out, "autotune"))),
+       "debug tuning prints a plain summary");
+    free(out);
+
+    // Manifest schema diagnostics: unknown keys are warnings, not load failures.
+    char mdir[] = "/tmp/kdbg-mf-XXXXXX";
+    if (mkdtemp(mdir)) {
+        char mf[512];
+        snprintf(mf, sizeof mf, "%s/kepler.json", mdir);
+        FILE *f = fopen(mf, "w");
+        if (f) {
+            fputs("{\"kind\":\"tts\",\"family\":\"vits\",\"rate\":16000,"
+                  "\"speaker\":\"xenia\"}", f);
+            fclose(f);
+        }
+        snprintf(cmd, sizeof cmd, "%s debug providers --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"providers\":[") &&
+       strstr(out, "\"id\":\"cpu\"") && strstr(out, "\"id\":\"native_ptx\"") &&
+       strstr(out, "\"status\":\"implemented\"") &&
+       strstr(out, "\"kernel_candidates\":") &&
+       !strstr(out, "\"id\":\"rocm-hip\""),
+       "debug providers --json lists implemented backends only");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug providers", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "providers:") &&
+       strstr(out, "native_ptx") && strstr(out, "kernel candidates:"),
+       "debug providers prints a plain summary");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug resolve gemv Q6_K 30 4 4 --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"ok\":true") &&
+       strstr(out, "\"kernel\":\"ptx-gemv\"") &&
+       strstr(out, "\"provider\":\"native_ptx\""),
+       "debug resolve --json binds op/fmt/sm/R/W to a trusted kernel");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug resolve gemv Q6_K 30 99 4", bin);
+    out = run(cmd, &rc);
+    ok(rc != 0 && out && strstr(out, "does not support"),
+       "debug resolve rejects an unsupported binding");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug manifest %s --json", bin, mdir);
+        out = run(cmd, &rc);
+        ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"loaded\":true") &&
+           strstr(out, "\"kind\":\"tts\"") && strstr(out, "\"known\":true") &&
+           strstr(out, "\"errors\":0") && strstr(out, "\"warnings\":0") &&
+           strstr(out, "\"diagnostics\":[]"),
+           "debug manifest --json validates a clean kepler.json");
+        free(out);
+
+        FILE *f2 = fopen(mf, "w");
+        if (f2) {
+            fputs("{\"kind\":\"tts\",\"raet\":1}", f2);
+            fclose(f2);
+        }
+        snprintf(cmd, sizeof cmd, "%s debug manifest %s", bin, mdir);
+        out = run(cmd, &rc);
+        ok(rc == 0 && out && strstr(out, "manifest: ok") &&
+           strstr(out, "unknown key") && strstr(out, "raet"),
+           "debug manifest prints schema warnings");
+        free(out);
+
+        snprintf(cmd, sizeof cmd, "%s debug manifest %s/sub/kepler.json --json",
+                 bin, mdir);
+        out = run(cmd, &rc);
+        ok(rc != 0 && out && strstr(out, "\"loaded\":false") &&
+           strstr(out, "\"missing\":true"),
+           "debug manifest reports a missing manifest");
+        free(out);
+        unlink(mf);
+        rmdir(mdir);
+    }
+
+    snprintf(cmd, sizeof cmd, "%s debug formats --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && out[0] == '{' &&
+       strstr(out, "\"formats\":") && strstr(out, "\"id\":\"Q4_K\"") &&
+       strstr(out, "\"kind\":\"weight\"") &&
+       strstr(out, "\"kind\":\"activation\"") &&
+       strstr(out, "\"id\":\"q8_K256\"") &&
+       strstr(out, "\"kind\":\"kv\"") &&
+       strstr(out, "\"id\":\"q6_0\""),
+       "debug formats --json lists weight, activation and KV contracts");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug formats", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "weight formats:") &&
+       strstr(out, "activation formats:") && strstr(out, "kv formats:") &&
+       strstr(out, "Q4_K") && strstr(out, "q8_K256") && strstr(out, "q6_0"),
+       "debug formats prints a plain table");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug ops --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"ops\":[") &&
+       strstr(out, "\"id\":\"gemv\"") && strstr(out, "\"family\":\"llm\"") &&
+       strstr(out, "\"gpu_pack\":\"gemv\"") &&
+       strstr(out, "\"formats\":[\"Q4_0\"") &&
+       strstr(out, "\"onnx\":{") && strstr(out, "\"gpu_ops\":["),
+       "debug ops --json lists operation contracts and ONNX coverage");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug ops", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "llm ops:") && strstr(out, "attn ops:") &&
+       strstr(out, "gdn ops:") && strstr(out, "onnx ops:") &&
+       strstr(out, "onnx executor:") && strstr(out, "gemv"),
+       "debug ops prints operation families and executor coverage");
+    free(out);
+
     snprintf(cmd, sizeof cmd, "%s debug nonsense", bin);
     out = run(cmd, &rc);
     ok(rc != 0, "debug rejects an unknown subcommand");

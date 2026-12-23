@@ -3,10 +3,13 @@
 // synthetic matrix.
 #include "model.h"
 #include "gpu.h"
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -20,17 +23,7 @@ typedef struct { qfmt_t f; int M, K; } Shape;
 typedef struct { qfmt_t f; int M, K, R, W; double ms; } Best;
 
 static int mkdir_p(const char *dir) {
-    char tmp[1024];
-    if (!dir || !*dir || strlen(dir) >= sizeof tmp) return -1;
-    snprintf(tmp, sizeof tmp, "%s", dir);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        if (mkdir(tmp, 0755) && errno != EEXIST) return -1;
-        *p = '/';
-    }
-    if (mkdir(tmp, 0755) && errno != EEXIST) return -1;
-    return 0;
+    return kl_dir_create_p(dir, 0755, NULL, 0);
 }
 
 static void json_puts(FILE *f, const char *s) {
@@ -52,6 +45,11 @@ static int write_cache(const Best *best, int nb) {
         fprintf(stderr, "cannot resolve autotune cache path\n");
         return -1;
     }
+    GpuCacheIdentity id;
+    if (gpu_cache_identity(&id)) {
+        fprintf(stderr, "cannot resolve GPU cache identity: %s\n", gpu_last_error());
+        return -1;
+    }
     char dir[1024];
     snprintf(dir, sizeof dir, "%s", path);
     char *slash = strrchr(dir, '/');
@@ -59,30 +57,43 @@ static int write_cache(const Best *best, int nb) {
         *slash = 0;
         if (mkdir_p(dir)) { perror("mkdir autotune dir"); return -1; }
     }
+    // One writer at a time; readers never observe a partial file because the
+    // new JSON is renamed over the old one only after a clean flush.
+    char lockpath[1100];
+    snprintf(lockpath, sizeof lockpath, "%s.lock", path);
+    char lerr[256];
+    void *lock = kl_file_lock(lockpath, 1, 0, lerr, sizeof lerr);
+    if (!lock) { fprintf(stderr, "autotune cache lock: %s\n", lerr); return -1; }
     char tmp[1100];
     snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
     FILE *f = fopen(tmp, "wb");
-    if (!f) { perror(tmp); return -1; }
-    char gpu[128] = "unknown";
-    int sm = 0;
-    gpu_device_name(gpu, sizeof gpu);
-    gpu_device_caps(&sm, NULL);
-    int drv = gpu_driver_version();
-    fprintf(f, "{\n  \"sm\": %d,\n  \"gpu\": ", sm);
-    json_puts(f, gpu);
-    fprintf(f, ",\n  \"driver\": %d,\n  \"rules\": [\n", drv);
+    if (!f) { perror(tmp); kl_file_unlock(lock); return -1; }
+    fprintf(f, "{\n  \"schema\": %d,\n  \"platform\": ", id.schema);
+    json_puts(f, id.platform);
+    fprintf(f, ",\n  \"gpu\": ");
+    json_puts(f, id.gpu);
+    fprintf(f, ",\n  \"pci\": ");
+    json_puts(f, id.pci);
+    fprintf(f, ",\n  \"sm\": %d,\n  \"n_sm\": %d,\n  \"driver\": %d,\n  \"kernel_hash\": ",
+            id.sm, id.n_sm, id.driver);
+    json_puts(f, id.kernel_hash);
+    fprintf(f, ",\n  \"profile\": ");
+    json_puts(f, id.profile);
+    fprintf(f, ",\n  \"rules\": [\n");
     for (int i = 0; i < nb; i++) {
         fprintf(f, "    {\"fmt\": \"%s\", \"M\": %d, \"K\": %d, \"R\": %d, \"W\": %d}%s\n",
                 qf_name(best[i].f), best[i].M, best[i].K, best[i].R, best[i].W,
                 i + 1 < nb ? "," : "");
     }
     fprintf(f, "  ]\n}\n");
-    int bad = ferror(f) || fclose(f);
+    int bad = fflush(f) || fsync(fileno(f)) || ferror(f) || fclose(f);
     if (bad || rename(tmp, path)) {
         perror("write autotune cache");
         unlink(tmp);
+        kl_file_unlock(lock);
         return -1;
     }
+    kl_file_unlock(lock);
     printf("autotune cache: %d rule(s) -> %s\n", nb, path);
     return 0;
 }

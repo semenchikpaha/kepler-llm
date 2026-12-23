@@ -188,8 +188,8 @@ int agent_schedule_run_ex(long long now, AgentScheduleRunStats *stats, int json,
 int agent_schedule_next(long long *due_out, char **err);
 int agent_schedule_log(int limit, int json, char **out, char **err);
 int agent_schedule_path(char **out, char **err);
-// Exclusive non-blocking daemon lock; returns the held fd (>= 0) or -1.
-int agent_schedule_daemon_lock(char **err);
+// Exclusive non-blocking daemon lock; returns the held token or NULL.
+void *agent_schedule_daemon_lock(char **err);
 
 // Read-only snapshot used by the visual planner (tools + `kepler planner`).
 // All strings are owned copies; free with agent_schedule_snapshot_free().
@@ -299,8 +299,8 @@ int agent_queue_run(long long now, int max_tasks, int json,
 // agent_queue_worker_lock() for the whole worker lifetime (daemon loop).
 int agent_queue_run_locked(long long now, int max_tasks, int json,
                            AgentQueueRunStats *stats, char **out, char **err);
-// Exclusive non-blocking queue worker lock; returns the held fd (>= 0) or -1.
-int agent_queue_worker_lock(char **err);
+// Exclusive non-blocking queue worker lock; returns the held token or NULL.
+void *agent_queue_worker_lock(char **err);
 // Optional graceful-shutdown flag polled while a task child is running: when
 // set, the child group is terminated (SIGTERM then SIGKILL) and the task is
 // left pending with its attempt not consumed. Pass NULL to clear.

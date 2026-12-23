@@ -2,17 +2,12 @@
 #include "engine_client.h"
 #include "engine_rpc.h"
 
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <time.h>
-#include <unistd.h>
 
 struct EngineClient {
-    int fd;
+    KlSocket fd;
     uint32_t next_id;
 };
 
@@ -20,8 +15,8 @@ static void set_err(char *err, size_t cap, const char *msg) {
     if (err && cap) snprintf(err, cap, "%s", msg);
 }
 
-EngineClient *engine_client_new(int fd) {
-    if (fd < 0) return NULL;
+EngineClient *engine_client_new(KlSocket fd) {
+    if (fd == KL_SOCKET_INVALID) return NULL;
     EngineClient *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     c->fd = fd;
@@ -36,55 +31,26 @@ EngineClient *engine_client_connect(const char *path, int timeout_ms,
         set_err(err, errcap, "engine_client: socket path is empty");
         return NULL;
     }
-    struct sockaddr_un sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof sa.sun_path) {
-        set_err(err, errcap, "engine_client: socket path too long");
+    KlSocket fd = KL_SOCKET_INVALID;
+    char cerr[160] = "";
+    if (kl_socket_local_connect(&fd, path, timeout_ms, cerr, sizeof cerr) != 0) {
+        if (err && errcap) snprintf(err, errcap, "engine_client: %s", cerr);
         return NULL;
     }
-    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
-
-    struct timespec start, now;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    int waited = 0;
-    for (;;) {
-        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd < 0) {
-            if (err && errcap)
-                snprintf(err, errcap, "engine_client: socket failed: %s",
-                         strerror(errno));
-            return NULL;
-        }
-        if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) {
-            EngineClient *c = engine_client_new(fd);
-            if (!c) close(fd);
-            return c;
-        }
-        int e = errno;
-        close(fd);
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long elapsed = (now.tv_sec - start.tv_sec) * 1000L +
-                       (now.tv_nsec - start.tv_nsec) / 1000000L;
-        if (elapsed >= timeout_ms || waited >= timeout_ms) {
-            if (err && errcap)
-                snprintf(err, errcap, "engine_client: connect %s: %s", path,
-                         strerror(e));
-            return NULL;
-        }
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
-        waited += 20;
-    }
+    EngineClient *c = engine_client_new(fd);
+    if (!c) kl_socket_close(fd);
+    return c;
 }
 
 void engine_client_close(EngineClient *c) {
     if (!c) return;
-    if (c->fd >= 0) close(c->fd);
+    if (c->fd != KL_SOCKET_INVALID) kl_socket_close(c->fd);
     free(c);
 }
 
-int engine_client_fd(const EngineClient *c) { return c ? c->fd : -1; }
+KlSocket engine_client_fd(const EngineClient *c) {
+    return c ? c->fd : KL_SOCKET_INVALID;
+}
 
 // Send one request and read its single reply frame. `payload`/`len` may be
 // NULL/0. On success *reply is malloc'ed (NULL when the reply is empty) and
@@ -96,7 +62,7 @@ static int ec_call(EngineClient *c, uint16_t type, const void *payload,
     if (reply) *reply = NULL;
     if (reply_len) *reply_len = 0;
     if (err && errcap) err[0] = 0;
-    if (!c || c->fd < 0) {
+    if (!c || c->fd == KL_SOCKET_INVALID) {
         set_err(err, errcap, "engine_client: connection is closed");
         return -1;
     }
@@ -566,7 +532,7 @@ int engine_client_generate(EngineClient *c, const SampleParams *p, int max_new,
     if (generated) *generated = 0;
     if (cancelled) *cancelled = 0;
     if (err && errcap) err[0] = 0;
-    if (!c || c->fd < 0) {
+    if (!c || c->fd == KL_SOCKET_INVALID) {
         set_err(err, errcap, "engine_client: connection is closed");
         return -1;
     }

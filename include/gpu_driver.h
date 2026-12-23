@@ -39,6 +39,7 @@ typedef struct GpuDriver {
     CUresult (*cuDeviceGetAttribute)(int*, int, CUdevice);
     CUresult (*cuMemGetInfo)(size_t*, size_t*);
     CUresult (*cuDeviceGetName)(char*, int, CUdevice);
+    CUresult (*cuDeviceGetPCIBusId)(char*, int, CUdevice);   // optional (CUDA 4+)
     CUresult (*cuDeviceGetCount)(int*);
     CUresult (*cuDeviceTotalMem)(size_t*, CUdevice);
     CUresult (*cuDriverGetVersion)(int*);
