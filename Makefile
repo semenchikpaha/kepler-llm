@@ -118,6 +118,8 @@ SMRW     ?= 2:32
 # Production binaries built by default. Tests are built on demand by
 # `make test-fast`, `make test`, `make tests` or a specific tests/test_* target.
 TOOLS      := tools/tokenize tools/chat tools/serve tools/kepler tools/engine tools/engine_worker tools/bench tools/vision_probe tools/audio_probe tools/audio_play tools/onnx_probe tools/model_info tools/lint_ptx tools/bench_bw tools/sweep_model tools/budget tools/asr_native tools/tts_native tools/vad_probe
+# Optional storage plugins (dlopen'd at runtime; no database link dependency).
+PLUGINS    := build/plugins/memory_sqlite.so
 TEST_PROGS := $(patsubst tests/%.c,tests/%,$(wildcard tests/test_*.c)) \
               tests/test_kepler_cpp tests/bench_prefill
 
@@ -126,7 +128,7 @@ ONNX_PTX := kernels/onnx.ptx
 
 .PHONY: all tests test-fast test kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test install-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
 
-all: kernels $(TOOLS)
+all: kernels $(TOOLS) $(PLUGINS)
 
 kernels: $(GEN) $(GENF) $(GENB) $(OPS_PTX) $(ONNX_PTX)
 	@$(MAKE) --no-print-directory _kernels KDIR=$(KDIR) SM=$(SM)
@@ -561,6 +563,18 @@ build/tests/fake_serve: tests/fake_serve.c Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -o $@ $<
 
+build/plugins/memory_sqlite.so: plugins/memory_sqlite.c include/memory_backend.h Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fPIC -shared -o $@ $< -ldl
+
+build/tests/memory_backend_plugin.so: tests/memory_backend_plugin.c include/memory_backend.h Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fPIC -shared -o $@ $< -ldl
+
+build/tests/memory_backend_nosym.so: tests/memory_backend_nosym.c Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fPIC -shared -o $@ $<
+
 build/tests/%.o: tests/%.c $(wildcard include/*.h tools/*.h) Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Itools -Dmain=kl_test_$*_main -c -o $@ $<
@@ -575,7 +589,7 @@ build/tests/dispatch.c: tests/gen_suite.py $(wildcard tests/test_*.c) Makefile
 build/tests/dispatch.o: build/tests/dispatch.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tests/testsuite: $(SUITE_OBJ) build/tests/dispatch.o $(TEST_LIB) Makefile
+tests/testsuite: $(SUITE_OBJ) build/tests/dispatch.o $(TEST_LIB) build/tests/memory_backend_plugin.so build/tests/memory_backend_nosym.so $(PLUGINS) Makefile
 	$(CC) $(CFLAGS) -o $@ $(SUITE_OBJ) build/tests/dispatch.o $(TEST_LIB) $(LDLIBS)
 
 $(SUITE_LINKS): tests/testsuite
@@ -642,7 +656,7 @@ dist: all
 	@ls -lh $(DIST).tar.gz
 
 install: all lib
-	mkdir -p $(PREFIX)/bin $(LIBDIR)/bin $(LIBDIR)/kernels
+	mkdir -p $(PREFIX)/bin $(LIBDIR)/bin $(LIBDIR)/kernels $(LIBDIR)/plugins
 	mkdir -p $(LIBDIR)/include $(LIBDIR)/lib/pkgconfig
 	@for b in kepler chat serve engine tokenize bench; do \
 	    cp "tools/$$b" "$(LIBDIR)/bin/.$$b.new" && \
@@ -653,7 +667,11 @@ install: all lib
 	    test -d "$$d" || continue; \
 	    mkdir -p "$(LIBDIR)/$$d"; cp "$$d"/*.ptx "$(LIBDIR)/$$d/"; \
 	done
-	cp include/kepler.h include/kepler.hpp include/runtime.h include/sampler.h include/vision.h include/audio.h $(LIBDIR)/include/
+	cp include/kepler.h include/kepler.hpp include/runtime.h include/sampler.h include/vision.h include/audio.h include/memory_backend.h $(LIBDIR)/include/
+	@for p in $(PLUGINS); do \
+	    cp "$$p" "$(LIBDIR)/plugins/.$$(basename "$$p").new" && \
+	    mv -f "$(LIBDIR)/plugins/.$$(basename "$$p").new" "$(LIBDIR)/plugins/$$(basename "$$p")" || exit 1; \
+	done
 	@for f in $(notdir $(LIB_SO)) $(notdir $(LIB_A)); do \
 	    cp "lib/$$f" "$(LIBDIR)/lib/.$$f.new" && \
 	    mv -f "$(LIBDIR)/lib/.$$f.new" "$(LIBDIR)/lib/$$f" || exit 1; \
@@ -707,7 +725,7 @@ uninstall:
 
 clean:
 	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(TOOLS) $(TEST_PROGS) tests/testsuite $(TEST_LIB) kernels/*.ptx
-	rm -rf build/tests
+	rm -rf build/tests build/plugins
 	rm -f src/kepler.o src/tool_guard.o src/audio_capture.o src/audio_output.o src/audio_front.o tools/serve_http.o tools/chat_speak.o tools/schedule_speak.o
 	rm -f $(REMOTE_OBJ) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) $(CHATD_CLI_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
 	rm -rf kernels/sm_*

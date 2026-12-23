@@ -760,7 +760,25 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   интерактивном чате сильная подсказка (`[подсказка памяти: … (key …;
   подтвердите, чтобы сохранить)]`) выводится автоматически после хода;
   `KEPLER_MEMORY_EXTRACT=0` отключает её. Ресурс политики —
-  нормализованный текст. Пока нет SQLite/плагинов.
+  нормализованный текст. Хранилище можно заменить опциональным
+  бэкендом-плагином: встроенный JSONL остаётся по умолчанию, а
+  `KEPLER_MEMORY_BACKEND=<path.so|имя>` (имя без `/` ищется в
+  `KEPLER_MEMORY_PLUGIN_DIR` или через динамический загрузчик; `jsonl`/
+  `file`/`builtin` — явный встроенный) загружает разделяемый объект с
+  C ABI из `include/memory_backend.h` (`kepler_memory_backend_init`: load/
+  save канонического JSONL-потока, необязательные location/close, проверка
+  `abi_version == 1`). Ядро по-прежнему отвечает за валидацию, лимиты, TTL,
+  версии, поиск, эмбеддинги и снимки export/import, поэтому плагину
+  достаточно атомарно сохранять и возвращать тот же byte stream. В дереве
+  есть опциональный плагин `plugins/memory_sqlite.c` (собирается в
+  `build/plugins/memory_sqlite.so` и ставится в
+  `~/.local/lib/kepler-llm/plugins/`): он подгружает `libsqlite3.so.0`
+  через `dlopen` только при выборе, пишет `$KEPLER_MEMORY_DIR/memory.sqlite3`
+  (0600, одна транзакция на save) и не создаёт обязательной зависимости
+  сборки или установки от SQLite. Ошибки загрузки/инициализации/ABI/чтения/
+  записи плагина возвращаются конкретным сообщением; код плагина исполняется
+  в процессе kepler, поэтому указывать можно только доверенные локальные
+  библиотеки.
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по
@@ -957,6 +975,20 @@ stdin), `forget` удаляет ключ, область (`--all --scope S`) и�
 выводят JSON-объект (`ok`, счётчики импорта, `path`). `export -o FILE`
 пишет снимок атомарно (temp+rename, файл `0600`) и без `--json` сообщает
 путь; без `-o` или с `-o -` снимок идёт в stdout.
+
+Бэкенд хранилища выбирается для всех команд и инструментов памяти:
+`KEPLER_MEMORY_BACKEND=jsonl` (по умолчанию) — встроенный
+`$KEPLER_MEMORY_DIR/memory.jsonl`; `KEPLER_MEMORY_BACKEND=sqlite`
+(при `KEPLER_MEMORY_PLUGIN_DIR=~/.local/lib/kepler-llm/plugins` или
+`build/plugins`) — опциональный SQLite-плагин с файлом
+`$KEPLER_MEMORY_DIR/memory.sqlite3`; либо путь/имя любого другого плагина
+по ABI `include/memory_backend.h`. `kepler memory path` и `path --json`
+показывают путь, который вернул бэкенд. Пример:
+
+```sh
+KEPLER_MEMORY_BACKEND=~/.local/lib/kepler-llm/plugins/memory_sqlite.so \
+  kepler memory list
+```
 
 Снимок — один JSON-объект без хвостовых данных (до 4 МиБ):
 

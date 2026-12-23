@@ -536,8 +536,13 @@ base64 float32, подпись текста и endpoint/модели/префи�
 (через приватный файл заголовка, не в argv), `KEPLER_EMBED_PREFIXES=auto|1|0`
 — префиксы `query: `/`passage: ` для e5. Ошибки/таймауты/повреждённый кеш
 молча откатываются к лексическому поиску, а `save`/`forget`/`import` чистят
-устаревшие векторы. SQLite/плагины и автоизвлечение фактов из диалога пока
-не реализованы.
+устаревшие векторы. Хранилище можно заменить опциональным плагином
+(`KEPLER_MEMORY_BACKEND` + C ABI `include/memory_backend.h`, без обязательной
+зависимости); в комплекте есть SQLite-плагин
+`build/plugins/memory_sqlite.so`, подгружающий `libsqlite3.so.0` через
+`dlopen` только при выборе (`KEPLER_MEMORY_BACKEND=sqlite`). Факты из
+диалога предлагаются детерминированно (`memory_extract`, `kepler memory
+suggest`, подсказка в чате) и сохраняются только после подтверждения.
 `schedule_add`/`schedule_list`/`schedule_cancel` дают локальные напоминания:
 JSONL-хранилище `$KEPLER_SCHEDULE_DIR/schedule.jsonl` (по умолчанию
 `$XDG_DATA_HOME/kepler/schedule` или `~/.local/share/kepler/schedule`;

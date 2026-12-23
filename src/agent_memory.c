@@ -11,8 +11,10 @@
 #include "agent_tools_internal.h"
 #include "kl_json.h"
 #include "kl_util.h"
+#include "memory_backend.h"
 
 #include <ctype.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -328,8 +330,142 @@ bad:
     return -1;
 }
 
-static int mem_load(MemList *list, char **err) {
-    memset(list, 0, sizeof *list);
+// Optional storage plugins (include/memory_backend.h). The built-in JSONL
+// backend stays the default; any other backend is dlopen()'d on demand and
+// exchanges the same canonical JSONL stream, so validation, limits, history,
+// ranking and embeddings remain in this file and no database library is
+// linked into kepler.
+typedef struct {
+    int plugin;
+    void *dl;
+    char *plugin_path;
+    KeplerMemoryBackend kb;
+} MemStore;
+
+static int store_open(MemStore *st, char **err) {
+    memset(st, 0, sizeof *st);
+    char *dir = mem_dir();
+    if (!dir)
+        return mem_err(err, "ERROR: cannot locate memory directory "
+                            "(set HOME, XDG_DATA_HOME or KEPLER_MEMORY_DIR).");
+    const char *spec = getenv("KEPLER_MEMORY_BACKEND");
+    if (!spec || !*spec || !strcmp(spec, "jsonl") || !strcmp(spec, "file") ||
+        !strcmp(spec, "builtin")) {
+        free(dir);
+        return 0;
+    }
+    if (!strcmp(spec, "sqlite")) spec = "memory_sqlite";
+    char *path = NULL;
+    if (strchr(spec, '/')) {
+        path = strdup(spec);
+    } else {
+        const char *pdir = getenv("KEPLER_MEMORY_PLUGIN_DIR");
+        size_t sl = strlen(spec);
+        int has_so = sl > 3 && !strcmp(spec + sl - 3, ".so");
+        if (pdir && *pdir) {
+            size_t n = strlen(pdir);
+            while (n > 1 && pdir[n - 1] == '/') n--;
+            path = has_so ? kl_asprintf("%.*s/%s", (int)n, pdir, spec)
+                          : kl_asprintf("%.*s/%s.so", (int)n, pdir, spec);
+        } else {
+            path = has_so ? strdup(spec) : kl_asprintf("%s.so", spec);
+        }
+    }
+    if (!path) {
+        free(dir);
+        return mem_err(err, "ERROR: out of memory.");
+    }
+    void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!dl && !strchr(spec, '/') && !(getenv("KEPLER_MEMORY_PLUGIN_DIR") &&
+                                       *getenv("KEPLER_MEMORY_PLUGIN_DIR"))) {
+        // Bare name not found by the loader: try the default install prefix
+        // ($HOME/.local/lib/kepler-llm/plugins), where `make install` puts it.
+        const char *home = getenv("HOME");
+        if (home && *home) {
+            size_t n = strlen(home);
+            while (n > 1 && home[n - 1] == '/') n--;
+            size_t sl = strlen(spec);
+            int has_so = sl > 3 && !strcmp(spec + sl - 3, ".so");
+            char *alt = has_so
+                ? kl_asprintf("%.*s/.local/lib/kepler-llm/plugins/%s",
+                              (int)n, home, spec)
+                : kl_asprintf("%.*s/.local/lib/kepler-llm/plugins/%s.so",
+                              (int)n, home, spec);
+            if (alt) {
+                void *dl2 = dlopen(alt, RTLD_NOW | RTLD_LOCAL);
+                if (dl2) {
+                    free(path);
+                    path = alt;
+                    dl = dl2;
+                } else {
+                    free(alt);
+                }
+            }
+        }
+    }
+    if (!dl) {
+        const char *de = dlerror();
+        int rc = mem_err(err, "ERROR: cannot load memory backend plugin "
+                              "\"%s\": %s.", path, de ? de : "dlopen failed");
+        free(path);
+        free(dir);
+        return rc;
+    }
+    kepler_memory_backend_init_fn init =
+        (kepler_memory_backend_init_fn)dlsym(dl, KEPLER_MEMORY_BACKEND_SYMBOL);
+    if (!init) {
+        dlclose(dl);
+        int rc = mem_err(err, "ERROR: memory backend plugin \"%s\" has no %s "
+                              "symbol.", path, KEPLER_MEMORY_BACKEND_SYMBOL);
+        free(path);
+        free(dir);
+        return rc;
+    }
+    memset(&st->kb, 0, sizeof st->kb);
+    char *perr = NULL;
+    int irc = init(dir, &st->kb, &perr);
+    free(dir);
+    if (irc != 0) {
+        if (st->kb.close) st->kb.close(&st->kb);
+        dlclose(dl);
+        int rc;
+        if (perr) rc = mem_err(err, "%s", perr);
+        else rc = mem_err(err, "ERROR: memory backend plugin \"%s\" failed "
+                               "to initialise.", path);
+        free(perr);
+        free(path);
+        return rc;
+    }
+    free(perr);
+    perr = NULL;
+    if (st->kb.abi_version != KEPLER_MEMORY_BACKEND_ABI || !st->kb.name ||
+        !st->kb.load || !st->kb.save) {
+        if (st->kb.close) st->kb.close(&st->kb);
+        dlclose(dl);
+        int rc = mem_err(err, "ERROR: memory backend plugin \"%s\" has "
+                              "incompatible ABI (need %u, got %u).", path,
+                         KEPLER_MEMORY_BACKEND_ABI, st->kb.abi_version);
+        free(path);
+        return rc;
+    }
+    st->plugin = 1;
+    st->dl = dl;
+    st->plugin_path = path;
+    return 0;
+}
+
+static void store_close(MemStore *st) {
+    if (st->plugin) {
+        if (st->kb.close) st->kb.close(&st->kb);
+        if (st->dl) dlclose(st->dl);
+    }
+    free(st->plugin_path);
+    memset(st, 0, sizeof *st);
+}
+
+static int jsonl_load_data(char **out, size_t *out_len, char **err) {
+    *out = NULL;
+    *out_len = 0;
     char *dir = mem_dir();
     if (!dir)
         return mem_err(err, "ERROR: cannot locate memory directory "
@@ -392,14 +528,18 @@ static int mem_load(MemList *list, char **err) {
         return mem_err(err, "ERROR: cannot read memory file: %s.",
                        strerror(rerr ? rerr : EIO));
     }
+    free(path);
     buf[size] = 0;
-    if (memchr(buf, 0, size)) {
-        free(buf);
-        free(path);
+    *out = buf;
+    *out_len = size;
+    return 0;
+}
+
+static int mem_parse_data(const char *buf, size_t size, MemList *list,
+                          char **err) {
+    if (size && memchr(buf, 0, size))
         return mem_err(err, "ERROR: memory file is malformed "
                             "(unexpected NUL byte).");
-    }
-
     long long now = (long long)time(NULL);
     size_t pos = 0;
     int lineno = 0;
@@ -414,8 +554,6 @@ static int mem_load(MemList *list, char **err) {
         MemEntry e;
         int keep = 0;
         if (parse_line(buf + start, len, now, &e, &keep) != 0) {
-            free(buf);
-            free(path);
             list_free(list);
             return mem_err(err, "ERROR: memory file is malformed on line %d.",
                            lineno);
@@ -423,8 +561,6 @@ static int mem_load(MemList *list, char **err) {
         if (!keep) continue;
         if (list->n >= MEM_MAX_ENTRIES) {
             entry_free(&e);
-            free(buf);
-            free(path);
             list_free(list);
             return mem_err(err, "ERROR: memory has too many entries "
                                 "(limit %d).", MEM_MAX_ENTRIES);
@@ -434,8 +570,6 @@ static int mem_load(MemList *list, char **err) {
             MemEntry *nv = realloc(list->v, sizeof *nv * (size_t)nc);
             if (!nv) {
                 entry_free(&e);
-                free(buf);
-                free(path);
                 list_free(list);
                 return mem_err(err, "ERROR: out of memory.");
             }
@@ -444,9 +578,52 @@ static int mem_load(MemList *list, char **err) {
         }
         list->v[list->n++] = e;
     }
-    free(buf);
-    free(path);
     return 0;
+}
+
+static int mem_load(MemList *list, char **err) {
+    memset(list, 0, sizeof *list);
+    MemStore st;
+    if (store_open(&st, err) != 0) return -1;
+    char *data = NULL;
+    size_t len = 0;
+    int rc;
+    if (st.plugin) {
+        rc = st.kb.load(&st.kb, &data, &len, err);
+        if (rc == 0) {
+            if (err && *err) { free(*err); *err = NULL; }
+            if (len > MEM_MAX_FILE || (len && !data)) {
+                int rc2;
+                if (len > MEM_MAX_FILE)
+                    rc2 = mem_err(err, "ERROR: memory file is too large "
+                                       "(limit %d MiB).",
+                                  MEM_MAX_FILE / (1024 * 1024));
+                else
+                    rc2 = mem_err(err, "ERROR: memory backend plugin \"%s\" "
+                                       "returned no data.", st.kb.name);
+                free(data);
+                store_close(&st);
+                return rc2;
+            }
+        } else {
+            if (err && !*err)
+                mem_err(err, "ERROR: memory backend plugin \"%s\" load "
+                             "failed.", st.kb.name);
+            free(data);
+            store_close(&st);
+            return -1;
+        }
+    } else {
+        rc = jsonl_load_data(&data, &len, err);
+        if (rc != 0) {
+            store_close(&st);
+            return -1;
+        }
+    }
+    rc = data ? mem_parse_data(data, len, list, err) : 0;
+    free(data);
+    store_close(&st);
+    return rc;
 }
 
 static int mem_entry_json(KlBuf *b, const MemEntry *e) {
@@ -462,6 +639,54 @@ static int mem_entry_json(KlBuf *b, const MemEntry *e) {
             kl_json_quote(b, e->prev) || kl_buf_s(b, "}")) ? -1 : 0;
 }
 
+static int jsonl_save_data(const char *data, size_t len, char **err) {
+    if (len > MEM_MAX_FILE)
+        return mem_err(err, "ERROR: memory store is full (limit %d MiB).",
+                       MEM_MAX_FILE / (1024 * 1024));
+    char *dir = mem_dir();
+    if (!dir)
+        return mem_err(err, "ERROR: cannot locate memory directory "
+                            "(set HOME, XDG_DATA_HOME or KEPLER_MEMORY_DIR).");
+    if (mem_mkdir_p(dir) != 0) {
+        int e = errno;
+        free(dir);
+        return mem_err(err, "ERROR: cannot create memory directory: %s.",
+                       strerror(e));
+    }
+    char *path = kl_asprintf("%s/memory.jsonl", dir);
+    char *tmpl = kl_asprintf("%s/.memory-XXXXXX", dir);
+    free(dir);
+    if (!path || !tmpl) {
+        free(path); free(tmpl);
+        return mem_err(err, "ERROR: out of memory.");
+    }
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        int e = errno;
+        free(path); free(tmpl);
+        return mem_err(err, "ERROR: cannot create temporary memory file: %s.",
+                       strerror(e));
+    }
+    int bad = 0;
+    if (fchmod(fd, 0600) != 0) bad = 1;
+    if (!bad && len && kl_write_all(fd, data, len) != 0) bad = 1;
+    int werr = bad ? errno : 0;
+    if (close(fd) != 0) {
+        if (!bad) werr = errno;
+        bad = 1;
+    }
+    if (bad || rename(tmpl, path) != 0) {
+        if (!bad) werr = errno;
+        unlink(tmpl);
+        free(path); free(tmpl);
+        return mem_err(err, "ERROR: cannot write memory file: %s.",
+                       strerror(werr ? werr : EIO));
+    }
+    free(path);
+    free(tmpl);
+    return 0;
+}
+
 static int mem_write(const MemList *list, char **err) {
     KlBuf b = {0};
     for (int i = 0; i < list->n; i++) {
@@ -474,55 +699,27 @@ static int mem_write(const MemList *list, char **err) {
         return mem_err(err, "ERROR: memory store is full (limit %d MiB).",
                        MEM_MAX_FILE / (1024 * 1024));
     }
-    char *dir = mem_dir();
-    if (!dir) {
+    MemStore st;
+    if (store_open(&st, err) != 0) {
         kl_buf_free(&b);
-        return mem_err(err, "ERROR: cannot locate memory directory "
-                            "(set HOME, XDG_DATA_HOME or KEPLER_MEMORY_DIR).");
+        return -1;
     }
-    if (mem_mkdir_p(dir) != 0) {
-        int e = errno;
-        free(dir);
-        kl_buf_free(&b);
-        return mem_err(err, "ERROR: cannot create memory directory: %s.",
-                       strerror(e));
+    int rc;
+    if (st.plugin) {
+        rc = st.kb.save(&st.kb, b.p ? b.p : "", b.n, err);
+        if (rc == 0) {
+            if (err && *err) { free(*err); *err = NULL; }
+        } else {
+            if (err && !*err)
+                mem_err(err, "ERROR: memory backend plugin \"%s\" save "
+                             "failed.", st.kb.name);
+        }
+    } else {
+        rc = jsonl_save_data(b.p ? b.p : "", b.n, err);
     }
-    char *path = kl_asprintf("%s/memory.jsonl", dir);
-    char *tmpl = kl_asprintf("%s/.memory-XXXXXX", dir);
-    free(dir);
-    if (!path || !tmpl) {
-        free(path); free(tmpl);
-        kl_buf_free(&b);
-        return mem_err(err, "ERROR: out of memory.");
-    }
-    int fd = mkstemp(tmpl);
-    if (fd < 0) {
-        int e = errno;
-        free(path); free(tmpl);
-        kl_buf_free(&b);
-        return mem_err(err, "ERROR: cannot create temporary memory file: %s.",
-                       strerror(e));
-    }
-    int bad = 0;
-    if (fchmod(fd, 0600) != 0) bad = 1;
-    if (!bad && b.n && kl_write_all(fd, b.p, b.n) != 0) bad = 1;
-    int werr = bad ? errno : 0;
-    if (close(fd) != 0) {
-        if (!bad) werr = errno;
-        bad = 1;
-    }
-    if (bad || rename(tmpl, path) != 0) {
-        if (!bad) werr = errno;
-        unlink(tmpl);
-        free(path); free(tmpl);
-        kl_buf_free(&b);
-        return mem_err(err, "ERROR: cannot write memory file: %s.",
-                       strerror(werr ? werr : EIO));
-    }
-    free(path);
-    free(tmpl);
+    store_close(&st);
     kl_buf_free(&b);
-    return 0;
+    return rc ? -1 : 0;
     fail:
     kl_buf_free(&b);
     return mem_err(err, "ERROR: out of memory.");
@@ -2137,6 +2334,20 @@ int agent_memory_forget(const char *key_in, const char *scope_in, int all,
 int agent_memory_path(char **out, char **err) {
     if (out) *out = NULL;
     if (err) *err = NULL;
+    const char *spec = getenv("KEPLER_MEMORY_BACKEND");
+    if (spec && *spec && strcmp(spec, "jsonl") && strcmp(spec, "file") &&
+        strcmp(spec, "builtin")) {
+        MemStore st;
+        if (store_open(&st, err) != 0) return -1;
+        const char *loc = st.kb.location ? st.kb.location(&st.kb) : NULL;
+        char *path = loc ? strdup(loc)
+                         : (st.plugin_path ? strdup(st.plugin_path) : NULL);
+        store_close(&st);
+        if (!path) return mem_err(err, "ERROR: out of memory.");
+        if (out) *out = path;
+        else free(path);
+        return 0;
+    }
     char *dir = mem_dir();
     if (!dir)
         return mem_err(err, "ERROR: cannot locate memory directory "

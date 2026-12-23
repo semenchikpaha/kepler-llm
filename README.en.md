@@ -539,8 +539,13 @@ sets the model, `KEPLER_EMBED_API_KEY` supplies a bearer token (via a
 private header file, never argv) and `KEPLER_EMBED_PREFIXES=auto|1|0`
 controls `query: `/`passage: ` prefixes (auto for e5 models). Any
 curl/HTTP/parse error, timeout or corrupt cache silently falls back to
-lexical search, and save/forget/import prune stale vectors. SQLite/plugins
-and automatic fact extraction from a dialogue are not implemented yet.
+lexical search, and save/forget/import prune stale vectors. The store can be
+replaced by an optional plugin (`KEPLER_MEMORY_BACKEND` + the C ABI in
+`include/memory_backend.h`, with no mandatory dependency); a SQLite plugin is
+built as `build/plugins/memory_sqlite.so` and dlopen()s `libsqlite3.so.0` only
+when selected (`KEPLER_MEMORY_BACKEND=sqlite`). Facts from a dialogue are
+proposed deterministically (`memory_extract`, `kepler memory suggest`, the
+chat hint) and saved only after confirmation.
 `schedule_add`/`schedule_list`/`schedule_cancel` provide local reminders: a
 JSONL store at `$KEPLER_SCHEDULE_DIR/schedule.jsonl` (default
 `$XDG_DATA_HOME/kepler/schedule` or `~/.local/share/kepler/schedule`;

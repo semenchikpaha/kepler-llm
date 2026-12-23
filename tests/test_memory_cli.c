@@ -869,6 +869,143 @@ int main(void) {
         out = err = NULL;
     }
 
+    {   // optional storage backend plugins (SQLite + fixture error paths)
+        char sqldir[PATH_MAX], plugdir[PATH_MAX];
+        snprintf(sqldir, sizeof sqldir, "%s/sql", dir);
+        snprintf(plugdir, sizeof plugdir, "%s/plug", dir);
+        setenv("KEPLER_MEMORY_DIR", sqldir, 1);
+        setenv("KEPLER_MEMORY_BACKEND", "build/plugins/memory_sqlite.so", 1);
+
+        // The short name `sqlite` maps to the optional memory_sqlite plugin in
+        // KEPLER_MEMORY_PLUGIN_DIR (or ~/.local/lib/kepler-llm/plugins).
+        setenv("KEPLER_MEMORY_BACKEND", "sqlite", 1);
+        setenv("KEPLER_MEMORY_PLUGIN_DIR", "build/plugins", 1);
+        char *p0[] = { "path", "--json" };
+        ok(RUN(p0, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           has(out, "memory.sqlite3"),
+           "sqlite backend plugin reports its database path");
+        unsetenv("KEPLER_MEMORY_PLUGIN_DIR");
+        setenv("KEPLER_MEMORY_BACKEND", "build/plugins/memory_sqlite.so", 1);
+        free(out); free(err);
+        out = err = NULL;
+
+        char *s0[] = { "set", "dbkey", "sqlite stored record",
+                       "--tags", "db", "--json" };
+        ok(RUN(s0, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"ok\":true"),
+           "sqlite backend plugin saves through the canonical interface");
+        free(out); free(err);
+        out = err = NULL;
+
+        char *l0[] = { "list" };
+        ok(RUN(l0, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           has(out, "[global] dbkey") &&
+           has(out, "sqlite stored record"),
+           "sqlite backend plugin loads records back");
+        free(out); free(err);
+        out = err = NULL;
+
+        char *q0[] = { "search", "sqlite", "--json" };
+        ok(RUN(q0, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"key\":\"dbkey\"") && has(out, "\"tags\":\"db\""),
+           "search and canonical snapshot work over the sqlite backend");
+        free(out); free(err);
+        out = err = NULL;
+
+        char *f0[] = { "forget", "dbkey", "--json" };
+        ok(RUN(f0, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           has(out, "forgot memory") && has(out, "dbkey"),
+           "forget works over the sqlite backend");
+        free(out); free(err);
+        out = err = NULL;
+
+        char *l1[] = { "list" };
+        ok(RUN(l1, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           !strcmp(out, "(memory is empty)\n"),
+           "deletion is persisted by the sqlite backend");
+        free(out); free(err);
+        out = err = NULL;
+
+        setenv("KEPLER_MEMORY_BACKEND", "build/plugins/no-such-backend.so", 1);
+        char *l2[] = { "list" };
+        ok(RUN(l2, 0, NULL, rc, out, err) == 0 && rc == 1 &&
+           has(err, "cannot load memory backend plugin"),
+           "missing backend plugin is reported clearly");
+        free(out); free(err);
+        out = err = NULL;
+
+        setenv("KEPLER_MEMORY_BACKEND",
+               "build/tests/memory_backend_nosym.so", 1);
+        ok(RUN(l2, 0, NULL, rc, out, err) == 0 && rc == 1 &&
+           has(err, "kepler_memory_backend_init"),
+           "plugin missing the ABI symbol is rejected");
+        free(out); free(err);
+        out = err = NULL;
+
+        // Fixture plugin resolved by bare name from KEPLER_MEMORY_PLUGIN_DIR.
+        setenv("KEPLER_MEMORY_DIR", plugdir, 1);
+        setenv("KEPLER_MEMORY_BACKEND", "memory_backend_plugin", 1);
+        setenv("KEPLER_MEMORY_PLUGIN_DIR", "build/tests", 1);
+        setenv("KEPLER_TEST_PLUGIN_INIT_FAIL", "1", 1);
+        ok(RUN(l2, 0, NULL, rc, out, err) == 0 && rc == 1 &&
+           has(err, "refused to initialise"),
+           "plugin init failure message is surfaced");
+        free(out); free(err);
+        out = err = NULL;
+        unsetenv("KEPLER_TEST_PLUGIN_INIT_FAIL");
+
+        setenv("KEPLER_TEST_PLUGIN_BAD_ABI", "1", 1);
+        ok(RUN(l2, 0, NULL, rc, out, err) == 0 && rc == 1 &&
+           has(err, "incompatible ABI"),
+           "plugin ABI version mismatch is rejected");
+        free(out); free(err);
+        out = err = NULL;
+        unsetenv("KEPLER_TEST_PLUGIN_BAD_ABI");
+
+        char *s1[] = { "set", "pk", "fixture value", "--json" };
+        ok(RUN(s1, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           has(out, "\"ok\":true"),
+           "fixture plugin saves via KEPLER_MEMORY_PLUGIN_DIR");
+        free(out); free(err);
+        out = err = NULL;
+
+        char *p1[] = { "path" };
+        ok(RUN(p1, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           has(out, "test-plugin.dat"),
+           "plugin location() overrides the reported path");
+        free(out); free(err);
+        out = err = NULL;
+
+        setenv("KEPLER_TEST_PLUGIN_SAVE_FAIL", "1", 1);
+        char *s2[] = { "set", "pk2", "should fail", "--json" };
+        ok(RUN(s2, 0, NULL, rc, out, err) == 0 && rc == 1 &&
+           has(err, "test plugin save failed"),
+           "plugin save failure message is surfaced");
+        free(out); free(err);
+        out = err = NULL;
+        unsetenv("KEPLER_TEST_PLUGIN_SAVE_FAIL");
+
+        setenv("KEPLER_TEST_PLUGIN_LOAD_FAIL", "1", 1);
+        ok(RUN(l2, 0, NULL, rc, out, err) == 0 && rc == 1 &&
+           has(err, "test plugin load failed"),
+           "plugin load failure message is surfaced");
+        free(out); free(err);
+        out = err = NULL;
+        unsetenv("KEPLER_TEST_PLUGIN_LOAD_FAIL");
+
+        setenv("KEPLER_MEMORY_BACKEND", "jsonl", 1);
+        char *l3[] = { "list" };
+        ok(RUN(l3, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           !strcmp(out, "(memory is empty)\n"),
+           "explicit jsonl backend keeps the built-in store");
+        free(out); free(err);
+        out = err = NULL;
+
+        unsetenv("KEPLER_MEMORY_BACKEND");
+        unsetenv("KEPLER_MEMORY_PLUGIN_DIR");
+        setenv("KEPLER_MEMORY_DIR", memdir, 1);
+    }
+
     remove_tree(dir);
     printf("\nmemory_cli: %s (%d failures)\n", fails ? "FAILED" : "passed",
            fails);
