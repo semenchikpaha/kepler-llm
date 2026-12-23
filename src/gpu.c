@@ -2,6 +2,7 @@
 #define _GNU_SOURCE   // dladdr(), for locating kernels next to libkepler.so
 #include "gpu.h"
 #include "kernel_manifest.h"
+#include "resolved_plan.h"
 #include "kl_device.h"
 #include "kl_platform.h"
 #include <stdio.h>
@@ -1528,11 +1529,17 @@ int gpu_gemv_cfg(GpuTensor *g, int R, int W,
 int gpu_set_launch_shape_kernel(qfmt_t f, int M, int K, int R, int W,
                                 const char *kernel_id) {
     ensure_cfg(GS);
-    const KernelCandidate *cand = kernel_id && *kernel_id
-                                ? kllm_kernel_candidate(kernel_id)
-                                : kllm_kernel_default_candidate();
-    if (!cand || !kllm_kernel_candidate_supports(cand, f, GS->sm, R, W))
+    KllmKernelBinding bind = { "gemv", kernel_id, f, GS->sm, R, W };
+    char rerr[160];
+    if (kllm_binding_resolve(&bind, rerr, sizeof rerr) != 0) {
+        snprintf(errbuf, sizeof errbuf, "%s", rerr);
         return -1;
+    }
+    const KernelCandidate *cand = kllm_kernel_candidate(bind.kernel);
+    if (!cand) {
+        snprintf(errbuf, sizeof errbuf, "resolved kernel candidate is unavailable");
+        return -1;
+    }
     ShapeRule *r = shape_find(f, M, K);
     if (r) {
         if (getenv("KLLM_DBG_CFG") && (r->R != R || r->W != W))
