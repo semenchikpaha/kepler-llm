@@ -7,14 +7,12 @@
 #include "gpu_pool.h"
 #include "kl_platform.h"
 
-#include <pthread.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct {
-    pthread_mutex_t mu;      // serializes use of this worker's connection
+    KlMutex        *mu;      // serializes use of this worker's connection
     EngineProc     *proc;
     int             n_sessions;
     uint32_t        next_wid;  // request id on the worker connection
@@ -43,9 +41,9 @@ struct EngineServer {
     WSlot *slots;
     GpuPool *pool;           // per-card lease ledger (NULL on CPU-only hosts)
 
-    pthread_mutex_t mu;      // pool counters, client fd list, stopping
-    pthread_cond_t  cv;
-    pthread_t       accept_thr;
+    KlMutex  *mu;            // pool counters, client fd list, stopping
+    KlCond   *cv;
+    KlThread *accept_thr;
     KlSocket        listen_fd;
     int             stopping;
 
@@ -84,7 +82,7 @@ static int denied_type(uint16_t type) {
 // Reserve a session slot on the least loaded worker. The reservation is
 // released by release_slot(); sessions themselves live until the client goes.
 static WSlot *acquire_slot(EngineServer *s) {
-    pthread_mutex_lock(&s->mu);
+    kl_mutex_lock(s->mu);
     int idx = -1;
     while (!s->stopping) {
         int best = -1;
@@ -102,22 +100,22 @@ static WSlot *acquire_slot(EngineServer *s) {
             idx = best;
             break;
         }
-        pthread_cond_wait(&s->cv, &s->mu);
+        kl_cond_wait(s->cv, s->mu);
     }
-    pthread_mutex_unlock(&s->mu);
+    kl_mutex_unlock(s->mu);
     return idx < 0 ? NULL : &s->slots[idx];
 }
 
 static void release_slot(EngineServer *s, WSlot *slot) {
-    pthread_mutex_lock(&s->mu);
+    kl_mutex_lock(s->mu);
     slot->n_sessions--;
     s->active_sessions--;
-    pthread_cond_broadcast(&s->cv);
-    pthread_mutex_unlock(&s->mu);
+    kl_cond_broadcast(s->cv);
+    kl_mutex_unlock(s->mu);
 }
 
 static void register_client(EngineServer *s, KlSocket fd) {
-    pthread_mutex_lock(&s->mu);
+    kl_mutex_lock(s->mu);
     if (s->n_client_fds == s->cap_client_fds) {
         int ncap = s->cap_client_fds ? s->cap_client_fds * 2 : 8;
         KlSocket *nf = realloc(s->client_fds, (size_t)ncap * sizeof *nf);
@@ -129,11 +127,11 @@ static void register_client(EngineServer *s, KlSocket fd) {
     if (s->n_client_fds < s->cap_client_fds)
         s->client_fds[s->n_client_fds++] = fd;
     s->active_clients++;
-    pthread_mutex_unlock(&s->mu);
+    kl_mutex_unlock(s->mu);
 }
 
 static void unregister_client(EngineServer *s, KlSocket fd) {
-    pthread_mutex_lock(&s->mu);
+    kl_mutex_lock(s->mu);
     for (int i = 0; i < s->n_client_fds; i++) {
         if (s->client_fds[i] == fd) {
             s->client_fds[i] = s->client_fds[--s->n_client_fds];
@@ -141,8 +139,8 @@ static void unregister_client(EngineServer *s, KlSocket fd) {
         }
     }
     s->active_clients--;
-    pthread_cond_broadcast(&s->cv);
-    pthread_mutex_unlock(&s->mu);
+    kl_cond_broadcast(s->cv);
+    kl_mutex_unlock(s->mu);
 }
 
 // Relay one worker reply stream to the client. The worker request id is
@@ -227,9 +225,9 @@ static int relay_stream(EngineServer *s, WSlot *slot, KlSocket cfd,
             }
             free(body);
             if (!streaming) {
-                pthread_mutex_lock(&s->mu);
+                kl_mutex_lock(s->mu);
                 s->requests++;
-                pthread_mutex_unlock(&s->mu);
+                kl_mutex_unlock(s->mu);
                 return client_dead ? -1 : 0;
             }
         } else if (pf[0].revents &
@@ -245,14 +243,14 @@ static int route_request(EngineServer *s, WSlot *slot, int sid, KlSocket cfd,
                          const ErpcHeader *h, const void *body,
                          char *err, size_t errcap) {
     int rc = 0;
-    pthread_mutex_lock(&slot->mu);
+    kl_mutex_lock(slot->mu);
     int pos = 0, nctx = 0;
     if (engine_client_session_use(slot->proc->client, sid, &pos, &nctx,
                                   err, errcap)) {
         char msg[320];
         snprintf(msg, sizeof msg, "engine_server: session unavailable: %s", err);
         send_error(cfd, h->request_id, msg);
-        pthread_mutex_unlock(&slot->mu);
+        kl_mutex_unlock(slot->mu);
         return 0;
     }
     uint32_t wid = ++slot->next_wid;
@@ -262,12 +260,12 @@ static int route_request(EngineServer *s, WSlot *slot, int sid, KlSocket cfd,
     // relaying, so ids never collide across clients sharing a worker.
     if (erpc_write_frame(wfd, h->type, 0, wid, body, h->payload_len,
                          err, errcap)) {
-        pthread_mutex_unlock(&slot->mu);
+        kl_mutex_unlock(slot->mu);
         return -1;
     }
     (void)pos; (void)nctx;
     rc = relay_stream(s, slot, cfd, h->request_id, wid, err, errcap);
-    pthread_mutex_unlock(&slot->mu);
+    kl_mutex_unlock(slot->mu);
     return rc;
 }
 
@@ -279,10 +277,10 @@ static void *client_thread(void *arg) {
     int sid = 0;
     int have_sid = 0;
     if (slot) {
-        pthread_mutex_lock(&slot->mu);
+        kl_mutex_lock(slot->mu);
         int rc = engine_client_session_new(slot->proc->client, 0, s->cfg.seed,
                                            &sid, NULL, err, sizeof err);
-        pthread_mutex_unlock(&slot->mu);
+        kl_mutex_unlock(slot->mu);
         if (rc == 0) {
             have_sid = 1;
         } else {
@@ -318,9 +316,9 @@ static void *client_thread(void *arg) {
 
     if (slot) {
         if (have_sid) {
-            pthread_mutex_lock(&slot->mu);
+            kl_mutex_lock(slot->mu);
             engine_client_session_free(slot->proc->client, sid, err, sizeof err);
-            pthread_mutex_unlock(&slot->mu);
+            kl_mutex_unlock(slot->mu);
         }
         release_slot(s, slot);
     }
@@ -340,14 +338,14 @@ static void *accept_thread(void *arg) {
         cc->srv = s;
         cc->fd = fd;
         register_client(s, fd);
-        pthread_t th;
-        if (pthread_create(&th, NULL, client_thread, cc)) {
+        KlThread *th = kl_thread_start(client_thread, cc, NULL, 0);
+        if (!th) {
             unregister_client(s, fd);
             kl_socket_close(fd);
             free(cc);
             continue;
         }
-        pthread_detach(th);
+        kl_thread_detach(th);
     }
     return NULL;
 }
@@ -484,7 +482,6 @@ EngineServer *engine_server_start(const EngineServerConfig *cfg,
     }
     char group_arg[64];
     format_group_devices(&grp, group_arg, sizeof group_arg);
-    signal(SIGPIPE, SIG_IGN);
 
     EngineServer *s = calloc(1, sizeof *s);
     if (!s) { set_err(err, errcap, "engine_server: out of memory"); return NULL; }
@@ -501,10 +498,19 @@ EngineServer *engine_server_start(const EngineServerConfig *cfg,
         set_err(err, errcap, "engine_server: out of memory");
         goto fail;
     }
-    pthread_mutex_init(&s->mu, NULL);
-    pthread_cond_init(&s->cv, NULL);
-    for (int i = 0; i < s->cfg.n_workers; i++)
-        pthread_mutex_init(&s->slots[i].mu, NULL);
+    s->mu = kl_mutex_new();
+    s->cv = kl_cond_new();
+    if (!s->mu || !s->cv) {
+        set_err(err, errcap, "engine_server: out of memory");
+        goto fail;
+    }
+    for (int i = 0; i < s->cfg.n_workers; i++) {
+        s->slots[i].mu = kl_mutex_new();
+        if (!s->slots[i].mu) {
+            set_err(err, errcap, "engine_server: out of memory");
+            goto fail;
+        }
+    }
 
     // Bind the socket before the expensive model loads so a startup failure is
     // cheap, and so clients cannot connect before at least one worker is up.
@@ -580,7 +586,8 @@ EngineServer *engine_server_start(const EngineServerConfig *cfg,
         }
     }
 
-    if (pthread_create(&s->accept_thr, NULL, accept_thread, s)) {
+    s->accept_thr = kl_thread_start(accept_thread, s, NULL, 0);
+    if (!s->accept_thr) {
         set_err(err, errcap, "engine_server: cannot start the accept thread");
         goto fail;
     }
@@ -594,8 +601,11 @@ fail:
             engine_proc_stop(s->slots[i].proc, 1000);
             engine_proc_free(s->slots[i].proc);
         }
+        kl_mutex_free(s->slots[i].mu);
     }
     server_drop_gpu(s);
+    kl_cond_free(s->cv);
+    kl_mutex_free(s->mu);
     free(s->client_fds);
     free(s->slots);
     free(s->sock_copy);
@@ -605,35 +615,35 @@ fail:
 
 int engine_server_stop(EngineServer *s) {
     if (!s) return -1;
-    pthread_mutex_lock(&s->mu);
+    kl_mutex_lock(s->mu);
     if (!s->stopping) {
         s->stopping = 1;
         if (s->listen_fd != KL_SOCKET_INVALID)
             kl_socket_shutdown(s->listen_fd);
         for (int i = 0; i < s->n_client_fds; i++)
             kl_socket_shutdown(s->client_fds[i]);
-        pthread_cond_broadcast(&s->cv);
+        kl_cond_broadcast(s->cv);
     }
-    pthread_mutex_unlock(&s->mu);
+    kl_mutex_unlock(s->mu);
 
-    pthread_join(s->accept_thr, NULL);
+    kl_thread_free(s->accept_thr);
 
-    pthread_mutex_lock(&s->mu);
-    while (s->active_clients > 0) pthread_cond_wait(&s->cv, &s->mu);
-    pthread_mutex_unlock(&s->mu);
+    kl_mutex_lock(s->mu);
+    while (s->active_clients > 0) kl_cond_wait(s->cv, s->mu);
+    kl_mutex_unlock(s->mu);
 
     for (int i = 0; i < s->cfg.n_workers; i++) {
         if (s->slots[i].proc) {
             engine_proc_stop(s->slots[i].proc, 3000);
             engine_proc_free(s->slots[i].proc);
         }
-        pthread_mutex_destroy(&s->slots[i].mu);
+        kl_mutex_free(s->slots[i].mu);
     }
     server_drop_gpu(s);
     if (s->listen_fd != KL_SOCKET_INVALID) kl_socket_close(s->listen_fd);
     remove(s->sock_copy);
-    pthread_cond_destroy(&s->cv);
-    pthread_mutex_destroy(&s->mu);
+    kl_cond_free(s->cv);
+    kl_mutex_free(s->mu);
     free(s->client_fds);
     free(s->slots);
     char *path = s->sock_copy;

@@ -375,6 +375,18 @@ int main(void) {
         check(kl_thread_join(NULL, terr, sizeof terr) == -1 && terr[0],
               "thread join rejects a NULL handle");
         kl_thread_free(NULL);
+
+        volatile int seen = 0;
+        KlThread *dth = kl_thread_start(thread_worker, (int *)&seen, terr,
+                                        sizeof terr);
+        check(dth != NULL, "thread start for detach launches a worker");
+        if (dth) {
+            kl_thread_detach(dth);
+            for (int i = 0; i < 200 && !seen; i++) usleep(5000);
+            check(seen == 42,
+                  "detached thread keeps running after handle release");
+        }
+        kl_thread_detach(NULL);
     }
 
     // Mutex/condvar seam: lock/unlock and a monotonic timed wait.

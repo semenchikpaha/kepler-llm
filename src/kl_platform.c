@@ -837,7 +837,7 @@ long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
     }
     if (n == 0) return 0;
     for (;;) {
-        ssize_t r = write((int)s, buf, n);
+        ssize_t r = send((int)s, buf, n, MSG_NOSIGNAL);
         if (r >= 0) return (long)r;
         if (errno == EINTR) continue;
         if (err && cap) snprintf(err, cap, "socket write failed: %s",
@@ -860,14 +860,20 @@ void kl_socket_close(KlSocket s) {
 #if defined(_WIN32)
 struct KlThread {
     HANDLE handle;
-    KlThreadFn fn;
-    void *arg;
     int joined;
 };
 
+typedef struct {
+    KlThreadFn fn;
+    void *arg;
+} PlatformThreadStart;
+
 static DWORD WINAPI platform_thread_entry(LPVOID p) {
-    KlThread *t = (KlThread *)p;
-    t->fn(t->arg);
+    PlatformThreadStart *st = (PlatformThreadStart *)p;
+    KlThreadFn fn = st->fn;
+    void *arg = st->arg;
+    free(st);
+    fn(arg);
     return 0;
 }
 
@@ -878,16 +884,20 @@ KlThread *kl_thread_start(KlThreadFn fn, void *arg, char *err, size_t cap) {
         return NULL;
     }
     KlThread *t = calloc(1, sizeof *t);
-    if (!t) {
+    PlatformThreadStart *st = malloc(sizeof *st);
+    if (!t || !st) {
+        free(t);
+        free(st);
         if (err && cap) snprintf(err, cap, "%s", "out of memory");
         return NULL;
     }
-    t->fn = fn;
-    t->arg = arg;
-    t->handle = CreateThread(NULL, 0, platform_thread_entry, t, 0, NULL);
+    st->fn = fn;
+    st->arg = arg;
+    t->handle = CreateThread(NULL, 0, platform_thread_entry, st, 0, NULL);
     if (!t->handle) {
         if (err && cap) snprintf(err, cap, "CreateThread failed: %lu",
                                  (unsigned long)GetLastError());
+        free(st);
         free(t);
         return NULL;
     }
@@ -911,6 +921,14 @@ int kl_thread_join(KlThread *t, char *err, size_t cap) {
     t->handle = NULL;
     t->joined = 1;
     return 0;
+}
+
+void kl_thread_detach(KlThread *t) {
+    if (!t) return;
+    if (!t->joined && t->handle) CloseHandle(t->handle);
+    t->handle = NULL;
+    t->joined = 1;
+    free(t);
 }
 
 void kl_thread_free(KlThread *t) {
@@ -961,6 +979,13 @@ int kl_thread_join(KlThread *t, char *err, size_t cap) {
     }
     t->joined = 1;
     return 0;
+}
+
+void kl_thread_detach(KlThread *t) {
+    if (!t) return;
+    if (!t->joined) (void)pthread_detach(t->tid);
+    t->joined = 1;
+    free(t);
 }
 
 void kl_thread_free(KlThread *t) {

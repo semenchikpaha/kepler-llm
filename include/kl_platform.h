@@ -152,6 +152,9 @@ typedef void *(*KlThreadFn)(void *arg);
 
 KlThread *kl_thread_start(KlThreadFn fn, void *arg, char *err, size_t cap);
 int  kl_thread_join(KlThread *t, char *err, size_t cap);
+// Release a fire-and-forget worker without waiting. The thread keeps running
+// and owns its own resources; the handle is freed immediately.
+void kl_thread_detach(KlThread *t);
 void kl_thread_free(KlThread *t);
 
 // ---- mutexes and condition variables -------------------------------------

@@ -125,7 +125,7 @@ capabilities, а не на россыпь проверок `sm` по коду.
   (argv без shell, env-override/unset, захват вывода, таймаут),
   `kl_process_id`, `kl_socket_local_connect/listen/accept`,
   `kl_socket_poll/read/write/shutdown/close` (локальный потоковый
-  транспорт), `kl_thread_start`/`kl_thread_join`/
+  транспорт), `kl_thread_start`/`kl_thread_join`/`kl_thread_detach`/
   `kl_thread_free`, `kl_mutex_*`/`kl_cond_*` с монотонным timed wait,
   `kl_dir_create_p`
   (mkdir -p с проверкой компонентов), `kl_file_lock/unlock` (opaque-токен
@@ -135,7 +135,9 @@ capabilities, а не на россыпь проверок `sm` по коду.
   `dlopen`/`LoadLibraryA`): им уже пользуются
   autotune-кэш, поиск overlay-профилей, `kepler debug paths`, загрузка
   CUDA-драйвера и memory-плагинов, блокировки schedule/queue-хранилищ и
-  daemon/worker-локи. Новые холодные вызовы не должны заводить
+  daemon/worker-локи, синхронизация и потоки `engine_server`. Запись в
+  локальный сокет на POSIX идёт через `send(MSG_NOSIGNAL)`, поэтому SIGPIPE
+  не требует глобального `signal(SIGPIPE, SIG_IGN)`. Новые холодные вызовы не должны заводить
   собственные `getenv("HOME")`/`readlink("/proc/self/exe")`/`dlopen`/
   `flock`.
 - Windows: `nvcuda.dll`, `%LOCALAPPDATA%`/`%APPDATA%`, WDDM TDR (чанки и
