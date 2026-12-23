@@ -2353,7 +2353,8 @@ int kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,
         return -1;
     }
     if (spec->log_path && *spec->log_path) {
-        logfd = open(spec->log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        logfd = open(spec->log_path, O_WRONLY | O_CREAT | O_TRUNC,
+                     spec->log_mode ? spec->log_mode : 0644);
         if (logfd < 0) {
             if (err && cap) snprintf(err, cap, "open log failed: %s",
                                      strerror(errno));

@@ -21,7 +21,6 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -370,32 +369,21 @@ static int chatd_start_run(KeplerConfig *c, const ChatdStartOpts *o,
         free(model_resolved);
         return 1;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        chatd_cli_err(prog, json, "fork: %s", strerror(errno));
+    KlSpawnSpec spawn = { 0 };
+    spawn.argv = (const char *const *)args;
+    spawn.log_path = log_path;
+    spawn.log_mode = 0600;
+    long dpid = 0;
+    char derr[160] = "";
+    if (kl_process_spawn_detached(&spawn, &dpid, derr, sizeof derr) != 0) {
+        chatd_cli_err(prog, json, "cannot start chatd: %s",
+                      derr[0] ? derr : "unknown error");
         free(model_resolved);
         return 1;
     }
-    if (pid == 0) {
-        setsid();
-        int nullfd = open("/dev/null", O_RDONLY);
-        if (nullfd >= 0) {
-            dup2(nullfd, STDIN_FILENO);
-            if (nullfd > 2) close(nullfd);
-        }
-        int logfd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (logfd < 0)
-            logfd = open("/dev/null", O_WRONLY | O_CLOEXEC);
-        if (logfd >= 0) {
-            dup2(logfd, STDOUT_FILENO);
-            dup2(logfd, STDERR_FILENO);
-            if (logfd > 2) close(logfd);
-        }
-        execv(binpath, args);
-        _exit(127);
-    }
+    pid_t pid = (pid_t)dpid;
 
-    int started = 0, exited = 0, status = 0;
+    int started = 0, exited = 0;
     long long server_pid = 0;
     char *ping = chatd_req_simple("ping");
     for (int i = 0; i < 600; i++) {
@@ -409,14 +397,17 @@ static int chatd_start_run(KeplerConfig *c, const ChatdStartOpts *o,
             break;
         }
         free(reply);
-        pid_t w = waitpid(pid, &status, WNOHANG);
-        if (w == pid) { exited = 1; break; }
+        if (!kl_process_exists(pid)) { exited = 1; break; }
         chatd_thread_sleep_ms(100);
     }
     free(ping);
     if (!started) {
-        if (!exited) kl_process_terminate(pid, 0);
-        if (!exited) waitpid(pid, &status, 0);
+        if (!exited) {
+            kl_process_terminate(pid, 0);
+            for (int i = 0; i < 50 && kl_process_exists(pid); i++)
+                chatd_thread_sleep_ms(20);
+            if (kl_process_exists(pid)) kl_process_terminate(pid, 1);
+        }
         if (json) {
             chatd_cli_err(prog, 1, "chatd failed to start (log: %s)", log_path);
         } else {
