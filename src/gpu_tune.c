@@ -90,34 +90,48 @@ static void profile_norm(const char *in, char *out, size_t cap) {
     snprintf(out, cap, "%s", p);
 }
 
-const char *gpu_profile_for_device(const char *gpu_name, int sm, int n_sm) {
+// Implemented below, after the small JSON reader used by cache/overlay files.
+static int profile_overlay_find_alias(const char *norm, char *out, size_t cap);
+static int profile_overlay_find_id(const char *force, char *out, size_t cap);
+
+static int profile_resolve(const char *gpu_name, int sm, int n_sm,
+                           char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = 0;
     const char *force = getenv("KLLM_PROFILE");
     if (force && *force) {
         if (!strcmp(force, "generic") || !strcmp(force, "off") ||
             !strcmp(force, "none") || !strcmp(force, "0"))
-            return NULL;
+            return 0;
         for (int i = 0; i < KLLM_CARD_PROFILE_N; i++) {
             const CardProfile *p = &kllm_card_profiles[i];
             if (strcasecmp(force, p->id)) continue;
-            if (p->sm && sm && p->sm != sm) return NULL;
-            if (p->n_sm && n_sm && p->n_sm != n_sm) return NULL;
-            return p->id;
+            if (p->sm && sm && p->sm != sm) return 0;
+            if (p->n_sm && n_sm && p->n_sm != n_sm) return 0;
+            snprintf(out, cap, "%s", p->id);
+            return 1;
         }
-        return NULL;
+        return profile_overlay_find_id(force, out, cap);
     }
-    if (!gpu_name || !*gpu_name) return NULL;
+    if (!gpu_name || !*gpu_name) return 0;
     char norm[128], want[128];
     profile_norm(gpu_name, norm, sizeof norm);
-    if (!norm[0]) return NULL;
+    if (!norm[0]) return 0;
     for (int i = 0; i < KLLM_CARD_PROFILE_N; i++) {
         const CardProfile *p = &kllm_card_profiles[i];
         profile_norm(p->name, want, sizeof want);
         if (strcmp(norm, want)) continue;
         if (p->sm && sm && p->sm != sm) continue;
         if (p->n_sm && n_sm && p->n_sm != n_sm) continue;
-        return p->id;
+        snprintf(out, cap, "%s", p->id);
+        return 1;
     }
-    return NULL;
+    return profile_overlay_find_alias(norm, out, cap);
+}
+
+const char *gpu_profile_for_device(const char *gpu_name, int sm, int n_sm) {
+    static _Thread_local char id[48];
+    return profile_resolve(gpu_name, sm, n_sm, id, sizeof id) ? id : NULL;
 }
 
 int gpu_current_profile(char *out, size_t cap) {
@@ -345,6 +359,465 @@ static int jp_get_int(const char *obj, const char *key, int *out) {
     return v && jp_int(v, out) ? 0 : -1;
 }
 
+// Strict string reader for data files: unlike jp_string() it rejects a value
+// that does not fit, so a truncated profile alias can never be accepted.
+static const char *jp_string_exact(const char *p, char *out, size_t cap) {
+    p = jp_ws(p);
+    if (*p != '"' || !out || cap == 0) return NULL;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        unsigned char c = (unsigned char)*p++;
+        if (c == '\\') {
+            c = (unsigned char)*p++;
+            if (!c) return NULL;
+            switch (c) {
+            case 'n': c = '\n'; break;
+            case 't': c = '\t'; break;
+            case 'r': c = '\r'; break;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case '"': case '\\': case '/': break;
+            default: return NULL;
+            }
+        }
+        if (c < 0x20 || n + 1 >= cap) return NULL;
+        out[n++] = (char)c;
+    }
+    if (*p != '"') return NULL;
+    out[n] = 0;
+    return p + 1;
+}
+
+// Walk an object and accept only unique keys from the allow-list. Every value
+// is syntax-checked with jp_skip(), so unknown fields such as "sm", "ptx" or
+// "kernel" make a data-only profile invalid instead of being silently ignored.
+static int jp_object_keys_strict(const char *obj, const char *const *keys,
+                                 int nkeys, unsigned *seen) {
+    const char *p = jp_ws(obj);
+    if (*p != '{') return -1;
+    p = jp_ws(p + 1);
+    unsigned got = 0;
+    if (*p == '}') {
+        if (seen) *seen = got;
+        return 0;
+    }
+    for (;;) {
+        char k[64];
+        p = jp_string(p, k, sizeof k);
+        if (!p) return -1;
+        int idx = -1;
+        for (int i = 0; i < nkeys; i++)
+            if (!strcmp(k, keys[i])) { idx = i; break; }
+        if (idx < 0 || idx >= 32 || (got & (1u << idx))) return -1;
+        got |= 1u << idx;
+        p = jp_ws(p);
+        if (*p != ':') return -1;
+        p = jp_skip(p + 1);
+        if (!p) return -1;
+        p = jp_ws(p);
+        if (*p == ',') { p++; continue; }
+        if (*p == '}') {
+            if (seen) *seen = got;
+            return 0;
+        }
+        return -1;
+    }
+}
+
+// ---- trusted external card profiles --------------------------------------
+// Overlay files are data only: id, aliases and launch-plan rows. Hardware
+// facts (sm/n_sm), capabilities, PTX paths and kernel names are deliberately
+// absent from the schema and rejected if present.
+#define PROFILE_OVERLAY_MAX_BYTES (256 * 1024)
+#define PROFILE_OVERLAY_ROWS      64
+#define PROFILE_OVERLAY_ALIASES   16
+
+typedef struct {
+    qfmt_t f;
+    int M, K, R, W;
+} ProfileRow;
+
+typedef struct {
+    char id[48];
+    char aliases[PROFILE_OVERLAY_ALIASES][128];
+    int n_alias;
+    ProfileRow rows[PROFILE_OVERLAY_ROWS];
+    int n_row;
+} ProfileOverlay;
+
+static int profile_id_ok(const char *s) {
+    if (!s || !*s || !strcmp(s, "generic")) return 0;
+    size_t n = strlen(s);
+    if (n > 47 || s[0] == '-' || s[n - 1] == '-') return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'))
+            return 0;
+    }
+    return 1;
+}
+
+static int profile_parse_fail(char *why, size_t cap, const char *msg) {
+    if (why && cap) snprintf(why, cap, "%s", msg);
+    return -1;
+}
+
+static int profile_parse_file(const char *path, ProfileOverlay *out,
+                              char *why, size_t whycap) {
+    if (why && whycap) why[0] = 0;
+    if (!path || !out) return profile_parse_fail(why, whycap, "bad argument");
+    FILE *f = fopen(path, "rb");
+    if (!f) return profile_parse_fail(why, whycap, "cannot open");
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return profile_parse_fail(why, whycap, "cannot seek");
+    }
+    long sz = ftell(f);
+    if (sz < 0 || sz > PROFILE_OVERLAY_MAX_BYTES) {
+        fclose(f);
+        return profile_parse_fail(why, whycap, "file too large");
+    }
+    rewind(f);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) {
+        fclose(f);
+        return profile_parse_fail(why, whycap, "out of memory");
+    }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[got] = 0;
+    if (got != (size_t)sz) {
+        free(buf);
+        return profile_parse_fail(why, whycap, "short read");
+    }
+#define PROFILE_FAIL(msg) do { \
+        free(buf); \
+        return profile_parse_fail(why, whycap, msg); \
+    } while (0)
+    const char *root = jp_ws(buf);
+    if (*root != '{') PROFILE_FAIL("root must be an object");
+    static const char *const root_keys[] = {
+        "schema", "id", "aliases", "status", "source", "rows"
+    };
+    unsigned seen = 0;
+    if (jp_object_keys_strict(root, root_keys, 6, &seen) != 0)
+        PROFILE_FAIL("unknown/duplicate field or invalid JSON");
+    const char *doc_end = jp_skip(root);
+    if (!doc_end || *jp_ws(doc_end)) PROFILE_FAIL("trailing data");
+
+    int schema = -1;
+    if (jp_get_int(root, "schema", &schema) != 0 ||
+        schema != KLLM_PROFILE_OVERLAY_SCHEMA)
+        PROFILE_FAIL("unsupported schema");
+    memset(out, 0, sizeof *out);
+    const char *idp = jp_find_key(root, "id");
+    if (!idp || !jp_string_exact(idp, out->id, sizeof out->id) ||
+        !profile_id_ok(out->id))
+        PROFILE_FAIL("invalid profile id");
+
+    const char *ap = jp_find_key(root, "aliases");
+    if (!ap || *ap != '[') PROFILE_FAIL("aliases must be an array");
+    ap = jp_ws(ap + 1);
+    if (*ap == ']') PROFILE_FAIL("aliases must not be empty");
+    for (;;) {
+        char raw[256], norm[128];
+        ap = jp_string_exact(ap, raw, sizeof raw);
+        if (!ap) PROFILE_FAIL("invalid alias");
+        profile_norm(raw, norm, sizeof norm);
+        if (!norm[0]) PROFILE_FAIL("empty alias");
+        int dup = 0;
+        for (int i = 0; i < out->n_alias; i++)
+            if (!strcmp(out->aliases[i], norm)) { dup = 1; break; }
+        if (!dup) {
+            if (out->n_alias >= PROFILE_OVERLAY_ALIASES)
+                PROFILE_FAIL("too many aliases");
+            snprintf(out->aliases[out->n_alias], sizeof out->aliases[0],
+                     "%s", norm);
+            out->n_alias++;
+        }
+        ap = jp_ws(ap);
+        if (*ap == ',') { ap++; continue; }
+        if (*ap == ']') break;
+        PROFILE_FAIL("invalid aliases array");
+    }
+
+    const char *sp = jp_find_key(root, "status");
+    if (sp) {
+        char status[16];
+        if (!jp_string_exact(sp, status, sizeof status) ||
+            (strcmp(status, "reported") && strcmp(status, "verified")))
+            PROFILE_FAIL("status must be reported or verified");
+    }
+    const char *srcp = jp_find_key(root, "source");
+    if (srcp) {
+        char source[256];
+        if (!jp_string_exact(srcp, source, sizeof source))
+            PROFILE_FAIL("invalid source");
+    }
+
+    const char *rp = jp_find_key(root, "rows");
+    if (!rp || *rp != '[') PROFILE_FAIL("rows must be an array");
+    rp = jp_ws(rp + 1);
+    if (*rp != ']') {
+        static const char *const row_keys[] = { "fmt", "M", "K", "R", "W" };
+        for (;;) {
+            rp = jp_ws(rp);
+            if (*rp != '{') PROFILE_FAIL("invalid row");
+            const char *rend = jp_skip(rp);
+            if (!rend) PROFILE_FAIL("invalid row");
+            unsigned rseen = 0;
+            if (jp_object_keys_strict(rp, row_keys, 5, &rseen) != 0 ||
+                rseen != 0x1fu)
+                PROFILE_FAIL("row needs unique fmt,M,K,R,W only");
+            const char *fp = jp_find_key(rp, "fmt");
+            char fname[16];
+            int M = 0, K = 0, R = 0, W = 0;
+            if (!fp || !jp_string_exact(fp, fname, sizeof fname) ||
+                jp_get_int(rp, "M", &M) != 0 ||
+                jp_get_int(rp, "K", &K) != 0 ||
+                jp_get_int(rp, "R", &R) != 0 ||
+                jp_get_int(rp, "W", &W) != 0)
+                PROFILE_FAIL("row fields are invalid");
+            if (M <= 0 || M > 10000000 || K <= 0 || K > 10000000 ||
+                R < 1 || R > 8 || W < 1 || W > 8)
+                PROFILE_FAIL("row values out of range");
+            qfmt_t fmt = QF_NFMT;
+            for (int i = 0; i < QF_NFMT; i++)
+                if (!strcmp(fname, qf_name((qfmt_t)i))) {
+                    fmt = (qfmt_t)i;
+                    break;
+                }
+            if (fmt == QF_NFMT) PROFILE_FAIL("unknown row fmt");
+            if (out->n_row >= PROFILE_OVERLAY_ROWS)
+                PROFILE_FAIL("too many rows");
+            ProfileRow *row = &out->rows[out->n_row++];
+            row->f = fmt; row->M = M; row->K = K; row->R = R; row->W = W;
+            rp = jp_ws(rend);
+            if (*rp == ',') { rp++; continue; }
+            if (*rp == ']') break;
+            PROFILE_FAIL("invalid rows array");
+        }
+    }
+#undef PROFILE_FAIL
+    free(buf);
+    return 0;
+}
+
+static int profile_path_abs(const char *p) {
+#if defined(_WIN32)
+    return (isalpha((unsigned char)p[0]) && p[1] == ':') ||
+           p[0] == '\\' || p[0] == '/';
+#else
+    return p[0] == '/';
+#endif
+}
+
+#if defined(_WIN32)
+#define PROFILE_PATH_SEP ';'
+#else
+#define PROFILE_PATH_SEP ':'
+#endif
+
+static void profile_add_dir(char dirs[][1024], int *ndir, int max,
+                            const char *s) {
+    if (!s || !*s || !profile_path_abs(s) || *ndir >= max) return;
+    for (int i = 0; i < *ndir; i++)
+        if (!strcmp(dirs[i], s)) return;
+    int n = snprintf(dirs[*ndir], 1024, "%s", s);
+    if (n > 0 && n < 1024) (*ndir)++;
+}
+
+// Trusted search order: explicit KLLM_PROFILES_DIR (kept for tests and
+// packagers), otherwise system dir followed by the user config dir. Later
+// files in sorted order win on duplicate rows, so a user overlay can override
+// a system row for the same shape. cwd and model directories are never read.
+static void profile_collect_dirs(char dirs[][1024], int *ndir, int max) {
+    const char *off = getenv("KLLM_PROFILES");
+    if (off && (!strcmp(off, "off") || !strcmp(off, "0") ||
+                !strcmp(off, "none")))
+        return;
+    const char *env = getenv("KLLM_PROFILES_DIR");
+    if (env && *env) {
+        const char *p = env;
+        while (*p && *ndir < max) {
+            const char *e = strchr(p, PROFILE_PATH_SEP);
+            size_t n = e ? (size_t)(e - p) : strlen(p);
+            if (n > 0 && n < 1024) {
+                char tmp[1024];
+                memcpy(tmp, p, n);
+                tmp[n] = 0;
+                profile_add_dir(dirs, ndir, max, tmp);
+            }
+            if (!e) break;
+            p = e + 1;
+        }
+        return;
+    }
+    profile_add_dir(dirs, ndir, max, "/etc/kepler/profiles.d");
+    char user[1024];
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+    if (xdg && *xdg && profile_path_abs(xdg))
+        snprintf(user, sizeof user, "%s/kepler/profiles.d", xdg);
+    else if (home && *home && profile_path_abs(home))
+        snprintf(user, sizeof user, "%s/.config/kepler/profiles.d", home);
+    else
+        user[0] = 0;
+    if (user[0]) profile_add_dir(dirs, ndir, max, user);
+}
+
+typedef void (*ProfileVisitFn)(const ProfileOverlay *ov, const char *path,
+                               void *ctx);
+
+static void profile_scan(ProfileVisitFn visit, void *ctx) {
+    char dirs[16][1024];
+    int ndir = 0;
+    profile_collect_dirs(dirs, &ndir, 16);
+    for (int di = 0; di < ndir; di++) {
+        DIR *d = opendir(dirs[di]);
+        if (!d) continue;
+        char **names = NULL;
+        size_t n = 0, alloc = 0;
+        struct dirent *e;
+        while ((e = readdir(d)) && n < 256) {
+            size_t l = strlen(e->d_name);
+            if (l < 6 || strcmp(e->d_name + l - 5, ".json")) continue;
+            if (n == alloc) {
+                size_t na = alloc ? alloc * 2 : 32;
+                char **nn = realloc(names, na * sizeof *names);
+                if (!nn) break;
+                names = nn;
+                alloc = na;
+            }
+            names[n] = strdup(e->d_name);
+            if (!names[n]) break;
+            n++;
+        }
+        closedir(d);
+        if (n) qsort(names, n, sizeof *names, cmp_strp);
+        for (size_t i = 0; i < n; i++) {
+            char path[4096];
+            int pn = snprintf(path, sizeof path, "%s/%s", dirs[di], names[i]);
+            struct stat st;
+            if (pn > 0 && (size_t)pn < sizeof path &&
+                lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+                ProfileOverlay ov;
+                char why[128];
+                if (profile_parse_file(path, &ov, why, sizeof why) != 0) {
+                    fprintf(stderr, "[profile] ignoring %s: %s\n", path, why);
+                } else if (visit) {
+                    visit(&ov, path, ctx);
+                }
+            }
+            free(names[i]);
+        }
+        free(names);
+    }
+}
+
+typedef struct {
+    char want[128];
+    char found[48];
+    int ok;
+} ProfileFind;
+
+static void visit_find_alias(const ProfileOverlay *ov, const char *path,
+                             void *ctx) {
+    (void)path;
+    ProfileFind *f = ctx;
+    for (int i = 0; i < ov->n_alias; i++)
+        if (!strcmp(ov->aliases[i], f->want)) {
+            snprintf(f->found, sizeof f->found, "%s", ov->id);
+            f->ok = 1;
+        }
+}
+
+static void visit_find_id(const ProfileOverlay *ov, const char *path,
+                          void *ctx) {
+    (void)path;
+    ProfileFind *f = ctx;
+    if (!strcasecmp(ov->id, f->want)) {
+        snprintf(f->found, sizeof f->found, "%s", ov->id);
+        f->ok = 1;
+    }
+}
+
+static int profile_overlay_find_alias(const char *norm, char *out, size_t cap) {
+    ProfileFind f;
+    memset(&f, 0, sizeof f);
+    snprintf(f.want, sizeof f.want, "%s", norm);
+    profile_scan(visit_find_alias, &f);
+    if (!f.ok) return 0;
+    snprintf(out, cap, "%s", f.found);
+    return 1;
+}
+
+static int profile_overlay_find_id(const char *force, char *out, size_t cap) {
+    ProfileFind f;
+    memset(&f, 0, sizeof f);
+    snprintf(f.want, sizeof f.want, "%s", force);
+    profile_scan(visit_find_id, &f);
+    if (!f.ok) return 0;
+    snprintf(out, cap, "%s", f.found);
+    return 1;
+}
+
+typedef struct {
+    const char *profile;   // NULL means every overlay profile
+    int applied;
+} ProfileApply;
+
+static void visit_apply(const ProfileOverlay *ov, const char *path,
+                        void *ctx) {
+    (void)path;
+    ProfileApply *a = ctx;
+    if (a->profile && strcmp(a->profile, ov->id)) return;
+    for (int i = 0; i < ov->n_row; i++) {
+        const ProfileRow *r = &ov->rows[i];
+        if (gpu_set_launch_shape(r->f, r->M, r->K, r->R, r->W) == 0)
+            a->applied++;
+    }
+}
+
+static int profile_apply_overlays(const char *profile_id, int all) {
+    ProfileApply a;
+    a.profile = all ? NULL : profile_id;
+    a.applied = 0;
+    profile_scan(visit_apply, &a);
+    return a.applied;
+}
+
+int gpu_apply_overlay_plan(const char *profile_id) {
+    if (!profile_id || !*profile_id || !strcmp(profile_id, "generic")) return 0;
+    return profile_apply_overlays(profile_id, 0);
+}
+
+typedef struct {
+    const char *profile;
+    int rows, files;
+} ProfileStats;
+
+static void visit_stats(const ProfileOverlay *ov, const char *path,
+                        void *ctx) {
+    (void)path;
+    ProfileStats *s = ctx;
+    if (strcmp(s->profile, ov->id)) return;
+    s->files++;
+    s->rows += ov->n_row;
+}
+
+int gpu_profile_overlay_stats(const char *profile_id, int *rows, int *files) {
+    if (rows) *rows = 0;
+    if (files) *files = 0;
+    if (!profile_id || !*profile_id || !strcmp(profile_id, "generic")) return 0;
+    ProfileStats s = { profile_id, 0, 0 };
+    profile_scan(visit_stats, &s);
+    if (rows) *rows = s.rows;
+    if (files) *files = s.files;
+    return 0;
+}
+
 // Core cache reader. strict=0 is the legacy sm/driver check used by old
 // callers/tests; strict=1 requires the complete local-machine envelope and
 // compares every identity field before applying a single rule.
@@ -474,6 +947,8 @@ int gpu_tuning_report(GpuTuningReport *out) {
         if (p->profile && !strcmp(p->profile, out->id.profile))
             out->builtin_rows++;
     }
+    gpu_profile_overlay_stats(out->id.profile, &out->overlay_rows,
+                              &out->overlay_files);
     const char *force = getenv("KLLM_PROFILE");
     out->profile_forced = force && *force &&
                           strcmp(force, "generic") && strcmp(force, "off") &&
@@ -524,6 +999,7 @@ int gpu_apply_launch_plan(void) {
                 const LaunchPlan *p = &kllm_launch_plan[i];
                 if (gpu_set_launch_shape(p->fmt, p->M, p->K, p->R, p->W) == 0) n++;
             }
+            n += profile_apply_overlays(NULL, 1);
         } else {
             int skipped = 0;
             for (int i = 0; i < KLLM_LAUNCH_PLAN_N; i++) {
@@ -534,6 +1010,13 @@ int gpu_apply_launch_plan(void) {
             if (skipped && getenv("KLLM_DBG_CFG"))
                 fprintf(stderr, "[cfg] launch plan: %d profile row(s) skipped on %s (sm_%d, %d SM)\n",
                         skipped, profile, sm, n_sm);
+            if (strcmp(profile, "generic")) {
+                int orows = gpu_apply_overlay_plan(profile);
+                if (orows && getenv("KLLM_DBG_CFG"))
+                    fprintf(stderr, "[cfg] profile overlay: %d row(s) for %s\n",
+                            orows, profile);
+                n += orows;
+            }
         }
     }
     const char *ae = getenv("KLLM_AUTOTUNE");

@@ -26,6 +26,9 @@
 #include "qfmt.h"
 
 #define KLLM_PROFILE_GT740M "gt-740m"
+// Trusted external card-profile overlays are data-only JSON with this schema.
+// They carry aliases and plan rows, never sm/capabilities or kernel paths.
+#define KLLM_PROFILE_OVERLAY_SCHEMA 1
 
 // Card identities are normalized names plus hardware facts. Rows are scoped by
 // profile id; the SM is only used to reject a profile accidentally matched on

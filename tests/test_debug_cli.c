@@ -111,7 +111,8 @@ int main(void) {
     ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"available\"") &&
        (strstr(out, "\"available\":false") ||
         (strstr(out, "\"profile\":") && strstr(out, "\"kernel_hash\":") &&
-         strstr(out, "\"cache_state\":") && strstr(out, "\"builtin_rows\":"))),
+         strstr(out, "\"cache_state\":") && strstr(out, "\"builtin_rows\":") &&
+         strstr(out, "\"overlay_rows\":") && strstr(out, "\"overlay_files\":"))),
        "debug tuning --json explains profile, pack and cache");
     free(out);
 

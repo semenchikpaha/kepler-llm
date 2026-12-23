@@ -282,7 +282,8 @@ static int cmd_tuning(int json) {
         fputs(",\"kernel_hash\":", stdout);
         json_str(stdout, r.id.kernel_hash);
         fputs(",\"builtin_rows\":", stdout);
-        printf("%d,\"cache_path\":", r.builtin_rows);
+        printf("%d,\"overlay_rows\":%d,\"overlay_files\":%d,\"cache_path\":",
+               r.builtin_rows, r.overlay_rows, r.overlay_files);
         json_str(stdout, r.cache_path);
         fputs(",\"cache_state\":", stdout);
         json_str(stdout, cache_state_name(r.cache_state));
@@ -294,7 +295,8 @@ static int cmd_tuning(int json) {
     printf("device       %s, pci %s, driver %d, platform %s\n",
            r.id.gpu, r.id.pci, r.id.driver, r.id.platform);
     printf("kernel pack  %s (hash %s)\n", r.kernel_dir, r.id.kernel_hash);
-    printf("built-in     %d row(s) for profile %s\n", r.builtin_rows, r.id.profile);
+    printf("plan         %d built-in + %d overlay row(s) from %d file(s) for profile %s\n",
+           r.builtin_rows, r.overlay_rows, r.overlay_files, r.id.profile);
     printf("autotune     %s (%s", r.cache_path[0] ? r.cache_path : "(no path)",
            cache_state_name(r.cache_state));
     if (r.cache_state == GPU_TUNING_CACHE_VALID)

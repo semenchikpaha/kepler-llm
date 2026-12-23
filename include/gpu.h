@@ -41,10 +41,17 @@ int  gpu_slot_caps(int slot, int *sm, int *n_sm);
 // Driver version number reported by cuDriverGetVersion (0 when unknown).
 int  gpu_driver_version(void);
 // Normalize a device name to a card profile id ("gt-740m"), or NULL for a
-// generic card. KLLM_PROFILE=generic/off disables profile matching;
-// KLLM_PROFILE=<id> is an explicit debug override (still rejected on a
-// different sm / SM count). Pure: no driver call, safe to test.
+// generic card. Built-in profiles are checked first, then trusted data-only
+// overlays from /etc/kepler/profiles.d and the user config dir. KLLM_PROFILE=
+// generic/off disables profile matching; KLLM_PROFILE=<id> is an explicit
+// debug override (built-in ids are still rejected on a different sm / SM
+// count). KLLM_PROFILES=off disables external overlays; KLLM_PROFILES_DIR
+// overrides the trusted overlay search path. Pure: no driver call.
 const char *gpu_profile_for_device(const char *gpu_name, int sm, int n_sm);
+// Apply only trusted overlay rows for profile_id to the current slot.
+int  gpu_apply_overlay_plan(const char *profile_id);
+// Count healthy trusted overlay files and rows that extend profile_id.
+int  gpu_profile_overlay_stats(const char *profile_id, int *rows, int *files);
 // Current slot's profile id, or "generic" when none matches. Returns 0 on success.
 int  gpu_current_profile(char *out, size_t cap);
 // Launch-plan cache envelope: every field must match before cached rows apply.
@@ -73,6 +80,8 @@ typedef struct {
     int cache_state;        // absent / valid / rejected (stale, foreign, bad)
     int cache_rules;        // healthy rule count when cache_state == VALID
     int builtin_rows;       // built-in plan rows for this card profile
+    int overlay_rows;       // trusted external overlay rows for this profile
+    int overlay_files;      // trusted overlay files that matched this profile
     int profile_forced;     // KLLM_PROFILE explicitly selected the profile id
 } GpuTuningReport;
 int  gpu_tuning_report(GpuTuningReport *out);

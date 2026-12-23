@@ -413,8 +413,8 @@ static void print_tuning(void) {
     printf("  tuning:   profile %s%s, sm_%d, %d SM, pci %s\n",
            r.id.profile, r.profile_forced ? " (KLLM_PROFILE)" : "",
            r.id.sm, r.id.n_sm, r.id.pci);
-    printf("  pack:     %s (hash %s), %d built-in plan row(s)\n",
-           r.kernel_dir, r.id.kernel_hash, r.builtin_rows);
+    printf("  pack:     %s (hash %s), %d built-in + %d overlay plan row(s)\n",
+           r.kernel_dir, r.id.kernel_hash, r.builtin_rows, r.overlay_rows);
     const char *cs = r.cache_state == GPU_TUNING_CACHE_VALID ? "valid" :
                      r.cache_state == GPU_TUNING_CACHE_REJECTED ? "ignored (stale/foreign/bad)" :
                      "not written yet";

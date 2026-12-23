@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int fails;
@@ -130,6 +131,8 @@ int main(void) {
     check(gpu_load_launch_cache_for(fpath, &bad) < 0, "envelope: wrong kernel_hash rejected");
 
     // Card identity is the normalized name + hardware facts, not the sm.
+    // Disable external overlays for deterministic built-in checks.
+    setenv("KLLM_PROFILES", "off", 1);
     check(gpu_profile_for_device("NVIDIA GeForce GT 740M", 30, 2) != NULL &&
           !strcmp(gpu_profile_for_device("NVIDIA GeForce GT 740M", 30, 2), "gt-740m"),
           "profile: GT 740M matched by normalized name");
@@ -153,8 +156,145 @@ int main(void) {
           gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) == NULL,
           "plan: unknown profile gets no built-in rows");
 
+    // Trusted external overlays: data-only JSON with aliases and rows.
+    char pdir[1200], pdir2[1200], pbad[1200], pfile[1300], pfile2[1300];
+    snprintf(pdir, sizeof pdir, "%s/prof-a", dir);
+    snprintf(pdir2, sizeof pdir2, "%s/prof-b", dir);
+    snprintf(pbad, sizeof pbad, "%s/prof-bad", dir);
+    mkdir(pdir, 0700); mkdir(pdir2, 0700); mkdir(pbad, 0700);
+    snprintf(pfile, sizeof pfile, "%s/gtx.json", pdir);
+    put(pfile,
+        "{\"schema\": 1, \"id\": \"gtx-880m\","
+        " \"aliases\": [\"NVIDIA GeForce GTX 880M\", \"GTX 880M\"],"
+        " \"status\": \"reported\", \"source\": \"test\","
+        " \"rows\": [{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024,"
+        " \"R\": 4, \"W\": 8}]}");
+    unsetenv("KLLM_PROFILES");
+    setenv("KLLM_PROFILES_DIR", pdir, 1);
+    const char *oid = gpu_profile_for_device("NVIDIA GeForce GTX 880M", 30, 8);
+    check(oid && !strcmp(oid, "gtx-880m"),
+          "overlay: alias matches a new card profile");
+    oid = gpu_profile_for_device("NVIDIA GeForce GT 740M", 30, 2);
+    check(oid && !strcmp(oid, "gt-740m"),
+          "overlay: built-in profile still wins by exact name");
+    gpu_clear_shapes();
+    check(gpu_apply_overlay_plan("gtx-880m") == 1 &&
+          gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) != NULL &&
+          R == 4 && W == 8,
+          "overlay: rows apply only for their profile");
+    gpu_clear_shapes();
+    check(gpu_apply_overlay_plan("gt-740m") == 0 &&
+          gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) == NULL,
+          "overlay: another profile gets no foreign rows");
+    int orows = -1, ofiles = -1;
+    check(gpu_profile_overlay_stats("gtx-880m", &orows, &ofiles) == 0 &&
+          orows == 1 && ofiles == 1,
+          "overlay: stats count rows and files for the profile");
+    check(gpu_profile_overlay_stats("gt-740m", &orows, &ofiles) == 0 &&
+          orows == 0 && ofiles == 0,
+          "overlay: stats exclude other profiles");
+    setenv("KLLM_PROFILE", "gtx-880m", 1);
+    oid = gpu_profile_for_device("some unrelated adapter", 30, 8);
+    check(oid && !strcmp(oid, "gtx-880m"),
+          "overlay: KLLM_PROFILE selects an overlay id");
+    setenv("KLLM_PROFILE", "no-such-profile", 1);
+    check(gpu_profile_for_device("NVIDIA GeForce GTX 880M", 30, 8) == NULL,
+          "profile: unknown KLLM_PROFILE falls back to generic");
+    unsetenv("KLLM_PROFILE");
+    setenv("KLLM_PROFILES", "off", 1);
+    check(gpu_profile_for_device("NVIDIA GeForce GTX 880M", 30, 8) == NULL,
+          "overlay: KLLM_PROFILES=off disables external files");
+    unsetenv("KLLM_PROFILES");
+
+    // Directory order is explicit: later trusted dirs override earlier rows.
+    snprintf(pfile, sizeof pfile, "%s/gt.json", pdir);
+    put(pfile,
+        "{\"schema\": 1, \"id\": \"gt-740m\","
+        " \"aliases\": [\"NVIDIA GeForce GT 740M\"],"
+        " \"status\": \"verified\","
+        " \"rows\": [{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024,"
+        " \"R\": 4, \"W\": 4}]}");
+    snprintf(pfile2, sizeof pfile2, "%s/gt.json", pdir2);
+    put(pfile2,
+        "{\"schema\": 1, \"id\": \"gt-740m\","
+        " \"aliases\": [\"NVIDIA GeForce GT 740M\"],"
+        " \"status\": \"verified\","
+        " \"rows\": [{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024,"
+        " \"R\": 2, \"W\": 2}]}");
+    char pdirs[2600];
+    snprintf(pdirs, sizeof pdirs, "%s:%s", pdir, pdir2);
+    setenv("KLLM_PROFILES_DIR", pdirs, 1);
+    gpu_clear_shapes();
+    check(gpu_apply_builtin_plan("gt-740m") == 3 &&
+          gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) != NULL &&
+          R == 8 && W == 2,
+          "overlay: built-in rows form the baseline");
+    check(gpu_apply_overlay_plan("gt-740m") == 2 &&
+          gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) != NULL &&
+          R == 2 && W == 2,
+          "overlay: later trusted dir wins on the same shape");
+    check(gpu_profile_overlay_stats("gt-740m", &orows, &ofiles) == 0 &&
+          orows == 2 && ofiles == 2,
+          "overlay: layered files accumulate in stats");
+
+    // Invalid or forbidden files are rejected as a whole; symlinks and
+    // non-.json files are not loaded from a trusted directory.
+    setenv("KLLM_PROFILES_DIR", pbad, 1);
+    snprintf(pfile, sizeof pfile, "%s/bad.json", pbad);
+    const char *bad_alias = "NVIDIA GeForce Overlay Bad";
+    put(pfile,
+        "{\"schema\": 1, \"id\": \"bad-card\","
+        " \"aliases\": [\"NVIDIA GeForce Overlay Bad\"], \"sm\": 30,"
+        " \"rows\": []}");
+    check(gpu_profile_for_device(bad_alias, 30, 2) == NULL,
+          "overlay: forbidden hardware field rejects the file");
+    put(pfile,
+        "{\"schema\": 2, \"id\": \"bad-card\","
+        " \"aliases\": [\"NVIDIA GeForce Overlay Bad\"], \"rows\": []}");
+    check(gpu_profile_for_device(bad_alias, 30, 2) == NULL,
+          "overlay: unsupported schema rejected");
+    put(pfile,
+        "{\"schema\": 1, \"id\": \"bad-card\","
+        " \"aliases\": [\"NVIDIA GeForce Overlay Bad\"],"
+        " \"rows\": [{\"fmt\": \"Q6_K\", \"M\": 1, \"K\": 2,"
+        " \"R\": 99, \"W\": 4}]}");
+    check(gpu_profile_for_device(bad_alias, 30, 2) == NULL,
+          "overlay: out-of-range row rejects the file");
+    put(pfile,
+        "{\"schema\": 1, \"id\": \"bad-card\","
+        " \"aliases\": [\"NVIDIA GeForce Overlay Bad\"],"
+        " \"rows\": [{\"fmt\": \"Q6_K\", \"M\": 1, \"K\": 2,"
+        " \"R\": 4, \"W\": 4, \"kernel\": \"evil\"}]}");
+    check(gpu_profile_for_device(bad_alias, 30, 2) == NULL,
+          "overlay: unknown row field rejects the file");
+    put(pfile,
+        "{\"schema\": 1, \"id\": \"bad-card\","
+        " \"aliases\": [\"NVIDIA GeForce Overlay Bad\"], \"rows\": [");
+    check(gpu_profile_for_device(bad_alias, 30, 2) == NULL,
+          "overlay: truncated JSON rejected");
+    remove(pfile);
+    snprintf(pfile, sizeof pfile, "%s/target-card.json", dir);
+    put(pfile,
+        "{\"schema\": 1, \"id\": \"symlink-card\","
+        " \"aliases\": [\"NVIDIA GeForce Symlink Card\"], \"rows\": []}");
+    snprintf(pfile2, sizeof pfile2, "%s/link.json", pbad);
+    if (symlink(pfile, pfile2) == 0) {
+        check(gpu_profile_for_device("NVIDIA GeForce Symlink Card", 30, 2) == NULL,
+              "overlay: symlinked profile file ignored");
+        remove(pfile2);
+    }
+    snprintf(pfile2, sizeof pfile2, "%s/ignored.txt", pbad);
+    put(pfile2,
+        "{\"schema\": 1, \"id\": \"txt-card\","
+        " \"aliases\": [\"NVIDIA GeForce Text File\"], \"rows\": []}");
+    check(gpu_profile_for_device("NVIDIA GeForce Text File", 30, 2) == NULL,
+          "overlay: non-json files ignored");
+    unsetenv("KLLM_PROFILES_DIR");
+    unsetenv("KLLM_PROFILES");
+
     // Hardware-backed checks: profile selection, strict cache via env, and
     // isolation between two slots on the same physical card.
+    setenv("KLLM_PROFILES", "off", 1);
     int have_gpu = gpu_init() == 0;
     if (have_gpu) {
         GpuCacheIdentity cur;
@@ -183,6 +323,41 @@ int main(void) {
               tr.id.sm == cur.sm && tr.kernel_dir[0] &&
               (!strcmp(cur.profile, "generic") || tr.builtin_rows > 0),
               "report: valid cache + pack + profile facts");
+
+        // Runtime apply combines the matched profile's built-in and overlay
+        // rows; a later autotune cache still wins because it is loaded after.
+        char ovdir[1200], ovfile[1300];
+        snprintf(ovdir, sizeof ovdir, "%s/overlay-current", dir);
+        mkdir(ovdir, 0700);
+        snprintf(ovfile, sizeof ovfile, "%s/card.json", ovdir);
+        const char *ov_id = strcmp(cur.profile, "generic")
+                          ? cur.profile : "test-overlay";
+        char ovjson[1024];
+        snprintf(ovjson, sizeof ovjson,
+                 "{\"schema\": 1, \"id\": \"%s\","
+                 " \"aliases\": [\"%s\"], \"status\": \"verified\","
+                 " \"rows\": [{\"fmt\": \"Q6_K\", \"M\": 512,"
+                 " \"K\": 1024, \"R\": 1, \"W\": 1}]}",
+                 ov_id, cur.gpu);
+        put(ovfile, ovjson);
+        setenv("KLLM_PROFILES_DIR", ovdir, 1);
+        unsetenv("KLLM_PROFILES");
+        unsetenv("KLLM_LAUNCH_PLAN");
+        setenv("KLLM_AUTOTUNE", "off", 1);
+        gpu_clear_shapes();
+        int applied = gpu_apply_launch_plan();
+        check(applied >= 1 &&
+              gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) != NULL &&
+              R == 1 && W == 1,
+              "apply: matched profile combines built-in and overlay rows");
+        GpuTuningReport otr;
+        check(gpu_tuning_report(&otr) == 0 && otr.overlay_rows == 1 &&
+              otr.overlay_files == 1,
+              "report: overlay rows/files counted for the current profile");
+        setenv("KLLM_PROFILES", "off", 1);
+        unsetenv("KLLM_PROFILES_DIR");
+        setenv("KLLM_LAUNCH_PLAN", "off", 1);
+        unsetenv("KLLM_AUTOTUNE");
 
         GpuCacheIdentity foreign = cur;
         snprintf(foreign.pci, sizeof foreign.pci, "0000:ff:00.0");
@@ -234,6 +409,7 @@ int main(void) {
     } else {
         printf("gpu unavailable: hardware-backed launch checks skipped\n");
     }
+    unsetenv("KLLM_PROFILES");
 
     printf("\n%s (%d failures)\n", fails ? "launch: FAILED" : "launch: passed", fails);
     return fails ? 1 : 0;
