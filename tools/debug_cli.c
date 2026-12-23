@@ -5,6 +5,8 @@
 #include "format_contracts.h"
 #include "op_registry.h"
 #include "onnx_exec.h"
+#include "manifest_schema.h"
+#include "model_dir.h"
 #include "kl_util.h"
 #include "session_log.h"
 #include <stdio.h>
@@ -521,6 +523,133 @@ static int cmd_ops(int json) {
     return 0;
 }
 
+typedef struct {
+    int n, cap;
+    struct {
+        char *level, *key, *msg;
+    } *v;
+} DiagList;
+
+static void diag_collect(void *ctx, const KllmManifestDiag *d) {
+    DiagList *l = ctx;
+    if (l->n == l->cap) {
+        int cap = l->cap ? l->cap * 2 : 8;
+        void *p = realloc(l->v, (size_t)cap * sizeof *l->v);
+        if (!p) return;
+        l->v = p;
+        l->cap = cap;
+    }
+    l->v[l->n].level = strdup(d->level ? d->level : "warning");
+    l->v[l->n].key = d->key ? strdup(d->key) : NULL;
+    l->v[l->n].msg = strdup(d->message ? d->message : "");
+    if (l->v[l->n].level && l->v[l->n].msg) l->n++;
+}
+
+static void diag_free(DiagList *l) {
+    for (int i = 0; i < l->n; i++) {
+        free(l->v[i].level);
+        free(l->v[i].key);
+        free(l->v[i].msg);
+    }
+    free(l->v);
+    memset(l, 0, sizeof *l);
+}
+
+static int cmd_manifest(const char *arg, int json) {
+    if (!arg || !*arg) {
+        fprintf(stderr, "usage: kepler debug manifest DIR|FILE [--json]\n");
+        return 1;
+    }
+    char path[1024];
+    model_manifest_path(arg, NULL, path, sizeof path);
+    KeplerManifest m;
+    char err[256] = "";
+    int rc = manifest_load(&m, path, err, sizeof err);
+    if (rc != 0) {
+        if (rc > 0) snprintf(err, sizeof err, "no manifest at %s", path);
+        if (json) {
+            fputs("{\"path\":", stdout);
+            json_str(stdout, path);
+            printf(",\"loaded\":false,\"missing\":%s,\"error\":",
+                   rc > 0 ? "true" : "false");
+            json_str(stdout, err);
+            fputs("}\n", stdout);
+        } else {
+            fprintf(stderr, "kepler: %s\n", err);
+        }
+        return 1;
+    }
+
+    const char *kind = manifest_get(&m, "kind");
+    const char *fam = manifest_get(&m, "family");
+    const char *expected = kind && *kind ? kind : NULL;
+    DiagList dl = { 0 };
+    int errors = kllm_manifest_check(&m, expected, diag_collect, &dl);
+    int warnings = dl.n - errors;
+
+    if (json) {
+        fputs("{\"path\":", stdout);
+        json_str(stdout, path);
+        fputs(",\"loaded\":true,\"kind\":", stdout);
+        if (kind) json_str(stdout, kind); else fputs("null", stdout);
+        fputs(",\"family\":", stdout);
+        if (fam) json_str(stdout, fam); else fputs("null", stdout);
+        fputs(",\"entries\":[", stdout);
+        unsigned kbit = expected ? kllm_manifest_kind_bit(expected) : 0;
+        for (int i = 0; i < m.n; i++) {
+            const KllmManifestKeyInfo *ki =
+                kllm_manifest_key_find(m.key[i]);
+            if (i) fputc(',', stdout);
+            fputs("{\"key\":", stdout);
+            json_str(stdout, m.key[i]);
+            fputs(",\"value\":", stdout);
+            json_str(stdout, m.val[i]);
+            printf(",\"known\":%s", ki ? "true" : "false");
+            fputs(",\"type\":", stdout);
+            if (ki) json_str(stdout, kllm_manifest_type_name(ki->type));
+            else fputs("null", stdout);
+            printf(",\"allowed\":%s",
+                   ki && (!kbit || (ki->kind_mask & kbit)) ? "true" : "false");
+            fputs(",\"semantics\":", stdout);
+            if (ki) json_str(stdout, ki->semantics);
+            else fputs("null", stdout);
+            fputc('}', stdout);
+        }
+        fputs("],\"errors\":", stdout);
+        printf("%d,\"warnings\":%d,\"diagnostics\":[", errors, warnings);
+        for (int i = 0; i < dl.n; i++) {
+            if (i) fputc(',', stdout);
+            fputs("{\"level\":", stdout);
+            json_str(stdout, dl.v[i].level);
+            fputs(",\"key\":", stdout);
+            if (dl.v[i].key) json_str(stdout, dl.v[i].key);
+            else fputs("null", stdout);
+            fputs(",\"message\":", stdout);
+            json_str(stdout, dl.v[i].msg);
+            fputc('}', stdout);
+        }
+        fputs("]}\n", stdout);
+    } else {
+        printf("manifest %s\n", path);
+        printf("  kind     %s\n", kind && *kind ? kind : "(not set)");
+        printf("  family   %s\n", fam && *fam ? fam : "(not set)");
+        for (int i = 0; i < m.n; i++) {
+            const KllmManifestKeyInfo *ki =
+                kllm_manifest_key_find(m.key[i]);
+            printf("  %-22s = %-24s %s\n", m.key[i], m.val[i],
+                   ki ? ki->semantics : "(unknown key)");
+        }
+        for (int i = 0; i < dl.n; i++)
+            printf("  %-7s %s: %s\n", dl.v[i].level,
+                   dl.v[i].key ? dl.v[i].key : "(manifest)", dl.v[i].msg);
+        printf("manifest: %s (%d entries, %d errors, %d warnings)\n",
+               errors ? "invalid" : "ok", m.n, errors, warnings);
+    }
+    diag_free(&dl);
+    manifest_free(&m);
+    return errors ? 1 : 0;
+}
+
 int debug_cmd(int argc, char **argv, const KeplerConfig *c, int json) {
     const char *sub = argc > 0 ? argv[0] : "paths";
     if (!strcmp(sub, "paths") || !strcmp(sub, "path")) return cmd_paths(c, json);
@@ -529,6 +658,8 @@ int debug_cmd(int argc, char **argv, const KeplerConfig *c, int json) {
     if (!strcmp(sub, "tuning") || !strcmp(sub, "gpu")) return cmd_tuning(json);
     if (!strcmp(sub, "formats") || !strcmp(sub, "format")) return cmd_formats(json);
     if (!strcmp(sub, "ops") || !strcmp(sub, "op")) return cmd_ops(json);
-    fprintf(stderr, "usage: kepler debug paths|config|agents|tuning|formats|ops [--json]\n");
+    if (!strcmp(sub, "manifest") || !strcmp(sub, "mf"))
+        return cmd_manifest(argc > 1 ? argv[1] : NULL, json);
+    fprintf(stderr, "usage: kepler debug paths|config|agents|tuning|formats|ops|manifest [--json]\n");
     return 1;
 }

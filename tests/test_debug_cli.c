@@ -125,6 +125,49 @@ int main(void) {
        "debug tuning prints a plain summary");
     free(out);
 
+    // Manifest schema diagnostics: unknown keys are warnings, not load failures.
+    char mdir[] = "/tmp/kdbg-mf-XXXXXX";
+    if (mkdtemp(mdir)) {
+        char mf[512];
+        snprintf(mf, sizeof mf, "%s/kepler.json", mdir);
+        FILE *f = fopen(mf, "w");
+        if (f) {
+            fputs("{\"kind\":\"tts\",\"family\":\"vits\",\"rate\":16000,"
+                  "\"speaker\":\"xenia\"}", f);
+            fclose(f);
+        }
+        snprintf(cmd, sizeof cmd, "%s debug manifest %s --json", bin, mdir);
+        out = run(cmd, &rc);
+        ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"loaded\":true") &&
+           strstr(out, "\"kind\":\"tts\"") && strstr(out, "\"known\":true") &&
+           strstr(out, "\"errors\":0") && strstr(out, "\"warnings\":0") &&
+           strstr(out, "\"diagnostics\":[]"),
+           "debug manifest --json validates a clean kepler.json");
+        free(out);
+
+        FILE *f2 = fopen(mf, "w");
+        if (f2) {
+            fputs("{\"kind\":\"tts\",\"raet\":1}", f2);
+            fclose(f2);
+        }
+        snprintf(cmd, sizeof cmd, "%s debug manifest %s", bin, mdir);
+        out = run(cmd, &rc);
+        ok(rc == 0 && out && strstr(out, "manifest: ok") &&
+           strstr(out, "unknown key") && strstr(out, "raet"),
+           "debug manifest prints schema warnings");
+        free(out);
+
+        snprintf(cmd, sizeof cmd, "%s debug manifest %s/sub/kepler.json --json",
+                 bin, mdir);
+        out = run(cmd, &rc);
+        ok(rc != 0 && out && strstr(out, "\"loaded\":false") &&
+           strstr(out, "\"missing\":true"),
+           "debug manifest reports a missing manifest");
+        free(out);
+        unlink(mf);
+        rmdir(mdir);
+    }
+
     snprintf(cmd, sizeof cmd, "%s debug formats --json", bin);
     out = run(cmd, &rc);
     ok(rc == 0 && out && out[0] == '{' &&
