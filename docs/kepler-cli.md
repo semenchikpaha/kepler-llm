@@ -417,14 +417,14 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Промпт режимов `agent`/`plan` короткий и на английском: инструменты
   перечисляются компактными строками `name(param,opt?:type): описание`
   вместо повторения JSON-схем в каждом запросе (полные схемы остаются в
   `ChatTool` для Gemma и OpenAI-совместимого API/облачного шлюза); блок
-  всех 42 инструментов агента занимает ~1.1k токенов и помещается в ctx
+  всех 44 инструментов агента занимает ~1.1k токенов и помещается в ctx
   4k вместе с историей и ответом. В начало каждого не-raw пользовательского
   хода подставляется `[Local time: HH:MM, Weekday, YYYY-MM-DD. ...]`, чтобы
   модель отвечала на вопросы о времени/дате без вызова инструментов.
@@ -483,7 +483,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   перекладываются в Qwen XML; KV-снимков нет, `/resume` переигрывает
   историю из журнала.
 - `write_file`/`write_doc`/`write_report`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
-  а также `read_page`, `memory_save`/`memory_forget`,
+  а также `read_page`, `browser_action`, `memory_save`/`memory_forget`,
   `schedule_add`/`schedule_cancel`, `queue_add`/`queue_cancel` (`open`,
   `volume`, `player`, `brightness`, `notify`, `kill_process`, `window`,
   `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
@@ -496,7 +496,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `calculate` и `check_command` (только разрешённые read-only проверки) читают и
   разрешены без вопроса, как и `screenshot`. Ресурс политики для
   `fetch_url` — URL, для
-  `web_search` — канонизированный запрос, для `read_page` — `tab:<N>`, для
+  `web_search` — канонизированный запрос, для `read_page` — `tab:<N>`,
+  для `browser_action` — `tab:<N>:<action>`, для
   `memory_save`/`memory_forget` — `<scope>/<key>` (для `all=true` —
   `scope:<scope>` или `*`), для `memory_recall` — запрос, иначе
   `scope:<scope>`/`*`; для `schedule_add` — заголовок напоминания
@@ -585,11 +586,33 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   пробелы, без скриптов и стилей; `max_chars` — по умолчанию 8000, максимум
   48000, обрезка отмечается `[truncated]`) и `links: N (showing K)` со
   строками `[i] <подпись> - <url>` только для http(s) (`max_links` — по
-  умолчанию 20, максимум 100, `0` скрывает ссылки). `tab` — 1-based номер
-  вкладки (по умолчанию 1). Каждый `webSocketDebuggerUrl` обязан быть
-  loopback и на том же порту; неверный/недоступный `KEPLER_CDP_URL`, выход
-  `tab` за диапазон, отсутствие вкладок и ошибки CDP дают конкретную
-  ошибку. Ресурс политики — `tab:<N>` (`policy read_page ... allow|ask|deny`).
+  умолчанию 20, максимум 100, `0` скрывает ссылки). `main=true` включает
+  извлечение основного текста: приоритет у `<article>`/`<main>`/
+  `role="main"`, иначе выбирается контейнер с наибольшим объёмом абзацев
+  при штрафе за ссылки, лишние дочерние узлы и классы/идентификаторы
+  `nav/menu/header/footer/sidebar/comment/advert/promo/related/share/
+  breadcrumb/banner`; заголовок вывода меняется на `text (main):`.
+  `tab` — 1-based номер вкладки (по умолчанию 1). Каждый
+  `webSocketDebuggerUrl` обязан быть loopback и на том же порту; неверный/
+  недоступный `KEPLER_CDP_URL`, выход `tab` за диапазон, отсутствие вкладок
+  и ошибки CDP дают конкретную ошибку. Ресурс политики — `tab:<N>`
+  (`policy read_page ... allow|ask|deny`).
+- `browser_action` (с подтверждением, недоступен в `plan`) управляет
+  открытой вкладкой Chromium/Chrome через тот же loopback CDP-клиент:
+  `action=navigate` (обязателен `url` только `http://`/`https://`, до 2048
+  байт, без управляющих символов; через `Page.navigate`, ошибка
+  `errorText` возвращается как `navigation failed: ...`), `reload`
+  (`Page.reload`), `back`/`forward` (`history.back/forward`), `click`
+  (обязателен CSS `selector` до 512 байт, без управляющих символов;
+  прокрутка к элементу и `click()`/`MouseEvent`), `fill` (`selector` и
+  `value` до 4096 байт; устанавливает значение через нативный setter
+  `HTMLInputElement`/`HTMLTextAreaElement`/`HTMLSelectElement`, шлёт
+  события `input` и `change`). Пользовательские строки передаются в
+  страницу только как JSON/JS-литералы; отсутствие элемента — конкретная
+  ошибка `selector not found on tab N`. Вывод — короткая строка
+  `navigated tab N to URL`, `reloaded tab N`, `went back/forward on tab N`,
+  `clicked/filled <selector> on tab N`. Ресурс политики —
+  `tab:<N>:<action>` (`policy browser_action ... allow|ask|deny`).
 - `read_file` (без подтверждения, доступен в `plan`) читает текстовый файл
   пронумерованными строками (`offset`/`limit`, обрезка помечается
   `[truncated]`) и отвергает бинарные файлы с NUL-байтом. Если в первых
@@ -825,7 +848,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `/policy` или `--policy "..."` (повторяемый). Шаблон понимает `*`, `?`,
   `~`, `$HOME`, `Desktop/`, `Рабочий стол/`; для `fetch_url` шаблон
   применяется к URL, для `web_search` — к канонизированному запросу,
-  для `read_page` — к `tab:<N>`, для `memory_save`/`memory_forget` — к
+  для `read_page` — к `tab:<N>`, для `browser_action` — к
+  `tab:<N>:<action>`, для `memory_save`/`memory_forget` — к
   `<scope>/<key>` (или `scope:<scope>`/`*` при `all=true`), для
   `memory_recall` — к запросу, иначе `scope:<scope>`/`*`, для
   `memory_extract` — к нормализованному тексту,

@@ -439,10 +439,14 @@ CDP-клиент без `curl` и shell по `KEPLER_CDP_URL` (по умолча
 `title`, `url`, очищенный текст страницы и http(s)-ссылки; `tab` — 1-based
 номер (по умолчанию первая), `max_chars` — 8000 по умолчанию и максимум
 48000 (`[truncated]` при обрезке), `max_links` — 20 по умолчанию, максимум
-100 (`0` скрывает ссылки). Каждый `webSocketDebuggerUrl` проверяется на
+100 (`0` скрывает ссылки); `main=true` извлекает основной текст статьи
+(заголовок `text (main):`). Каждый `webSocketDebuggerUrl` проверяется на
 loopback и тот же порт; недоступный/неверный эндпоинт, отсутствие вкладки и
 ошибки CDP возвращают конкретную ошибку. Ресурс политики — `tab:<N>`
-(`policy read_page ... allow|ask|deny`).
+(`policy read_page ... allow|ask|deny`). `browser_action` (с
+подтверждением) управляет вкладкой: `navigate` (только http(s) URL),
+`reload`, `back`, `forward`, `click` и `fill` по CSS-селектору; ресурс
+политики — `tab:<N>:<action>` (`policy browser_action ...`).
 `read_file` (без подтверждения, доступен в `plan`) читает текстовый файл
 пронумерованными строками с `offset`/`limit` и обрезкой `[truncated]`;
 бинарные файлы с NUL-байтом отвергаются. Если файл начинается с `%PDF-`
@@ -1076,7 +1080,7 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
   `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, буфер обмена, ввод
   текста/клавиш/мыши) под контролем политики доступа.
 - Интерактивный чат с режимами `chat`/`agent`/`plan`, локальными

@@ -443,10 +443,14 @@ with `--remote-debugging-port=9222`. It returns the tab list as `tabs: N`
 cleaned page text and http(s) links; `tab` is the 1-based index (default:
 first), `max_chars` defaults to 8000 and maxes out at 48000 (`[truncated]`
 marks cuts), `max_links` defaults to 20, maxes out at 100 (`0` hides links).
+`main=true` extracts the main article text (`text (main):` heading).
 Every `webSocketDebuggerUrl` must be loopback on the same port; an
 unreachable/invalid endpoint, missing tab and CDP errors return a concrete
 error. Its policy resource is `tab:<N>` (`policy read_page ...
-allow|ask|deny`).
+allow|ask|deny`). `browser_action` (approval-gated) controls the tab:
+`navigate` (http(s) URL only), `reload`, `back`, `forward`, `click` and
+`fill` by CSS selector; its policy resource is `tab:<N>:<action>`
+(`policy browser_action ...`).
 `read_file` (no approval, also available in `plan`) reads a text file as
 numbered lines with `offset`/`limit` and `[truncated]` markers; binary files
 with a NUL byte are rejected. If a file starts with `%PDF-` (within the first
@@ -1045,7 +1049,7 @@ same machine).
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`, `memory_recall`, `memory_extract`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)
   are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP

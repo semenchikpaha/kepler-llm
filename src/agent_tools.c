@@ -127,8 +127,11 @@ static const ChatTool g_agent[] = {
       "Web search (DuckDuckGo); offline searches cache.",
       "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offline\":{\"type\":\"boolean\"}},\"required\":[\"query\"]}" },
     { "read_page",
-      "Read open Chromium tab text/links (needs approval).",
-      "{\"type\":\"object\",\"properties\":{\"tab\":{\"type\":\"integer\"},\"max_chars\":{\"type\":\"integer\"},\"max_links\":{\"type\":\"integer\"}}}" },
+      "Read open Chromium tab text/links; main=true extracts main text (needs approval).",
+      "{\"type\":\"object\",\"properties\":{\"tab\":{\"type\":\"integer\"},\"max_chars\":{\"type\":\"integer\"},\"max_links\":{\"type\":\"integer\"},\"main\":{\"type\":\"boolean\"}}}" },
+    { "browser_action",
+      "Control Chromium tab: navigate/reload/back/forward/click/fill (needs approval).",
+      "{\"type\":\"object\",\"properties\":{\"tab\":{\"type\":\"integer\"},\"action\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"action\"]}" },
     { "memory_save",
       "Save durable memory; same scope+key keeps history (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\"},\"ttl\":{\"type\":\"integer\"}},\"required\":[\"key\",\"content\"]}" },
@@ -285,6 +288,7 @@ int agent_tool_needs_approval(const char *name) {
                     !strcmp(name, "brightness") || !strcmp(name, "notify") ||
                     !strcmp(name, "window") || !strcmp(name, "kill_process") ||
                     !strcmp(name, "read_page") ||
+                    !strcmp(name, "browser_action") ||
                     !strcmp(name, "memory_save") ||
                     !strcmp(name, "memory_forget") ||
                     !strcmp(name, "schedule_add") ||
@@ -493,6 +497,14 @@ char *agent_tool_summary(const char *name, const char *args) {
         int tab = agent_arg_int(args, "tab", 0);
         if (tab < 1) tab = 1;
         return kl_asprintf("read_page(tab %d)", tab);
+    } else if (!strcmp(name, "browser_action")) {
+        int tab = agent_arg_int(args, "tab", 0);
+        if (tab < 1) tab = 1;
+        char *act = agent_arg_dup(args, "action");
+        char *r = kl_asprintf("browser_action(%s tab %d)",
+                              act && *act ? act : "?", tab);
+        free(act);
+        return r;
     } else if (!strcmp(name, "memory_save")) {
         char *ident = tool_mem_ident(args);
         char *r = kl_asprintf("memory_save(%s)", ident ? ident : "*");
@@ -948,6 +960,14 @@ char *agent_tool_resource(const char *name, const char *args) {
         int tab = agent_arg_int(args, "tab", 0);
         if (tab < 1) tab = 1;
         return kl_asprintf("tab:%d", tab);
+    }
+    if (!strcmp(name, "browser_action")) {
+        int tab = agent_arg_int(args, "tab", 0);
+        if (tab < 1) tab = 1;
+        char *act = agent_arg_dup(args, "action");
+        char *r = kl_asprintf("tab:%d:%s", tab, act && *act ? act : "?");
+        free(act);
+        return r;
     }
     if (!strcmp(name, "run_command")) {
         char *cmd = agent_arg_dup(args, "command");
@@ -1868,9 +1888,28 @@ static int tool_read_page(const char *args, char **out) {
     int tab = agent_arg_int(args, "tab", 0);
     int max_chars = agent_arg_int(args, "max_chars", 8000);
     int max_links = agent_arg_int(args, "max_links", 20);
-    int rc = agent_browser_read_page(tab, max_chars, max_links, out);
+    int main_text = tool_arg_bool(args, "main", 0);
+    int rc = agent_browser_read_page(tab, max_chars, max_links, main_text, out);
     if (rc != 0) {
         if (!*out) *out = strdup("ERROR: read_page failed.");
+        return -1;
+    }
+    return 0;
+}
+
+static int tool_browser_action(const char *args, char **out) {
+    int tab = agent_arg_int(args, "tab", 0);
+    char *action = agent_arg_dup(args, "action");
+    char *url = agent_arg_dup(args, "url");
+    char *selector = agent_arg_dup(args, "selector");
+    char *value = agent_arg_dup(args, "value");
+    int rc = agent_browser_action(tab, action, url, selector, value, out);
+    free(action);
+    free(url);
+    free(selector);
+    free(value);
+    if (rc != 0) {
+        if (!*out) *out = strdup("ERROR: browser_action failed.");
         return -1;
     }
     return 0;
@@ -3300,6 +3339,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "fetch_url")) return tool_fetch_url(args, out);
     if (!strcmp(name, "web_search")) return tool_web_search(args, out);
     if (!strcmp(name, "read_page")) return tool_read_page(args, out);
+    if (!strcmp(name, "browser_action")) return tool_browser_action(args, out);
     if (!strcmp(name, "memory_save")) return tool_memory_save(args, out);
     if (!strcmp(name, "memory_recall")) return tool_memory_recall(args, out);
     if (!strcmp(name, "memory_extract")) return tool_memory_extract(args, out);

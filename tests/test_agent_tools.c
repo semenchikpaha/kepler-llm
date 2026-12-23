@@ -790,7 +790,23 @@ static void fake_cdp_serve(int lfd, int port) {
             if (!strcmp(path, "/devtools/page/err")) {
                 test_send_ws_text(c, "{\"id\":1,\"error\":{\"code\":-32000,"
                                      "\"message\":\"Cannot evaluate\"}}");
-            } else if (inner && strstr(req, "\"Runtime.evaluate\"")) {
+            } else if (strstr(req, "\"Page.navigate\"")) {
+                if (strstr(req, "fail"))
+                    test_send_ws_text(c, "{\"id\":1,\"result\":{\"errorText\":"
+                                         "\"net::ERR_NAME_NOT_RESOLVED\"}}");
+                else
+                    test_send_ws_text(c, "{\"id\":1,\"result\":{\"frameId\":"
+                                         "\"F1\"}}");
+            } else if (strstr(req, "\"Page.reload\"")) {
+                test_send_ws_text(c, "{\"id\":1,\"result\":{}}");
+            } else if (inner && strstr(req, "\"Runtime.evaluate\"") &&
+                       strstr(req, "const L=")) {
+                if (!strcmp(path, "/devtools/page/tab1") &&
+                    strstr(req, "M=1;"))
+                    inner = "{\"title\":\"First Tab\",\"url\":\"https://example.com/one\","
+                            "\"text\":\"Main article text\","
+                            "\"truncated\":false,\"mode\":\"main\","
+                            "\"links\":[],\"links_total\":0}";
                 char *esc = malloc(8192);
                 char *outer = esc ? malloc(16384) : NULL;
                 if (esc && outer) {
@@ -802,6 +818,14 @@ static void fake_cdp_serve(int lfd, int port) {
                 }
                 free(outer);
                 free(esc);
+            } else if (strstr(req, "\"Runtime.evaluate\"")) {
+                const char *v = strstr(req, "missing-selector")
+                                    ? "not_found" : "ok";
+                char outer[256];
+                snprintf(outer, sizeof outer,
+                         "{\"id\":1,\"result\":{\"result\":{\"type\":"
+                         "\"string\",\"value\":\"%s\"}}}", v);
+                test_send_ws_text(c, outer);
             } else {
                 test_send_ws_text(c, "{\"id\":1,\"error\":{\"code\":-32601,"
                                      "\"message\":\"bad request\"}}");
@@ -874,7 +898,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 43 && plan.n == 21, "tools: agent has 43, plan has 21");
+    check(all.n == 44 && plan.n == 21, "tools: agent has 44, plan has 21");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
@@ -904,7 +928,7 @@ int main(void) {
                           "window", "clipboard_write", "type_text", "press_key",
                           "mouse", "memory_save", "memory_forget",
                           "schedule_add", "schedule_cancel",
-                          "queue_add", "queue_cancel" };
+                          "queue_add", "queue_cancel", "browser_action" };
     int mut_ok = 1;
     for (size_t i = 0; i < sizeof mut / sizeof mut[0]; i++)
         for (int j = 0; j < plan.n; j++)
@@ -927,6 +951,7 @@ int main(void) {
           agent_tool_needs_approval("window") &&
           agent_tool_needs_approval("kill_process") &&
           agent_tool_needs_approval("read_page") &&
+          agent_tool_needs_approval("browser_action") &&
           agent_tool_needs_approval("memory_save") &&
           agent_tool_needs_approval("memory_forget") &&
           agent_tool_needs_approval("schedule_add") &&
@@ -2517,6 +2542,97 @@ int main(void) {
                       has(res, "links: 3 (not shown)\n") &&
                       !has(res, "[1] Docs"),
                       "read_page: zero max_links hides links");
+                free(res); res = NULL;
+                check(agent_tool_run("read_page", "{\"main\":true}", &res) == 0 &&
+                      has(res, "text (main):\nMain article text\n") &&
+                      !has(res, "Hello from tab one"),
+                      "read_page: main=true returns extracted main text");
+                free(res); res = NULL;
+                char *ba_r = agent_tool_resource("browser_action",
+                                                 "{\"tab\":2,\"action\":\"click\"}");
+                check(ba_r && !strcmp(ba_r, "tab:2:click"),
+                      "browser_action: policy resource names tab and action");
+                free(ba_r);
+                char *ba_s = agent_tool_summary("browser_action",
+                                                "{\"tab\":3,\"action\":\"reload\"}");
+                check(ba_s && !strcmp(ba_s, "browser_action(reload tab 3)"),
+                      "browser_action: summary names tab and action");
+                free(ba_s);
+                check(agent_tool_run("browser_action", "{}", &res) == -1 &&
+                      has(res, "missing \"action\""),
+                      "browser_action: requires action");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"action\":\"scroll\"}", &res) == -1 &&
+                      has(res, "unknown action \"scroll\""),
+                      "browser_action: rejects unknown action");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"action\":\"navigate\",\"url\":\"file:///etc/passwd\"}",
+                                     &res) == -1 &&
+                      has(res, "needs an http(s) URL"),
+                      "browser_action: navigate only accepts http(s)");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"action\":\"click\"}", &res) == -1 &&
+                      has(res, "needs a non-empty CSS \"selector\""),
+                      "browser_action: click requires selector");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"action\":\"fill\",\"selector\":\"input\"}",
+                                     &res) == -1 &&
+                      has(res, "fill needs \"value\""),
+                      "browser_action: fill requires value");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"action\":\"navigate\",\"url\":\"https://example.com/new\"}",
+                                     &res) == 0 &&
+                      has(res, "navigated tab 1 to https://example.com/new\n"),
+                      "browser_action: navigate succeeds");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"action\":\"navigate\",\"url\":\"https://fail.invalid/x\"}",
+                                     &res) == -1 &&
+                      has(res, "navigation failed: net::ERR_NAME_NOT_RESOLVED"),
+                      "browser_action: reports navigation errorText");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"tab\":2,\"action\":\"reload\"}", &res) == 0 &&
+                      has(res, "reloaded tab 2\n"),
+                      "browser_action: reload succeeds");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"action\":\"back\"}", &res) == 0 &&
+                      has(res, "went back on tab 1\n"),
+                      "browser_action: back succeeds");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"action\":\"forward\"}", &res) == 0 &&
+                      has(res, "went forward on tab 1\n"),
+                      "browser_action: forward succeeds");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"tab\":2,\"action\":\"click\",\"selector\":\"#go\"}",
+                                     &res) == 0 &&
+                      has(res, "clicked #go on tab 2\n"),
+                      "browser_action: click succeeds");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"tab\":2,\"action\":\"click\",\"selector\":\".missing-selector\"}",
+                                     &res) == -1 &&
+                      has(res, "selector not found on tab 2"),
+                      "browser_action: click reports missing selector");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"tab\":2,\"action\":\"fill\",\"selector\":\"input#name\",\"value\":\"hello\"}",
+                                     &res) == 0 &&
+                      has(res, "filled input#name on tab 2\n"),
+                      "browser_action: fill succeeds");
+                free(res); res = NULL;
+                check(agent_tool_run("browser_action",
+                                     "{\"tab\":3,\"action\":\"reload\"}", &res) == -1 &&
+                      has(res, "browser error: Cannot evaluate"),
+                      "browser_action: reports CDP errors");
                 free(res); res = NULL;
                 check(agent_tool_run("read_page", "{\"tab\":3}", &res) == -1 &&
                       has(res, "browser error: Cannot evaluate"),

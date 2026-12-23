@@ -45,7 +45,7 @@ static int set_err(char **err, const char *fmt, ...) {
         va_start(ap, fmt);
         char *msg = kl_vasprintf(fmt, ap);
         va_end(ap);
-        *err = msg ? msg : strdup("ERROR: read_page: out of memory");
+        *err = msg ? msg : strdup("ERROR: browser: out of memory");
     }
     return -1;
 }
@@ -248,7 +248,7 @@ static int parse_cdp_base(const char *in, CdpEndpoint *ep, char **err) {
     snprintf(ep->base, sizeof ep->base, "%s", in);
     return 0;
 bad:
-    return set_err(err, "ERROR: read_page: invalid KEPLER_CDP_URL (must be "
+    return set_err(err, "ERROR: browser: invalid KEPLER_CDP_URL (must be "
                         "http://127.0.0.1:<port>, http://localhost:<port> or "
                         "http://[::1]:<port>)");
 }
@@ -262,7 +262,7 @@ typedef struct {
 static int parse_ws_url(const char *in, const CdpEndpoint *ep, CdpWsUrl *ws,
                         char **err) {
     if (!in || !*in)
-        return set_err(err, "ERROR: read_page: tab has no webSocketDebuggerUrl "
+        return set_err(err, "ERROR: browser: tab has no webSocketDebuggerUrl "
                             "(is another debugger attached?)");
     size_t len = strlen(in);
     if (len > 800) goto bad;
@@ -279,10 +279,10 @@ static int parse_ws_url(const char *in, const CdpEndpoint *ep, CdpWsUrl *ws,
     size_t hp_len = (size_t)(slash - rest);
     if (parse_loopback_hostport(rest, hp_len, 80, ws->host, sizeof ws->host,
                                 ws->port, sizeof ws->port) != 0)
-        return set_err(err, "ERROR: read_page: refusing non-loopback CDP "
+        return set_err(err, "ERROR: browser: refusing non-loopback CDP "
                             "websocket URL");
     if (strcmp(ws->port, ep->port) != 0)
-        return set_err(err, "ERROR: read_page: refusing CDP websocket on a "
+        return set_err(err, "ERROR: browser: refusing CDP websocket on a "
                             "different port");
     if (strncmp(slash, "/devtools/", 10) != 0 ||
         strlen(slash) >= sizeof ws->path)
@@ -290,7 +290,7 @@ static int parse_ws_url(const char *in, const CdpEndpoint *ep, CdpWsUrl *ws,
     snprintf(ws->path, sizeof ws->path, "%s", slash);
     return 0;
 bad:
-    return set_err(err, "ERROR: read_page: invalid CDP websocket URL");
+    return set_err(err, "ERROR: browser: invalid CDP websocket URL");
 }
 
 static void host_header(const char *host, const char *port, char *out,
@@ -472,7 +472,7 @@ static int tcp_connect(const char *host, const char *port, long long deadline,
     struct addrinfo *ai = NULL;
     int g = getaddrinfo(host, port, &hints, &ai);
     if (g != 0) {
-        return set_err(err, "ERROR: read_page: cannot resolve %s %s:%s: %s",
+        return set_err(err, "ERROR: browser: cannot resolve %s %s:%s: %s",
                        what, host, port, gai_strerror(g));
     }
     int fd = -1;
@@ -486,7 +486,7 @@ static int tcp_connect(const char *host, const char *port, long long deadline,
     freeaddrinfo(ai);
     if (fd < 0) {
         return set_err(err,
-                       "ERROR: read_page: cannot connect to %s %s:%s: %s "
+                       "ERROR: browser: cannot connect to %s %s:%s: %s "
                        "(start Chromium/Chrome with --remote-debugging-port="
                        "%s or set KEPLER_CDP_URL)",
                        what, host, port,
@@ -512,22 +512,22 @@ static int http_head_read(Sock *s, HttpHead *h, int want_status,
     char line[4096];
     if (sock_getline(s, line, sizeof line) != 0 ||
         strncmp(line, "HTTP/", 5) != 0)
-        return set_err(err, "ERROR: read_page: malformed HTTP response from %s",
+        return set_err(err, "ERROR: browser: malformed HTTP response from %s",
                        what);
     const char *sp = strchr(line, ' ');
     if (!sp || !isdigit((unsigned char)sp[1]) ||
         !isdigit((unsigned char)sp[2]) || !isdigit((unsigned char)sp[3]))
-        return set_err(err, "ERROR: read_page: malformed HTTP status from %s",
+        return set_err(err, "ERROR: browser: malformed HTTP status from %s",
                        what);
     h->status = (sp[1] - '0') * 100 + (sp[2] - '0') * 10 + (sp[3] - '0');
     size_t total = strlen(line) + 2;
     for (;;) {
         if (sock_getline(s, line, sizeof line) != 0)
-            return set_err(err, "ERROR: read_page: incomplete HTTP response "
+            return set_err(err, "ERROR: browser: incomplete HTTP response "
                                 "from %s", what);
         total += strlen(line) + 2;
         if (total > CDP_MAX_HEADER)
-            return set_err(err, "ERROR: read_page: HTTP headers from %s are "
+            return set_err(err, "ERROR: browser: HTTP headers from %s are "
                                 "too large", what);
         if (!line[0]) break;
         char *colon = strchr(line, ':');
@@ -544,29 +544,29 @@ static int http_head_read(Sock *s, HttpHead *h, int want_status,
             val[--vl] = 0;
         if (!strcasecmp(key, "content-length")) {
             if (!*val)
-                return set_err(err, "ERROR: read_page: malformed "
+                return set_err(err, "ERROR: browser: malformed "
                                     "Content-Length from %s", what);
             char *end = NULL;
             errno = 0;
             long long n = strtoll(val, &end, 10);
             if (errno || !end || *end || n < 0)
-                return set_err(err, "ERROR: read_page: malformed "
+                return set_err(err, "ERROR: browser: malformed "
                                     "Content-Length from %s", what);
             if (h->content_length >= 0 && h->content_length != n)
-                return set_err(err, "ERROR: read_page: conflicting "
+                return set_err(err, "ERROR: browser: conflicting "
                                     "Content-Length from %s", what);
             h->content_length = n;
         } else if (!strcasecmp(key, "transfer-encoding")) {
             if (kl_ci_contains(val, "chunked")) h->chunked = 1;
         } else if (!strcasecmp(key, "sec-websocket-accept")) {
             if (strlen(val) >= sizeof h->accept)
-                return set_err(err, "ERROR: read_page: malformed websocket "
+                return set_err(err, "ERROR: browser: malformed websocket "
                                     "accept header");
             snprintf(h->accept, sizeof h->accept, "%s", val);
         }
     }
     if (h->status != want_status)
-        return set_err(err, "ERROR: read_page: %s returned HTTP %d", what,
+        return set_err(err, "ERROR: browser: %s returned HTTP %d", what,
                        h->status);
     return 0;
 }
@@ -582,22 +582,22 @@ static int http_read_body(Sock *s, const HttpHead *h, size_t max,
         for (;;) {
             char line[256];
             if (sock_getline(s, line, sizeof line) != 0)
-                BODY_ERR("ERROR: read_page: truncated chunked body "
+                BODY_ERR("ERROR: browser: truncated chunked body "
                                     "from %s", what);
             char *semi = strchr(line, ';');
             if (semi) *semi = 0;
             char *p = line;
             while (*p == ' ' || *p == '\t') p++;
             if (!isxdigit((unsigned char)*p))
-                BODY_ERR("ERROR: read_page: malformed chunk size "
+                BODY_ERR("ERROR: browser: malformed chunk size "
                                     "from %s", what);
             char *end = NULL;
             errno = 0;
             unsigned long long sz = strtoull(p, &end, 16);
-            if (errno || !end) BODY_ERR("ERROR: read_page: malformed "
+            if (errno || !end) BODY_ERR("ERROR: browser: malformed "
                                                    "chunk size from %s", what);
             while (*end == ' ' || *end == '\t') end++;
-            if (*end) BODY_ERR("ERROR: read_page: malformed chunk "
+            if (*end) BODY_ERR("ERROR: browser: malformed chunk "
                                           "size from %s", what);
             if (sz == 0) {
                 for (;;) {
@@ -607,30 +607,30 @@ static int http_read_body(Sock *s, const HttpHead *h, size_t max,
                 break;
             }
             if (sz > max || b.n + sz > max)
-                BODY_ERR("ERROR: read_page: %s response is too "
+                BODY_ERR("ERROR: browser: %s response is too "
                                     "large", what);
             if (kl_buf_reserve(&b, (size_t)sz))
-                BODY_ERR("ERROR: read_page: out of memory");
+                BODY_ERR("ERROR: browser: out of memory");
             if (sock_read_n(s, b.p + b.n, (size_t)sz) != 0)
-                BODY_ERR("ERROR: read_page: truncated chunked body "
+                BODY_ERR("ERROR: browser: truncated chunked body "
                                     "from %s", what);
             b.n += (size_t)sz;
             b.p[b.n] = 0;
             unsigned char crlf[2];
             if (sock_read_n(s, crlf, 2) != 0 || crlf[0] != '\r' ||
                 crlf[1] != '\n')
-                BODY_ERR("ERROR: read_page: malformed chunk "
+                BODY_ERR("ERROR: browser: malformed chunk "
                                     "terminator from %s", what);
         }
     } else if (h->content_length >= 0) {
         if ((unsigned long long)h->content_length > max)
-            BODY_ERR("ERROR: read_page: %s response is too large",
+            BODY_ERR("ERROR: browser: %s response is too large",
                            what);
         size_t n = (size_t)h->content_length;
         if (kl_buf_reserve(&b, n))
-            BODY_ERR("ERROR: read_page: out of memory");
+            BODY_ERR("ERROR: browser: out of memory");
         if (n && sock_read_n(s, b.p, n) != 0)
-            BODY_ERR("ERROR: read_page: truncated HTTP body from %s",
+            BODY_ERR("ERROR: browser: truncated HTTP body from %s",
                            what);
         b.n = n;
         if (b.p) b.p[n] = 0;
@@ -640,23 +640,23 @@ static int http_read_body(Sock *s, const HttpHead *h, size_t max,
                 if (s->eof) break;
                 if (sock_fill(s)) {
                     if (s->eof) break;
-                    BODY_ERR("ERROR: read_page: timed out reading %s",
+                    BODY_ERR("ERROR: browser: timed out reading %s",
                                    what);
                 }
             }
             size_t take = s->n - s->pos;
             if (take > max || b.n + take > max)
-                BODY_ERR("ERROR: read_page: %s response is too "
+                BODY_ERR("ERROR: browser: %s response is too "
                                     "large", what);
             if (kl_buf_add(&b, s->buf + s->pos, take))
-                BODY_ERR("ERROR: read_page: out of memory");
+                BODY_ERR("ERROR: browser: out of memory");
             s->pos += take;
         }
     }
     if (b.n && memchr(b.p, 0, b.n))
-        BODY_ERR("ERROR: read_page: NUL byte in %s response", what);
+        BODY_ERR("ERROR: browser: NUL byte in %s response", what);
     if (!b.p && kl_buf_s(&b, ""))
-        BODY_ERR("ERROR: read_page: out of memory");
+        BODY_ERR("ERROR: browser: out of memory");
     *body = b.p;
     *blen = b.n;
     return 0;
@@ -678,7 +678,7 @@ static int cdp_http_get(const CdpEndpoint *ep, const char *path, size_t max,
     if (rn <= 0 || rn >= (int)sizeof req ||
         sock_write_all(fd, req, (size_t)rn, deadline) != 0) {
         close(fd);
-        return set_err(err, "ERROR: read_page: cannot send request to CDP "
+        return set_err(err, "ERROR: browser: cannot send request to CDP "
                             "endpoint %s", ep->base);
     }
     HttpHead h;
@@ -735,7 +735,7 @@ static int ws_open(const CdpEndpoint *ep, const char *ws_url, Sock *s,
     unsigned char raw[16];
     if (random_bytes(raw, sizeof raw) != 0) {
         close(fd);
-        return set_err(err, "ERROR: read_page: cannot read /dev/urandom");
+        return set_err(err, "ERROR: browser: cannot read /dev/urandom");
     }
     char key[32], accept[64];
     b64_encode(raw, sizeof raw, key);
@@ -757,7 +757,7 @@ static int ws_open(const CdpEndpoint *ep, const char *ws_url, Sock *s,
     if (rn <= 0 || rn >= (int)sizeof req ||
         sock_write_all(fd, req, (size_t)rn, deadline) != 0) {
         close(fd);
-        return set_err(err, "ERROR: read_page: cannot send websocket handshake");
+        return set_err(err, "ERROR: browser: cannot send websocket handshake");
     }
     HttpHead h;
     if (http_head_read(s, &h, 101, "CDP websocket handshake", err) != 0) {
@@ -766,7 +766,7 @@ static int ws_open(const CdpEndpoint *ep, const char *ws_url, Sock *s,
     }
     if (!h.accept[0] || strcmp(h.accept, accept) != 0) {
         close(fd);
-        return set_err(err, "ERROR: read_page: browser websocket handshake "
+        return set_err(err, "ERROR: browser: browser websocket handshake "
                             "returned an invalid Sec-WebSocket-Accept");
     }
     return 0;
@@ -839,29 +839,69 @@ static int ws_read_message(Sock *s, char **out, size_t *outn, char **err) {
     }
 malformed:
     kl_buf_free(&msg);
-    return set_err(err, "ERROR: read_page: malformed websocket frame from "
+    return set_err(err, "ERROR: browser: malformed websocket frame from "
                         "browser");
 disconnected:
     kl_buf_free(&msg);
-    return set_err(err, "ERROR: read_page: timed out or disconnected while "
+    return set_err(err, "ERROR: browser: timed out or disconnected while "
                         "reading browser response");
 closed:
     kl_buf_free(&msg);
-    return set_err(err, "ERROR: read_page: browser closed the debugger "
+    return set_err(err, "ERROR: browser: browser closed the debugger "
                         "connection");
 }
 
-static char *build_eval_expr(int max_chars, int max_links) {
+static char *json_member_dup(KlJsonCur obj, const char *key) {
+    KlJsonCur v;
+    if (!kl_json_member(obj, key, &v)) return NULL;
+    kl_json_ws(&v);
+    if (v.p >= v.e || *v.p != '"') return NULL;
+    return kl_json_str(&v);
+}
+
+static char *build_eval_expr(int max_chars, int max_links, int main_text) {
     return kl_asprintf(
         "(() => {"
-        "const L=%d,K=%d;"
+        "const L=%d,K=%d,M=%d;"
         "const clean=(s)=>(s||'').replace(/\\r/g,'')"
         ".replace(/[ \\t]+\\n/g,'\\n').replace(/\\n{3,}/g,'\\n\\n').trim();"
         "const title=String(document.title||'').slice(0,300);"
         "const url=String(location.href||'').slice(0,2048);"
         "const root=document.body||document.documentElement;"
-        "let text=root?(root.innerText||root.textContent||''):'';"
-        "text=clean(text);"
+        "let text=clean(root?(root.innerText||root.textContent||''):'');"
+        "if(M){"
+        "let best='';"
+        "const cand=document.querySelectorAll('article,main,[role=\"main\"]');"
+        "for(let i=0;i<cand.length;i++){"
+        "const t=clean(cand[i].innerText||cand[i].textContent||'');"
+        "if(t.length>best.length) best=t;"
+        "}"
+        "if(!best){"
+        "const bad=/^(nav|menu|header|footer|sidebar|comment|advert|promo|related|share|breadcrumb|banner)/i;"
+        "const all=document.querySelectorAll('section,div');"
+        "let bs=0;"
+        "for(let i=0;i<all.length;i++){"
+        "const el=all[i];"
+        "if(el.children.length>80) continue;"
+        "const cls=((el.className&&String(el.className))||'')+' '+(el.id||'');"
+        "const toks=cls.split(/\\s+/);"
+        "let skip=false;for(const tk of toks) if(bad.test(tk)) skip=true;"
+        "if(skip) continue;"
+        "let len=0;"
+        "for(let j=0;j<el.children.length;j++){"
+        "const ch=el.children[j].tagName;"
+        "if(ch==='P'||ch==='PRE'||ch==='BLOCKQUOTE'||ch==='UL'||ch==='OL')"
+        " len+=(el.children[j].innerText||el.children[j].textContent||'').length;"
+        "}"
+        "if(len<80) continue;"
+        "const total=((el.innerText||el.textContent||'').length)+1;"
+        "const links=el.querySelectorAll('a').length;"
+        "const score=len-links*12+Math.min(len/total,1)*len*0.5-el.children.length*2;"
+        "if(score>bs){bs=score;best=clean(el.innerText||el.textContent||'');}"
+        "}"
+        "}"
+        "if(best) text=best;"
+        "}"
         "const trunc=text.length>L;"
         "if(trunc) text=text.slice(0,L);"
         "const as=document.querySelectorAll('a[href]');"
@@ -878,32 +918,29 @@ static char *build_eval_expr(int max_chars, int max_links) {
         "links.push({text:label,url:h.slice(0,1024)});"
         "}}"
         "return JSON.stringify({title:title,url:url,text:text,truncated:trunc,"
-        "links:links,links_total:total});"
-        "})()", max_chars, max_links);
+        "mode:M?'main':'full',links:links,links_total:total});"
+        "})()", max_chars, max_links, main_text ? 1 : 0);
 }
 
-static char *json_member_dup(KlJsonCur obj, const char *key) {
-    KlJsonCur v;
-    if (!kl_json_member(obj, key, &v)) return NULL;
-    kl_json_ws(&v);
-    if (v.p >= v.e || *v.p != '"') return NULL;
-    return kl_json_str(&v);
-}
-
-static int cdp_eval(const CdpEndpoint *ep, const char *ws_url,
-                    const char *expr, char **value_out, char **err) {
+// Send one CDP request over a fresh loopback websocket and return the raw
+// JSON object from the response's "result" field.
+static int cdp_send(const CdpEndpoint *ep, const char *ws_url,
+                    const char *method, const char *params,
+                    char **result_out, char **err) {
+    if (result_out) *result_out = NULL;
     Sock s;
     if (ws_open(ep, ws_url, &s, err) != 0) return -1;
     KlBuf req = {0};
-    int bad = kl_buf_s(&req, "{\"id\":1,\"method\":\"Runtime.evaluate\","
-                             "\"params\":{\"expression\":\"") ||
-              kl_json_escape(&req, expr) ||
-              kl_buf_s(&req, "\",\"returnByValue\":true}}");
+    int bad = kl_buf_s(&req, "{\"id\":1,\"method\":") ||
+              kl_json_quote(&req, method) ||
+              kl_buf_s(&req, ",\"params\":") ||
+              kl_buf_s(&req, params ? params : "{}") ||
+              kl_buf_c(&req, '}');
     if (bad || ws_send_frame(s.fd, 1, (const unsigned char *)req.p, req.n,
                              s.deadline) != 0) {
         kl_buf_free(&req);
         close(s.fd);
-        return set_err(err, "ERROR: read_page: cannot send Runtime.evaluate");
+        return set_err(err, "ERROR: browser: cannot send %s", method);
     }
     kl_buf_free(&req);
 
@@ -919,7 +956,7 @@ static int cdp_eval(const CdpEndpoint *ep, const char *ws_url,
         if (root.p >= root.e || *root.p != '{') {
             free(msg);
             close(s.fd);
-            return set_err(err, "ERROR: read_page: malformed CDP response");
+            return set_err(err, "ERROR: browser: malformed CDP response");
         }
         KlJsonCur idv;
         long long id = -1;
@@ -931,45 +968,67 @@ static int cdp_eval(const CdpEndpoint *ep, const char *ws_url,
         KlJsonCur ev;
         if (kl_json_member(root, "error", &ev)) {
             char *emsg = json_member_dup(ev, "message");
-            int rc = set_err(err, "ERROR: read_page: browser error: %s",
+            int rc = set_err(err, "ERROR: browser: browser error: %s",
                              emsg ? emsg : "CDP request failed");
             free(emsg);
             free(msg);
             close(s.fd);
             return rc;
         }
-        KlJsonCur resv, inner, valv;
+        KlJsonCur resv;
         if (!kl_json_member(root, "result", &resv)) {
             free(msg);
             close(s.fd);
-            return set_err(err, "ERROR: read_page: incomplete CDP response");
+            return set_err(err, "ERROR: browser: incomplete CDP response");
         }
-        if (kl_json_member(resv, "exceptionDetails", &inner)) {
-            free(msg);
-            close(s.fd);
-            return set_err(err, "ERROR: read_page: page script threw an "
-                                "exception");
+        char *res = malloc((size_t)(resv.e - resv.p) + 1);
+        if (res) {
+            memcpy(res, resv.p, (size_t)(resv.e - resv.p));
+            res[resv.e - resv.p] = 0;
         }
-        if (!kl_json_member(resv, "result", &inner) ||
-            !kl_json_member(inner, "value", &valv)) {
-            free(msg);
-            close(s.fd);
-            return set_err(err, "ERROR: read_page: page returned no text "
-                                "value");
-        }
-        KlJsonCur vs = valv;
-        kl_json_ws(&vs);
-        char *value = (vs.p < vs.e && *vs.p == '"') ? kl_json_str(&vs) : NULL;
         free(msg);
         close(s.fd);
-        if (!value)
-            return set_err(err, "ERROR: read_page: malformed page evaluation "
-                                "result");
-        *value_out = value;
+        if (!res)
+            return set_err(err, "ERROR: browser: out of memory");
+        if (result_out) *result_out = res;
+        else free(res);
         return 0;
     }
     close(s.fd);
-    return set_err(err, "ERROR: read_page: no response to Runtime.evaluate");
+    return set_err(err, "ERROR: browser: no response to %s", method);
+}
+
+static int cdp_eval(const CdpEndpoint *ep, const char *ws_url,
+                    const char *expr, char **value_out, char **err) {
+    KlBuf params = {0};
+    if (kl_buf_s(&params, "{\"expression\":") || kl_json_quote(&params, expr) ||
+        kl_buf_s(&params, ",\"returnByValue\":true}")) {
+        kl_buf_free(&params);
+        return set_err(err, "ERROR: browser: out of memory");
+    }
+    char *res = NULL;
+    int rc = cdp_send(ep, ws_url, "Runtime.evaluate", params.p, &res, err);
+    kl_buf_free(&params);
+    if (rc != 0) return -1;
+    KlJsonCur robj = { res, res + strlen(res) }, inner, valv;
+    if (kl_json_member(robj, "exceptionDetails", &inner)) {
+        free(res);
+        return set_err(err, "ERROR: browser: page script threw an exception");
+    }
+    if (!kl_json_member(robj, "result", &inner) ||
+        !kl_json_member(inner, "value", &valv)) {
+        free(res);
+        return set_err(err, "ERROR: browser: page returned no text value");
+    }
+    KlJsonCur vs = valv;
+    kl_json_ws(&vs);
+    char *value = (vs.p < vs.e && *vs.p == '"') ? kl_json_str(&vs) : NULL;
+    free(res);
+    if (!value)
+        return set_err(err, "ERROR: browser: malformed page evaluation "
+                            "result");
+    *value_out = value;
+    return 0;
 }
 
 // ---- tab list / formatting -------------------------------------------------
@@ -1006,7 +1065,7 @@ static int cdp_list_tabs(const CdpEndpoint *ep, CdpTab **tabs_out,
     kl_json_ws(&root);
     if (root.p >= root.e || *root.p != '[') {
         free(body);
-        return set_err(err, "ERROR: read_page: malformed /json/list response "
+        return set_err(err, "ERROR: browser: malformed /json/list response "
                             "from CDP endpoint %s", ep->base);
     }
     CdpTab *tabs = NULL;
@@ -1059,12 +1118,12 @@ static int cdp_list_tabs(const CdpEndpoint *ep, CdpTab **tabs_out,
 malformed:
     free(body);
     tabs_free(tabs, n);
-    return set_err(err, "ERROR: read_page: malformed /json/list response from "
+    return set_err(err, "ERROR: browser: malformed /json/list response from "
                         "CDP endpoint %s", ep->base);
 oom:
     free(body);
     tabs_free(tabs, n);
-    return set_err(err, "ERROR: read_page: out of memory");
+    return set_err(err, "ERROR: browser: out of memory");
 }
 
 static void append_single_line(KlBuf *b, const char *s, size_t max_bytes) {
@@ -1120,11 +1179,13 @@ static int render_page(const CdpTab *tabs, int ntabs, int total, int want,
     KlJsonCur val = { json, json + strlen(json) };
     kl_json_ws(&val);
     if (val.p >= val.e || *val.p != '{')
-        return set_err(err, "ERROR: read_page: malformed page evaluation "
+        return set_err(err, "ERROR: browser: malformed page evaluation "
                             "result");
     char *title = json_member_dup(val, "title");
     char *url = json_member_dup(val, "url");
     char *text = json_member_dup(val, "text");
+    char *mode = json_member_dup(val, "mode");
+    int main_mode = mode && !strcmp(mode, "main");
     int truncated = 0;
     KlJsonCur tv;
     if (kl_json_member(val, "truncated", &tv)) truncated = kl_json_bool(tv);
@@ -1206,7 +1267,7 @@ static int render_page(const CdpTab *tabs, int ntabs, int total, int want,
         append_single_line(&o, shown_url, 2048);
     else
         bad |= kl_buf_s(&o, "(unknown)") != 0;
-    bad |= kl_buf_s(&o, "\ntext:\n") != 0;
+    bad |= kl_buf_s(&o, main_mode ? "\ntext (main):\n" : "\ntext:\n") != 0;
     if (bad || append_page_text(&bodyb, text, max_chars, &truncated) != 0)
         goto oom_out;
     if (bodyb.n)
@@ -1246,33 +1307,33 @@ static int render_page(const CdpTab *tabs, int ntabs, int total, int want,
         free(links[i].url);
     }
     free(links);
-    free(title); free(url); free(text);
+    free(title); free(url); free(text); free(mode);
     return 0;
 
 oom_out:
     kl_buf_free(&o);
     kl_buf_free(&bodyb);
-    rc = set_err(err, "ERROR: read_page: out of memory");
+    rc = set_err(err, "ERROR: browser: out of memory");
     goto cleanup;
 malformed:
-    rc = set_err(err, "ERROR: read_page: malformed page evaluation result");
+    rc = set_err(err, "ERROR: browser: malformed page evaluation result");
     goto cleanup;
 oom:
-    rc = set_err(err, "ERROR: read_page: out of memory");
+    rc = set_err(err, "ERROR: browser: out of memory");
 cleanup:
     for (int i = 0; i < nlinks; i++) {
         free(links[i].text);
         free(links[i].url);
     }
     free(links);
-    free(title); free(url); free(text);
+    free(title); free(url); free(text); free(mode);
     return rc;
 }
 
 // ---- public entry ----------------------------------------------------------
 
 int agent_browser_read_page(int tab, int max_chars, int max_links,
-                            char **out) {
+                            int main_text, char **out) {
     if (out) *out = NULL;
     if (!out) return -1;
     if (max_chars <= 0) max_chars = CDP_DEFAULT_CHARS;
@@ -1295,27 +1356,27 @@ int agent_browser_read_page(int tab, int max_chars, int max_links,
     int want = tab > 0 ? tab : 1;
     if (total <= 0) {
         tabs_free(tabs, ntabs);
-        *out = kl_asprintf("ERROR: read_page: no open browser page tabs at %s "
+        *out = kl_asprintf("ERROR: browser: no open browser page tabs at %s "
                            "(start Chromium/Chrome with "
                            "--remote-debugging-port=%s)", ep.base, ep.port);
         return -1;
     }
     if (want > total) {
         tabs_free(tabs, ntabs);
-        *out = kl_asprintf("ERROR: read_page: tab %d is out of range (1..%d)",
+        *out = kl_asprintf("ERROR: browser: tab %d is out of range (1..%d)",
                            want, total);
         return -1;
     }
     if (want > ntabs) {
         tabs_free(tabs, ntabs);
-        *out = kl_asprintf("ERROR: read_page: tab %d is beyond the %d-tab "
+        *out = kl_asprintf("ERROR: browser: tab %d is beyond the %d-tab "
                            "listing limit", want, ntabs);
         return -1;
     }
-    char *expr = build_eval_expr(max_chars, max_links);
+    char *expr = build_eval_expr(max_chars, max_links, main_text);
     if (!expr) {
         tabs_free(tabs, ntabs);
-        *out = strdup("ERROR: read_page: out of memory");
+        *out = strdup("ERROR: browser: out of memory");
         return -1;
     }
     char *value = NULL;
@@ -1333,4 +1394,215 @@ int agent_browser_read_page(int tab, int max_chars, int max_links,
     if (rc != 0)
         *out = err ? err : strdup("ERROR: read_page failed.");
     return rc;
+}
+
+// ---- page actions ----------------------------------------------------------
+
+static int has_ctrl(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if (*p < 0x20 || *p == 0x7f) return 1;
+    return 0;
+}
+
+int agent_browser_action(int tab, const char *action, const char *url,
+                         const char *selector, const char *value, char **out) {
+    if (out) *out = NULL;
+    if (!out) return -1;
+    if (!action || !*action) {
+        *out = strdup("ERROR: browser_action: missing \"action\" "
+                      "(navigate/reload/back/forward/click/fill).");
+        return -1;
+    }
+    int is_nav = !strcmp(action, "navigate");
+    int is_reload = !strcmp(action, "reload");
+    int is_back = !strcmp(action, "back");
+    int is_forward = !strcmp(action, "forward");
+    int is_click = !strcmp(action, "click");
+    int is_fill = !strcmp(action, "fill");
+    if (!is_nav && !is_reload && !is_back && !is_forward && !is_click &&
+        !is_fill) {
+        *out = kl_asprintf("ERROR: browser_action: unknown action \"%s\" "
+                           "(use navigate/reload/back/forward/click/fill).",
+                           action);
+        return -1;
+    }
+    if (is_nav) {
+        if (!url || !*url || strlen(url) > 2048 || has_ctrl(url) ||
+            (strncasecmp(url, "http://", 7) &&
+             strncasecmp(url, "https://", 8))) {
+            *out = strdup("ERROR: browser_action: navigate needs an http(s) "
+                          "URL (up to 2048 bytes, no control characters).");
+            return -1;
+        }
+    }
+    if ((is_click || is_fill) &&
+        (!selector || !*selector || strlen(selector) > 512 ||
+         has_ctrl(selector))) {
+        *out = strdup("ERROR: browser_action: this action needs a non-empty "
+                      "CSS \"selector\" (up to 512 bytes, no control "
+                      "characters).");
+        return -1;
+    }
+    if (is_fill && (!value || strlen(value) > 4096)) {
+        *out = strdup("ERROR: browser_action: fill needs \"value\" (up to "
+                      "4096 bytes).");
+        return -1;
+    }
+
+    char *err = NULL;
+    CdpEndpoint ep;
+    if (parse_cdp_base(getenv("KEPLER_CDP_URL"), &ep, &err) != 0) {
+        *out = err ? err : strdup("ERROR: browser_action failed.");
+        return -1;
+    }
+    CdpTab *tabs = NULL;
+    int ntabs = 0, total = 0;
+    if (cdp_list_tabs(&ep, &tabs, &ntabs, &total, &err) != 0) {
+        *out = err ? err : strdup("ERROR: browser_action failed.");
+        return -1;
+    }
+    int want = tab > 0 ? tab : 1;
+    if (total <= 0) {
+        tabs_free(tabs, ntabs);
+        *out = kl_asprintf("ERROR: browser_action: no open browser page tabs "
+                           "at %s", ep.base);
+        return -1;
+    }
+    if (want > total) {
+        tabs_free(tabs, ntabs);
+        *out = kl_asprintf("ERROR: browser_action: tab %d is out of range "
+                           "(1..%d)", want, total);
+        return -1;
+    }
+    if (want > ntabs) {
+        tabs_free(tabs, ntabs);
+        *out = kl_asprintf("ERROR: browser_action: tab %d is beyond the "
+                           "%d-tab listing limit", want, ntabs);
+        return -1;
+    }
+    const char *ws = tabs[want - 1].ws;
+
+    if (is_nav) {
+        KlBuf params = {0};
+        if (kl_buf_s(&params, "{\"url\":") || kl_json_quote(&params, url) ||
+            kl_buf_c(&params, '}')) {
+            kl_buf_free(&params);
+            tabs_free(tabs, ntabs);
+            *out = strdup("ERROR: browser_action: out of memory.");
+            return -1;
+        }
+        char *res = NULL;
+        int rc = cdp_send(&ep, ws, "Page.navigate", params.p, &res, &err);
+        kl_buf_free(&params);
+        if (rc != 0) {
+            tabs_free(tabs, ntabs);
+            *out = err ? err : strdup("ERROR: browser_action failed.");
+            return -1;
+        }
+        KlJsonCur robj = { res, res + strlen(res) };
+        KlJsonCur ev;
+        char *errtext = NULL;
+        if (kl_json_member(robj, "errorText", &ev))
+            errtext = json_member_dup(robj, "errorText");
+        free(res);
+        if (errtext && *errtext) {
+            *out = kl_asprintf("ERROR: browser_action: navigation failed: %s",
+                               errtext);
+            free(errtext);
+            tabs_free(tabs, ntabs);
+            return -1;
+        }
+        free(errtext);
+        *out = kl_asprintf("navigated tab %d to %s\n", want, url);
+        tabs_free(tabs, ntabs);
+        return 0;
+    }
+    if (is_reload) {
+        char *res = NULL;
+        int rc = cdp_send(&ep, ws, "Page.reload", "{}", &res, &err);
+        free(res);
+        if (rc != 0) {
+            tabs_free(tabs, ntabs);
+            *out = err ? err : strdup("ERROR: browser_action failed.");
+            return -1;
+        }
+        *out = kl_asprintf("reloaded tab %d\n", want);
+        tabs_free(tabs, ntabs);
+        return 0;
+    }
+
+    // The remaining actions evaluate a small fixed script with every
+    // user-supplied string embedded as a JSON/JS string literal.
+    KlBuf expr = {0};
+    int bad = 0;
+    if (is_back) {
+        bad = kl_buf_s(&expr, "(()=>{history.back();return 'ok';})()") != 0;
+    } else if (is_forward) {
+        bad = kl_buf_s(&expr, "(()=>{history.forward();return 'ok';})()") != 0;
+    } else if (is_click) {
+        bad = kl_buf_s(&expr, "(()=>{const el=document.querySelector(") ||
+              kl_json_quote(&expr, selector) ||
+              kl_buf_s(&expr, ");if(!el)return 'not_found';"
+                               "if(el.scrollIntoView)el.scrollIntoView("
+                               "{block:'center'});"
+                               "if(typeof el.click==='function')el.click();"
+                               "else el.dispatchEvent(new MouseEvent('click',"
+                               "{bubbles:true,cancelable:true,view:window}));"
+                               "return 'ok';})()");
+    } else if (is_fill) {
+        bad = kl_buf_s(&expr, "(()=>{const v=") ||
+              kl_json_quote(&expr, value) ||
+              kl_buf_s(&expr, ";const el=document.querySelector(") ||
+              kl_json_quote(&expr, selector) ||
+              kl_buf_s(&expr, ");if(!el)return 'not_found';"
+                               "if(el.focus)el.focus();"
+                               "let p=HTMLInputElement.prototype;"
+                               "if(typeof HTMLTextAreaElement!=='undefined'&&"
+                               "el instanceof HTMLTextAreaElement)"
+                               "p=HTMLTextAreaElement.prototype;"
+                               "else if(typeof HTMLSelectElement!=='undefined'"
+                               "&&el instanceof HTMLSelectElement)"
+                               "p=HTMLSelectElement.prototype;"
+                               "const d=Object.getOwnPropertyDescriptor(p,"
+                               "'value');"
+                               "if(d&&d.set)d.set.call(el,v);else el.value=v;"
+                               "el.dispatchEvent(new Event('input',"
+                               "{bubbles:true}));"
+                               "el.dispatchEvent(new Event('change',"
+                               "{bubbles:true}));"
+                               "return 'ok';})()");
+    }
+    if (bad || !expr.p) {
+        kl_buf_free(&expr);
+        tabs_free(tabs, ntabs);
+        *out = strdup("ERROR: browser_action: out of memory.");
+        return -1;
+    }
+    char *val = NULL;
+    int rc = cdp_eval(&ep, ws, expr.p, &val, &err);
+    kl_buf_free(&expr);
+    tabs_free(tabs, ntabs);
+    if (rc != 0) {
+        *out = err ? err : strdup("ERROR: browser_action failed.");
+        return -1;
+    }
+    if (!strcmp(val, "ok")) {
+        const char *verb = is_click ? "clicked" : is_fill ? "filled" :
+                           is_back ? "went back on" : "went forward on";
+        if (is_click || is_fill)
+            *out = kl_asprintf("%s %s on tab %d\n", verb, selector, want);
+        else
+            *out = kl_asprintf("%s tab %d\n", verb, want);
+        free(val);
+        return 0;
+    }
+    if (!strcmp(val, "not_found")) {
+        *out = kl_asprintf("ERROR: browser_action: selector not found on "
+                           "tab %d.", want);
+    } else {
+        *out = kl_asprintf("ERROR: browser_action: page script failed: %s",
+                           val);
+    }
+    free(val);
+    return -1;
 }
