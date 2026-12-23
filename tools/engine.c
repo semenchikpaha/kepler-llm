@@ -17,6 +17,7 @@
 //   POST /api/kepler/default  {"model":...}  change the default model
 // Every connection runs in its own detached thread, so status and control
 // requests stay responsive while a model is loading or generating.
+#include "kl_platform.h"
 #include "clocksub.h"
 #include "kl_util.h"
 #include "net_util.h"
@@ -1621,9 +1622,10 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "engine: unknown arg %s\n", argv[i]); return 1; }
     }
 
-    ssize_t el = readlink("/proc/self/exe", g_self_dir, sizeof g_self_dir - 1);
-    if (el <= 0) { fprintf(stderr, "engine: cannot locate my executable\n"); return 1; }
-    g_self_dir[el] = 0;
+    if (kl_platform_self_exe(g_self_dir, sizeof g_self_dir) != 0) {
+        fprintf(stderr, "engine: cannot locate my executable\n");
+        return 1;
+    }
     char *slash = strrchr(g_self_dir, '/');
     if (!slash) { fprintf(stderr, "engine: bad executable path\n"); return 1; }
     *slash = 0;

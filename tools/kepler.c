@@ -22,6 +22,7 @@
 // Instances are tracked in ~/.local/share/kepler/runs/<name>.json and logs
 // live next to them.
 #define _GNU_SOURCE
+#include "kl_platform.h"
 #include "config.h"
 #include "gpu.h"
 #include "qfmt.h"
@@ -627,8 +628,8 @@ static int cmd_use(KeplerConfig *c, const char *arg) {
 }
 
 int main(int argc, char **argv) {
-    ssize_t el = readlink("/proc/self/exe", g_exe, sizeof g_exe - 1);
-    if (el > 0) g_exe[el] = 0; else snprintf(g_exe, sizeof g_exe, "%s", argv[0]);
+    if (kl_platform_self_exe(g_exe, sizeof g_exe) != 0)
+        snprintf(g_exe, sizeof g_exe, "%s", argv[0]);
 
     KeplerConfig c;
     kc_defaults(&c);

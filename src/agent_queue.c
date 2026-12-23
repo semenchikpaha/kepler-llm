@@ -10,6 +10,7 @@
 // output tail and retries failures with exponential backoff until attempts
 // reach max_attempts. A stale "running" task left by a crashed worker is
 // recovered on the next run.
+#include "kl_platform.h"
 #include "agent_tools_internal.h"
 #include "kl_json.h"
 #include "kl_util.h"
@@ -1898,9 +1899,7 @@ static char *resolve_chat_bin(void) {
     const char *env = getenv("KEPLER_CHAT_BIN");
     if (env && *env) return strdup(env);
     char exe[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (n > 0) {
-        exe[n] = 0;
+    if (kl_platform_self_exe(exe, sizeof exe) == 0) {
         char *slash = strrchr(exe, '/');
         if (slash) {
             *slash = 0;

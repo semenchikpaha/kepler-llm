@@ -429,9 +429,7 @@ static const char *kernels_base_dir(void) {
     snprintf(buf, sizeof buf, "%s", KLLM_KERNELS_DIR);
 
     char exe[4096];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (n > 0) {
-        exe[n] = 0;
+    if (kl_platform_self_exe(exe, sizeof exe) == 0) {
         char *slash = strrchr(exe, '/');
         if (slash) {
             *slash = 0;

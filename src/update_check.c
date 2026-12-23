@@ -1,5 +1,6 @@
 // update_check.c — see include/update_check.h.
 #define _DEFAULT_SOURCE
+#include "kl_platform.h"
 #include "update_check.h"
 #include "clocksub.h"
 
@@ -379,9 +380,7 @@ static int detect_prefix(char *out, size_t cap) {
         return 0;
     }
     char exe[4096] = "";
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (n > 0) {
-        exe[n] = 0;
+    if (kl_platform_self_exe(exe, sizeof exe) == 0) {
         const char *suf = "/lib/kepler-llm/bin/";
         char *p = strstr(exe, suf);
         if (p) {

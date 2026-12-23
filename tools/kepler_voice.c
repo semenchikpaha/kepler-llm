@@ -6,6 +6,7 @@
 // packages (revision-pinned Hugging Face URLs) into ~/.local/share/kepler and
 // writes a flat kepler.json next to the graph.
 #define _GNU_SOURCE
+#include "kl_platform.h"
 #include "kepler_voice.h"
 
 #include "asr.h"
@@ -367,9 +368,7 @@ static int bundled_data_path(const char *name, char *out, size_t cap) {
         return have_file(out, NULL) ? 0 : -1;
     }
     char exe[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (n > 0) {
-        exe[n] = 0;
+    if (kl_platform_self_exe(exe, sizeof exe) == 0) {
         char *slash = strrchr(exe, '/');
         if (slash) {
             *slash = 0;                 // .../tools or .../lib/kepler-llm/bin

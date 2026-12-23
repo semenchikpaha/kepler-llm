@@ -2,6 +2,7 @@
 //
 // No -p and a TTY on stdin => REPL with slash commands. With -p (or piped
 // stdin, unless --repl) it runs a single turn and exits.
+#include "kl_platform.h"
 #include "clocksub.h"
 #include "chat.h"
 #include "chat_internal.h"
@@ -194,8 +195,8 @@ static int run_kepler_voice_pull(int need_asr, int need_tts) {
 
 int main(int argc, char **argv) {
     static char exe[4096];
-    ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (el > 0) { exe[el] = 0; g_exe = exe; } else { g_exe = argv[0]; }
+    if (kl_platform_self_exe(exe, sizeof exe) == 0) g_exe = exe;
+    else g_exe = argv[0];
     KeplerConfig kc;
     kc_defaults(&kc);
     for (int i = 1; i < argc; i++)
