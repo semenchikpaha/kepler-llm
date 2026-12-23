@@ -239,10 +239,10 @@ tools/chat: tools/chat.c tools/chat_engine.c tools/chat_core.c tools/chat_sessio
 tools/vision_probe: tools/vision_probe.c $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/audio_probe: tools/audio_probe.c src/audio_capture.o
+tools/audio_probe: tools/audio_probe.c src/audio_capture.o src/kl_platform.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/audio_play: tools/audio_play.c src/audio_output.o src/audio_capture.o
+tools/audio_play: tools/audio_play.c src/audio_output.o src/audio_capture.o src/kl_platform.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/onnx_probe: tools/onnx_probe.c src/onnx.o src/onnx_exec.o src/onnx_exec_cpu.o src/onnx_exec_cpu_shape.o src/onnx_exec_gpu.o src/onnx_gpu.o src/gpu.o src/gpu_tune.o src/resolved_plan.o src/op_registry.o src/format_contracts.o src/device_provider.o src/kl_platform.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o
