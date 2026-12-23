@@ -136,7 +136,24 @@ int main(void) {
                   "\"speaker\":\"xenia\"}", f);
             fclose(f);
         }
-        snprintf(cmd, sizeof cmd, "%s debug manifest %s --json", bin, mdir);
+        snprintf(cmd, sizeof cmd, "%s debug providers --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"providers\":[") &&
+       strstr(out, "\"id\":\"cpu\"") && strstr(out, "\"id\":\"native_ptx\"") &&
+       strstr(out, "\"status\":\"implemented\"") &&
+       strstr(out, "\"kernel_candidates\":") &&
+       !strstr(out, "\"id\":\"rocm-hip\""),
+       "debug providers --json lists implemented backends only");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug providers", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "providers:") &&
+       strstr(out, "native_ptx") && strstr(out, "kernel candidates:"),
+       "debug providers prints a plain summary");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug manifest %s --json", bin, mdir);
         out = run(cmd, &rc);
         ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"loaded\":true") &&
            strstr(out, "\"kind\":\"tts\"") && strstr(out, "\"known\":true") &&

@@ -8,6 +8,8 @@
 #include "manifest_schema.h"
 #include "model_dir.h"
 #include "kl_platform.h"
+#include "device_provider.h"
+#include "kernel_manifest.h"
 #include "kl_util.h"
 #include "session_log.h"
 #include <stdio.h>
@@ -553,6 +555,68 @@ static void diag_free(DiagList *l) {
     memset(l, 0, sizeof *l);
 }
 
+static void provider_flags_json(FILE *f, unsigned flags) {
+    fputc('[', f);
+    int first = 1;
+    const struct { unsigned bit; const char *name; } fl[] = {
+        { KLLM_PROVIDER_F_CPU_REF, "cpu_ref" },
+        { KLLM_PROVIDER_F_GPU_KERNEL, "gpu_kernel" },
+        { KLLM_PROVIDER_F_EXTERNAL_PACK, "external_pack" },
+    };
+    for (size_t i = 0; i < sizeof fl / sizeof fl[0]; i++) {
+        if (!(flags & fl[i].bit)) continue;
+        if (!first) fputc(',', f);
+        json_str(f, fl[i].name);
+        first = 0;
+    }
+    fputc(']', f);
+}
+
+static int cmd_providers(int json) {
+    int n = kllm_provider_count();
+    if (json) {
+        fputs("{\"providers\":[", stdout);
+        for (int i = 0; i < n; i++) {
+            const KllmDeviceProvider *p = kllm_provider_at(i);
+            if (!p) continue;
+            if (i) fputc(',', stdout);
+            fputs("{\"id\":", stdout);
+            json_str(stdout, p->id);
+            fputs(",\"label\":", stdout);
+            json_str(stdout, p->label);
+            fputs(",\"status\":", stdout);
+            json_str(stdout, p->status);
+            fputs(",\"runtime\":", stdout);
+            json_str(stdout, p->runtime);
+            fputs(",\"pack\":", stdout);
+            json_str(stdout, p->pack);
+            fputs(",\"arch_field\":", stdout);
+            json_str(stdout, p->arch_field);
+            fputs(",\"cache_identity\":", stdout);
+            json_str(stdout, p->cache_identity);
+            fputs(",\"flags\":", stdout);
+            provider_flags_json(stdout, p->flags);
+            fputs(",\"note\":", stdout);
+            json_str(stdout, p->note);
+            fputc('}', stdout);
+        }
+        printf("],\"kernel_candidates\":%d,\"kernel_candidate_n\":%d}\n",
+               KLLM_KERNEL_CANDIDATE_N, KLLM_KERNEL_CANDIDATE_N);
+        return 0;
+    }
+    printf("providers:\n");
+    for (int i = 0; i < n; i++) {
+        const KllmDeviceProvider *p = kllm_provider_at(i);
+        if (!p) continue;
+        printf("  %-12s %-18s pack=%-5s arch=%-4s runtime=%s\n",
+               p->id, p->status, p->pack, p->arch_field, p->runtime);
+        printf("  %-12s cache=%s\n  %-12s %s\n", "", p->cache_identity, "",
+               p->note);
+    }
+    printf("kernel candidates: %d\n", KLLM_KERNEL_CANDIDATE_N);
+    return 0;
+}
+
 static int cmd_manifest(const char *arg, int json) {
     if (!arg || !*arg) {
         fprintf(stderr, "usage: kepler debug manifest DIR|FILE [--json]\n");
@@ -656,8 +720,10 @@ int debug_cmd(int argc, char **argv, const KeplerConfig *c, int json) {
     if (!strcmp(sub, "tuning") || !strcmp(sub, "gpu")) return cmd_tuning(json);
     if (!strcmp(sub, "formats") || !strcmp(sub, "format")) return cmd_formats(json);
     if (!strcmp(sub, "ops") || !strcmp(sub, "op")) return cmd_ops(json);
+    if (!strcmp(sub, "providers") || !strcmp(sub, "provider"))
+        return cmd_providers(json);
     if (!strcmp(sub, "manifest") || !strcmp(sub, "mf"))
         return cmd_manifest(argc > 1 ? argv[1] : NULL, json);
-    fprintf(stderr, "usage: kepler debug paths|config|agents|tuning|formats|ops|manifest [--json]\n");
+    fprintf(stderr, "usage: kepler debug paths|config|agents|tuning|formats|ops|providers|manifest [--json]\n");
     return 1;
 }
