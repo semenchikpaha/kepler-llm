@@ -23,8 +23,6 @@
 #include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,7 +32,6 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -505,114 +502,41 @@ static char *web_resolve_redirect(const char *base, const char *loc) {
 static int web_run(char *const argv[], int timeout_ms, char **out, int *code) {
     if (out) *out = NULL;
     if (code) *code = -1;
-    // Flush stdio before fork: a failed exec must not let the child inherit
-    // and flush the parent's buffered output into the capture pipe.
-    fflush(NULL);
-    int pfd[2];
-    if (pipe(pfd) != 0) return -1;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
+    KlProcessSpec spec = { 0 };
+    spec.argv = (const char *const *)argv;
+    spec.timeout_ms = timeout_ms;
+    spec.max_output = 16384;
+    spec.process_group = 1;
+    spec.cancel = agent_tools_interrupt_flag();
+    KlProcessResult res;
+    char perr[160] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) {
         return -1;
     }
-    if (pid == 0) {
-        setpgid(0, 0);
-        close(pfd[0]);
-        dup2(pfd[1], STDOUT_FILENO);
-        dup2(pfd[1], STDERR_FILENO);
-        if (pfd[1] > STDERR_FILENO) close(pfd[1]);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    close(pfd[1]);
-    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
-    WBuf b = {0};
-    long long deadline = kllm_mono_ms() + timeout_ms;
-    int status = 0, exited = 0, timed = 0, intr = 0, rfd = pfd[0];
-    volatile sig_atomic_t *flag = agent_tools_interrupt_flag();
-    while (!exited || rfd >= 0) {
-        if (!exited) {
-            pid_t wr = waitpid(pid, &status, WNOHANG);
-            if (wr == pid) exited = 1;
-        }
-        if (flag && *flag) { intr = 1; break; }
-        long long left = deadline - kllm_mono_ms();
-        if (left <= 0) { timed = 1; break; }
-        if (rfd >= 0) {
-            struct pollfd pf = { rfd, POLLIN, 0 };
-            int pr = poll(&pf, 1, left > 50 ? 50 : (int)left);
-            if (pr < 0 && errno != EINTR) break;
-            if (pr > 0 && (pf.revents & (POLLIN | POLLHUP | POLLERR))) {
-                for (;;) {
-                    char tmp[4096];
-                    ssize_t r = read(rfd, tmp, sizeof tmp);
-                    if (r > 0) {
-                        if (b.n < 16384) {
-                            size_t take = (size_t)r;
-                            if (take > 16384 - b.n) take = 16384 - b.n;
-                            wb_add(&b, tmp, take);
-                        }
-                        continue;
-                    }
-                    if (r == 0) {
-                        close(rfd);
-                        rfd = -1;
-                        break;
-                    }
-                    if (errno == EINTR) continue;
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    close(rfd);
-                    rfd = -1;
-                    break;
-                }
-            }
-        } else if (!exited) {
-            usleep(5 * 1000);
+    int exec_failed = !res.timed_out && !res.cancelled && res.exit_code == 127;
+    if (out) {
+        if (exec_failed) {
+            *out = strdup("");
+        } else {
+            *out = res.out ? res.out : strdup("");
+            if (*out) res.out = NULL;
         }
     }
-    if (rfd >= 0) {
-        for (;;) {
-            char tmp[4096];
-            ssize_t r = read(rfd, tmp, sizeof tmp);
-            if (r > 0) {
-                if (b.n < 16384) {
-                    size_t take = (size_t)r;
-                    if (take > 16384 - b.n) take = 16384 - b.n;
-                    wb_add(&b, tmp, take);
-                }
-                continue;
-            }
-            if (r < 0 && errno == EINTR) continue;
-            break;
-        }
-        close(rfd);
-    }
-    if (timed || intr) {
-        kill(-pid, SIGKILL);
-        waitpid(pid, &status, 0);
-        exited = 1;
-    } else if (!exited) {
-        pid_t wr = waitpid(pid, &status, 0);
-        if (wr == pid) exited = 1;
-    }
-    if (out) *out = wb_take(&b);
-    else wb_free(&b);
-    if (timed) {
+    int rc = -1;
+    if (res.timed_out) {
         if (code) *code = -2;
-        return -1;
-    }
-    if (intr) {
+        rc = -1;
+    } else if (res.cancelled) {
         if (code) *code = -3;
-        return -1;
+        rc = -1;
+    } else {
+        int ec = res.exit_code;
+        if (code) *code = ec;
+        rc = ec == 0 ? 0 : -1;
     }
-    if (!exited) return -1;
-    int ec = -1;
-    if (WIFEXITED(status)) ec = WEXITSTATUS(status);
-    else if (WIFSIGNALED(status)) ec = 128 + WTERMSIG(status);
-    if (code) *code = ec;
-    return ec == 0 ? 0 : -1;
+    kl_process_result_free(&res);
+    if (out && !*out) return -1;
+    return rc;
 }
 
 static void trim_tail(char *s) {
