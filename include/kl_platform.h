@@ -50,6 +50,35 @@ int kl_platform_self_exe(char *out, size_t cap);
 // directory).
 int kl_dir_create_p(const char *path, int mode, char *err, size_t cap);
 
+// ---- child processes ------------------------------------------------------
+// Run an argv program without a shell, capturing merged stdout+stderr.
+// `argv` is NULL-terminated (argv[0] required); `env_set` optionally lists
+// "KEY=VALUE" overrides applied on top of the inherited environment, and
+// `env_unset` lists variable names removed first. timeout_ms <= 0 waits
+// without a timeout; max_output == 0 keeps up to 128 KiB (extra bytes are
+// drained, not buffered). Returns 0 when the child was started and waited for
+// (inspect exit_code/timed_out), or -1 on infrastructure failure with a
+// concrete reason in err. A missing executable exits with code 127; a timeout
+// kills the child and reports exit_code 124 and timed_out = 1.
+typedef struct {
+    const char *const *argv;
+    const char *const *env_set;
+    const char *const *env_unset;
+    int timeout_ms;
+    size_t max_output;
+} KlProcessSpec;
+
+typedef struct {
+    int exit_code;
+    int timed_out;
+    char *out;
+    size_t out_len;
+} KlProcessResult;
+
+int  kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
+                            char *err, size_t cap);
+void kl_process_result_free(KlProcessResult *res);
+
 // ---- mutexes and condition variables -------------------------------------
 // Opaque synchronization primitives for cold/worker coordination. Timed waits
 // use the monotonic clock (same base as kl_mono_ms()); a deadline <= 0 waits

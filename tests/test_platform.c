@@ -178,6 +178,65 @@ int main(void) {
           "empty lock path fails with a concrete error");
     kl_file_unlock(NULL);
 
+    // Child-process seam: argv without shell, captured output, exit status,
+    // environment overrides/unset, timeout and missing executable.
+    {
+        const char *av_ok[] = { "/bin/sh", "-c", "printf out; exit 3", NULL };
+        KlProcessSpec ps = { 0 };
+        ps.argv = av_ok;
+        ps.timeout_ms = 3000;
+        KlProcessResult pr;
+        char perr[256] = "";
+        int rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.exit_code == 3 && !pr.timed_out && pr.out &&
+              !strcmp(pr.out, "out"),
+              "process capture returns output and exit status");
+        kl_process_result_free(&pr);
+
+        setenv("KEPLER_PROC_TEST", "leak", 1);
+        const char *av_env[] = {
+            "/bin/sh", "-c",
+            "printf '%s/%s/%s' \"$FOO\" \"${BAR-}\" \"${KEPLER_PROC_TEST-}\"",
+            NULL
+        };
+        const char *env_set[] = { "FOO=bar", "KEPLER_PROC_TEST=kept", NULL };
+        const char *env_unset[] = { "BAR", NULL };
+        ps.argv = av_env;
+        ps.env_set = env_set;
+        ps.env_unset = env_unset;
+        perr[0] = 0;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.exit_code == 0 && pr.out &&
+              !strcmp(pr.out, "bar//kept"),
+              "process capture applies env overrides and unsets");
+        kl_process_result_free(&pr);
+        unsetenv("KEPLER_PROC_TEST");
+        ps.env_set = NULL;
+        ps.env_unset = NULL;
+
+        const char *av_missing[] = { "definitely-no-such-kepler-exe", NULL };
+        ps.argv = av_missing;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.exit_code == 127,
+              "missing executable reports exit code 127");
+        kl_process_result_free(&pr);
+
+        const char *av_sleep[] = { "/bin/sh", "-c", "sleep 5", NULL };
+        ps.argv = av_sleep;
+        ps.timeout_ms = 120;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.timed_out == 1 && pr.exit_code == 124,
+              "process timeout kills the child and reports 124");
+        kl_process_result_free(&pr);
+
+        ps.argv = NULL;
+        ps.timeout_ms = 0;
+        check(kl_process_run_capture(&ps, &pr, perr, sizeof perr) == -1 &&
+              perr[0], "process capture rejects a missing argv");
+        kl_process_result_free(&pr);
+        kl_process_result_free(NULL);
+    }
+
     // Mutex/condvar seam: lock/unlock and a monotonic timed wait.
     KlMutex *mu = kl_mutex_new();
     KlCond *cv = kl_cond_new();

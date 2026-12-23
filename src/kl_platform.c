@@ -15,9 +15,12 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <limits.h>
@@ -551,3 +554,382 @@ void kl_cond_broadcast(KlCond *c) {
     if (c) pthread_cond_broadcast(&c->cv);
 }
 #endif
+
+#if defined(_WIN32)
+static int proc_env_listed(const char *name, size_t nlen,
+                           const char *const *list) {
+    if (!list) return 0;
+    for (int i = 0; list[i]; i++) {
+        const char *eq = strchr(list[i], '=');
+        size_t l = eq ? (size_t)(eq - list[i]) : strlen(list[i]);
+        if (l == nlen && !_strnicmp(list[i], name, nlen)) return 1;
+    }
+    return 0;
+}
+
+static char *build_env_block(const char *const *set, const char *const *unset) {
+    size_t cap = 4096, len = 0;
+    char *blk = malloc(cap);
+    if (!blk) return NULL;
+    LPCH env = GetEnvironmentStringsA();
+    if (!env) { free(blk); return NULL; }
+    for (LPCCH p = env; *p; p += strlen(p) + 1) {
+        size_t klen;
+        if (proc_env_listed(p, klen, unset) || proc_env_listed(p, klen, set))
+            continue;
+        size_t n = strlen(p) + 1;
+        if (len + n + 1 > cap) {
+            while (len + n + 1 > cap) cap *= 2;
+            char *nb = realloc(blk, cap);
+            if (!nb) { FreeEnvironmentStringsA(env); free(blk); return NULL; }
+            blk = nb;
+        }
+        memcpy(blk + len, p, n);
+        len += n;
+    }
+    FreeEnvironmentStringsA(env);
+    if (set) {
+        for (int i = 0; set[i]; i++) {
+            size_t n = strlen(set[i]) + 1;
+            if (len + n + 1 > cap) {
+                while (len + n + 1 > cap) cap *= 2;
+                char *nb = realloc(blk, cap);
+                if (!nb) { free(blk); return NULL; }
+                blk = nb;
+            }
+            memcpy(blk + len, set[i], n);
+            len += n;
+        }
+    }
+    blk[len++] = 0;
+    return blk;
+}
+
+static int proc_cmdline_append(char **buf, size_t *len, size_t *cap,
+                               const char *arg) {
+    size_t need = strlen(arg) * 2 + 4;
+    if (*len + need > *cap) {
+        size_t nc = *cap ? *cap * 2 : 256;
+        while (nc < *len + need) nc *= 2;
+        char *nb = realloc(*buf, nc);
+        if (!nb) return -1;
+        *buf = nb; *cap = nc;
+    }
+    if (*len) (*buf)[(*len)++] = ' ';
+    (*buf)[(*len)++] = '"';
+    for (const char *p = arg; *p; p++) {
+        if (*p == '"' || *p == '\\') (*buf)[(*len)++] = '\\';
+        (*buf)[(*len)++] = *p;
+    }
+    (*buf)[(*len)++] = '"';
+    (*buf)[*len] = 0;
+    return 0;
+}
+
+int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
+                           char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!spec || !res || !spec->argv || !spec->argv[0] || !*spec->argv[0]) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid process specification");
+        return -1;
+    }
+    memset(res, 0, sizeof *res);
+    res->exit_code = -1;
+    size_t maxout = spec->max_output ? spec->max_output : 128 * 1024;
+    char *cmd = NULL;
+    size_t cmdlen = 0, cmdcap = 0;
+    for (int i = 0; spec->argv[i]; i++)
+        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
+            free(cmd);
+            if (err && cap) snprintf(err, cap, "%s", "out of memory");
+            return -1;
+        }
+    char *envblk = (spec->env_set || spec->env_unset)
+        ? build_env_block(spec->env_set, spec->env_unset) : NULL;
+    HANDLE rd = NULL, wr = NULL, nul = INVALID_HANDLE_VALUE;
+    if (!CreatePipe(&rd, &wr, NULL, 0)) {
+        if (err && cap) snprintf(err, cap, "CreatePipe failed: %lu",
+                                 (unsigned long)GetLastError());
+        free(cmd); free(envblk);
+        return -1;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                      NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                             envblk, NULL, &si, &pi);
+    DWORD ce = ok ? 0 : GetLastError();
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    CloseHandle(wr);
+    free(cmd); free(envblk);
+    if (!ok) {
+        CloseHandle(rd);
+        if (err && cap) snprintf(err, cap, "CreateProcess failed: %lu",
+                                 (unsigned long)ce);
+        return -1;
+    }
+    res->out = malloc(maxout + 1);
+    if (!res->out) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(rd);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    DWORD wait_ms = spec->timeout_ms > 0 ? (DWORD)(spec->timeout_ms < 0 ? 0 : spec->timeout_ms) : INFINITE;
+    DWORD wr_rc = WaitForSingleObject(pi.hProcess, wait_ms);
+    if (wr_rc == WAIT_TIMEOUT) {
+        res->timed_out = 1;
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 1000);
+    }
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL)) break;
+        if (!avail) {
+            if (res->timed_out || WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+                if (!PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) || !avail) break;
+            } else {
+                Sleep(5);
+                continue;
+            }
+        }
+        char buf[4096];
+        DWORD want = avail < sizeof buf ? avail : (DWORD)sizeof buf;
+        DWORD got = 0;
+        if (!ReadFile(rd, buf, want, &got, NULL) || !got) break;
+        size_t keep = got;
+        if (res->out_len < maxout) {
+            size_t room = maxout - res->out_len;
+            if (keep > room) keep = room;
+            memcpy(res->out + res->out_len, buf, keep);
+            res->out_len += keep;
+        }
+    }
+    DWORD ec = 0;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    res->exit_code = res->timed_out ? 124 : (int)ec;
+    res->out[res->out_len] = 0;
+    CloseHandle(rd);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+#else
+extern char **environ;
+
+static char *proc_env_lookup(const char *const *list, const char *name,
+                             size_t nlen, int *found) {
+    *found = 0;
+    if (!list) return NULL;
+    for (int i = 0; list[i]; i++) {
+        const char *eq = strchr(list[i], '=');
+        size_t l = eq ? (size_t)(eq - list[i]) : strlen(list[i]);
+        if (l == nlen && !strncmp(list[i], name, nlen)) {
+            *found = 1;
+            return strdup(list[i]);
+        }
+    }
+    return NULL;
+}
+
+static int proc_env_name_in(const char *name, size_t nlen,
+                            const char *const *list) {
+    if (!list) return 0;
+    for (int i = 0; list[i]; i++) {
+        if (strlen(list[i]) == nlen && !strncmp(list[i], name, nlen)) return 1;
+    }
+    return 0;
+}
+
+static char **build_envp(const char *const *set, const char *const *unset) {
+    size_t n = 0, cap = 32;
+    char **envp = malloc(cap * sizeof *envp);
+    if (!envp) return NULL;
+    for (char **e = environ; e && *e; e++) {
+        const char *eq = strchr(*e, '=');
+        size_t klen = eq ? (size_t)(eq - *e) : strlen(*e);
+        if (proc_env_name_in(*e, klen, unset)) continue;
+        int overridden = 0;
+        if (set) {
+            for (int i = 0; set[i]; i++) {
+                const char *seq = strchr(set[i], '=');
+                size_t sl = seq ? (size_t)(seq - set[i]) : strlen(set[i]);
+                if (sl == klen && !strncmp(set[i], *e, klen)) {
+                    overridden = 1;
+                    break;
+                }
+            }
+        }
+        if (overridden) continue;
+        if (n + 2 >= cap) {
+            cap *= 2;
+            char **ne = realloc(envp, cap * sizeof *ne);
+            if (!ne) goto fail;
+            envp = ne;
+        }
+        envp[n] = strdup(*e);
+        if (!envp[n]) goto fail;
+        n++;
+    }
+    if (set) {
+        for (int i = 0; set[i]; i++) {
+            if (n + 2 >= cap) {
+                cap *= 2;
+                char **ne = realloc(envp, cap * sizeof *ne);
+                if (!ne) goto fail;
+                envp = ne;
+            }
+            envp[n] = strdup(set[i]);
+            if (!envp[n]) goto fail;
+            n++;
+        }
+    }
+    envp[n] = NULL;
+    return envp;
+fail:
+    for (size_t i = 0; i < n; i++) free(envp[i]);
+    free(envp);
+    return NULL;
+}
+
+int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
+                           char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!spec || !res || !spec->argv || !spec->argv[0] || !*spec->argv[0]) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid process specification");
+        return -1;
+    }
+    memset(res, 0, sizeof *res);
+    res->exit_code = -1;
+    size_t maxout = spec->max_output ? spec->max_output : 128 * 1024;
+    char **envp = (spec->env_set || spec->env_unset)
+        ? build_envp(spec->env_set, spec->env_unset) : NULL;
+    if ((spec->env_set || spec->env_unset) && !envp) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    res->out = malloc(maxout + 1);
+    if (!res->out) {
+        free(envp);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        if (err && cap) snprintf(err, cap, "pipe failed: %s", strerror(errno));
+        free(envp); free(res->out); res->out = NULL;
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (err && cap) snprintf(err, cap, "fork failed: %s", strerror(errno));
+        close(pfd[0]); close(pfd[1]);
+        free(envp); free(res->out); res->out = NULL;
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        int nullfd = open("/dev/null", O_RDONLY);
+        if (nullfd >= 0) { dup2(nullfd, STDIN_FILENO); close(nullfd); }
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        if (envp) environ = envp;
+        execvp(spec->argv[0], (char *const *)spec->argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    int fd = pfd[0];
+    int status = 0, done = 0;
+    long long deadline = spec->timeout_ms > 0
+        ? platform_mono_ms() + spec->timeout_ms : 0;
+    while (!done) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) done = 1;
+        else if (r < 0 && errno != EINTR) break;
+        if (fd >= 0) {
+            int wait = 50;
+            if (deadline) {
+                long long left = deadline - platform_mono_ms();
+                if (left <= 0 && !done) { res->timed_out = 1; break; }
+                if (left < wait) wait = (int)(left < 0 ? 0 : left);
+            }
+            struct pollfd p = { fd, POLLIN, 0 };
+            int pr = poll(&p, 1, wait);
+            if (pr > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                char buf[4096];
+                ssize_t n = read(fd, buf, sizeof buf);
+                if (n > 0) {
+                    size_t keep = (size_t)n;
+                    if (res->out_len < maxout) {
+                        size_t room = maxout - res->out_len;
+                        if (keep > room) keep = room;
+                        memcpy(res->out + res->out_len, buf, keep);
+                        res->out_len += keep;
+                    }
+                } else if (n == 0) {
+                    close(fd); fd = -1;
+                } else if (errno != EINTR && errno != EAGAIN &&
+                           errno != EWOULDBLOCK) {
+                    close(fd); fd = -1;
+                }
+            }
+        } else if (!done) {
+            if (deadline && platform_mono_ms() >= deadline) {
+                res->timed_out = 1;
+                break;
+            }
+            struct timespec ts = { 0, 10 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+    }
+    if (res->timed_out) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+    if (fd >= 0) {
+        for (;;) {
+            char buf[4096];
+            ssize_t n = read(fd, buf, sizeof buf);
+            if (n > 0) {
+                size_t keep = (size_t)n;
+                if (res->out_len < maxout) {
+                    size_t room = maxout - res->out_len;
+                    if (keep > room) keep = room;
+                    memcpy(res->out + res->out_len, buf, keep);
+                    res->out_len += keep;
+                }
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        close(fd);
+    }
+    res->out[res->out_len] = 0;
+    if (res->timed_out) res->exit_code = 124;
+    else if (WIFEXITED(status)) res->exit_code = WEXITSTATUS(status);
+    else res->exit_code = -1;
+    if (envp) {
+        for (char **e = envp; *e; e++) free(*e);
+        free(envp);
+    }
+    return 0;
+}
+#endif
+
+void kl_process_result_free(KlProcessResult *res) {
+    if (!res) return;
+    free(res->out);
+    memset(res, 0, sizeof *res);
+}
