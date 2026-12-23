@@ -184,6 +184,7 @@ kepler debug tuning        # профиль карты, оверлеи, PTX-па
 kepler debug formats       # контракты форматов весов, активаций и KV (--json)
 kepler debug ops           # контракты операций и покрытие ONNX-исполнителя (--json)
 kepler debug providers     # реализованные backend-провайдеры и их контракт (--json)
+kepler debug resolve OP FMT SM R W [KERNEL]  # проверка binding (--json)
 kepler debug manifest DIR  # проверка kepler.json по схеме ключей (--json)
 kepler debug paths --json
 kepler debug tuning --json

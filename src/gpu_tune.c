@@ -5,6 +5,7 @@
 #include "qfmt.h"
 #include "launch_plan.h"
 #include "kernel_manifest.h"
+#include "resolved_plan.h"
 #include "kl_platform.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -582,16 +583,15 @@ static int profile_parse_file(const char *path, ProfileOverlay *out,
                 }
             if (fmt == QF_NFMT) PROFILE_FAIL("unknown row fmt");
             const char *kp = jp_find_key(rp, "kernel");
-            const KernelCandidate *cand = kllm_kernel_default_candidate();
-            if (kp) {
-                char kname[48];
-                if (!jp_string_exact(kp, kname, sizeof kname))
-                    PROFILE_FAIL("invalid kernel candidate id");
-                cand = kllm_kernel_candidate(kname);
-                if (!cand)
-                    PROFILE_FAIL("unknown trusted kernel candidate");
-            }
-            if (!cand || !kllm_kernel_candidate_supports(cand, fmt, 0, R, W))
+            char kname[48] = "";
+            if (kp && !jp_string_exact(kp, kname, sizeof kname))
+                PROFILE_FAIL("invalid kernel candidate id");
+            KllmKernelBinding bind = { "gemv", kp ? kname : NULL, fmt, 0, R, W };
+            char berr[160];
+            if (kllm_binding_resolve(&bind, berr, sizeof berr) != 0)
+                PROFILE_FAIL(berr);
+            const KernelCandidate *cand = kllm_kernel_candidate(bind.kernel);
+            if (!cand)
                 PROFILE_FAIL("kernel candidate does not support this row");
             if (out->n_row >= PROFILE_OVERLAY_ROWS)
                 PROFILE_FAIL("too many rows");
@@ -898,23 +898,20 @@ static int cache_load_ex(const char *path, const GpuCacheIdentity *want,
             qfmt_t fmt = QF_NFMT;
             for (int i = 0; i < QF_NFMT; i++)
                 if (!strcmp(name, qf_name((qfmt_t)i))) { fmt = (qfmt_t)i; break; }
-            const KernelCandidate *cand = kllm_kernel_default_candidate();
-            int kernel_ok = 1;
             const char *kp = jp_find_key(obj, "kernel");
-            if (kp) {
-                char kname[48];
-                if (!jp_string_exact(kp, kname, sizeof kname)) {
-                    kernel_ok = 0;
-                } else {
-                    cand = kllm_kernel_candidate(kname);
-                    if (!cand) kernel_ok = 0;
+            char kname[48] = "";
+            int kernel_ok = 1;
+            if (kp && !jp_string_exact(kp, kname, sizeof kname))
+                kernel_ok = 0;
+            KllmKernelBinding bind = { "gemv", kp ? kname : NULL, fmt, 0, R, W };
+            if (fmt != QF_NFMT && kernel_ok &&
+                kllm_binding_resolve(&bind, NULL, 0) == 0) {
+                const KernelCandidate *cand = kllm_kernel_candidate(bind.kernel);
+                if (cand) {
+                    pend[npend].f = fmt; pend[npend].M = M; pend[npend].K = K;
+                    pend[npend].R = R; pend[npend].W = W;
+                    pend[npend].cand = cand; npend++;
                 }
-            }
-            if (fmt != QF_NFMT && kernel_ok && cand &&
-                kllm_kernel_candidate_supports(cand, fmt, 0, R, W)) {
-                pend[npend].f = fmt; pend[npend].M = M; pend[npend].K = K;
-                pend[npend].R = R; pend[npend].W = W;
-                pend[npend].cand = cand; npend++;
             }
         }
         p = jp_ws(end);

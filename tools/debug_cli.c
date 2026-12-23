@@ -9,6 +9,7 @@
 #include "model_dir.h"
 #include "kl_platform.h"
 #include "device_provider.h"
+#include "resolved_plan.h"
 #include "kernel_manifest.h"
 #include "kl_util.h"
 #include "session_log.h"
@@ -617,6 +618,51 @@ static int cmd_providers(int json) {
     return 0;
 }
 
+static int cmd_resolve(int argc, char **argv, int json) {
+    if (argc < 5) {
+        fprintf(stderr, "usage: kepler debug resolve OP FMT SM R W [KERNEL] [--json]\n");
+        return 1;
+    }
+    qfmt_t fmt = QF_NFMT;
+    for (int i = 0; i < QF_NFMT; i++)
+        if (!strcmp(argv[1], qf_name((qfmt_t)i))) { fmt = (qfmt_t)i; break; }
+    int sm = atoi(argv[2]), R = atoi(argv[3]), W = atoi(argv[4]);
+    KllmKernelBinding b = {
+        argv[0], argc > 5 ? argv[5] : NULL, fmt, sm, R, W
+    };
+    char err[256] = "";
+    int ok = kllm_binding_resolve(&b, err, sizeof err) == 0;
+    const KernelCandidate *cand = ok ? kllm_kernel_candidate(b.kernel) : NULL;
+    if (json) {
+        fputs("{\"ok\":", stdout);
+        fputs(ok ? "true" : "false", stdout);
+        fputs(",\"op\":", stdout);
+        json_str(stdout, argv[0]);
+        if (!ok) {
+            fputs(",\"error\":", stdout);
+            json_str(stdout, err);
+            fputs("}\n", stdout);
+            return 1;
+        }
+        fputs(",\"fmt\":", stdout);
+        json_str(stdout, qf_name(fmt));
+        printf(",\"sm\":%d,\"R\":%d,\"W\":%d,\"kernel\":", sm, R, W);
+        json_str(stdout, b.kernel);
+        fputs(",\"provider\":", stdout);
+        json_str(stdout, cand ? cand->provider : "");
+        fputs("}\n", stdout);
+        return 0;
+    }
+    if (!ok) {
+        printf("resolve: %s\n", err);
+        return 1;
+    }
+    printf("resolve: %s %s sm_%d R=%d W=%d -> %s (provider %s)\n",
+           argv[0], qf_name(fmt), sm, R, W, b.kernel,
+           cand ? cand->provider : "?");
+    return 0;
+}
+
 static int cmd_manifest(const char *arg, int json) {
     if (!arg || !*arg) {
         fprintf(stderr, "usage: kepler debug manifest DIR|FILE [--json]\n");
@@ -722,8 +768,10 @@ int debug_cmd(int argc, char **argv, const KeplerConfig *c, int json) {
     if (!strcmp(sub, "ops") || !strcmp(sub, "op")) return cmd_ops(json);
     if (!strcmp(sub, "providers") || !strcmp(sub, "provider"))
         return cmd_providers(json);
+    if (!strcmp(sub, "resolve") || !strcmp(sub, "bind"))
+        return cmd_resolve(argc - 1, argv + 1, json);
     if (!strcmp(sub, "manifest") || !strcmp(sub, "mf"))
         return cmd_manifest(argc > 1 ? argv[1] : NULL, json);
-    fprintf(stderr, "usage: kepler debug paths|config|agents|tuning|formats|ops|providers|manifest [--json]\n");
+    fprintf(stderr, "usage: kepler debug paths|config|agents|tuning|formats|ops|providers|resolve|manifest [--json]\n");
     return 1;
 }

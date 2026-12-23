@@ -153,6 +153,20 @@ int main(void) {
        "debug providers prints a plain summary");
     free(out);
 
+    snprintf(cmd, sizeof cmd, "%s debug resolve gemv Q6_K 30 4 4 --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"ok\":true") &&
+       strstr(out, "\"kernel\":\"ptx-gemv\"") &&
+       strstr(out, "\"provider\":\"native_ptx\""),
+       "debug resolve --json binds op/fmt/sm/R/W to a trusted kernel");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug resolve gemv Q6_K 30 99 4", bin);
+    out = run(cmd, &rc);
+    ok(rc != 0 && out && strstr(out, "does not support"),
+       "debug resolve rejects an unsupported binding");
+    free(out);
+
     snprintf(cmd, sizeof cmd, "%s debug manifest %s --json", bin, mdir);
         out = run(cmd, &rc);
         ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"loaded\":true") &&
