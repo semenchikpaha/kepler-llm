@@ -288,6 +288,19 @@ int main(void) {
               "process timeout kills the child and reports 124");
         kl_process_result_free(&pr);
 
+        const char *av_err[] = {
+            "/bin/sh", "-c", "printf out; printf err >&2", NULL
+        };
+        ps.argv = av_err;
+        ps.timeout_ms = 3000;
+        ps.discard_stderr = 1;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.exit_code == 0 && pr.out &&
+              !strcmp(pr.out, "out"),
+              "process capture can discard stderr instead of merging it");
+        kl_process_result_free(&pr);
+        ps.discard_stderr = 0;
+
         const char *av_big[] = {
             "/bin/sh", "-c", "i=0; while [ $i -lt 50 ]; do printf 1234567890; i=$((i+1)); done",
             NULL

@@ -88,7 +88,9 @@ void kl_dir_list_free(KlDirList *list);
 // (POSIX setsid-like child group; Windows CREATE_NEW_PROCESS_GROUP) so a
 // timeout or cancel also terminates descendants where the platform supports
 // it; `cancel` points to a frontend flag that is polled while waiting (a
-// non-zero value kills the child and sets cancelled = 1, exit_code = 130).
+// non-zero value kills the child and sets cancelled = 1, exit_code = 130);
+// `discard_stderr` sends stderr to the null device instead of merging it into
+// `out` (useful when stdout is data and stderr is diagnostics).
 typedef struct {
     const char *const *argv;
     const char *const *env_set;
@@ -97,6 +99,7 @@ typedef struct {
     size_t max_output;
     int process_group;
     const volatile sig_atomic_t *cancel;
+    int discard_stderr;
 } KlProcessSpec;
 
 typedef struct {

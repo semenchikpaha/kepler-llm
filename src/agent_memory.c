@@ -20,8 +20,6 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,7 +27,6 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1293,115 +1290,33 @@ static int vec_sync(const MemList *keep, const char *drop_scope,
 }
 
 // Run curl with a hard deadline and bounded stdout capture (stderr and stdin
-// go to /dev/null); its process group is killed on timeout or overflow.
+// go to /dev/null); its process group is killed on timeout.
 static int embed_run_curl(char *const argv[], int timeout_ms, char **out,
                           size_t *outlen) {
     *out = NULL;
     *outlen = 0;
-    fflush(NULL);
-    int pfd[2];
-    if (pipe(pfd) != 0) return -1;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
+    KlProcessSpec spec = { 0 };
+    spec.argv = (const char *const *)argv;
+    spec.timeout_ms = timeout_ms;
+    spec.max_output = MEM_VEC_RESP_MAX;
+    spec.process_group = 1;
+    spec.discard_stderr = 1;
+    KlProcessResult res;
+    char err[160] = "";
+    if (kl_process_run_capture(&spec, &res, err, sizeof err) != 0) return -1;
+    if (res.cancelled || res.timed_out || res.truncated ||
+        res.exit_code != 0) {
+        kl_process_result_free(&res);
         return -1;
     }
-    if (pid == 0) {
-        setpgid(0, 0);
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
-        dup2(pfd[1], STDOUT_FILENO);
-        close(pfd[0]);
-        if (pfd[1] > STDOUT_FILENO) close(pfd[1]);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    close(pfd[1]);
-    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
-    KlBuf b = {0};
-    int status = 0, exited = 0, timed = 0, too_big = 0;
-    int rfd = pfd[0];
-    long long deadline = kl_mono_ms() + timeout_ms;
-    while ((!exited || rfd >= 0) && !too_big) {
-        if (!exited) {
-            pid_t wr = waitpid(pid, &status, WNOHANG);
-            if (wr == pid) exited = 1;
-            else if (wr < 0 && errno != EINTR) {
-                timed = 1;
-                break;
-            }
-        }
-        long long left = deadline - kl_mono_ms();
-        if (left <= 0) {
-            timed = 1;
-            break;
-        }
-        if (rfd >= 0) {
-            struct pollfd pf = { rfd, POLLIN, 0 };
-            int pr = poll(&pf, 1, left > 50 ? 50 : (int)left);
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                timed = 1;
-                break;
-            }
-            if (pr > 0 && (pf.revents & (POLLIN | POLLHUP | POLLERR))) {
-                for (;;) {
-                    char tmp[8192];
-                    ssize_t r = read(rfd, tmp, sizeof tmp);
-                    if (r > 0) {
-                        if (b.n + (size_t)r > MEM_VEC_RESP_MAX ||
-                            kl_buf_add(&b, tmp, (size_t)r) != 0) {
-                            too_big = 1;
-                            break;
-                        }
-                        continue;
-                    }
-                    if (r == 0) {
-                        close(rfd);
-                        rfd = -1;
-                        break;
-                    }
-                    if (errno == EINTR) continue;
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    close(rfd);
-                    rfd = -1;
-                    break;
-                }
-            }
-        } else if (!exited) {
-            usleep(2 * 1000);
-        }
-    }
-    if (timed || too_big) {
-        kill(-pid, SIGKILL);
-        if (!exited) waitpid(pid, &status, 0);
-        if (rfd >= 0) close(rfd);
-        kl_buf_free(&b);
+    *out = res.out ? res.out : strdup("");
+    if (!*out) {
+        kl_process_result_free(&res);
         return -1;
     }
-    if (rfd >= 0) close(rfd);
-    if (!exited && waitpid(pid, &status, 0) != pid) {
-        kl_buf_free(&b);
-        return -1;
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        kl_buf_free(&b);
-        return -1;
-    }
-    if (!b.p) {
-        *out = strdup("");
-        if (!*out) return -1;
-        *outlen = 0;
-        return 0;
-    }
-    *out = b.p;
-    *outlen = b.n;
+    res.out = NULL;
+    *outlen = res.out_len;
+    kl_process_result_free(&res);
     return 0;
 }
 

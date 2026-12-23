@@ -1455,6 +1455,11 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE errnul = INVALID_HANDLE_VALUE;
+    if (spec->discard_stderr)
+        errnul = CreateFileA("NUL", GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
@@ -1463,13 +1468,14 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = nul;
     si.hStdOutput = wr;
-    si.hStdError = wr;
+    si.hStdError = errnul != INVALID_HANDLE_VALUE ? errnul : wr;
     DWORD flags = CREATE_NO_WINDOW |
         (spec->process_group ? CREATE_NEW_PROCESS_GROUP : 0);
     BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, flags,
                              envblk, NULL, &si, &pi);
     DWORD ce = ok ? 0 : GetLastError();
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (errnul != INVALID_HANDLE_VALUE) CloseHandle(errnul);
     CloseHandle(wr);
     free(cmd); free(envblk);
     if (!ok) {
@@ -1837,10 +1843,14 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     if (pid == 0) {
         if (spec->process_group) setpgid(0, 0);
         close(pfd[0]);
-        int nullfd = open("/dev/null", O_RDONLY);
-        if (nullfd >= 0) { dup2(nullfd, STDIN_FILENO); close(nullfd); }
+        int nullfd = open("/dev/null", O_RDWR);
+        if (nullfd >= 0) dup2(nullfd, STDIN_FILENO);
         dup2(pfd[1], STDOUT_FILENO);
-        dup2(pfd[1], STDERR_FILENO);
+        if (spec->discard_stderr && nullfd >= 0)
+            dup2(nullfd, STDERR_FILENO);
+        else
+            dup2(pfd[1], STDERR_FILENO);
+        if (nullfd >= 0) close(nullfd);
         if (pfd[1] > STDERR_FILENO) close(pfd[1]);
         if (envp) environ = envp;
         execvp(spec->argv[0], (char *const *)spec->argv);
