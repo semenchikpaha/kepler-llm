@@ -515,23 +515,21 @@ static int write_planner_file(const char *path, const char *data, size_t len) {
 }
 
 static int open_planner_file(const char *path, char **err) {
-    pid_t pid = fork();
-    if (pid < 0) {
-        if (err) *err = kl_asprintf("ERROR: cannot fork to open planner: %s.",
-                                    strerror(errno));
-        return -1;
-    }
-    if (pid == 0) {
-        char *av[] = { "xdg-open", (char *)path, NULL };
-        execvp(av[0], av);
-        _exit(127);
-    }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    const char *av[] = { "xdg-open", path, NULL };
+    KlProcessSpec spec = { 0 };
+    spec.argv = av;
+    spec.max_output = 1;
+    spec.process_group = 1;
+    spec.discard_stderr = 1;
+    KlProcessResult res = { 0 };
+    char perr[128] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0 ||
+        res.exit_code != 0) {
+        kl_process_result_free(&res);
         if (err) *err = kl_asprintf("ERROR: xdg-open could not open %s.", path);
         return -1;
     }
+    kl_process_result_free(&res);
     return 0;
 }
 
