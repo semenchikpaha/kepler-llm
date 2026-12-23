@@ -158,12 +158,12 @@ static void unregister_client(EngineServer *s, int fd) {
 static int relay_stream(EngineServer *s, WSlot *slot, int cfd,
                         uint32_t client_req, uint32_t wid,
                         char *err, size_t errcap) {
-    int wfd = engine_client_fd(slot->proc->client);
+    KlSocket wfd = engine_client_fd(slot->proc->client);
     int streaming = 0;
     int client_dead = 0;
     for (;;) {
         struct pollfd pf[2] = {
-            { .fd = wfd, .events = POLLIN },
+            { .fd = (int)wfd, .events = POLLIN },
             { .fd = cfd, .events = POLLIN },
         };
         int nfds = client_dead ? 1 : 2;
@@ -262,7 +262,7 @@ static int route_request(EngineServer *s, WSlot *slot, int sid, int cfd,
     }
     uint32_t wid = ++slot->next_wid;
     if (wid == 0) wid = ++slot->next_wid;
-    int wfd = engine_client_fd(slot->proc->client);
+    KlSocket wfd = engine_client_fd(slot->proc->client);
     // The worker echoes the id it was given; the client's id is restored while
     // relaying, so ids never collide across clients sharing a worker.
     if (erpc_write_frame(wfd, h->type, 0, wid, body, h->payload_len,

@@ -30,7 +30,7 @@ typedef struct {
 } WParked;
 
 typedef struct {
-    int      fd;
+    KlSocket fd;
     RtModel *model;
     Runtime *rt;          // current session, NULL when none
     WSession *sess;
@@ -687,7 +687,7 @@ static int handle(Worker *w, const ErpcHeader *h, ErpcReader *r,
     }
 }
 
-int engine_worker_serve(int fd, char *err, size_t errcap) {
+int engine_worker_serve(KlSocket fd, char *err, size_t errcap) {
     if (err && errcap) err[0] = 0;
     if (fd < 0) {
         if (err && errcap) snprintf(err, errcap, "engine_worker: bad fd");

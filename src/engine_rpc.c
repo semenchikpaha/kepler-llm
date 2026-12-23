@@ -1,11 +1,9 @@
 // engine_rpc.c — length-prefixed, endian-stable worker transport framing.
 #include "engine_rpc.h"
 
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static void set_err(char *err, size_t cap, const char *msg) {
     if (err && cap) snprintf(err, cap, "%s", msg);
@@ -88,16 +86,16 @@ int erpc_decode_header(const unsigned char in[ERPC_HEADER_BYTES], ErpcHeader *ou
 
 // 1 = complete, 0 = EOF, -1 = error. `*got` reports how many bytes arrived
 // so callers can tell clean EOF from a truncated header/payload.
-static int read_exact(int fd, void *buf, size_t n, size_t *got, char *err,
-                      size_t errcap) {
+static int read_exact(KlSocket fd, void *buf, size_t n, size_t *got,
+                      char *err, size_t errcap) {
     unsigned char *p = buf;
     size_t have = 0;
     while (have < n) {
-        ssize_t r = read(fd, p + have, n - have);
+        char rerr[160] = "";
+        long r = kl_socket_read(fd, p + have, n - have, rerr, sizeof rerr);
         if (r < 0) {
-            if (errno == EINTR) continue;
             if (err && errcap)
-                snprintf(err, errcap, "erpc: read failed: %s", strerror(errno));
+                snprintf(err, errcap, "erpc: read failed: %s", rerr);
             *got = have;
             return -1;
         }
@@ -108,15 +106,15 @@ static int read_exact(int fd, void *buf, size_t n, size_t *got, char *err,
     return have == n ? 1 : 0;
 }
 
-static int write_all(int fd, const unsigned char *p, size_t n, char *err,
+static int write_all(KlSocket fd, const unsigned char *p, size_t n, char *err,
                      size_t errcap) {
     size_t sent = 0;
     while (sent < n) {
-        ssize_t w = write(fd, p + sent, n - sent);
+        char werr[160] = "";
+        long w = kl_socket_write(fd, p + sent, n - sent, werr, sizeof werr);
         if (w < 0) {
-            if (errno == EINTR) continue;
             if (err && errcap)
-                snprintf(err, errcap, "erpc: write failed: %s", strerror(errno));
+                snprintf(err, errcap, "erpc: write failed: %s", werr);
             return -1;
         }
         if (w == 0) {
@@ -128,7 +126,7 @@ static int write_all(int fd, const unsigned char *p, size_t n, char *err,
     return 0;
 }
 
-int erpc_write_frame(int fd, uint16_t type, uint32_t flags, uint32_t request_id,
+int erpc_write_frame(KlSocket fd, uint16_t type, uint32_t flags, uint32_t request_id,
                      const void *payload, uint32_t payload_len,
                      char *err, size_t errcap) {
     if (err && errcap) err[0] = 0;
@@ -157,7 +155,7 @@ int erpc_write_frame(int fd, uint16_t type, uint32_t flags, uint32_t request_id,
     return 0;
 }
 
-int erpc_read_frame(int fd, ErpcHeader *out, void **payload,
+int erpc_read_frame(KlSocket fd, ErpcHeader *out, void **payload,
                     char *err, size_t errcap) {
     if (err && errcap) err[0] = 0;
     if (!out || !payload) {

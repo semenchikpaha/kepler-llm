@@ -11,6 +11,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "kl_platform.h"
 #include "sampler.h"
 #ifndef ERPC_DEFAULT_SESSION
 #define ERPC_DEFAULT_SESSION 1u
@@ -27,15 +28,16 @@ typedef struct {
 
 // Adopt an already-connected stream. On success the client owns `fd` (closing
 // the client closes it). Returns NULL on allocation failure.
-EngineClient *engine_client_new(int fd);
+EngineClient *engine_client_new(KlSocket fd);
 
 // Connect to a Unix-domain socket, retrying every 20 ms until `timeout_ms`
 // elapses (a freshly spawned worker may not have bound the socket yet).
 EngineClient *engine_client_connect(const char *path, int timeout_ms,
                                     char *err, size_t errcap);
 void          engine_client_close(EngineClient *c);
-// The underlying descriptor, for poll(2) based callers; -1 when closed.
-int           engine_client_fd(const EngineClient *c);
+// The underlying endpoint, for poll(2) based callers; KL_SOCKET_INVALID when
+// closed.
+KlSocket      engine_client_fd(const EngineClient *c);
 
 // All calls return 0 on success and -1 on failure with a human-readable
 // message in `err`. Server-side command errors leave the connection usable.

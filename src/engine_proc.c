@@ -17,7 +17,7 @@ static void set_err(char *err, size_t cap, const char *msg) {
 }
 
 static int ping_once(EngineClient *c, int timeout_ms, char *err, size_t errcap) {
-    int fd = engine_client_fd(c);
+    KlSocket fd = engine_client_fd(c);
     if (fd < 0) {
         set_err(err, errcap, "engine_proc: worker connection is closed");
         return -1;

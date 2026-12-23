@@ -284,6 +284,61 @@ int main(void) {
         kl_process_result_free(NULL);
     }
 
+    // Stream-socket seam: stale-path cleanup, listen/accept/connect, I/O and
+    // concrete errors for a missing endpoint or an overlong path.
+    {
+        char spath[256];
+        snprintf(spath, sizeof spath, "/tmp/kepler-sock-test-%ld.sock",
+                 (long)getpid());
+        unlink(spath);
+        FILE *sf = fopen(spath, "wb");
+        if (sf) fclose(sf);
+        KlSocket ls = KL_SOCKET_INVALID, cs = KL_SOCKET_INVALID;
+        KlSocket as = KL_SOCKET_INVALID;
+        char serr[256] = "";
+        int rc = kl_socket_local_listen(&ls, spath, 4, serr, sizeof serr);
+        check(rc == 0 && ls != KL_SOCKET_INVALID,
+              "local socket listen replaces a stale path and binds");
+        rc = kl_socket_local_connect(&cs, spath, 500, serr, sizeof serr);
+        check(rc == 0 && cs != KL_SOCKET_INVALID,
+              "local socket connect reaches the listener");
+        rc = kl_socket_accept(ls, &as, serr, sizeof serr);
+        check(rc == 0 && as != KL_SOCKET_INVALID,
+              "local socket accept returns a connected endpoint");
+        check(kl_socket_write(cs, "ping", 4, serr, sizeof serr) == 4,
+              "socket write transfers the payload");
+        char sbuf[16] = "";
+        check(kl_socket_read(as, sbuf, sizeof sbuf, serr, sizeof serr) == 4 &&
+              !memcmp(sbuf, "ping", 4),
+              "socket read receives the payload");
+        check(kl_socket_shutdown(cs) == 0, "socket shutdown succeeds");
+        check(kl_socket_read(as, sbuf, sizeof sbuf, serr, sizeof serr) == 0,
+              "socket read reports clean EOF after peer shutdown");
+        kl_socket_close(cs); kl_socket_close(as); kl_socket_close(ls);
+        unlink(spath);
+
+        serr[0] = 0;
+        check(kl_socket_local_connect(&cs, spath, 0, serr, sizeof serr) == -1 &&
+              serr[0], "connect to a missing socket reports a concrete error");
+        char longpath[300];
+        memset(longpath, 'x', sizeof longpath - 1);
+        longpath[sizeof longpath - 1] = 0;
+        serr[0] = 0;
+        check(kl_socket_local_listen(&ls, longpath, 4, serr, sizeof serr) == -1 &&
+              serr[0], "listen rejects an overlong socket path");
+        serr[0] = 0;
+        check(kl_socket_accept(KL_SOCKET_INVALID, &as, serr, sizeof serr) == -1 &&
+              serr[0], "accept rejects an invalid listener");
+        serr[0] = 0;
+        check(kl_socket_read(KL_SOCKET_INVALID, sbuf, 1, serr, sizeof serr) == -1 &&
+              serr[0] && kl_socket_write(KL_SOCKET_INVALID, "x", 1, serr,
+                                         sizeof serr) == -1,
+              "socket I/O rejects an invalid endpoint");
+        check(kl_socket_shutdown(KL_SOCKET_INVALID) == -1,
+              "shutdown rejects an invalid endpoint");
+        kl_socket_close(KL_SOCKET_INVALID);
+    }
+
     // Thread seam: start, idempotent join, handle free and bad arguments.
     {
         int value = 0;

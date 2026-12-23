@@ -7,6 +7,9 @@
 #include <string.h>
 
 #if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <afunix.h>
 #include <windows.h>
 #include <direct.h>
 #include <io.h>
@@ -20,11 +23,15 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <limits.h>
+
+static long long platform_mono_ms(void);
 #endif
 
 const char *kl_platform_name(void) {
@@ -440,6 +447,315 @@ int kl_dir_create_p(const char *path, int mode, char *err, size_t cap) {
     free(tmp);
     return 0;
 }
+
+// ---- stream sockets -------------------------------------------------------
+#if defined(_WIN32)
+static int socket_ensure_init(char *err, size_t cap) {
+    static LONG state = 0; // 0 = not started, 1 = ready, -1 = failed
+    LONG cur = InterlockedCompareExchange(&state, 0, 0);
+    if (cur == 1) return 0;
+    if (cur == -1) {
+        if (err && cap) snprintf(err, cap, "Winsock initialization failed");
+        return -1;
+    }
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        InterlockedExchange(&state, -1);
+        if (err && cap) snprintf(err, cap, "WSAStartup failed");
+        return -1;
+    }
+    InterlockedExchange(&state, 1);
+    return 0;
+}
+
+static void socket_set_err(char *err, size_t cap, const char *what) {
+    if (err && cap)
+        snprintf(err, cap, "%s failed: %lu", what,
+                 (unsigned long)WSAGetLastError());
+}
+
+int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
+                            char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid connect arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    if (socket_ensure_init(err, cap)) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) {
+        if (err && cap) snprintf(err, cap, "socket path too long: %s", path);
+        return -1;
+    }
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    unsigned long long start = GetTickCount64();
+    for (;;) {
+        SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (s == INVALID_SOCKET) {
+            socket_set_err(err, cap, "socket");
+            return -1;
+        }
+        if (connect(s, (struct sockaddr *)&sa, sizeof sa) == 0) {
+            *out = (KlSocket)s;
+            return 0;
+        }
+        int e = WSAGetLastError();
+        closesocket(s);
+        unsigned long long elapsed = GetTickCount64() - start;
+        if (timeout_ms <= 0 || elapsed >= (unsigned long long)timeout_ms) {
+            if (err && cap)
+                snprintf(err, cap, "connect %s failed: %d", path, e);
+            return -1;
+        }
+        Sleep(20);
+    }
+}
+
+int kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
+                           char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid listen arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    if (socket_ensure_init(err, cap)) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) {
+        if (err && cap) snprintf(err, cap, "socket path too long: %s", path);
+        return -1;
+    }
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    DeleteFileA(path);
+    SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) {
+        socket_set_err(err, cap, "socket");
+        return -1;
+    }
+    if (bind(s, (struct sockaddr *)&sa, sizeof sa) != 0 ||
+        listen(s, backlog > 0 ? backlog : 16) != 0) {
+        socket_set_err(err, cap, "bind/listen");
+        closesocket(s);
+        return -1;
+    }
+    *out = (KlSocket)s;
+    return 0;
+}
+
+int kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || listener == KL_SOCKET_INVALID) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid accept arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    for (;;) {
+        SOCKET s = accept((SOCKET)listener, NULL, NULL);
+        if (s != INVALID_SOCKET) {
+            *out = (KlSocket)s;
+            return 0;
+        }
+        if (WSAGetLastError() == WSAEINTR) continue;
+        socket_set_err(err, cap, "accept");
+        return -1;
+    }
+}
+
+long kl_socket_read(KlSocket s, void *buf, size_t n, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID || (!buf && n)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket read arguments");
+        return -1;
+    }
+    if (n == 0) return 0;
+    if (n > (size_t)INT_MAX) n = (size_t)INT_MAX;
+    for (;;) {
+        int r = recv((SOCKET)s, (char *)buf, (int)n, 0);
+        if (r > 0) return (long)r;
+        if (r == 0) return 0;
+        int e = WSAGetLastError();
+        if (e == WSAEINTR) continue;
+        if (err && cap) snprintf(err, cap, "socket read failed: %d", e);
+        return -1;
+    }
+}
+
+long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
+                     size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID || (!buf && n)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket write arguments");
+        return -1;
+    }
+    if (n == 0) return 0;
+    if (n > (size_t)INT_MAX) n = (size_t)INT_MAX;
+    for (;;) {
+        int r = send((SOCKET)s, (const char *)buf, (int)n, 0);
+        if (r > 0) return (long)r;
+        if (r == 0) {
+            if (err && cap) snprintf(err, cap, "%s", "socket write returned zero");
+            return -1;
+        }
+        int e = WSAGetLastError();
+        if (e == WSAEINTR) continue;
+        if (err && cap) snprintf(err, cap, "socket write failed: %d", e);
+        return -1;
+    }
+}
+
+int kl_socket_shutdown(KlSocket s) {
+    if (s == KL_SOCKET_INVALID) return -1;
+    return shutdown((SOCKET)s, SD_BOTH) == 0 ? 0 : -1;
+}
+
+void kl_socket_close(KlSocket s) {
+    if (s != KL_SOCKET_INVALID) closesocket((SOCKET)s);
+}
+#else
+int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
+                            char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid connect arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) {
+        if (err && cap) snprintf(err, cap, "socket path too long: %s", path);
+        return -1;
+    }
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    long long start = platform_mono_ms();
+    for (;;) {
+        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) {
+            if (err && cap) snprintf(err, cap, "socket failed: %s",
+                                     strerror(errno));
+            return -1;
+        }
+        if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) {
+            *out = (KlSocket)fd;
+            return 0;
+        }
+        int e = errno;
+        close(fd);
+        long long elapsed = platform_mono_ms() - start;
+        if (timeout_ms <= 0 || elapsed >= timeout_ms) {
+            if (err && cap)
+                snprintf(err, cap, "connect %s: %s", path, strerror(e));
+            return -1;
+        }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+}
+
+int kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
+                           char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid listen arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) {
+        if (err && cap) snprintf(err, cap, "socket path too long: %s", path);
+        return -1;
+    }
+    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (err && cap) snprintf(err, cap, "socket failed: %s", strerror(errno));
+        return -1;
+    }
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0 ||
+        listen(fd, backlog > 0 ? backlog : 16) != 0) {
+        int e = errno;
+        close(fd);
+        unlink(path);
+        if (err && cap) snprintf(err, cap, "bind %s: %s", path, strerror(e));
+        return -1;
+    }
+    (void)chmod(path, 0600);
+    *out = (KlSocket)fd;
+    return 0;
+}
+
+int kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || listener == KL_SOCKET_INVALID) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid accept arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    for (;;) {
+        int fd = accept((int)listener, NULL, NULL);
+        if (fd >= 0) {
+            *out = (KlSocket)fd;
+            return 0;
+        }
+        if (errno == EINTR) continue;
+        if (err && cap) snprintf(err, cap, "accept failed: %s", strerror(errno));
+        return -1;
+    }
+}
+
+long kl_socket_read(KlSocket s, void *buf, size_t n, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID || (!buf && n)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket read arguments");
+        return -1;
+    }
+    if (n == 0) return 0;
+    for (;;) {
+        ssize_t r = read((int)s, buf, n);
+        if (r >= 0) return (long)r;
+        if (errno == EINTR) continue;
+        if (err && cap) snprintf(err, cap, "socket read failed: %s",
+                                 strerror(errno));
+        return -1;
+    }
+}
+
+long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
+                     size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID || (!buf && n)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket write arguments");
+        return -1;
+    }
+    if (n == 0) return 0;
+    for (;;) {
+        ssize_t r = write((int)s, buf, n);
+        if (r >= 0) return (long)r;
+        if (errno == EINTR) continue;
+        if (err && cap) snprintf(err, cap, "socket write failed: %s",
+                                 strerror(errno));
+        return -1;
+    }
+}
+
+int kl_socket_shutdown(KlSocket s) {
+    if (s == KL_SOCKET_INVALID) return -1;
+    return shutdown((int)s, SHUT_RDWR) == 0 ? 0 : -1;
+}
+
+void kl_socket_close(KlSocket s) {
+    if (s != KL_SOCKET_INVALID) close((int)s);
+}
+#endif
 
 // ---- threads --------------------------------------------------------------
 #if defined(_WIN32)

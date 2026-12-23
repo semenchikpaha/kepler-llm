@@ -10,6 +10,7 @@
 #define KLLM_KL_PLATFORM_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 
 // "windows", "linux", "macos" or "unknown".
@@ -94,6 +95,34 @@ typedef struct {
 int  kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
                             char *err, size_t cap);
 void kl_process_result_free(KlProcessResult *res);
+
+// ---- stream sockets -------------------------------------------------------
+// Local (Unix-domain) stream endpoints for the engine transport. KlSocket is
+// a POSIX file descriptor or a Windows SOCKET; KL_SOCKET_INVALID is closed.
+// kl_socket_local_connect retries every 20 ms until timeout_ms elapses (a
+// freshly spawned worker may not have bound yet); timeout_ms <= 0 makes one
+// attempt. kl_socket_local_listen removes a stale path and binds with 0600
+// permissions where the platform supports them. read/write retry EINTR and
+// return the transferred byte count, 0 for clean EOF on read, or -1 with a
+// concrete reason in err.
+#if defined(_WIN32)
+typedef uintptr_t KlSocket;
+#define KL_SOCKET_INVALID ((KlSocket)~(uintptr_t)0)
+#else
+typedef int KlSocket;
+#define KL_SOCKET_INVALID ((KlSocket)-1)
+#endif
+
+int  kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
+                             char *err, size_t cap);
+int  kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
+                            char *err, size_t cap);
+int  kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap);
+long kl_socket_read(KlSocket s, void *buf, size_t n, char *err, size_t cap);
+long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
+                     size_t cap);
+int  kl_socket_shutdown(KlSocket s);
+void kl_socket_close(KlSocket s);
 
 // ---- threads --------------------------------------------------------------
 // Joinable worker threads for cold/background work. kl_thread_start launches
