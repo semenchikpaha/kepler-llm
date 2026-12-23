@@ -8,6 +8,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 
 static int fails;
 static void check(int ok, const char *what) {
@@ -38,6 +43,10 @@ int main(void) {
                    !strcmp(name, "macos") || !strcmp(name, "unknown")),
           "platform name is one of the documented ids");
     check(kl_process_id() > 0, "process id is positive");
+    check(kl_process_exists(kl_process_id()) == 1,
+          "process liveness probe sees the current process");
+    check(kl_process_exists(0) == 0 && kl_process_exists(-1) == 0,
+          "process liveness probe rejects non-positive ids");
 #if defined(_WIN32)
     check(kl_path_list_sep() == ';', "Windows uses ';' in path lists");
     check(kl_path_is_abs("C:\\kepler") && kl_path_is_abs("/x") &&
@@ -337,6 +346,61 @@ int main(void) {
         kl_socket_close(ps2);
         check(kl_child_spawn_socket(NULL, &ps2, cerr, sizeof cerr) == NULL &&
               cerr[0], "child spawn rejects a missing specification");
+    }
+#endif
+
+    // TCP connect seam: loopback handshake with a timeout, I/O through the
+    // shared socket helpers, and concrete errors for bad/refused endpoints.
+#if !defined(_WIN32)
+    {
+        int ls = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = 0;
+        int bound = ls >= 0 && bind(ls, (struct sockaddr *)&a, sizeof a) == 0 &&
+                    listen(ls, 4) == 0;
+        socklen_t alen = sizeof a;
+        if (bound && getsockname(ls, (struct sockaddr *)&a, &alen)) bound = 0;
+        int port = bound ? ntohs(a.sin_port) : 0;
+        check(bound && port > 0, "TCP test listener binds an ephemeral port");
+        if (bound) {
+            KlSocket cs = KL_SOCKET_INVALID;
+            char terr[256] = "";
+            int rc = kl_socket_tcp_connect(&cs, "127.0.0.1", port, 1000, terr,
+                                           sizeof terr);
+            check(rc == 0 && cs != KL_SOCKET_INVALID,
+                  "TCP connect reaches a loopback listener");
+            int as = accept(ls, NULL, NULL);
+            check(as >= 0, "TCP listener accepts the seam connection");
+            if (rc == 0 && as >= 0) {
+                check(kl_socket_write(cs, "tcp", 3, terr, sizeof terr) == 3,
+                      "TCP socket write transfers the payload");
+                char tb[8] = "";
+                long n = kl_socket_read((KlSocket)as, tb, sizeof tb, terr,
+                                        sizeof terr);
+                check(n == 3 && !memcmp(tb, "tcp", 3),
+                      "TCP socket read receives the payload");
+            }
+            if (as >= 0) close(as);
+            kl_socket_close(cs);
+            close(ls);
+            terr[0] = 0;
+            check(kl_socket_tcp_connect(&cs, "127.0.0.1", port, 200, terr,
+                                        sizeof terr) == -1 && terr[0],
+                  "TCP connect to a closed port reports a concrete error");
+        } else if (ls >= 0) {
+            close(ls);
+        }
+        char terr[256] = "";
+        check(kl_socket_tcp_connect(NULL, "127.0.0.1", 1, 100, terr,
+                                    sizeof terr) == -1 && terr[0] &&
+              kl_socket_tcp_connect(&(KlSocket){0}, "", 1, 100, terr,
+                                    sizeof terr) == -1 &&
+              kl_socket_tcp_connect(&(KlSocket){0}, "127.0.0.1", 0, 100, terr,
+                                    sizeof terr) == -1,
+              "TCP connect rejects bad arguments");
     }
 #endif
 

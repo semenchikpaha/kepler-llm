@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -51,6 +52,21 @@ long kl_process_id(void) {
     return (long)GetCurrentProcessId();
 #else
     return (long)getpid();
+#endif
+}
+
+int kl_process_exists(long pid) {
+    if (pid <= 0) return 0;
+#if defined(_WIN32)
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                           (DWORD)pid);
+    if (!h) return 0;
+    DWORD code = 0;
+    int alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+#else
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
 #endif
 }
 
@@ -489,6 +505,88 @@ static void socket_set_err(char *err, size_t cap, const char *what) {
                  (unsigned long)WSAGetLastError());
 }
 
+int kl_socket_tcp_connect(KlSocket *out, const char *host, int port,
+                          int timeout_ms, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !host || !*host || port <= 0 || port > 65535) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid connect arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    if (socket_ensure_init(err, cap)) return -1;
+    char portstr[16];
+    snprintf(portstr, sizeof portstr, "%d", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, portstr, &hints, &res);
+    if (gai != 0) {
+        if (err && cap)
+            snprintf(err, cap, "resolve %s: %s", host, gai_strerrorA(gai));
+        return -1;
+    }
+    unsigned long long start = GetTickCount64();
+    int last_err = 0;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET) {
+            last_err = WSAGetLastError();
+            continue;
+        }
+        u_long nonblock = 1;
+        ioctlsocket(s, FIONBIO, &nonblock);
+        int rc = connect(s, ai->ai_addr, (int)ai->ai_addrlen);
+        int ce = rc == 0 ? 0 : WSAGetLastError();
+        if (rc != 0 && (ce == WSAEWOULDBLOCK || ce == WSAEINPROGRESS ||
+                        ce == WSAEINTR)) {
+            unsigned long long elapsed = GetTickCount64() - start;
+            if (timeout_ms <= 0 || elapsed >= (unsigned long long)timeout_ms) {
+                ce = WSAETIMEDOUT;
+            } else {
+                unsigned long long remain = (unsigned long long)timeout_ms - elapsed;
+                fd_set wfds;
+                FD_ZERO(&wfds);
+                FD_SET(s, &wfds);
+                struct timeval tv;
+                tv.tv_sec = (long)(remain / 1000);
+                tv.tv_usec = (long)((remain % 1000) * 1000);
+                int sel = select(0, NULL, &wfds, NULL, &tv);
+                if (sel > 0 && FD_ISSET(s, &wfds)) {
+                    int soerr = 0;
+                    int slen = (int)sizeof soerr;
+                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr,
+                                   &slen) == 0 && soerr == 0)
+                        ce = 0;
+                    else
+                        ce = soerr ? soerr : WSAGetLastError();
+                } else if (sel == 0) {
+                    ce = WSAETIMEDOUT;
+                } else {
+                    ce = WSAGetLastError();
+                }
+            }
+        }
+        if (ce == 0) {
+            nonblock = 0;
+            ioctlsocket(s, FIONBIO, &nonblock);
+            *out = (KlSocket)s;
+            freeaddrinfo(res);
+            return 0;
+        }
+        last_err = ce;
+        closesocket(s);
+        if (timeout_ms > 0 &&
+            GetTickCount64() - start >= (unsigned long long)timeout_ms)
+            break;
+    }
+    freeaddrinfo(res);
+    if (err && cap)
+        snprintf(err, cap, "connect %s:%d failed: %d", host, port, last_err);
+    return -1;
+}
+
 int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
                             char *err, size_t cap) {
     if (err && cap) err[0] = 0;
@@ -692,6 +790,86 @@ void kl_socket_close(KlSocket s) {
     if (s != KL_SOCKET_INVALID) closesocket((SOCKET)s);
 }
 #else
+int kl_socket_tcp_connect(KlSocket *out, const char *host, int port,
+                          int timeout_ms, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !host || !*host || port <= 0 || port > 65535) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid connect arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    char portstr[16];
+    snprintf(portstr, sizeof portstr, "%d", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, portstr, &hints, &res);
+    if (gai != 0) {
+        if (err && cap)
+            snprintf(err, cap, "resolve %s: %s", host, gai_strerror(gai));
+        return -1;
+    }
+    long long start = platform_mono_ms();
+    int last_err = 0;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) {
+            last_err = errno;
+            continue;
+        }
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int rc;
+        do {
+            rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        } while (rc < 0 && errno == EINTR);
+        int ce = rc == 0 ? 0 : errno;
+        if (rc != 0 && (ce == EINPROGRESS || ce == EINTR)) {
+            long long elapsed = platform_mono_ms() - start;
+            if (timeout_ms <= 0 || elapsed >= timeout_ms) {
+                ce = ETIMEDOUT;
+            } else {
+                long long remain = timeout_ms - elapsed;
+                struct pollfd pf = { .fd = fd, .events = POLLOUT };
+                int pr;
+                do {
+                    pr = poll(&pf, 1, remain > INT_MAX ? INT_MAX : (int)remain);
+                } while (pr < 0 && errno == EINTR);
+                if (pr > 0) {
+                    int soerr = 0;
+                    socklen_t slen = sizeof soerr;
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 &&
+                        soerr == 0)
+                        ce = 0;
+                    else
+                        ce = soerr ? soerr : errno;
+                } else if (pr == 0) {
+                    ce = ETIMEDOUT;
+                } else {
+                    ce = errno;
+                }
+            }
+        }
+        if (ce == 0) {
+            if (flags >= 0) (void)fcntl(fd, F_SETFL, flags);
+            *out = (KlSocket)fd;
+            freeaddrinfo(res);
+            return 0;
+        }
+        last_err = ce;
+        close(fd);
+        if (timeout_ms > 0 && platform_mono_ms() - start >= timeout_ms)
+            break;
+    }
+    freeaddrinfo(res);
+    if (err && cap)
+        snprintf(err, cap, "connect %s:%d: %s", host, port,
+                 strerror(last_err ? last_err : ECONNREFUSED));
+    return -1;
+}
+
 int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
                             char *err, size_t cap) {
     if (err && cap) err[0] = 0;

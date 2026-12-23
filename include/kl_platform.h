@@ -43,6 +43,8 @@ int kl_platform_tmp_dir(char *out, size_t cap);
 
 // Process id of the current process (for scratch/lock names and diagnostics).
 long kl_process_id(void);
+// Non-destructive liveness probe for a process id (1 = alive, 0 = gone).
+int  kl_process_exists(long pid);
 
 // Absolute path of the running executable, or -1 when it cannot be resolved
 // (the caller may fall back to argv[0]). No shell, no PATH search.
@@ -116,6 +118,8 @@ typedef int KlSocket;
 #define KL_SOCKET_INVALID ((KlSocket)-1)
 #endif
 
+int  kl_socket_tcp_connect(KlSocket *out, const char *host, int port,
+                           int timeout_ms, char *err, size_t cap);
 int  kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
                              char *err, size_t cap);
 int  kl_socket_local_listen(KlSocket *out, const char *path, int backlog,

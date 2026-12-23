@@ -125,9 +125,10 @@ capabilities, а не на россыпь проверок `sm` по коду.
   (argv без shell, env-override/unset, захват вывода, таймаут),
   `kl_child_spawn_socket`/`kl_child_poll`/`wait`/`terminate` (долгоживущий
   дочерний процесс с socketpair и endpoint'ом в fd 3 / унаследованном
-  handle), `kl_process_id`, `kl_socket_local_connect/listen/accept`,
-  `kl_socket_poll/read/write/shutdown/set_timeout/close` (локальный потоковый
-  транспорт), `kl_thread_start`/`kl_thread_join`/`kl_thread_detach`/
+  handle), `kl_process_id`, `kl_socket_tcp_connect` (TCP с таймаутом и
+  резолвом имени), `kl_socket_local_connect/listen/accept`,
+  `kl_socket_poll/read/write/shutdown/set_timeout/close` (локальный и TCP
+  потоковый транспорт), `kl_thread_start`/`kl_thread_join`/`kl_thread_detach`/
   `kl_thread_free`, `kl_mutex_*`/`kl_cond_*` с монотонным timed wait,
   `kl_dir_create_p`
   (mkdir -p с проверкой компонентов), `kl_file_lock/unlock` (opaque-токен
@@ -139,7 +140,8 @@ capabilities, а не на россыпь проверок `sm` по коду.
   CUDA-драйвера и memory-плагинов, блокировки schedule/queue-хранилищ и
   daemon/worker-локи, синхронизация и потоки `engine_server`, запуск и
   остановка engine-воркеров в `engine_proc`, режимы `--listen`/`--fd` в
-  `tools/engine_worker`. Запись в локальный сокет на POSIX идёт через
+  `tools/engine_worker`, HTTP-клиент чата к движку (`tools/chat_engine.c`).
+  Запись в локальный сокет на POSIX идёт через
   `send(MSG_NOSIGNAL)`, поэтому SIGPIPE не требует глобального
   `signal(SIGPIPE, SIG_IGN)`. Новые холодные вызовы не должны заводить
   собственные `getenv("HOME")`/`readlink("/proc/self/exe")`/`dlopen`/
