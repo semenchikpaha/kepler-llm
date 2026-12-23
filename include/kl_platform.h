@@ -100,7 +100,9 @@ void kl_dir_list_free(KlDirList *list);
 // it; `cancel` points to a frontend flag that is polled while waiting (a
 // non-zero value kills the child and sets cancelled = 1, exit_code = 130);
 // `discard_stderr` sends stderr to the null device instead of merging it into
-// `out` (useful when stdout is data and stderr is diagnostics).
+// `out` (useful when stdout is data and stderr is diagnostics);
+// `inherit_stdio` leaves the child attached to the parent's stdio instead of
+// capturing it (`out` stays empty), for interactive download/progress tools.
 typedef struct {
     const char *const *argv;
     const char *const *env_set;
@@ -110,6 +112,7 @@ typedef struct {
     int process_group;
     const volatile sig_atomic_t *cancel;
     int discard_stderr;
+    int inherit_stdio;
 } KlProcessSpec;
 
 typedef struct {

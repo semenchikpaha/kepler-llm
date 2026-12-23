@@ -1550,6 +1550,59 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     }
     memset(res, 0, sizeof *res);
     res->exit_code = -1;
+    if (spec->inherit_stdio) {
+        char *cmd = NULL;
+        size_t cmdlen = 0, cmdcap = 0;
+        for (int i = 0; spec->argv[i]; i++)
+            if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
+                free(cmd);
+                if (err && cap) snprintf(err, cap, "%s", "out of memory");
+                return -1;
+            }
+        char *envblk = (spec->env_set || spec->env_unset)
+            ? build_env_block(spec->env_set, spec->env_unset) : NULL;
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof si);
+        memset(&pi, 0, sizeof pi);
+        si.cb = sizeof si;
+        DWORD flags = CREATE_NO_WINDOW |
+            (spec->process_group ? CREATE_NEW_PROCESS_GROUP : 0);
+        BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, flags,
+                                 envblk, NULL, &si, &pi);
+        DWORD ce = ok ? 0 : GetLastError();
+        free(cmd);
+        free(envblk);
+        if (!ok) {
+            if (err && cap) snprintf(err, cap, "CreateProcess failed: %lu",
+                                     (unsigned long)ce);
+            return -1;
+        }
+        ULONGLONG start = GetTickCount64();
+        for (;;) {
+            if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
+            if (spec->cancel && *spec->cancel) { res->cancelled = 1; break; }
+            if (spec->timeout_ms > 0 &&
+                GetTickCount64() - start >= (ULONGLONG)spec->timeout_ms) {
+                res->timed_out = 1;
+                break;
+            }
+            Sleep(5);
+        }
+        if (res->timed_out || res->cancelled) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 1000);
+        }
+        DWORD ec = 0;
+        GetExitCodeProcess(pi.hProcess, &ec);
+        if (res->cancelled) res->exit_code = 130;
+        else if (res->timed_out) res->exit_code = 124;
+        else res->exit_code = (int)ec;
+        res->out = strdup("");
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return res->out ? 0 : -1;
+    }
     size_t maxout = spec->max_output ? spec->max_output : 128 * 1024;
     char *cmd = NULL;
     size_t cmdlen = 0, cmdcap = 0;
@@ -1925,29 +1978,32 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
         if (err && cap) snprintf(err, cap, "%s", "out of memory");
         return -1;
     }
-    res->out = malloc(maxout + 1);
-    if (!res->out) {
-        if (envp) {
-            for (char **e = envp; *e; e++) free(*e);
-            free(envp);
+    int pfd[2] = { -1, -1 };
+    if (!spec->inherit_stdio) {
+        res->out = malloc(maxout + 1);
+        if (!res->out) {
+            if (envp) {
+                for (char **e = envp; *e; e++) free(*e);
+                free(envp);
+            }
+            if (err && cap) snprintf(err, cap, "%s", "out of memory");
+            return -1;
         }
-        if (err && cap) snprintf(err, cap, "%s", "out of memory");
-        return -1;
-    }
-    int pfd[2];
-    if (pipe(pfd) != 0) {
-        if (err && cap) snprintf(err, cap, "pipe failed: %s", strerror(errno));
-        if (envp) {
-            for (char **e = envp; *e; e++) free(*e);
-            free(envp);
+        if (pipe(pfd) != 0) {
+            if (err && cap) snprintf(err, cap, "pipe failed: %s", strerror(errno));
+            if (envp) {
+                for (char **e = envp; *e; e++) free(*e);
+                free(envp);
+            }
+            free(res->out); res->out = NULL;
+            return -1;
         }
-        free(res->out); res->out = NULL;
-        return -1;
     }
     pid_t pid = fork();
     if (pid < 0) {
         int e = errno;
-        close(pfd[0]); close(pfd[1]);
+        if (pfd[0] >= 0) close(pfd[0]);
+        if (pfd[1] >= 0) close(pfd[1]);
         if (envp) {
             for (char **e2 = envp; *e2; e2++) free(*e2);
             free(envp);
@@ -1958,16 +2014,18 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     }
     if (pid == 0) {
         if (spec->process_group) setpgid(0, 0);
-        close(pfd[0]);
-        int nullfd = open("/dev/null", O_RDWR);
-        if (nullfd >= 0) dup2(nullfd, STDIN_FILENO);
-        dup2(pfd[1], STDOUT_FILENO);
-        if (spec->discard_stderr && nullfd >= 0)
-            dup2(nullfd, STDERR_FILENO);
-        else
-            dup2(pfd[1], STDERR_FILENO);
-        if (nullfd >= 0) close(nullfd);
-        if (pfd[1] > STDERR_FILENO) close(pfd[1]);
+        if (!spec->inherit_stdio) {
+            close(pfd[0]);
+            int nullfd = open("/dev/null", O_RDWR);
+            if (nullfd >= 0) dup2(nullfd, STDIN_FILENO);
+            dup2(pfd[1], STDOUT_FILENO);
+            if (spec->discard_stderr && nullfd >= 0)
+                dup2(nullfd, STDERR_FILENO);
+            else
+                dup2(pfd[1], STDERR_FILENO);
+            if (nullfd >= 0) close(nullfd);
+            if (pfd[1] > STDERR_FILENO) close(pfd[1]);
+        }
         if (envp) environ = envp;
         execvp(spec->argv[0], (char *const *)spec->argv);
         dprintf(STDERR_FILENO, "cannot run %s: %s\n", spec->argv[0],
@@ -1975,9 +2033,12 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
         _exit(127);
     }
     if (spec->process_group) setpgid(pid, pid);
-    close(pfd[1]);
-    int fd = pfd[0];
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    int fd = -1;
+    if (!spec->inherit_stdio) {
+        close(pfd[1]);
+        fd = pfd[0];
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    }
     int status = 0, done = 0, reaped = 0;
     long long deadline = spec->timeout_ms > 0
         ? platform_mono_ms() + spec->timeout_ms : 0;
@@ -2046,7 +2107,8 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
         }
         close(fd);
     }
-    res->out[res->out_len] = 0;
+    if (res->out) res->out[res->out_len] = 0;
+    if (!res->out) res->out = strdup("");
     if (res->cancelled) res->exit_code = 130;
     else if (res->timed_out) res->exit_code = 124;
     else if (reaped && WIFEXITED(status)) res->exit_code = WEXITSTATUS(status);

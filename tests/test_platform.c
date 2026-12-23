@@ -338,6 +338,16 @@ int main(void) {
         kl_process_result_free(&pr);
         ps.discard_stderr = 0;
 
+        const char *av_inh[] = { "/bin/sh", "-c", "exit 5", NULL };
+        ps.argv = av_inh;
+        ps.timeout_ms = 3000;
+        ps.inherit_stdio = 1;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.exit_code == 5 && pr.out && !pr.out[0],
+              "process capture can inherit stdio without capturing output");
+        kl_process_result_free(&pr);
+        ps.inherit_stdio = 0;
+
         const char *av_big[] = {
             "/bin/sh", "-c", "i=0; while [ $i -lt 50 ]; do printf 1234567890; i=$((i+1)); done",
             NULL
