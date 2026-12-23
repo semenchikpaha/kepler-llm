@@ -52,7 +52,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler ask TEXT...           # то же, что `chatd ask`
 ./tools/kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]
 ./tools/kepler planner --serve [--port N] [--json]
-./tools/kepler debug paths|config|agents [--json]
+./tools/kepler debug paths|config|agents|tuning [--json]
 ```
 
 Состояние — `~/.local/share/kepler/runs/<name>.json/.log`, движок —
@@ -180,7 +180,9 @@ VAD (`gigaam-vad`) проверяется отдельно (`vad` в JSON ста
 kepler debug paths         # home/data/cache/config/state/tmp/models/runs/sessions
 kepler debug config        # путь к kepler.conf и действующие значения
 kepler debug agents        # режимы chat/agent/plan, инструменты, policy
+kepler debug tuning        # профиль карты, PTX-пак, хэш и статус autotune-кэша
 kepler debug paths --json
+kepler debug tuning --json
 ```
 
 `paths` помечает `(missing)`; `config` совпадает с `kepler config` и

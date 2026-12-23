@@ -348,8 +348,8 @@ static int jp_get_int(const char *obj, const char *key, int *out) {
 // Core cache reader. strict=0 is the legacy sm/driver check used by old
 // callers/tests; strict=1 requires the complete local-machine envelope and
 // compares every identity field before applying a single rule.
-static int cache_load(const char *path, const GpuCacheIdentity *want,
-                      int strict, int req_sm, int req_driver) {
+static int cache_load_ex(const char *path, const GpuCacheIdentity *want,
+                         int strict, int req_sm, int req_driver, int apply) {
     if (!path || !*path) return -1;
     if (strict && !want) return -1;
     FILE *f = fopen(path, "rb");
@@ -443,19 +443,54 @@ static int cache_load(const char *path, const GpuCacheIdentity *want,
     if (!all_end || *jp_ws(all_end)) bad = 1;
     if (bad) { free(buf); return -1; }
     int applied = 0;
-    for (int i = 0; i < npend; i++)
-        if (gpu_set_launch_shape(pend[i].f, pend[i].M, pend[i].K,
-                                 pend[i].R, pend[i].W) == 0) applied++;
+    if (apply) {
+        for (int i = 0; i < npend; i++)
+            if (gpu_set_launch_shape(pend[i].f, pend[i].M, pend[i].K,
+                                     pend[i].R, pend[i].W) == 0) applied++;
+    } else {
+        applied = npend;
+    }
     free(buf);
     return applied;
 }
 
 int gpu_load_launch_cache_for(const char *path, const GpuCacheIdentity *want) {
-    return cache_load(path, want, 1, 0, 0);
+    return cache_load_ex(path, want, 1, 0, 0, 1);
 }
 
 int gpu_load_launch_cache(const char *path, int sm, int driver) {
-    return cache_load(path, NULL, 0, sm, driver);
+    return cache_load_ex(path, NULL, 0, sm, driver, 1);
+}
+
+int gpu_tuning_report(GpuTuningReport *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+    if (gpu_cache_identity(&out->id) != 0) return -1;
+    snprintf(out->kernel_dir, sizeof out->kernel_dir, "%s", kllm_kernels_dir());
+    if (gpu_autotune_path(out->cache_path, sizeof out->cache_path) != 0)
+        out->cache_path[0] = 0;
+    for (int i = 0; i < KLLM_LAUNCH_PLAN_N; i++) {
+        const LaunchPlan *p = &kllm_launch_plan[i];
+        if (p->profile && !strcmp(p->profile, out->id.profile))
+            out->builtin_rows++;
+    }
+    const char *force = getenv("KLLM_PROFILE");
+    out->profile_forced = force && *force &&
+                          strcmp(force, "generic") && strcmp(force, "off") &&
+                          strcmp(force, "none") && strcmp(force, "0") &&
+                          !strcmp(force, out->id.profile);
+    if (out->cache_path[0] && access(out->cache_path, F_OK) == 0) {
+        int n = cache_load_ex(out->cache_path, &out->id, 1, 0, 0, 0);
+        if (n >= 0) {
+            out->cache_state = GPU_TUNING_CACHE_VALID;
+            out->cache_rules = n;
+        } else {
+            out->cache_state = GPU_TUNING_CACHE_REJECTED;
+        }
+    } else {
+        out->cache_state = GPU_TUNING_CACHE_ABSENT;
+    }
+    return 0;
 }
 
 // Built-in rows belong to card profiles, never to an SM-wide default.

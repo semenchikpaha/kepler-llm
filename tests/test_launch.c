@@ -177,6 +177,12 @@ int main(void) {
         int an = gpu_apply_launch_plan();
         check(an == 1 && gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) != NULL &&
               R == 8 && W == 2, "apply: envelope-matched cache is applied");
+        GpuTuningReport tr;
+        check(gpu_tuning_report(&tr) == 0 &&
+              tr.cache_state == GPU_TUNING_CACHE_VALID && tr.cache_rules == 1 &&
+              tr.id.sm == cur.sm && tr.kernel_dir[0] &&
+              (!strcmp(cur.profile, "generic") || tr.builtin_rows > 0),
+              "report: valid cache + pack + profile facts");
 
         GpuCacheIdentity foreign = cur;
         snprintf(foreign.pci, sizeof foreign.pci, "0000:ff:00.0");
@@ -187,6 +193,9 @@ int main(void) {
         check(gpu_apply_launch_plan() == 0 &&
               gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) == NULL,
               "apply: foreign-PCI cache ignored");
+        check(gpu_tuning_report(&tr) == 0 &&
+              tr.cache_state == GPU_TUNING_CACHE_REJECTED,
+              "report: foreign cache reported as rejected");
 
         make_strict(jb, sizeof jb, &cur,
                     "{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024, \"R\": 8, \"W\": 2}");

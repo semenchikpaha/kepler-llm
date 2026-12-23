@@ -1,6 +1,7 @@
 // debug_cli.c — see debug_cli.h.
 #define _GNU_SOURCE
 #include "debug_cli.h"
+#include "gpu.h"
 #include "kl_util.h"
 #include "session_log.h"
 #include <stdio.h>
@@ -244,11 +245,70 @@ static int cmd_agents(int json) {
     return 0;
 }
 
+static const char *cache_state_name(int s) {
+    return s == GPU_TUNING_CACHE_VALID ? "valid" :
+           s == GPU_TUNING_CACHE_REJECTED ? "rejected" : "absent";
+}
+
+static int cmd_tuning(int json) {
+    GpuTuningReport r;
+    if (gpu_tuning_report(&r) != 0) {
+        const char *err = gpu_last_error()[0] ? gpu_last_error() : "no CUDA device";
+        if (json) {
+            fputs("{\"available\":false,\"error\":", stdout);
+            json_str(stdout, err);
+            fputs("}\n", stdout);
+        } else {
+            printf("tuning unavailable: %s\n", err);
+        }
+        return 0;
+    }
+    if (json) {
+        fputs("{\"available\":true,\"schema\":", stdout);
+        printf("%d", r.id.schema);
+        fputs(",\"platform\":", stdout);
+        json_str(stdout, r.id.platform);
+        fputs(",\"profile\":", stdout);
+        json_str(stdout, r.id.profile);
+        fputs(",\"profile_forced\":", stdout);
+        fputs(r.profile_forced ? "true" : "false", stdout);
+        fputs(",\"gpu\":", stdout);
+        json_str(stdout, r.id.gpu);
+        fputs(",\"pci\":", stdout);
+        json_str(stdout, r.id.pci);
+        printf(",\"sm\":%d,\"n_sm\":%d,\"driver\":%d,\"kernel_dir\":",
+               r.id.sm, r.id.n_sm, r.id.driver);
+        json_str(stdout, r.kernel_dir);
+        fputs(",\"kernel_hash\":", stdout);
+        json_str(stdout, r.id.kernel_hash);
+        fputs(",\"builtin_rows\":", stdout);
+        printf("%d,\"cache_path\":", r.builtin_rows);
+        json_str(stdout, r.cache_path);
+        fputs(",\"cache_state\":", stdout);
+        json_str(stdout, cache_state_name(r.cache_state));
+        printf(",\"cache_rules\":%d}\n", r.cache_rules);
+        return 0;
+    }
+    printf("profile      %s%s (sm_%d, %d SM)\n", r.id.profile,
+           r.profile_forced ? " (KLLM_PROFILE)" : "", r.id.sm, r.id.n_sm);
+    printf("device       %s, pci %s, driver %d, platform %s\n",
+           r.id.gpu, r.id.pci, r.id.driver, r.id.platform);
+    printf("kernel pack  %s (hash %s)\n", r.kernel_dir, r.id.kernel_hash);
+    printf("built-in     %d row(s) for profile %s\n", r.builtin_rows, r.id.profile);
+    printf("autotune     %s (%s", r.cache_path[0] ? r.cache_path : "(no path)",
+           cache_state_name(r.cache_state));
+    if (r.cache_state == GPU_TUNING_CACHE_VALID)
+        printf(", %d rule(s)", r.cache_rules);
+    printf(")\n");
+    return 0;
+}
+
 int debug_cmd(int argc, char **argv, const KeplerConfig *c, int json) {
     const char *sub = argc > 0 ? argv[0] : "paths";
     if (!strcmp(sub, "paths") || !strcmp(sub, "path")) return cmd_paths(c, json);
     if (!strcmp(sub, "config") || !strcmp(sub, "cfg")) return cmd_config(c, json);
     if (!strcmp(sub, "agents") || !strcmp(sub, "agent")) return cmd_agents(json);
-    fprintf(stderr, "usage: kepler debug paths|config|agents [--json]\n");
+    if (!strcmp(sub, "tuning") || !strcmp(sub, "gpu")) return cmd_tuning(json);
+    fprintf(stderr, "usage: kepler debug paths|config|agents|tuning [--json]\n");
     return 1;
 }

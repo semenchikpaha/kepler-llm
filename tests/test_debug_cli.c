@@ -106,6 +106,22 @@ int main(void) {
         unlink(conf);
     }
 
+    snprintf(cmd, sizeof cmd, "%s debug tuning --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"available\"") &&
+       (strstr(out, "\"available\":false") ||
+        (strstr(out, "\"profile\":") && strstr(out, "\"kernel_hash\":") &&
+         strstr(out, "\"cache_state\":") && strstr(out, "\"builtin_rows\":"))),
+       "debug tuning --json explains profile, pack and cache");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug tuning", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && (strstr(out, "tuning unavailable") ||
+       (strstr(out, "profile") && strstr(out, "autotune"))),
+       "debug tuning prints a plain summary");
+    free(out);
+
     snprintf(cmd, sizeof cmd, "%s debug nonsense", bin);
     out = run(cmd, &rc);
     ok(rc != 0, "debug rejects an unknown subcommand");

@@ -62,6 +62,20 @@ typedef struct {
     char profile[48];
 } GpuCacheIdentity;
 int  gpu_cache_identity(GpuCacheIdentity *out);   // current slot + selected PTX pack
+// Read-only explanation of the current slot's tuning state for doctor/debug.
+#define GPU_TUNING_CACHE_ABSENT   0
+#define GPU_TUNING_CACHE_VALID    1
+#define GPU_TUNING_CACHE_REJECTED -1
+typedef struct {
+    GpuCacheIdentity id;
+    char kernel_dir[4096];
+    char cache_path[1024];
+    int cache_state;        // absent / valid / rejected (stale, foreign, bad)
+    int cache_rules;        // healthy rule count when cache_state == VALID
+    int builtin_rows;       // built-in plan rows for this card profile
+    int profile_forced;     // KLLM_PROFILE explicitly selected the profile id
+} GpuTuningReport;
+int  gpu_tuning_report(GpuTuningReport *out);
 // Autotune cache path: $KLLM_AUTOTUNE_FILE, else
 // ${XDG_CACHE_HOME:-~/.cache}/kepler/autotune-<gpu>-<driver>-<sm>.json.
 // The pure variant formats a path for an explicit device tuple.
