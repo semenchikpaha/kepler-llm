@@ -3,6 +3,8 @@
 #include "debug_cli.h"
 #include "gpu.h"
 #include "format_contracts.h"
+#include "op_registry.h"
+#include "onnx_exec.h"
 #include "kl_util.h"
 #include "session_log.h"
 #include <stdio.h>
@@ -394,6 +396,131 @@ static int cmd_formats(int json) {
     return 0;
 }
 
+static void op_flags_json(FILE *f, unsigned flags) {
+    static const struct { unsigned bit; const char *name; } names[] = {
+        { KLLM_OP_F_CPU_REF, "cpu_ref" },
+        { KLLM_OP_F_CPU_FAST, "cpu_fast" },
+        { KLLM_OP_F_GPU_PTX, "gpu_ptx" },
+        { KLLM_OP_F_QUANT, "quant" },
+        { KLLM_OP_F_FUSED, "fused" },
+    };
+    fputc('[', f);
+    int first = 1;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        if (!(flags & names[i].bit)) continue;
+        if (!first) fputc(',', f);
+        json_str(f, names[i].name);
+        first = 0;
+    }
+    fputc(']', f);
+}
+
+static void op_flags_text(char *out, size_t cap, unsigned flags) {
+    static const struct { unsigned bit; const char *name; } names[] = {
+        { KLLM_OP_F_CPU_REF, "cpu_ref" },
+        { KLLM_OP_F_CPU_FAST, "cpu_fast" },
+        { KLLM_OP_F_GPU_PTX, "gpu_ptx" },
+        { KLLM_OP_F_QUANT, "quant" },
+        { KLLM_OP_F_FUSED, "fused" },
+    };
+    size_t n = 0;
+    out[0] = 0;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        if (!(flags & names[i].bit)) continue;
+        int w = snprintf(out + n, n < cap ? cap - n : 0, "%s%s",
+                         n ? "," : "", names[i].name);
+        if (w > 0) n += (size_t)w;
+    }
+}
+
+static void op_formats_json(FILE *f, unsigned mask) {
+    fputc('[', f);
+    int first = 1;
+    for (int q = 0; q < QF_NFMT; q++) {
+        if (!(mask & (1u << q))) continue;
+        if (!first) fputc(',', f);
+        json_str(f, qf_name((qfmt_t)q));
+        first = 0;
+    }
+    fputc(']', f);
+}
+
+static void op_formats_text(char *out, size_t cap, unsigned mask) {
+    size_t n = 0;
+    out[0] = 0;
+    for (int q = 0; q < QF_NFMT; q++) {
+        if (!(mask & (1u << q))) continue;
+        int w = snprintf(out + n, n < cap ? cap - n : 0, "%s%s",
+                         n ? "," : "", qf_name((qfmt_t)q));
+        if (w > 0) n += (size_t)w;
+    }
+}
+
+static int cmd_ops(int json) {
+    int n = kllm_op_count();
+    int onnx_cpu = ox_op_count(0), onnx_gpu = ox_op_count(1);
+    if (json) {
+        fputs("{\"ops\":[", stdout);
+        for (int i = 0; i < n; i++) {
+            const KllmOpInfo *o = kllm_op_at(i);
+            if (!o) continue;
+            if (i) fputc(',', stdout);
+            fputs("{\"id\":", stdout);
+            json_str(stdout, o->id);
+            fputs(",\"family\":", stdout);
+            json_str(stdout, kllm_op_family_name(o->family));
+            fputs(",\"semantics\":", stdout);
+            json_str(stdout, o->semantics);
+            fputs(",\"cpu_ref\":", stdout);
+            if (o->cpu_ref) json_str(stdout, o->cpu_ref);
+            else fputs("null", stdout);
+            fputs(",\"gpu_pack\":", stdout);
+            if (o->gpu_pack) json_str(stdout, o->gpu_pack);
+            else fputs("null", stdout);
+            fputs(",\"flags\":", stdout);
+            op_flags_json(stdout, o->flags);
+            fputs(",\"formats\":", stdout);
+            op_formats_json(stdout, o->weight_fmt_mask);
+            fputs(",\"note\":", stdout);
+            json_str(stdout, o->note);
+            fputc('}', stdout);
+        }
+        fputs("],\"onnx\":{\"cpu\":", stdout);
+        printf("%d,\"gpu\":%d,\"gpu_ops\":[", onnx_cpu, onnx_gpu);
+        for (int i = 0; i < onnx_gpu; i++) {
+            const char *name = ox_op_name(1, i);
+            if (i) fputc(',', stdout);
+            json_str(stdout, name ? name : "");
+        }
+        fputs("]}}\n", stdout);
+        return 0;
+    }
+    for (int fam = 0; fam < KLLM_OP_FAMILY_N; fam++) {
+        printf("%s ops:\n", kllm_op_family_name((KllmOpFamily)fam));
+        for (int i = 0; i < n; i++) {
+            const KllmOpInfo *o = kllm_op_at(i);
+            if (!o || o->family != (KllmOpFamily)fam) continue;
+            char flags[128], fmts[128];
+            op_flags_text(flags, sizeof flags, o->flags);
+            op_formats_text(fmts, sizeof fmts, o->weight_fmt_mask);
+            printf("  %-24s flags=%-34s pack=%-9s %s\n",
+                   o->id, flags, o->gpu_pack ? o->gpu_pack : "-",
+                   o->semantics);
+            if (fmts[0])
+                printf("  %-24s formats=%s  cpu_ref=%s\n", "", fmts,
+                       o->cpu_ref ? o->cpu_ref : "-");
+            else if (o->cpu_ref)
+                printf("  %-24s cpu_ref=%s\n", "", o->cpu_ref);
+        }
+    }
+    printf("onnx executor: %d cpu ops, %d gpu ops\n", onnx_cpu, onnx_gpu);
+    printf("  gpu:");
+    for (int i = 0; i < onnx_gpu; i++)
+        printf(" %s", ox_op_name(1, i));
+    putchar('\n');
+    return 0;
+}
+
 int debug_cmd(int argc, char **argv, const KeplerConfig *c, int json) {
     const char *sub = argc > 0 ? argv[0] : "paths";
     if (!strcmp(sub, "paths") || !strcmp(sub, "path")) return cmd_paths(c, json);
@@ -401,6 +528,7 @@ int debug_cmd(int argc, char **argv, const KeplerConfig *c, int json) {
     if (!strcmp(sub, "agents") || !strcmp(sub, "agent")) return cmd_agents(json);
     if (!strcmp(sub, "tuning") || !strcmp(sub, "gpu")) return cmd_tuning(json);
     if (!strcmp(sub, "formats") || !strcmp(sub, "format")) return cmd_formats(json);
-    fprintf(stderr, "usage: kepler debug paths|config|agents|tuning|formats [--json]\n");
+    if (!strcmp(sub, "ops") || !strcmp(sub, "op")) return cmd_ops(json);
+    fprintf(stderr, "usage: kepler debug paths|config|agents|tuning|formats|ops [--json]\n");
     return 1;
 }

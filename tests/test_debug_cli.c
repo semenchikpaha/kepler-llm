@@ -145,6 +145,24 @@ int main(void) {
        "debug formats prints a plain table");
     free(out);
 
+    snprintf(cmd, sizeof cmd, "%s debug ops --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && out[0] == '{' && strstr(out, "\"ops\":[") &&
+       strstr(out, "\"id\":\"gemv\"") && strstr(out, "\"family\":\"llm\"") &&
+       strstr(out, "\"gpu_pack\":\"gemv\"") &&
+       strstr(out, "\"formats\":[\"Q4_0\"") &&
+       strstr(out, "\"onnx\":{") && strstr(out, "\"gpu_ops\":["),
+       "debug ops --json lists operation contracts and ONNX coverage");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug ops", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "llm ops:") && strstr(out, "attn ops:") &&
+       strstr(out, "gdn ops:") && strstr(out, "onnx ops:") &&
+       strstr(out, "onnx executor:") && strstr(out, "gemv"),
+       "debug ops prints operation families and executor coverage");
+    free(out);
+
     snprintf(cmd, sizeof cmd, "%s debug nonsense", bin);
     out = run(cmd, &rc);
     ok(rc != 0, "debug rejects an unknown subcommand");
