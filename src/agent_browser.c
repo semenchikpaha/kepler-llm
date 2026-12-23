@@ -998,39 +998,174 @@ static int cdp_send(const CdpEndpoint *ep, const char *ws_url,
     return set_err(err, "ERROR: browser: no response to %s", method);
 }
 
-static int cdp_eval(const CdpEndpoint *ep, const char *ws_url,
-                    const char *expr, char **value_out, char **err) {
+static void append_single_line(KlBuf *b, const char *s, size_t max_bytes);
+
+static int cdp_eval_ex(const CdpEndpoint *ep, const char *ws_url,
+                       const char *expr, int with_logs,
+                       char **value_out, char **logs_out,
+                       long long *log_count, char **err) {
+    if (logs_out) *logs_out = NULL;
+    if (log_count) *log_count = 0;
     KlBuf params = {0};
     if (kl_buf_s(&params, "{\"expression\":") || kl_json_quote(&params, expr) ||
         kl_buf_s(&params, ",\"returnByValue\":true}")) {
         kl_buf_free(&params);
         return set_err(err, "ERROR: browser: out of memory");
     }
-    char *res = NULL;
-    int rc = cdp_send(ep, ws_url, "Runtime.evaluate", params.p, &res, err);
+    Sock s;
+    if (ws_open(ep, ws_url, &s, err) != 0) {
+        kl_buf_free(&params);
+        return -1;
+    }
+    if (with_logs) {
+        static const char enable[] = "{\"id\":1,\"method\":\"Log.enable\"}";
+        if (ws_send_frame(s.fd, 1, (const unsigned char *)enable,
+                          sizeof enable - 1, s.deadline) != 0) {
+            kl_buf_free(&params);
+            close(s.fd);
+            return set_err(err, "ERROR: browser: cannot send Log.enable");
+        }
+    }
+    KlBuf req = {0};
+    int bad = kl_buf_s(&req, "{\"id\":2,\"method\":\"Runtime.evaluate\","
+                             "\"params\":") ||
+              kl_buf_add(&req, params.p, params.n) || kl_buf_c(&req, '}');
     kl_buf_free(&params);
-    if (rc != 0) return -1;
-    KlJsonCur robj = { res, res + strlen(res) }, inner, valv;
-    if (kl_json_member(robj, "exceptionDetails", &inner)) {
-        free(res);
-        return set_err(err, "ERROR: browser: page script threw an exception");
+    if (bad || ws_send_frame(s.fd, 1, (const unsigned char *)req.p, req.n,
+                             s.deadline) != 0) {
+        kl_buf_free(&req);
+        close(s.fd);
+        return set_err(err, "ERROR: browser: cannot send Runtime.evaluate");
     }
-    if (!kl_json_member(robj, "result", &inner) ||
-        !kl_json_member(inner, "value", &valv)) {
-        free(res);
-        return set_err(err, "ERROR: browser: page returned no text value");
+    kl_buf_free(&req);
+
+    KlBuf logbuf = {0};
+    long long nlogs = 0;
+    int shown_logs = 0;
+    for (int tries = 0; tries < 256; tries++) {
+        char *msg = NULL;
+        size_t mn = 0;
+        if (ws_read_message(&s, &msg, &mn, err) != 0) {
+            kl_buf_free(&logbuf);
+            close(s.fd);
+            return -1;
+        }
+        KlJsonCur root = { msg, msg + mn };
+        kl_json_ws(&root);
+        if (root.p >= root.e || *root.p != '{') {
+            kl_buf_free(&logbuf);
+            free(msg);
+            close(s.fd);
+            return set_err(err, "ERROR: browser: malformed CDP response");
+        }
+        char *method = json_member_dup(root, "method");
+        if (method) {
+            if (with_logs && !strcmp(method, "Log.entryAdded")) {
+                KlJsonCur pv, ev;
+                if (kl_json_member(root, "params", &pv) &&
+                    kl_json_member(pv, "entry", &ev)) {
+                    char *level = json_member_dup(ev, "level");
+                    if (level && !strcmp(level, "error")) {
+                        nlogs++;
+                        if (shown_logs < 20) {
+                            char *src = json_member_dup(ev, "source");
+                            char *txt = json_member_dup(ev, "text");
+                            char *url = json_member_dup(ev, "url");
+                            kl_buf_addf(&logbuf, "[%d] ", ++shown_logs);
+                            append_single_line(&logbuf,
+                                               src ? src : "other", 40);
+                            kl_buf_s(&logbuf, ": ");
+                            append_single_line(&logbuf, txt ? txt : "", 500);
+                            if (url && *url) {
+                                kl_buf_s(&logbuf, " (");
+                                append_single_line(&logbuf, url, 300);
+                                kl_buf_c(&logbuf, ')');
+                            }
+                            kl_buf_c(&logbuf, '\n');
+                            free(src);
+                            free(txt);
+                            free(url);
+                        }
+                    }
+                    free(level);
+                }
+            }
+            free(method);
+            free(msg);
+            continue;
+        }
+        KlJsonCur idv;
+        long long id = -1;
+        if (kl_json_member(root, "id", &idv)) id = kl_json_ll(idv);
+        if (id != 2) {
+            free(msg);
+            continue;
+        }
+        KlJsonCur ev;
+        if (kl_json_member(root, "error", &ev)) {
+            char *emsg = json_member_dup(ev, "message");
+            int rc = set_err(err, "ERROR: browser: browser error: %s",
+                             emsg ? emsg : "CDP request failed");
+            free(emsg);
+            kl_buf_free(&logbuf);
+            free(msg);
+            close(s.fd);
+            return rc;
+        }
+        KlJsonCur resv, inner, valv;
+        if (!kl_json_member(root, "result", &resv)) {
+            kl_buf_free(&logbuf);
+            free(msg);
+            close(s.fd);
+            return set_err(err, "ERROR: browser: incomplete CDP response");
+        }
+        if (kl_json_member(resv, "exceptionDetails", &inner)) {
+            kl_buf_free(&logbuf);
+            free(msg);
+            close(s.fd);
+            return set_err(err, "ERROR: browser: page script threw an "
+                                "exception");
+        }
+        if (!kl_json_member(resv, "result", &inner) ||
+            !kl_json_member(inner, "value", &valv)) {
+            kl_buf_free(&logbuf);
+            free(msg);
+            close(s.fd);
+            return set_err(err, "ERROR: browser: page returned no text "
+                                "value");
+        }
+        KlJsonCur vs = valv;
+        kl_json_ws(&vs);
+        char *value = (vs.p < vs.e && *vs.p == '"') ? kl_json_str(&vs) : NULL;
+        free(msg);
+        close(s.fd);
+        if (!value) {
+            kl_buf_free(&logbuf);
+            return set_err(err, "ERROR: browser: malformed page evaluation "
+                                "result");
+        }
+        if (with_logs && logs_out) {
+            *logs_out = logbuf.p ? logbuf.p : strdup("");
+            if (!*logs_out) free(value);
+            if (!*logs_out) {
+                return set_err(err, "ERROR: browser: out of memory");
+            }
+            if (log_count) *log_count = nlogs;
+        } else {
+            kl_buf_free(&logbuf);
+        }
+        *value_out = value;
+        return 0;
     }
-    KlJsonCur vs = valv;
-    kl_json_ws(&vs);
-    char *value = (vs.p < vs.e && *vs.p == '"') ? kl_json_str(&vs) : NULL;
-    free(res);
-    if (!value)
-        return set_err(err, "ERROR: browser: malformed page evaluation "
-                            "result");
-    *value_out = value;
-    return 0;
+    kl_buf_free(&logbuf);
+    close(s.fd);
+    return set_err(err, "ERROR: browser: no response to Runtime.evaluate");
 }
 
+static int cdp_eval(const CdpEndpoint *ep, const char *ws_url,
+                    const char *expr, char **value_out, char **err) {
+    return cdp_eval_ex(ep, ws_url, expr, 0, value_out, NULL, NULL, err);
+}
 // ---- tab list / formatting -------------------------------------------------
 
 typedef struct {
@@ -1175,6 +1310,7 @@ static int append_page_text(KlBuf *b, const char *s, int max_chars,
 
 static int render_page(const CdpTab *tabs, int ntabs, int total, int want,
                        const char *json, int max_chars, int max_links,
+                       int show_logs, const char *logs, long long log_count,
                        char **out, char **err) {
     KlJsonCur val = { json, json + strlen(json) };
     kl_json_ws(&val);
@@ -1299,6 +1435,13 @@ static int render_page(const CdpTab *tabs, int ntabs, int total, int want,
             bad |= kl_buf_c(&o, '\n') != 0;
         }
     }
+    if (show_logs) {
+        bad |= kl_buf_addf(&o, "console_errors: %lld\n", log_count) != 0;
+        if (logs && *logs) bad |= kl_buf_s(&o, logs) != 0;
+        if (log_count > 20)
+            bad |= kl_buf_addf(&o, "... %lld more errors\n",
+                               log_count - 20) != 0;
+    }
     if (bad) goto oom_out;
     *out = o.p;
     kl_buf_free(&bodyb);
@@ -1333,7 +1476,7 @@ cleanup:
 // ---- public entry ----------------------------------------------------------
 
 int agent_browser_read_page(int tab, int max_chars, int max_links,
-                            int main_text, char **out) {
+                            int main_text, int show_logs, char **out) {
     if (out) *out = NULL;
     if (!out) return -1;
     if (max_chars <= 0) max_chars = CDP_DEFAULT_CHARS;
@@ -1379,8 +1522,10 @@ int agent_browser_read_page(int tab, int max_chars, int max_links,
         *out = strdup("ERROR: browser: out of memory");
         return -1;
     }
-    char *value = NULL;
-    if (cdp_eval(&ep, tabs[want - 1].ws, expr, &value, &err) != 0) {
+    char *value = NULL, *logs = NULL;
+    long long log_count = 0;
+    if (cdp_eval_ex(&ep, tabs[want - 1].ws, expr, show_logs, &value, &logs,
+                    &log_count, &err) != 0) {
         free(expr);
         tabs_free(tabs, ntabs);
         *out = err ? err : strdup("ERROR: read_page failed.");
@@ -1388,8 +1533,9 @@ int agent_browser_read_page(int tab, int max_chars, int max_links,
     }
     free(expr);
     int rc = render_page(tabs, ntabs, total, want, value, max_chars, max_links,
-                         out, &err);
+                         show_logs, logs, log_count, out, &err);
     free(value);
+    free(logs);
     tabs_free(tabs, ntabs);
     if (rc != 0)
         *out = err ? err : strdup("ERROR: read_page failed.");

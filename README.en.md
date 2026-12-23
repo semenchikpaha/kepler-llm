@@ -444,6 +444,8 @@ cleaned page text and http(s) links; `tab` is the 1-based index (default:
 first), `max_chars` defaults to 8000 and maxes out at 48000 (`[truncated]`
 marks cuts), `max_links` defaults to 20, maxes out at 100 (`0` hides links).
 `main=true` extracts the main article text (`text (main):` heading).
+`errors=true` adds a `console_errors: N` section (console and network
+errors from CDP Log, up to 20 lines).
 Every `webSocketDebuggerUrl` must be loopback on the same port; an
 unreachable/invalid endpoint, missing tab and CDP errors return a concrete
 error. Its policy resource is `tab:<N>` (`policy read_page ...

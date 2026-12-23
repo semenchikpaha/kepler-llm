@@ -772,65 +772,109 @@ static void fake_cdp_serve(int lfd, int port) {
                 "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
                 accept);
             test_write_all(c, resp, (size_t)rn);
-            char *req = test_read_ws_frame(c);
-            if (!req) { close(c); continue; }
-            const char *inner = NULL;
-            if (!strcmp(path, "/devtools/page/tab1"))
-                inner = "{\"title\":\"First Tab\",\"url\":\"https://example.com/one\","
-                        "\"text\":\"Hello from tab one\\nLine two\","
-                        "\"truncated\":false,"
-                        "\"links\":[{\"text\":\"Docs\",\"url\":\"https://example.com/docs\"},"
-                        "{\"text\":\"\",\"url\":\"https://example.com/empty\"},"
-                        "{\"text\":\"Third\",\"url\":\"https://example.com/three\"}],"
-                        "\"links_total\":3}";
-            else if (!strcmp(path, "/devtools/page/tab2"))
-                inner = "{\"title\":\"Вторая\",\"url\":\"https://example.org/two\","
-                        "\"text\":\"Привет\\nмир\",\"truncated\":false,"
-                        "\"links\":[],\"links_total\":0}";
-            if (!strcmp(path, "/devtools/page/err")) {
-                test_send_ws_text(c, "{\"id\":1,\"error\":{\"code\":-32000,"
-                                     "\"message\":\"Cannot evaluate\"}}");
-            } else if (strstr(req, "\"Page.navigate\"")) {
-                if (strstr(req, "fail"))
-                    test_send_ws_text(c, "{\"id\":1,\"result\":{\"errorText\":"
-                                         "\"net::ERR_NAME_NOT_RESOLVED\"}}");
-                else
-                    test_send_ws_text(c, "{\"id\":1,\"result\":{\"frameId\":"
-                                         "\"F1\"}}");
-            } else if (strstr(req, "\"Page.reload\"")) {
-                test_send_ws_text(c, "{\"id\":1,\"result\":{}}");
-            } else if (inner && strstr(req, "\"Runtime.evaluate\"") &&
-                       strstr(req, "const L=")) {
-                if (!strcmp(path, "/devtools/page/tab1") &&
-                    strstr(req, "M=1;"))
+            for (;;) {
+                char *req = test_read_ws_frame(c);
+                if (!req) break;
+                const char *idp = strstr(req, "\"id\":");
+                int rid = idp ? atoi(idp + 5) : 1;
+                const char *inner = NULL;
+                if (!strcmp(path, "/devtools/page/tab1"))
                     inner = "{\"title\":\"First Tab\",\"url\":\"https://example.com/one\","
-                            "\"text\":\"Main article text\","
-                            "\"truncated\":false,\"mode\":\"main\","
+                            "\"text\":\"Hello from tab one\\nLine two\","
+                            "\"truncated\":false,"
+                            "\"links\":[{\"text\":\"Docs\",\"url\":\"https://example.com/docs\"},"
+                            "{\"text\":\"\",\"url\":\"https://example.com/empty\"},"
+                            "{\"text\":\"Third\",\"url\":\"https://example.com/three\"}],"
+                            "\"links_total\":3}";
+                else if (!strcmp(path, "/devtools/page/tab2"))
+                    inner = "{\"title\":\"Вторая\",\"url\":\"https://example.org/two\","
+                            "\"text\":\"Привет\\nмир\",\"truncated\":false,"
                             "\"links\":[],\"links_total\":0}";
-                char *esc = malloc(8192);
-                char *outer = esc ? malloc(16384) : NULL;
-                if (esc && outer) {
-                    test_json_escape(inner, esc, 8192);
-                    snprintf(outer, 16384,
-                             "{\"id\":1,\"result\":{\"result\":{\"type\":"
-                             "\"string\",\"value\":\"%s\"}}}", esc);
+                if (!strcmp(path, "/devtools/page/err")) {
+                    char outer[256];
+                    snprintf(outer, sizeof outer,
+                             "{\"id\":%d,\"error\":{\"code\":-32000,"
+                             "\"message\":\"Cannot evaluate\"}}", rid);
+                    test_send_ws_text(c, outer);
+                } else if (strstr(req, "\"Log.enable\"")) {
+                    char outer[256];
+                    snprintf(outer, sizeof outer,
+                             "{\"id\":%d,\"result\":{}}", rid);
+                    test_send_ws_text(c, outer);
+                    if (!strcmp(path, "/devtools/page/tab1")) {
+                        test_send_ws_text(c,
+                            "{\"method\":\"Log.entryAdded\",\"params\":{"
+                            "\"entry\":{\"source\":\"deprecation\","
+                            "\"level\":\"warning\",\"text\":\"old api\","
+                            "\"url\":\"https://example.com/warn.js\"}}}");
+                        test_send_ws_text(c,
+                            "{\"method\":\"Log.entryAdded\",\"params\":{"
+                            "\"entry\":{\"source\":\"javascript\","
+                            "\"level\":\"error\","
+                            "\"text\":\"ReferenceError: x is not defined\","
+                            "\"url\":\"https://example.com/app.js\"}}}");
+                        test_send_ws_text(c,
+                            "{\"method\":\"Log.entryAdded\",\"params\":{"
+                            "\"entry\":{\"source\":\"network\","
+                            "\"level\":\"error\","
+                            "\"text\":\"Failed to load resource: 404\","
+                            "\"url\":\"https://example.com/missing.png\"}}}");
+                    }
+                } else if (strstr(req, "\"Page.navigate\"")) {
+                    if (strstr(req, "fail")) {
+                        char outer[256];
+                        snprintf(outer, sizeof outer,
+                                 "{\"id\":%d,\"result\":{\"errorText\":"
+                                 "\"net::ERR_NAME_NOT_RESOLVED\"}}", rid);
+                        test_send_ws_text(c, outer);
+                    } else {
+                        char outer[256];
+                        snprintf(outer, sizeof outer,
+                                 "{\"id\":%d,\"result\":{\"frameId\":"
+                                 "\"F1\"}}", rid);
+                        test_send_ws_text(c, outer);
+                    }
+                } else if (strstr(req, "\"Page.reload\"")) {
+                    char outer[256];
+                    snprintf(outer, sizeof outer,
+                             "{\"id\":%d,\"result\":{}}", rid);
+                    test_send_ws_text(c, outer);
+                } else if (inner && strstr(req, "\"Runtime.evaluate\"") &&
+                           strstr(req, "const L=")) {
+                    if (!strcmp(path, "/devtools/page/tab1") &&
+                        strstr(req, "M=1;"))
+                        inner = "{\"title\":\"First Tab\",\"url\":\"https://example.com/one\","
+                                "\"text\":\"Main article text\","
+                                "\"truncated\":false,\"mode\":\"main\","
+                                "\"links\":[],\"links_total\":0}";
+                    char *esc = malloc(8192);
+                    char *outer = esc ? malloc(16384) : NULL;
+                    if (esc && outer) {
+                        test_json_escape(inner, esc, 8192);
+                        snprintf(outer, 16384,
+                                 "{\"id\":%d,\"result\":{\"result\":{\"type\":"
+                                 "\"string\",\"value\":\"%s\"}}}", rid, esc);
+                        test_send_ws_text(c, outer);
+                    }
+                    free(outer);
+                    free(esc);
+                } else if (strstr(req, "\"Runtime.evaluate\"")) {
+                    const char *v = strstr(req, "missing-selector")
+                                        ? "not_found" : "ok";
+                    char outer[256];
+                    snprintf(outer, sizeof outer,
+                             "{\"id\":%d,\"result\":{\"result\":{\"type\":"
+                             "\"string\",\"value\":\"%s\"}}}", rid, v);
+                    test_send_ws_text(c, outer);
+                } else {
+                    char outer[256];
+                    snprintf(outer, sizeof outer,
+                             "{\"id\":%d,\"error\":{\"code\":-32601,"
+                             "\"message\":\"bad request\"}}", rid);
                     test_send_ws_text(c, outer);
                 }
-                free(outer);
-                free(esc);
-            } else if (strstr(req, "\"Runtime.evaluate\"")) {
-                const char *v = strstr(req, "missing-selector")
-                                    ? "not_found" : "ok";
-                char outer[256];
-                snprintf(outer, sizeof outer,
-                         "{\"id\":1,\"result\":{\"result\":{\"type\":"
-                         "\"string\",\"value\":\"%s\"}}}", v);
-                test_send_ws_text(c, outer);
-            } else {
-                test_send_ws_text(c, "{\"id\":1,\"error\":{\"code\":-32601,"
-                                     "\"message\":\"bad request\"}}");
+                free(req);
             }
-            free(req);
         }
         close(c);
     }
@@ -2547,6 +2591,21 @@ int main(void) {
                       has(res, "text (main):\nMain article text\n") &&
                       !has(res, "Hello from tab one"),
                       "read_page: main=true returns extracted main text");
+                free(res); res = NULL;
+                check(agent_tool_run("read_page", "{\"errors\":true}", &res) == 0 &&
+                      has(res, "console_errors: 2\n") &&
+                      has(res, "[1] javascript: ReferenceError: x is not defined (https://example.com/app.js)\n") &&
+                      has(res, "[2] network: Failed to load resource: 404 (https://example.com/missing.png)\n") &&
+                      !has(res, "old api"),
+                      "read_page: errors=true returns console/network errors");
+                free(res); res = NULL;
+                check(agent_tool_run("read_page", "{\"tab\":2,\"errors\":true}", &res) == 0 &&
+                      has(res, "console_errors: 0\n"),
+                      "read_page: errors=true reports zero when none");
+                free(res); res = NULL;
+                check(agent_tool_run("read_page", "{\"tab\":1}", &res) == 0 &&
+                      !has(res, "console_errors:"),
+                      "read_page: errors omitted hides error section");
                 free(res); res = NULL;
                 char *ba_r = agent_tool_resource("browser_action",
                                                  "{\"tab\":2,\"action\":\"click\"}");

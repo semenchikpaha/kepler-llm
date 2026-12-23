@@ -127,8 +127,8 @@ static const ChatTool g_agent[] = {
       "Web search (DuckDuckGo); offline searches cache.",
       "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offline\":{\"type\":\"boolean\"}},\"required\":[\"query\"]}" },
     { "read_page",
-      "Read open Chromium tab text/links; main=true extracts main text (needs approval).",
-      "{\"type\":\"object\",\"properties\":{\"tab\":{\"type\":\"integer\"},\"max_chars\":{\"type\":\"integer\"},\"max_links\":{\"type\":\"integer\"},\"main\":{\"type\":\"boolean\"}}}" },
+      "Read open Chromium tab text/links; main=true main text, errors=true console errors (needs approval).",
+      "{\"type\":\"object\",\"properties\":{\"tab\":{\"type\":\"integer\"},\"max_chars\":{\"type\":\"integer\"},\"max_links\":{\"type\":\"integer\"},\"main\":{\"type\":\"boolean\"},\"errors\":{\"type\":\"boolean\"}}}" },
     { "browser_action",
       "Control Chromium tab: navigate/reload/back/forward/click/fill (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"tab\":{\"type\":\"integer\"},\"action\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"action\"]}" },
@@ -1889,7 +1889,9 @@ static int tool_read_page(const char *args, char **out) {
     int max_chars = agent_arg_int(args, "max_chars", 8000);
     int max_links = agent_arg_int(args, "max_links", 20);
     int main_text = tool_arg_bool(args, "main", 0);
-    int rc = agent_browser_read_page(tab, max_chars, max_links, main_text, out);
+    int show_logs = tool_arg_bool(args, "errors", 0);
+    int rc = agent_browser_read_page(tab, max_chars, max_links, main_text,
+                                     show_logs, out);
     if (rc != 0) {
         if (!*out) *out = strdup("ERROR: read_page failed.");
         return -1;

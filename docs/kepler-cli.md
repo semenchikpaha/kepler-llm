@@ -592,6 +592,11 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   при штрафе за ссылки, лишние дочерние узлы и классы/идентификаторы
   `nav/menu/header/footer/sidebar/comment/advert/promo/related/share/
   breadcrumb/banner`; заголовок вывода меняется на `text (main):`.
+  `errors=true` дополнительно включает `Log.enable` и отдаёт раздел
+  `console_errors: N` со строками `[i] <source>: <text> (<url>)` для
+  записей уровня `error` (консольные исключения и сетевые ошибки, до 20
+  строк, остальные считаются как `... N more errors`); предупреждения
+  отбрасываются.
   `tab` — 1-based номер вкладки (по умолчанию 1). Каждый
   `webSocketDebuggerUrl` обязан быть loopback и на том же порту; неверный/
   недоступный `KEPLER_CDP_URL`, выход `tab` за диапазон, отсутствие вкладок
