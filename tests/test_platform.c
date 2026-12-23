@@ -285,6 +285,61 @@ int main(void) {
         kl_process_result_free(NULL);
     }
 
+#if !defined(_WIN32)
+    // Supervised child seam: socket pair inheritance, env overrides, wait and
+    // termination.
+    {
+        const char *av_child[] = {
+            "/bin/sh", "-c",
+            "printf '%s/%s' \"$KLLM_CHILD_ENV\" \"${KLLM_CHILD_UNSET-}\" >&3",
+            NULL
+        };
+        const char *env_set[] = { "KLLM_CHILD_ENV=hello", NULL };
+        const char *env_unset[] = { "KLLM_CHILD_UNSET", NULL };
+        setenv("KLLM_CHILD_UNSET", "leak", 1);
+        KlChildSpec cs = { 0 };
+        cs.argv = av_child;
+        cs.socket_arg = "--ignored";
+        cs.env_set = env_set;
+        cs.env_unset = env_unset;
+        KlSocket ps = KL_SOCKET_INVALID;
+        char cerr[256] = "";
+        KlChild *ch = kl_child_spawn_socket(&cs, &ps, cerr, sizeof cerr);
+        check(ch != NULL && ps != KL_SOCKET_INVALID && kl_child_pid(ch) > 0,
+              "child spawn creates a connected socket pair");
+        if (ch && ps != KL_SOCKET_INVALID) {
+            char buf[32] = "";
+            char rerr[128] = "";
+            long n = kl_socket_read(ps, buf, sizeof buf - 1, rerr, sizeof rerr);
+            check(n == 6 && !memcmp(buf, "hello/", 6),
+                  "child inherits endpoint at fd 3 and sees env overrides");
+            check(kl_child_wait(ch, 3000) == 1 && kl_child_poll(ch) == 1,
+                  "child wait reaps the exited process");
+            check(kl_child_wait(ch, 0) == 1, "child wait is idempotent");
+            kl_socket_close(ps);
+        }
+        unsetenv("KLLM_CHILD_UNSET");
+        kl_child_free(ch);
+
+        const char *av_sl[] = { "/bin/sleep", "5", NULL };
+        KlChildSpec ss = { 0 };
+        ss.argv = av_sl;
+        KlSocket ps2 = KL_SOCKET_INVALID;
+        KlChild *sl = kl_child_spawn_socket(&ss, &ps2, NULL, 0);
+        check(sl != NULL, "child spawn without socket arg works");
+        if (sl) {
+            check(kl_child_wait(sl, 50) == 0, "child wait reports timeout");
+            kl_child_terminate(sl, 1);
+            check(kl_child_wait(sl, 3000) == 1,
+                  "forced termination is reaped by wait");
+            kl_child_free(sl);
+        }
+        kl_socket_close(ps2);
+        check(kl_child_spawn_socket(NULL, &ps2, cerr, sizeof cerr) == NULL &&
+              cerr[0], "child spawn rejects a missing specification");
+    }
+#endif
+
     // Stream-socket seam: stale-path cleanup, listen/accept/connect, I/O and
     // concrete errors for a missing endpoint or an overlong path.
     {

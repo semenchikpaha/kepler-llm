@@ -140,7 +140,41 @@ long kl_socket_read(KlSocket s, void *buf, size_t n, char *err, size_t cap);
 long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
                      size_t cap);
 int  kl_socket_shutdown(KlSocket s);
+// Bound blocking reads/writes on a stream endpoint; timeout_ms <= 0 clears
+// the bound (wait forever). Returns 0 or -1 with a concrete reason in err.
+int  kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap);
 void kl_socket_close(KlSocket s);
+
+// Long-lived supervised child connected to the parent by a fresh local stream
+// socket pair. `argv` is NULL-terminated; `env_set`/`env_unset` behave like
+// KlProcessSpec. The seam appends the child endpoint descriptor to argv as
+// `<socket_arg> <value>` when `socket_arg` is non-NULL (on POSIX the value is
+// always fd 3; on Windows it is the inherited SOCKET handle in decimal).
+// Returns an opaque child handle and fills *parent_sock with the other
+// endpoint (owned by the caller), or NULL with a concrete reason in err.
+typedef struct KlChild KlChild;
+
+typedef struct {
+    const char *const *argv;
+    const char *socket_arg;
+    const char *const *env_set;
+    const char *const *env_unset;
+} KlChildSpec;
+
+KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
+                               char *err, size_t cap);
+long kl_child_pid(const KlChild *child);
+// Probe without blocking: 1 when the child has exited (and is reaped), 0 when
+// it is still running, -1 on a platform wait error.
+int  kl_child_poll(KlChild *child);
+// Wait up to timeout_ms (>0) or indefinitely (<=0). Returns 1 on exit,
+// 0 on timeout, -1 on a platform wait error. Exit is idempotent.
+int  kl_child_wait(KlChild *child, int timeout_ms);
+// Request termination: graceful (SIGTERM / TerminateProcess) or forced
+// (SIGKILL / TerminateProcess). Best-effort; use kl_child_wait to reap.
+void kl_child_terminate(KlChild *child, int hard);
+// Release the handle without killing or waiting (use after exit or stop).
+void kl_child_free(KlChild *child);
 
 // ---- threads --------------------------------------------------------------
 // Joinable worker threads for cold/background work. kl_thread_start launches

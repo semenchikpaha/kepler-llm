@@ -1,16 +1,11 @@
 // engine_proc.c — local worker lifecycle on top of engine_client.
 #include "engine_proc.h"
 #include "engine_rpc.h"
+#include "kl_platform.h"
 
-#include <errno.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
 
 static void set_err(char *err, size_t cap, const char *msg) {
     if (err && cap) snprintf(err, cap, "%s", msg);
@@ -18,19 +13,28 @@ static void set_err(char *err, size_t cap, const char *msg) {
 
 static int ping_once(EngineClient *c, int timeout_ms, char *err, size_t errcap) {
     KlSocket fd = engine_client_fd(c);
-    if (fd < 0) {
+    if (fd == KL_SOCKET_INVALID) {
         set_err(err, errcap, "engine_proc: worker connection is closed");
         return -1;
     }
-    struct timeval tv = {
-        .tv_sec = timeout_ms / 1000,
-        .tv_usec = (timeout_ms % 1000) * 1000,
-    };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    char serr[128] = "";
+    if (kl_socket_set_timeout(fd, timeout_ms, serr, sizeof serr) != 0) {
+        if (err && errcap) snprintf(err, errcap, "engine_proc: %s", serr);
+        return -1;
+    }
     int rc = engine_client_ping(c, err, errcap);
-    struct timeval zero = { 0, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero, sizeof zero);
+    (void)kl_socket_set_timeout(fd, 0, NULL, 0);
     return rc;
+}
+
+static char *env_entry(const char *key, const char *val) {
+    size_t klen = strlen(key), vlen = strlen(val);
+    char *e = malloc(klen + vlen + 2);
+    if (!e) return NULL;
+    memcpy(e, key, klen);
+    e[klen] = '=';
+    memcpy(e + klen + 1, val, vlen + 1);
+    return e;
 }
 
 EngineProc *engine_proc_spawn(const char *worker_exe, int ready_timeout_ms,
@@ -54,79 +58,84 @@ EngineProc *engine_proc_spawn_cfg(const char *worker_exe, int device,
         set_err(err, errcap, "engine_proc: worker path is empty");
         return NULL;
     }
-    int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
-        if (err && errcap)
-            snprintf(err, errcap, "engine_proc: socketpair: %s", strerror(errno));
-        return NULL;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        if (err && errcap)
-            snprintf(err, errcap, "engine_proc: fork: %s", strerror(errno));
-        close(sv[0]);
-        close(sv[1]);
-        return NULL;
-    }
-    if (pid == 0) {
-        close(sv[0]);
-        // The worker serves on fd 3; dup2 makes that independent of whether
-        // the socketpair happened to occupy 3 already.
-        if (sv[1] != 3) {
-            if (dup2(sv[1], 3) < 0) _exit(127);
-            close(sv[1]);
+    // Placement is owned by the supervisor: never let a stray parent
+    // KLLM_DEVICES/KLLM_SPLIT leak into a plain replica, and never let a
+    // parent KLLM_DEVICE pin a layer-split group to one card.
+    const char *unset[4];
+    int nunset = 0;
+    unset[nunset++] = "KLLM_DEVICES";
+    unset[nunset++] = "KLLM_SPLIT";
+    const char *set[4];
+    int nset = 0;
+    char devarg[16];
+    char *env_devs = NULL, *env_split = NULL, *env_dev = NULL;
+    if (devices && *devices) {
+        unset[nunset++] = "KLLM_DEVICE";
+        env_devs = env_entry("KLLM_DEVICES", devices);
+        if (!env_devs) goto oom;
+        set[nset++] = env_devs;
+        if (split && *split) {
+            env_split = env_entry("KLLM_SPLIT", split);
+            if (!env_split) goto oom;
+            set[nset++] = env_split;
         }
-        signal(SIGPIPE, SIG_IGN);
-        // Placement is owned by the supervisor: never let a stray parent
-        // KLLM_DEVICES/KLLM_SPLIT leak into a plain replica, and never let a
-        // parent KLLM_DEVICE pin a layer-split group to one card.
-        unsetenv("KLLM_DEVICES");
-        unsetenv("KLLM_SPLIT");
-        if (devices && *devices) {
-            unsetenv("KLLM_DEVICE");
-            setenv("KLLM_DEVICES", devices, 1);
-            if (split && *split) setenv("KLLM_SPLIT", split, 1);
-        } else if (device >= 0) {
-            char devarg[16];
-            snprintf(devarg, sizeof devarg, "%d", device);
-            setenv("KLLM_DEVICE", devarg, 1);
-        }
-        char fdarg[16];
-        snprintf(fdarg, sizeof fdarg, "%d", 3);
-        char *const argv[] = { (char *)worker_exe, (char *)"--fd", fdarg, NULL };
-        execv(worker_exe, argv);
-        _exit(127);
+    } else if (device >= 0) {
+        snprintf(devarg, sizeof devarg, "%d", device);
+        env_dev = env_entry("KLLM_DEVICE", devarg);
+        if (!env_dev) goto oom;
+        set[nset++] = env_dev;
     }
-    close(sv[1]);
-    EngineClient *c = engine_client_new(sv[0]);
+    unset[nunset] = NULL;
+    set[nset] = NULL;
+    const char *argv[] = { worker_exe, NULL };
+    KlChildSpec spec = {
+        .argv = argv,
+        .socket_arg = "--fd",
+        .env_set = nset ? set : NULL,
+        .env_unset = unset,
+    };
+    KlSocket parent = KL_SOCKET_INVALID;
+    KlChild *child = kl_child_spawn_socket(&spec, &parent, err, errcap);
+    free(env_devs);
+    free(env_split);
+    free(env_dev);
+    if (!child) return NULL;
+    EngineClient *c = engine_client_new(parent);
     if (!c) {
-        close(sv[0]);
-        kill(pid, SIGKILL);
-        int st = 0;
-        waitpid(pid, &st, 0);
+        kl_socket_close(parent);
+        kl_child_terminate(child, 1);
+        (void)kl_child_wait(child, 1000);
+        kl_child_free(child);
         set_err(err, errcap, "engine_proc: out of memory");
         return NULL;
     }
     if (ping_once(c, ready_timeout_ms > 0 ? ready_timeout_ms : 5000,
                   err, errcap)) {
         engine_client_close(c);
-        kill(pid, SIGKILL);
-        int st = 0;
-        waitpid(pid, &st, 0);
+        kl_child_terminate(child, 1);
+        (void)kl_child_wait(child, 1000);
+        kl_child_free(child);
         return NULL;
     }
     EngineProc *p = calloc(1, sizeof *p);
     if (!p) {
         engine_client_close(c);
-        kill(pid, SIGKILL);
-        int st = 0;
-        waitpid(pid, &st, 0);
+        kl_child_terminate(child, 1);
+        (void)kl_child_wait(child, 1000);
+        kl_child_free(child);
         set_err(err, errcap, "engine_proc: out of memory");
         return NULL;
     }
-    p->pid = pid;
+    p->pid = kl_child_pid(child);
+    p->child = child;
     p->client = c;
     return p;
+oom:
+    free(env_devs);
+    free(env_split);
+    free(env_dev);
+    set_err(err, errcap, "engine_proc: out of memory");
+    return NULL;
 }
 
 int engine_proc_stop(EngineProc *p, int grace_ms) {
@@ -135,37 +144,41 @@ int engine_proc_stop(EngineProc *p, int grace_ms) {
         engine_client_close(p->client);
         p->client = NULL;
     }
-    if (p->pid <= 0) return 0;
+    if (!p->child) return 0;
     if (grace_ms < 0) grace_ms = 0;
-    int waited = 0;
-    int st = 0;
-    for (;;) {
-        pid_t r = waitpid(p->pid, &st, WNOHANG);
-        if (r == p->pid) { p->pid = 0; return 0; }
-        if (r < 0) {
-            p->pid = 0;
-            return -1;
-        }
-        if (waited >= grace_ms) break;
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
-        waited += 10;
+    int r = kl_child_wait(p->child, grace_ms ? grace_ms : 1);
+    if (r == 1) {
+        kl_child_free(p->child);
+        p->child = NULL;
+        return 0;
     }
-    kill(p->pid, SIGTERM);
-    for (int i = 0; i < 100; i++) {
-        pid_t r = waitpid(p->pid, &st, WNOHANG);
-        if (r == p->pid) { p->pid = 0; return 0; }
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
+    if (r < 0) {
+        kl_child_free(p->child);
+        p->child = NULL;
+        return -1;
     }
-    kill(p->pid, SIGKILL);
-    if (waitpid(p->pid, &st, 0) == p->pid) { p->pid = 0; return 0; }
-    p->pid = 0;
-    return -1;
+    kl_child_terminate(p->child, 0);
+    r = kl_child_wait(p->child, 1000);
+    if (r == 1) {
+        kl_child_free(p->child);
+        p->child = NULL;
+        return 0;
+    }
+    if (r < 0) {
+        kl_child_free(p->child);
+        p->child = NULL;
+        return -1;
+    }
+    kl_child_terminate(p->child, 1);
+    r = kl_child_wait(p->child, -1);
+    kl_child_free(p->child);
+    p->child = NULL;
+    return r == 1 ? 0 : -1;
 }
 
 void engine_proc_free(EngineProc *p) {
     if (!p) return;
     if (p->client) engine_client_close(p->client);
+    kl_child_free(p->child);
     free(p);
 }

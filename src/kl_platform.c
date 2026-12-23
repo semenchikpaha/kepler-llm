@@ -670,6 +670,24 @@ int kl_socket_shutdown(KlSocket s) {
     return shutdown((SOCKET)s, SD_BOTH) == 0 ? 0 : -1;
 }
 
+int kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket endpoint");
+        return -1;
+    }
+    DWORD tv = timeout_ms > 0 ? (DWORD)timeout_ms : 0;
+    if (setsockopt((SOCKET)s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv,
+                   sizeof tv) != 0 ||
+        setsockopt((SOCKET)s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv,
+                   sizeof tv) != 0) {
+        if (err && cap) snprintf(err, cap, "socket timeout failed: %d",
+                                 WSAGetLastError());
+        return -1;
+    }
+    return 0;
+}
+
 void kl_socket_close(KlSocket s) {
     if (s != KL_SOCKET_INVALID) closesocket((SOCKET)s);
 }
@@ -849,6 +867,24 @@ long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
 int kl_socket_shutdown(KlSocket s) {
     if (s == KL_SOCKET_INVALID) return -1;
     return shutdown((int)s, SHUT_RDWR) == 0 ? 0 : -1;
+}
+
+int kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket endpoint");
+        return -1;
+    }
+    struct timeval tv;
+    tv.tv_sec = timeout_ms > 0 ? timeout_ms / 1000 : 0;
+    tv.tv_usec = timeout_ms > 0 ? (timeout_ms % 1000) * 1000 : 0;
+    if (setsockopt((int)s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0 ||
+        setsockopt((int)s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0) {
+        if (err && cap) snprintf(err, cap, "socket timeout failed: %s",
+                                 strerror(errno));
+        return -1;
+    }
+    return 0;
 }
 
 void kl_socket_close(KlSocket s) {
@@ -1278,6 +1314,198 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     CloseHandle(pi.hProcess);
     return 0;
 }
+
+struct KlChild {
+    HANDLE process;
+    long   pid;
+    int    exited;
+};
+
+static int platform_socket_pair(KlSocket out[2], char *err, size_t cap) {
+    if (socket_ensure_init(err, cap)) return -1;
+    out[0] = out[1] = KL_SOCKET_INVALID;
+    SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (l == INVALID_SOCKET) {
+        if (err && cap) snprintf(err, cap, "socket failed: %d", WSAGetLastError());
+        return -1;
+    }
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    if (bind(l, (struct sockaddr *)&a, sizeof a) != 0 ||
+        listen(l, 1) != 0) {
+        if (err && cap) snprintf(err, cap, "socket pair bind failed: %d",
+                                 WSAGetLastError());
+        closesocket(l);
+        return -1;
+    }
+    int alen = sizeof a;
+    if (getsockname(l, (struct sockaddr *)&a, &alen) != 0) {
+        if (err && cap) snprintf(err, cap, "getsockname failed: %d",
+                                 WSAGetLastError());
+        closesocket(l);
+        return -1;
+    }
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (c == INVALID_SOCKET || connect(c, (struct sockaddr *)&a, alen) != 0) {
+        if (err && cap) snprintf(err, cap, "socket pair connect failed: %d",
+                                 WSAGetLastError());
+        if (c != INVALID_SOCKET) closesocket(c);
+        closesocket(l);
+        return -1;
+    }
+    SOCKET s = accept(l, NULL, NULL);
+    int ae = s == INVALID_SOCKET ? WSAGetLastError() : 0;
+    closesocket(l);
+    if (s == INVALID_SOCKET) {
+        if (err && cap) snprintf(err, cap, "socket pair accept failed: %d", ae);
+        closesocket(c);
+        return -1;
+    }
+    out[0] = c;
+    out[1] = s;
+    return 0;
+}
+
+KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
+                               char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (parent_sock) *parent_sock = KL_SOCKET_INVALID;
+    if (!spec || !parent_sock || !spec->argv || !spec->argv[0] ||
+        !*spec->argv[0] ||
+        (spec->socket_arg && !*spec->socket_arg)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid child specification");
+        return NULL;
+    }
+    KlSocket sv[2];
+    if (platform_socket_pair(sv, err, cap) != 0) return NULL;
+    if (!SetHandleInformation((HANDLE)sv[1], HANDLE_FLAG_INHERIT,
+                              HANDLE_FLAG_INHERIT)) {
+        if (err && cap) snprintf(err, cap, "SetHandleInformation failed: %lu",
+                                 (unsigned long)GetLastError());
+        closesocket(sv[0]); closesocket(sv[1]);
+        return NULL;
+    }
+    char *cmd = NULL;
+    size_t cmdlen = 0, cmdcap = 0;
+    for (int i = 0; spec->argv[i]; i++)
+        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
+            free(cmd);
+            closesocket(sv[0]); closesocket(sv[1]);
+            if (err && cap) snprintf(err, cap, "%s", "out of memory");
+            return NULL;
+        }
+    if (spec->socket_arg) {
+        char hval[32];
+        snprintf(hval, sizeof hval, "%llu",
+                 (unsigned long long)(uintptr_t)sv[1]);
+        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->socket_arg) != 0 ||
+            proc_cmdline_append(&cmd, &cmdlen, &cmdcap, hval) != 0) {
+            free(cmd);
+            closesocket(sv[0]); closesocket(sv[1]);
+            if (err && cap) snprintf(err, cap, "%s", "out of memory");
+            return NULL;
+        }
+    }
+    char *envblk = (spec->env_set || spec->env_unset)
+        ? build_env_block(spec->env_set, spec->env_unset) : NULL;
+    if ((spec->env_set || spec->env_unset) && !envblk) {
+        free(cmd);
+        closesocket(sv[0]); closesocket(sv[1]);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    STARTUPINFOEXA six;
+    PROCESS_INFORMATION pi;
+    memset(&six, 0, sizeof six);
+    memset(&pi, 0, sizeof pi);
+    six.StartupInfo.cb = sizeof six;
+    HANDLE inherit[1] = { (HANDLE)sv[1] };
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = malloc(attr_size);
+    int have_attrs = attrs &&
+        InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) &&
+        UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  inherit, sizeof inherit, NULL, NULL);
+    if (!have_attrs) {
+        if (attrs) {
+            DeleteProcThreadAttributeList(attrs);
+            free(attrs);
+        }
+        free(cmd); free(envblk);
+        closesocket(sv[0]); closesocket(sv[1]);
+        if (err && cap) snprintf(err, cap, "process attribute setup failed: %lu",
+                                 (unsigned long)GetLastError());
+        return NULL;
+    }
+    six.lpAttributeList = attrs;
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE,
+                             EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                             envblk, NULL, &six.StartupInfo, &pi);
+    DWORD ce = ok ? 0 : GetLastError();
+    DeleteProcThreadAttributeList(attrs);
+    free(attrs);
+    free(cmd); free(envblk);
+    closesocket(sv[1]);
+    if (!ok) {
+        closesocket(sv[0]);
+        if (err && cap) snprintf(err, cap, "CreateProcess failed: %lu",
+                                 (unsigned long)ce);
+        return NULL;
+    }
+    CloseHandle(pi.hThread);
+    KlChild *ch = calloc(1, sizeof *ch);
+    if (!ch) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 1000);
+        CloseHandle(pi.hProcess);
+        closesocket(sv[0]);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    ch->process = pi.hProcess;
+    ch->pid = (long)pi.dwProcessId;
+    *parent_sock = sv[0];
+    return ch;
+}
+
+long kl_child_pid(const KlChild *child) {
+    return child ? child->pid : -1;
+}
+
+int kl_child_poll(KlChild *child) {
+    if (!child) return -1;
+    if (child->exited) return 1;
+    DWORD rc = WaitForSingleObject(child->process, 0);
+    if (rc == WAIT_OBJECT_0) { child->exited = 1; return 1; }
+    if (rc == WAIT_TIMEOUT) return 0;
+    return -1;
+}
+
+int kl_child_wait(KlChild *child, int timeout_ms) {
+    if (!child) return -1;
+    if (child->exited) return 1;
+    DWORD ms = timeout_ms > 0 ? (DWORD)timeout_ms : INFINITE;
+    DWORD rc = WaitForSingleObject(child->process, ms);
+    if (rc == WAIT_OBJECT_0) { child->exited = 1; return 1; }
+    if (rc == WAIT_TIMEOUT) return 0;
+    return -1;
+}
+
+void kl_child_terminate(KlChild *child, int hard) {
+    (void)hard;
+    if (child && !child->exited && child->process)
+        TerminateProcess(child->process, 1);
+}
+
+void kl_child_free(KlChild *child) {
+    if (!child) return;
+    if (child->process) CloseHandle(child->process);
+    free(child);
+}
 #else
 extern char **environ;
 
@@ -1480,6 +1708,140 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
         free(envp);
     }
     return 0;
+}
+
+struct KlChild {
+    pid_t pid;
+    int   exited;
+    int   status;
+};
+
+KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
+                               char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (parent_sock) *parent_sock = KL_SOCKET_INVALID;
+    if (!spec || !parent_sock || !spec->argv || !spec->argv[0] ||
+        !*spec->argv[0] ||
+        (spec->socket_arg && !*spec->socket_arg)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid child specification");
+        return NULL;
+    }
+    int nargs = 0;
+    while (spec->argv[nargs]) nargs++;
+    size_t extra = spec->socket_arg ? 2 : 0;
+    char **argv = malloc(((size_t)nargs + extra + 1) * sizeof *argv);
+    if (!argv) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    for (int i = 0; i < nargs; i++) argv[i] = (char *)spec->argv[i];
+    if (spec->socket_arg) {
+        argv[nargs] = (char *)spec->socket_arg;
+        argv[nargs + 1] = (char *)"3";
+    }
+    argv[nargs + (int)extra] = NULL;
+    int want_env = spec->env_set || spec->env_unset;
+    char **envp = want_env ? build_envp(spec->env_set, spec->env_unset) : NULL;
+    if (want_env && !envp) {
+        free(argv);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        if (err && cap) snprintf(err, cap, "socketpair failed: %s",
+                                 strerror(errno));
+        free(argv);
+        if (envp) {
+            for (char **e = envp; *e; e++) free(*e);
+            free(envp);
+        }
+        return NULL;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        close(sv[0]); close(sv[1]);
+        free(argv);
+        if (envp) {
+            for (char **e = envp; *e; e++) free(*e);
+            free(envp);
+        }
+        if (err && cap) snprintf(err, cap, "fork failed: %s", strerror(e));
+        return NULL;
+    }
+    if (pid == 0) {
+        close(sv[0]);
+        if (sv[1] != 3) {
+            if (dup2(sv[1], 3) < 0) _exit(127);
+            close(sv[1]);
+        }
+        if (envp) execve(argv[0], argv, envp);
+        else execv(argv[0], argv);
+        _exit(127);
+    }
+    close(sv[1]);
+    free(argv);
+    if (envp) {
+        for (char **e = envp; *e; e++) free(*e);
+        free(envp);
+    }
+    KlChild *ch = calloc(1, sizeof *ch);
+    if (!ch) {
+        close(sv[0]);
+        kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    ch->pid = pid;
+    *parent_sock = sv[0];
+    return ch;
+}
+
+long kl_child_pid(const KlChild *child) {
+    return child ? (long)child->pid : -1;
+}
+
+int kl_child_poll(KlChild *child) {
+    if (!child) return -1;
+    if (child->exited) return 1;
+    int st = 0;
+    pid_t r;
+    do {
+        r = waitpid(child->pid, &st, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+    if (r == child->pid) {
+        child->exited = 1;
+        child->status = st;
+        return 1;
+    }
+    if (r == 0) return 0;
+    return -1;
+}
+
+int kl_child_wait(KlChild *child, int timeout_ms) {
+    if (!child) return -1;
+    if (child->exited) return 1;
+    long long deadline = timeout_ms > 0
+        ? platform_mono_ms() + timeout_ms : 0;
+    for (;;) {
+        int r = kl_child_poll(child);
+        if (r != 0) return r;
+        if (deadline && platform_mono_ms() >= deadline) return 0;
+        struct timespec ts = { 0, 10 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+}
+
+void kl_child_terminate(KlChild *child, int hard) {
+    if (!child || child->exited) return;
+    kill(child->pid, hard ? SIGKILL : SIGTERM);
+}
+
+void kl_child_free(KlChild *child) {
+    free(child);
 }
 #endif
 
