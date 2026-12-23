@@ -138,9 +138,10 @@ capabilities, а не на россыпь проверок `sm` по коду.
   autotune-кэш, поиск overlay-профилей, `kepler debug paths`, загрузка
   CUDA-драйвера и memory-плагинов, блокировки schedule/queue-хранилищ и
   daemon/worker-локи, синхронизация и потоки `engine_server`, запуск и
-  остановка engine-воркеров в `engine_proc`. Запись в локальный сокет на
-  POSIX идёт через `send(MSG_NOSIGNAL)`, поэтому SIGPIPE не требует
-  глобального `signal(SIGPIPE, SIG_IGN)`. Новые холодные вызовы не должны заводить
+  остановка engine-воркеров в `engine_proc`, режимы `--listen`/`--fd` в
+  `tools/engine_worker`. Запись в локальный сокет на POSIX идёт через
+  `send(MSG_NOSIGNAL)`, поэтому SIGPIPE не требует глобального
+  `signal(SIGPIPE, SIG_IGN)`. Новые холодные вызовы не должны заводить
   собственные `getenv("HOME")`/`readlink("/proc/self/exe")`/`dlopen`/
   `flock`.
 - Windows: `nvcuda.dll`, `%LOCALAPPDATA%`/`%APPDATA%`, WDDM TDR (чанки и
