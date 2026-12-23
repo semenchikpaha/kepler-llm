@@ -3,6 +3,7 @@
 #include "agent_tools.h"
 #include "agent_tools_internal.h"
 #include "clocksub.h"
+#include "kl_platform.h"
 #include "kl_util.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -21,25 +22,18 @@
 
 // Run argv to completion with a deadline; stdout/stderr are discarded.
 static int run_capture(char *const argv[]) {
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        setpgid(0, 0);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    long deadline = kllm_mono_ms() + 60000;
-    for (;;) {
-        int st;
-        pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid) return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
-        if (agent_tools_interrupt_flag() && *agent_tools_interrupt_flag()) { kill(-pid, SIGKILL); waitpid(pid, &st, 0); return -1; }
-        if (kllm_mono_ms() > deadline) { kill(-pid, SIGKILL); waitpid(pid, &st, 0); return -1; }
-        usleep(50 * 1000);
-    }
+    KlProcessSpec spec = { 0 };
+    spec.argv = (const char *const *)argv;
+    spec.timeout_ms = 60000;
+    spec.max_output = 1;
+    spec.process_group = 1;
+    spec.cancel = agent_tools_interrupt_flag();
+    KlProcessResult res;
+    char err[128] = "";
+    if (kl_process_run_capture(&spec, &res, err, sizeof err) != 0) return -1;
+    int ok = !res.cancelled && !res.timed_out && res.exit_code == 0;
+    kl_process_result_free(&res);
+    return ok ? 0 : -1;
 }
 
 static int file_ok(const char *path) {
@@ -47,22 +41,23 @@ static int file_ok(const char *path) {
     return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
 }
 
-// 0 if `py -c "import MODULE"` succeeds.
+// Nonzero if `py -c "import MODULE"` succeeds.
 static int py_has(const char *py, const char *mod) {
     char code[128];
     snprintf(code, sizeof code, "import %s", mod);
-    pid_t pid = fork();
-    if (pid < 0) return 0;
-    if (pid == 0) {
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
-        char *av[] = { (char *)py, "-c", code, NULL };
-        execvp(py, av);
-        _exit(127);
-    }
-    int st = 0;
-    if (waitpid(pid, &st, 0) != pid) return 0;
-    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    const char *av[] = { py, "-c", code, NULL };
+    KlProcessSpec spec = { 0 };
+    spec.argv = av;
+    spec.timeout_ms = 30000;
+    spec.max_output = 1;
+    spec.process_group = 1;
+    spec.cancel = agent_tools_interrupt_flag();
+    KlProcessResult res;
+    char err[128] = "";
+    if (kl_process_run_capture(&spec, &res, err, sizeof err) != 0) return 0;
+    int ok = !res.cancelled && !res.timed_out && res.exit_code == 0;
+    kl_process_result_free(&res);
+    return ok;
 }
 
 // Find a Python that can import `mod`: explicit override, active venv, the
