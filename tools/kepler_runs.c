@@ -284,15 +284,18 @@ int kepler_cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
         return 1;
     }
 
-    pid_t pid = fork();
-    if (pid < 0) { perror("fork"); free(path); return 1; }
-    if (pid == 0) {
-        setsid();
-        int fd = open(r.log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
-        execv(binpath, args);
-        _exit(127);
+    KlSpawnSpec spawn = { 0 };
+    spawn.argv = (const char *const *)args;
+    spawn.log_path = r.log;
+    long dpid = 0;
+    char derr[160] = "";
+    if (kl_process_spawn_detached(&spawn, &dpid, derr, sizeof derr) != 0) {
+        fprintf(stderr, "kepler: cannot start %s: %s\n", name,
+                derr[0] ? derr : "unknown error");
+        free(path);
+        return 1;
     }
+    pid_t pid = (pid_t)dpid;
     r.pid = pid;
     run_save(&r);
 
@@ -828,15 +831,17 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
             return 1;
         }
 
-        pid_t pid = fork();
-        if (pid < 0) { perror("fork"); return 1; }
-        if (pid == 0) {
-            setsid();
-            int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
-            execv(binpath, args);
-            _exit(127);
+        KlSpawnSpec spawn = { 0 };
+        spawn.argv = (const char *const *)args;
+        spawn.log_path = log;
+        long dpid = 0;
+        char derr[160] = "";
+        if (kl_process_spawn_detached(&spawn, &dpid, derr, sizeof derr) != 0) {
+            fprintf(stderr, "kepler: cannot start engine: %s\n",
+                    derr[0] ? derr : "unknown error");
+            return 1;
         }
+        pid_t pid = (pid_t)dpid;
 
         int started = 0;
         for (int i = 0; i < 80 && alive(pid); i++) {

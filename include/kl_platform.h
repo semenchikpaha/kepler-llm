@@ -138,6 +138,20 @@ int  kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
                             char *err, size_t cap);
 void kl_process_result_free(KlProcessResult *res);
 
+// Start a background/detached process (new session on POSIX, no console on
+// Windows) and return immediately with its pid. stdin is the null device;
+// stdout and stderr go to `log_path` (truncated) or the null device. The
+// process is not a waitable child of the caller and is reaped by the system.
+typedef struct {
+    const char *const *argv;
+    const char *const *env_set;
+    const char *const *env_unset;
+    const char *log_path;
+} KlSpawnSpec;
+
+int  kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,
+                               char *err, size_t cap);
+
 // ---- stream sockets -------------------------------------------------------
 // Local (Unix-domain) stream endpoints for the engine transport. KlSocket is
 // a POSIX file descriptor or a Windows SOCKET; KL_SOCKET_INVALID is closed.

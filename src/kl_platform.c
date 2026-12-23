@@ -1761,6 +1761,66 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     return 0;
 }
 
+int kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,
+                               char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (pid_out) *pid_out = 0;
+    if (!spec || !spec->argv || !spec->argv[0] || !*spec->argv[0]) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid spawn specification");
+        return -1;
+    }
+    char *cmd = NULL;
+    size_t cmdlen = 0, cmdcap = 0;
+    for (int i = 0; spec->argv[i]; i++)
+        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
+            free(cmd);
+            if (err && cap) snprintf(err, cap, "%s", "out of memory");
+            return -1;
+        }
+    char *envblk = (spec->env_set || spec->env_unset)
+        ? build_env_block(spec->env_set, spec->env_unset) : NULL;
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE in = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE out = INVALID_HANDLE_VALUE;
+    if (spec->log_path && *spec->log_path)
+        out = CreateFileA(spec->log_path, GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL, NULL);
+    else
+        out = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in;
+    si.hStdOutput = out;
+    si.hStdError = out;
+    DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    BOOL ok = in != INVALID_HANDLE_VALUE && out != INVALID_HANDLE_VALUE &&
+        CreateProcessA(NULL, cmd, NULL, NULL, TRUE, flags, envblk, NULL, &si, &pi);
+    DWORD ce = ok ? 0 : GetLastError();
+    if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
+    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+    free(cmd);
+    free(envblk);
+    if (!ok) {
+        if (err && cap) snprintf(err, cap, "CreateProcess failed: %lu",
+                                 (unsigned long)ce);
+        return -1;
+    }
+    if (pid_out) *pid_out = (long)pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+
 struct KlChild {
     HANDLE process;
     long   pid;
@@ -2264,6 +2324,120 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
         for (char **e = envp; *e; e++) free(*e);
         free(envp);
     }
+    return 0;
+}
+
+int kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,
+                               char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (pid_out) *pid_out = 0;
+    if (!spec || !spec->argv || !spec->argv[0] || !*spec->argv[0]) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid spawn specification");
+        return -1;
+    }
+    char **envp = (spec->env_set || spec->env_unset)
+        ? build_envp(spec->env_set, spec->env_unset) : NULL;
+    if ((spec->env_set || spec->env_unset) && !envp) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    int devnull = open("/dev/null", O_RDWR);
+    int logfd = -1;
+    if (devnull < 0) {
+        if (err && cap) snprintf(err, cap, "open /dev/null failed: %s",
+                                 strerror(errno));
+        if (envp) {
+            for (char **e = envp; *e; e++) free(*e);
+            free(envp);
+        }
+        return -1;
+    }
+    if (spec->log_path && *spec->log_path) {
+        logfd = open(spec->log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (logfd < 0) {
+            if (err && cap) snprintf(err, cap, "open log failed: %s",
+                                     strerror(errno));
+            close(devnull);
+            if (envp) {
+                for (char **e = envp; *e; e++) free(*e);
+                free(envp);
+            }
+            return -1;
+        }
+    }
+    int pfd[2] = { -1, -1 };
+    if (pipe(pfd) != 0) {
+        if (err && cap) snprintf(err, cap, "pipe failed: %s", strerror(errno));
+        close(devnull);
+        if (logfd >= 0) close(logfd);
+        if (envp) {
+            for (char **e = envp; *e; e++) free(*e);
+            free(envp);
+        }
+        return -1;
+    }
+    pid_t p1 = fork();
+    if (p1 < 0) {
+        if (err && cap) snprintf(err, cap, "fork failed: %s", strerror(errno));
+        close(pfd[0]); close(pfd[1]);
+        close(devnull);
+        if (logfd >= 0) close(logfd);
+        if (envp) {
+            for (char **e = envp; *e; e++) free(*e);
+            free(envp);
+        }
+        return -1;
+    }
+    if (p1 == 0) {
+        close(pfd[0]);
+        setsid();
+        pid_t p2 = fork();
+        if (p2 < 0) {
+            pid_t zero = 0;
+            ssize_t w = write(pfd[1], &zero, sizeof zero);
+            (void)w;
+            _exit(1);
+        }
+        if (p2 > 0) {
+            ssize_t w = write(pfd[1], &p2, sizeof p2);
+            (void)w;
+            _exit(0);
+        }
+        close(pfd[1]);
+        if (devnull != STDIN_FILENO) dup2(devnull, STDIN_FILENO);
+        if (devnull != STDOUT_FILENO)
+            dup2(logfd >= 0 ? logfd : devnull, STDOUT_FILENO);
+        if (devnull != STDERR_FILENO)
+            dup2(logfd >= 0 ? logfd : devnull, STDERR_FILENO);
+        if (devnull > STDERR_FILENO) close(devnull);
+        if (logfd > STDERR_FILENO) close(logfd);
+        if (envp) environ = envp;
+        execvp(spec->argv[0], (char *const *)spec->argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    close(devnull);
+    if (logfd >= 0) close(logfd);
+    pid_t p2 = 0;
+    ssize_t got = 0;
+    while (got < (ssize_t)sizeof p2) {
+        ssize_t r = read(pfd[0], (char *)&p2 + got, sizeof p2 - (size_t)got);
+        if (r > 0) { got += r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(pfd[0]);
+    int st = 0;
+    while (waitpid(p1, &st, 0) < 0 && errno == EINTR) {}
+    if (envp) {
+        for (char **e = envp; *e; e++) free(*e);
+        free(envp);
+    }
+    if (got != (ssize_t)sizeof p2 || p2 <= 0) {
+        if (err && cap) snprintf(err, cap, "%s", "cannot start detached process");
+        return -1;
+    }
+    if (pid_out) *pid_out = (long)p2;
     return 0;
 }
 

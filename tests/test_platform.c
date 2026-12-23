@@ -465,6 +465,46 @@ int main(void) {
     }
 
 #if !defined(_WIN32)
+    // Detached process seam: new session, log redirection, returned pid and
+    // no zombie left as a waitable child.
+    {
+        char logp[256];
+        snprintf(logp, sizeof logp, "/tmp/kepler-detach-test-%ld.log",
+                 (long)getpid());
+        unlink(logp);
+        const char *avd[] = { "/bin/sh", "-c", "echo detached-ok", NULL };
+        KlSpawnSpec ds = { 0 };
+        ds.argv = avd;
+        ds.log_path = logp;
+        long dpid = 0;
+        char derr[128] = "";
+        int rc = kl_process_spawn_detached(&ds, &dpid, derr, sizeof derr);
+        check(rc == 0 && dpid > 0,
+              "detached process spawn returns a positive pid");
+        int gone = 0;
+        for (int i = 0; i < 100 && rc == 0; i++) {
+            if (!kl_process_exists(dpid)) { gone = 1; break; }
+            struct timespec ts = { 0, 10 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+        char lbuf[128] = "";
+        FILE *lf = fopen(logp, "rb");
+        if (lf) {
+            size_t n = fread(lbuf, 1, sizeof lbuf - 1, lf);
+            lbuf[n] = 0;
+            fclose(lf);
+        }
+        check(rc == 0 && dpid > 0 && gone &&
+              strstr(lbuf, "detached-ok") != NULL,
+              "detached process runs in background and logs output");
+        unlink(logp);
+        KlSpawnSpec bad = { 0 };
+        check(kl_process_spawn_detached(&bad, &dpid, derr, sizeof derr) == -1 &&
+              derr[0], "detached process spawn rejects a missing argv");
+    }
+#endif
+
+#if !defined(_WIN32)
     // Supervised child seam: socket pair inheritance, env overrides, wait and
     // termination.
     {
