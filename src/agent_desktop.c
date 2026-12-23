@@ -77,108 +77,26 @@ static int dbuf_add(DBuf *b, const char *s, size_t n, size_t max) {
 static int run_argv(char *const argv[], const char *in, size_t in_n,
                     int timeout_ms, char **out, size_t max_out) {
     if (out) *out = NULL;
-    int outp[2] = { -1, -1 }, inp[2] = { -1, -1 };
-    if (out && pipe(outp)) return -1;
-    if (in && pipe(inp)) {
-        if (outp[0] >= 0) { close(outp[0]); close(outp[1]); }
-        return -1;
+    KlProcessSpec spec = { 0 };
+    spec.argv = (const char *const *)argv;
+    spec.timeout_ms = timeout_ms > 0 ? timeout_ms : 5000;
+    spec.max_output = out ? (max_out ? max_out : 128 * 1024) : 1;
+    spec.process_group = 1;
+    spec.discard_stderr = 1;
+    spec.stdin_data = in;
+    spec.stdin_len = in ? in_n : 0;
+    KlProcessResult res = { 0 };
+    char perr[128] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) return -1;
+    int ok = !res.cancelled && !res.timed_out && !res.term_signal &&
+             res.exit_code == 0;
+    if (out && ok) {
+        *out = res.out ? res.out : strdup("");
+        res.out = NULL;
+        if (!*out) ok = 0;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        for (int i = 0; i < 2; i++) {
-            if (outp[i] >= 0) close(outp[i]);
-            if (inp[i] >= 0) close(inp[i]);
-        }
-        return -1;
-    }
-    if (pid == 0) {
-        setpgid(0, 0);
-        if (in) {
-            dup2(inp[0], STDIN_FILENO);
-            close(inp[0]); close(inp[1]);
-        }
-        if (out) {
-            dup2(outp[1], STDOUT_FILENO);
-            close(outp[0]); close(outp[1]);
-        }
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) {
-            if (!out) dup2(dn, STDOUT_FILENO);
-            dup2(dn, STDERR_FILENO);
-            close(dn);
-        }
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    if (outp[0] >= 0) close(outp[1]);
-    if (inp[0] >= 0) close(inp[0]);
-    if (inp[1] >= 0) fcntl(inp[1], F_SETFL, O_NONBLOCK);
-
-    DBuf b = {0};
-    long deadline = kllm_mono_ms() + (timeout_ms > 0 ? timeout_ms : 5000);
-    size_t written = 0;
-    int wfd = inp[1], rfd = out ? outp[0] : -1;
-    int status = 0, exited = 0, gotsig = 0;
-    struct sigaction sa_old, sa_ign;
-    memset(&sa_ign, 0, sizeof sa_ign);
-    sa_ign.sa_handler = SIG_IGN;
-    sigemptyset(&sa_ign.sa_mask);
-    sigaction(SIGPIPE, &sa_ign, &sa_old);
-
-    for (;;) {
-        if (wfd < 0 && rfd < 0 && exited) break;
-        pid_t wr = waitpid(pid, &status, WNOHANG);
-        if (wr == pid) exited = 1;
-        long left = deadline - kllm_mono_ms();
-        if (left <= 0) { gotsig = 1; break; }
-        struct pollfd pfds[2];
-        int nf = 0, wi = -1, ri = -1;
-        if (wfd >= 0) { pfds[nf] = (struct pollfd){ wfd, POLLOUT, 0 }; wi = nf++; }
-        if (rfd >= 0) { pfds[nf] = (struct pollfd){ rfd, POLLIN, 0 }; ri = nf++; }
-        if (nf == 0) {
-            if (exited) break;
-            usleep(5 * 1000);
-            continue;
-        }
-        int pr = poll(pfds, (nfds_t)nf, (int)(left > 50 ? 50 : left));
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (wi >= 0 && (pfds[wi].revents & (POLLOUT | POLLERR | POLLHUP))) {
-            ssize_t w = write(wfd, in + written, in_n - written);
-            if (w > 0) written += (size_t)w;
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0 || written >= in_n) { close(wfd); wfd = -1; }
-        }
-        if (ri >= 0 && (pfds[ri].revents & (POLLIN | POLLHUP | POLLERR))) {
-            char tmp[4096];
-            ssize_t r = read(rfd, tmp, sizeof tmp);
-            if (r > 0) {
-                if (dbuf_add(&b, tmp, (size_t)r, max_out)) break;
-            } else if (r == 0 || (r < 0 && errno != EINTR)) {
-                close(rfd); rfd = -1;
-            }
-        }
-    }
-    if (gotsig || !exited) {
-        kill(-pid, SIGKILL);
-        waitpid(pid, &status, 0);
-    }
-    if (wfd >= 0) close(wfd);
-    if (rfd >= 0) close(rfd);
-    sigaction(SIGPIPE, &sa_old, NULL);
-
-    if (out) {
-        if (b.p) *out = b.p;
-        else *out = strdup("");
-        if (!*out) return -1;
-    } else {
-        free(b.p);
-    }
-    if (gotsig) return -1;
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+    kl_process_result_free(&res);
+    return ok ? 0 : -1;
 }
 
 static int run_simple(char *const argv[], int timeout_ms) {
