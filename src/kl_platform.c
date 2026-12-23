@@ -15,8 +15,10 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <limits.h>
 #endif
@@ -434,3 +436,118 @@ int kl_dir_create_p(const char *path, int mode, char *err, size_t cap) {
     free(tmp);
     return 0;
 }
+
+#if defined(_WIN32)
+struct KlMutex { CRITICAL_SECTION cs; };
+struct KlCond { CONDITION_VARIABLE cv; };
+
+KlMutex *kl_mutex_new(void) {
+    KlMutex *m = malloc(sizeof *m);
+    if (!m) return NULL;
+    InitializeCriticalSection(&m->cs);
+    return m;
+}
+void kl_mutex_free(KlMutex *m) {
+    if (!m) return;
+    DeleteCriticalSection(&m->cs);
+    free(m);
+}
+void kl_mutex_lock(KlMutex *m) {
+    if (m) EnterCriticalSection(&m->cs);
+}
+void kl_mutex_unlock(KlMutex *m) {
+    if (m) LeaveCriticalSection(&m->cs);
+}
+KlCond *kl_cond_new(void) {
+    KlCond *c = malloc(sizeof *c);
+    if (!c) return NULL;
+    InitializeConditionVariable(&c->cv);
+    return c;
+}
+void kl_cond_free(KlCond *c) { free(c); }
+void kl_cond_wait(KlCond *c, KlMutex *m) {
+    if (c && m) SleepConditionVariableCS(&c->cv, &m->cs, INFINITE);
+}
+int kl_cond_wait_until(KlCond *c, KlMutex *m, long long mono_deadline_ms) {
+    if (!c || !m) return 0;
+    DWORD ms = INFINITE;
+    if (mono_deadline_ms > 0) {
+        ULONGLONG now = GetTickCount64();
+        if ((ULONGLONG)mono_deadline_ms <= now) ms = 0;
+        else {
+            ULONGLONG d = (ULONGLONG)mono_deadline_ms - now;
+            ms = d > 0x7fffffffULL ? 0x7fffffffUL : (DWORD)d;
+        }
+    }
+    BOOL ok = SleepConditionVariableCS(&c->cv, &m->cs, ms);
+    return ok ? 1 : 0;
+}
+void kl_cond_broadcast(KlCond *c) {
+    if (c) WakeAllConditionVariable(&c->cv);
+}
+#else
+struct KlMutex { pthread_mutex_t mu; };
+struct KlCond { pthread_cond_t cv; };
+
+static long long platform_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+KlMutex *kl_mutex_new(void) {
+    KlMutex *m = malloc(sizeof *m);
+    if (!m) return NULL;
+    if (pthread_mutex_init(&m->mu, NULL) != 0) { free(m); return NULL; }
+    return m;
+}
+void kl_mutex_free(KlMutex *m) {
+    if (!m) return;
+    pthread_mutex_destroy(&m->mu);
+    free(m);
+}
+void kl_mutex_lock(KlMutex *m) {
+    if (m) pthread_mutex_lock(&m->mu);
+}
+void kl_mutex_unlock(KlMutex *m) {
+    if (m) pthread_mutex_unlock(&m->mu);
+}
+KlCond *kl_cond_new(void) {
+    KlCond *c = malloc(sizeof *c);
+    if (!c) return NULL;
+    pthread_condattr_t ca;
+    if (pthread_condattr_init(&ca) != 0) { free(c); return NULL; }
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    if (pthread_cond_init(&c->cv, &ca) != 0) {
+        pthread_condattr_destroy(&ca);
+        free(c);
+        return NULL;
+    }
+    pthread_condattr_destroy(&ca);
+    return c;
+}
+void kl_cond_free(KlCond *c) {
+    if (!c) return;
+    pthread_cond_destroy(&c->cv);
+    free(c);
+}
+void kl_cond_wait(KlCond *c, KlMutex *m) {
+    if (c && m) pthread_cond_wait(&c->cv, &m->mu);
+}
+int kl_cond_wait_until(KlCond *c, KlMutex *m, long long mono_deadline_ms) {
+    if (!c || !m) return 0;
+    if (mono_deadline_ms <= 0) {
+        pthread_cond_wait(&c->cv, &m->mu);
+        return 1;
+    }
+    if (mono_deadline_ms <= platform_mono_ms()) return 0;
+    struct timespec ts;
+    ts.tv_sec = (time_t)(mono_deadline_ms / 1000);
+    ts.tv_nsec = (long)(mono_deadline_ms % 1000) * 1000000L;
+    int rc = pthread_cond_timedwait(&c->cv, &m->mu, &ts);
+    return rc == ETIMEDOUT ? 0 : 1;
+}
+void kl_cond_broadcast(KlCond *c) {
+    if (c) pthread_cond_broadcast(&c->cv);
+}
+#endif

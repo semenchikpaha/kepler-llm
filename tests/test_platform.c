@@ -178,6 +178,22 @@ int main(void) {
           "empty lock path fails with a concrete error");
     kl_file_unlock(NULL);
 
+    // Mutex/condvar seam: lock/unlock and a monotonic timed wait.
+    KlMutex *mu = kl_mutex_new();
+    KlCond *cv = kl_cond_new();
+    check(mu && cv, "mutex/cond primitives allocate");
+    if (mu && cv) {
+        kl_mutex_lock(mu);
+        int woken = kl_cond_wait_until(cv, mu, 1);
+        check(woken == 0, "timed wait returns 0 after the deadline");
+        kl_mutex_unlock(mu);
+        kl_cond_broadcast(cv);
+    }
+    kl_cond_free(cv);
+    kl_mutex_free(mu);
+    kl_mutex_lock(NULL); kl_mutex_unlock(NULL); kl_cond_broadcast(NULL);
+    kl_cond_free(NULL); kl_mutex_free(NULL);
+
     // Directory creation seam: nested parents, idempotence, and a concrete
     // error when a path component is a regular file.
     char dbase[256], dnested[512], dfile[512];

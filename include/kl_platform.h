@@ -50,6 +50,25 @@ int kl_platform_self_exe(char *out, size_t cap);
 // directory).
 int kl_dir_create_p(const char *path, int mode, char *err, size_t cap);
 
+// ---- mutexes and condition variables -------------------------------------
+// Opaque synchronization primitives for cold/worker coordination. Timed waits
+// use the monotonic clock (same base as kl_mono_ms()); a deadline <= 0 waits
+// without a timeout. kl_cond_wait_until returns 1 when woken or 0 on timeout.
+// The caller holds the mutex while waiting; the mutex is reacquired on return.
+typedef struct KlMutex KlMutex;
+typedef struct KlCond KlCond;
+
+KlMutex *kl_mutex_new(void);
+void kl_mutex_free(KlMutex *m);
+void kl_mutex_lock(KlMutex *m);
+void kl_mutex_unlock(KlMutex *m);
+
+KlCond *kl_cond_new(void);
+void kl_cond_free(KlCond *c);
+void kl_cond_wait(KlCond *c, KlMutex *m);
+int  kl_cond_wait_until(KlCond *c, KlMutex *m, long long mono_deadline_ms);
+void kl_cond_broadcast(KlCond *c);
+
 // ---- dynamic libraries ----------------------------------------------------
 // Thin wrappers over dlopen/dlsym/dlclose (POSIX) and
 // LoadLibraryA/GetProcAddress/FreeLibrary (Windows). Callers still spell the
