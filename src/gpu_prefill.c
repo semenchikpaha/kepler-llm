@@ -66,7 +66,8 @@ static int bb_cap(void) {
 static void bb_release(void) {
     gpu_ops_free(gpu_bb.x); gpu_ops_free(gpu_bb.xn); gpu_ops_free(gpu_bb.attn);
     gpu_ops_free(gpu_bb.qkv_raw); gpu_ops_free(gpu_bb.qkv); gpu_ops_free(gpu_bb.z);
-    gpu_ops_free(gpu_bb.out); gpu_ops_free(gpu_bb.fg); gpu_ops_free(gpu_bb.fu);
+    gpu_ops_free(gpu_bb.out);   // also owns the aliased gate buffer (fg)
+    // fu aliases attn, so it must not be freed separately.
     gpu_ops_free(gpu_bb.decay); gpu_ops_free(gpu_bb.bt);
     gpu_ops_free(gpu_bb.q); gpu_ops_free(gpu_bb.k); gpu_ops_free(gpu_bb.v);
     memset(&gpu_bb, 0, sizeof gpu_bb);
@@ -85,18 +86,26 @@ static int bb_ensure(const QwHparams *h) {
            dout = E > h->ssm_d_inner ? E : h->ssm_d_inner,
            dfg = F, dfu = F, ddec = VH, dbt = VH,
            dqq = (size_t)H * D * 2, dkk = (size_t)KVH * D, dvv = (size_t)KVH * D;
-    if (B->cap == BB_CAP && B->dx == dx && B->dz == dz && B->dqq == dqq &&
-        B->dkk == dkk && B->dvv == dvv && B->dout == dout && B->dfg == dfg) return 0;
+    if (B->cap == BB_CAP && B->dx == dx && B->dxn == dxn &&
+        B->dattn == dattn && B->dqr == dqr && B->dq == dq && B->dz == dz &&
+        B->dout == dout && B->dfg == dfg && B->dfu == dfu &&
+        B->ddec == ddec && B->dbt == dbt && B->dqq == dqq &&
+        B->dkk == dkk && B->dvv == dvv) return 0;
     bb_release();
+    // Attention's out/attn buffers are dead once the residual add has
+    // consumed them. SwiGLU overwrites fg with its output in place, so fg can
+    // share out and fu can share attn: down then writes attn after fu is dead.
+    // Sizing both buffers for max(their stage width, F) keeps every stride
+    // valid across the aliases and saves two attention-width scratch buffers.
+    size_t dattn_buf = dattn > dfu ? dattn : dfu;
+    size_t dout_buf = dout > dfg ? dout : dfg;
     if (gpu_ops_alloc(dx * 4 * BB_CAP, &B->x) ||
         gpu_ops_alloc(dxn * 4 * BB_CAP, &B->xn) ||
-        gpu_ops_alloc(dattn * 4 * BB_CAP, &B->attn) ||
+        gpu_ops_alloc(dattn_buf * 4 * BB_CAP, &B->attn) ||
         gpu_ops_alloc(dqr * 4 * BB_CAP, &B->qkv_raw) ||
         gpu_ops_alloc(dq * 4 * BB_CAP, &B->qkv) ||
         gpu_ops_alloc(dz * 4 * BB_CAP, &B->z) ||
-        gpu_ops_alloc(dout * 4 * BB_CAP, &B->out) ||
-        gpu_ops_alloc(dfg * 4 * BB_CAP, &B->fg) ||
-        gpu_ops_alloc(dfu * 4 * BB_CAP, &B->fu) ||
+        gpu_ops_alloc(dout_buf * 4 * BB_CAP, &B->out) ||
         gpu_ops_alloc(ddec * 4 * BB_CAP, &B->decay) ||
         gpu_ops_alloc(dbt * 4 * BB_CAP, &B->bt) ||
         gpu_ops_alloc(dqq * 4 * BB_CAP, &B->q) ||
@@ -109,6 +118,8 @@ static int bb_ensure(const QwHparams *h) {
     B->dx = dx; B->dxn = dxn; B->dattn = dattn; B->dqr = dqr; B->dq = dq;
     B->dz = dz; B->dout = dout; B->dfg = dfg; B->dfu = dfu;
     B->ddec = ddec; B->dbt = dbt; B->dqq = dqq; B->dkk = dkk; B->dvv = dvv;
+    B->fg = B->out;
+    B->fu = B->attn;
     return 0;
 }
 

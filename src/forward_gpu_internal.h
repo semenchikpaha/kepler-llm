@@ -36,6 +36,8 @@ void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head);
 
 // Batched prefill scratch (gpu_prefill.c). Stage helpers in gpu_gdn.c and
 // gpu_attn.c read it directly; it is zeroed until the first bb_ensure().
+// fg aliases out and fu aliases attn: SwiGLU overwrites the gate (fg) in place,
+// and both FFN inputs reuse attention buffers that are dead before the FFN.
 typedef struct {
     int cap;
     unsigned long long x, xn, attn, qkv_raw, qkv, z, out, fg, fu, decay, bt, q, k, v;
