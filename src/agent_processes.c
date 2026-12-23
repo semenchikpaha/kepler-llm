@@ -192,31 +192,30 @@ int agent_kill_process(long pid, const char *signal_name, char **out, char **err
         if (err) *err = strdup("refusing to kill the assistant process itself");
         return -1;
     }
-    int sig = SIGTERM;
+    int hard = 0;
     const char *sname = "SIGTERM";
     if (!signal_name || !*signal_name || !strcmp(signal_name, "term") ||
         !strcmp(signal_name, "sigterm")) {
-        sig = SIGTERM;
+        hard = 0;
         sname = "SIGTERM";
     } else if (!strcmp(signal_name, "kill") || !strcmp(signal_name, "sigkill")) {
-        sig = SIGKILL;
+        hard = 1;
         sname = "SIGKILL";
     } else {
         if (err) *err = kl_asprintf("unsupported signal \"%s\" (use term or kill)",
                                     signal_name);
         return -1;
     }
+    if (kl_process_exists(pid) == 0) {
+        if (err) *err = kl_asprintf("no such process: PID %ld", pid);
+        return -1;
+    }
     char comm[128];
     int have_comm = read_comm(pid, comm, sizeof comm) == 0;
-    if (kill((pid_t)pid, sig) != 0) {
-        if (err) {
-            if (errno == ESRCH)
-                *err = kl_asprintf("no such process: PID %ld", pid);
-            else if (errno == EPERM)
-                *err = kl_asprintf("permission denied to signal PID %ld", pid);
-            else
-                *err = kl_asprintf("kill(%ld) failed: %s", pid, strerror(errno));
-        }
+    if (kl_process_terminate(pid, hard) != 0) {
+        if (err)
+            *err = kl_asprintf("cannot signal PID %ld (permission denied or unsupported)",
+                               pid);
         return -1;
     }
     if (out) {
