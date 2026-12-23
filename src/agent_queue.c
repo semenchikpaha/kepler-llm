@@ -1881,7 +1881,7 @@ static char *resolve_chat_bin(void) {
         if (slash) {
             *slash = 0;
             char *cand = kl_asprintf("%s/chat", exe);
-            if (cand && access(cand, X_OK) == 0) return cand;
+            if (cand && kl_path_find_exe(cand, NULL, 0) == 0) return cand;
             free(cand);
         }
     }

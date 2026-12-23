@@ -170,7 +170,7 @@ static int run_kepler_voice_pull(int need_asr, int need_tts) {
     if (slash) {
         *slash = 0;
         if (snprintf(kpath, sizeof kpath, "%s/kepler", exe) < (int)sizeof kpath &&
-            access(kpath, X_OK) == 0)
+            kl_path_find_exe(kpath, NULL, 0) == 0)
             sibling = 1;
     }
     const char *av[8];

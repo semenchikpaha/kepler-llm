@@ -82,7 +82,7 @@ static int find_py(const char *mod, char *out, size_t cap) {
         if (!cand[i]) continue;
         // Bare names ("python3") are looked up in PATH by execvp; only check
         // access() for explicit paths.
-        if (strchr(cand[i], '/') && access(cand[i], X_OK) != 0) continue;
+        if (strchr(cand[i], '/') && kl_path_find_exe(cand[i], NULL, 0) != 0) continue;
         if (py_has(cand[i], mod)) { snprintf(out, cap, "%s", cand[i]); return 0; }
     }
     if (h) {
