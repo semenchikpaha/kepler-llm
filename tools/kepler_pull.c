@@ -10,7 +10,6 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 // ------------------------------------------------------------ pull
 
@@ -125,40 +124,38 @@ static int pull_have(const char *cmd) {
 
 static int pull_fetch(const char *url, const char *part) {
     int tty = isatty(fileno(stderr));
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        if (pull_have("curl")) {
-            char *a[16];
-            int n = 0;
-            a[n++] = "curl";
-            a[n++] = "-fL";
-            a[n++] = "--retry"; a[n++] = "3";
-            a[n++] = "--connect-timeout"; a[n++] = "30";
-            if (!strncmp(url, "http", 4)) { a[n++] = "-C"; a[n++] = "-"; }
-            a[n++] = tty ? "--progress-bar" : "-sS";
-            a[n++] = "-o"; a[n++] = (char *)part;
-            a[n++] = (char *)url;
-            a[n] = NULL;
-            execvp("curl", a);
-        } else if (pull_have("wget")) {
-            char *a[10];
-            int n = 0;
-            a[n++] = "wget";
-            a[n++] = "-c";
-            if (!tty) a[n++] = "-q";
-            a[n++] = "-O"; a[n++] = (char *)part;
-            a[n++] = (char *)url;
-            a[n] = NULL;
-            execvp("wget", a);
-        }
-        fprintf(stderr, "kepler: curl or wget is required to download\n");
-        _exit(127);
+    int use_curl = pull_have("curl");
+    int use_wget = !use_curl && pull_have("wget");
+    if (!use_curl && !use_wget) return 127;
+    char *a[16];
+    int n = 0;
+    if (use_curl) {
+        a[n++] = "curl";
+        a[n++] = "-fL";
+        a[n++] = "--retry"; a[n++] = "3";
+        a[n++] = "--connect-timeout"; a[n++] = "30";
+        if (!strncmp(url, "http", 4)) { a[n++] = "-C"; a[n++] = "-"; }
+        a[n++] = tty ? "--progress-bar" : "-sS";
+        a[n++] = "-o"; a[n++] = (char *)part;
+        a[n++] = (char *)url;
+    } else {
+        a[n++] = "wget";
+        a[n++] = "-c";
+        if (!tty) a[n++] = "-q";
+        a[n++] = "-O"; a[n++] = (char *)part;
+        a[n++] = (char *)url;
     }
-    int st = 0;
-    if (waitpid(pid, &st, 0) < 0) return -1;
-    if (!WIFEXITED(st)) return -1;
-    return WEXITSTATUS(st);
+    a[n] = NULL;
+    KlProcessSpec spec = { 0 };
+    spec.argv = (const char *const *)a;
+    spec.inherit_stdio = 1;
+    KlProcessResult res = { 0 };
+    char perr[128] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) return -1;
+    int rc = res.cancelled ? 130 : (res.timed_out ? 124 : res.exit_code);
+    if (res.term_signal) rc = 128 + res.term_signal;
+    kl_process_result_free(&res);
+    return rc;
 }
 
 static int pull_is_gguf(const char *path) {
