@@ -1166,41 +1166,26 @@ static int run_pdftoppm_page(const char *helper, const char *pdf,
     if (unlink(png) != 0 && errno != ENOENT) return -1;
     char dpi_s[16];
     snprintf(dpi_s, sizeof dpi_s, "%d", PDF_RENDER_DPI);
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        setpgid(0, 0);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
-        umask(077);
-        char *const av[] = {
-            (char *)helper, "-png", "-r", dpi_s, "-f", page_s, "-l", page_s,
-            "-singlefile", (char *)pdf, (char *)prefix, NULL
-        };
-        execvp(helper, av);
-        _exit(127);
+    const char *av[] = {
+        helper, "-png", "-r", dpi_s, "-f", page_s, "-l", page_s,
+        "-singlefile", pdf, prefix, NULL
+    };
+    KlProcessSpec spec = { 0 };
+    spec.argv = av;
+    spec.timeout_ms = PDF_RENDER_TIMEOUT_MS;
+    spec.max_output = 1;
+    spec.process_group = 1;
+    spec.cancel = agent_tools_interrupt_flag();
+    spec.discard_stderr = 1;
+    KlProcessResult res;
+    char perr[128] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) {
+        unlink(png);
+        return -1;
     }
-    setpgid(pid, pid);
-    long long deadline = kllm_mono_ms() + PDF_RENDER_TIMEOUT_MS;
-    int status = 0, done = 0;
-    for (;;) {
-        pid_t w = waitpid(pid, &status, WNOHANG);
-        if (w == pid) { done = 1; break; }
-        if (w < 0 && errno != EINTR) break;
-        volatile sig_atomic_t *flag = agent_tools_interrupt_flag();
-        if ((flag && *flag) || kllm_mono_ms() > deadline) {
-            if (kill(-pid, SIGKILL) != 0) kill(pid, SIGKILL);
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-            break;
-        }
-        struct timespec ts = { 0, 20 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
-    }
-    if (!done || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    int ok = !res.cancelled && !res.timed_out && res.exit_code == 0;
+    kl_process_result_free(&res);
+    if (!ok) {
         unlink(png);
         return -1;
     }
@@ -1222,126 +1207,48 @@ static int run_pdftoppm_page(const char *helper, const char *pdf,
 static int run_ocr_page(const char *helper, const char *png, const char *lang,
                         char **out) {
     *out = NULL;
-    int pfd[2];
-    if (pipe(pfd) != 0) return -1;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
+    const char *av[8];
+    int n = 0;
+    av[n++] = helper;
+    av[n++] = png;
+    av[n++] = "stdout";
+    if (lang && *lang) {
+        av[n++] = "-l";
+        av[n++] = lang;
+    }
+    av[n] = NULL;
+    KlProcessSpec spec = { 0 };
+    spec.argv = av;
+    spec.timeout_ms = PDF_OCR_TIMEOUT_MS;
+    spec.max_output = PDF_OCR_MAX_BYTES;
+    spec.process_group = 1;
+    spec.cancel = agent_tools_interrupt_flag();
+    spec.discard_stderr = 1;
+    KlProcessResult res;
+    char perr[128] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) return -1;
+    if (res.cancelled || res.timed_out || res.truncated ||
+        res.exit_code != 0 || !res.out || res.out_len == 0) {
+        kl_process_result_free(&res);
         return -1;
     }
-    if (pid == 0) {
-        setpgid(0, 0);
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
-        dup2(pfd[1], STDOUT_FILENO);
-        close(pfd[0]);
-        if (pfd[1] > STDOUT_FILENO) close(pfd[1]);
-        char *av[8];
-        int n = 0;
-        av[n++] = (char *)helper;
-        av[n++] = (char *)png;
-        av[n++] = "stdout";
-        if (lang && *lang) {
-            av[n++] = "-l";
-            av[n++] = (char *)lang;
-        }
-        av[n] = NULL;
-        execvp(helper, av);
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    close(pfd[1]);
-    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
-    KlBuf b = {0};
-    int status = 0, done = 0, failed = 0;
-    int rfd = pfd[0];
-    long long deadline = kllm_mono_ms() + PDF_OCR_TIMEOUT_MS;
-    volatile sig_atomic_t *flag = agent_tools_interrupt_flag();
-    while (!done || rfd >= 0) {
-        if (!done) {
-            pid_t w = waitpid(pid, &status, WNOHANG);
-            if (w == pid) done = 1;
-            else if (w < 0 && errno != EINTR) {
-                failed = 1;
-                break;
-            }
-        }
-        long long left = deadline - kllm_mono_ms();
-        if (left <= 0 || (flag && *flag)) {
-            failed = 1;
-            break;
-        }
-        if (rfd >= 0) {
-            struct pollfd pf = { rfd, POLLIN, 0 };
-            int pr = poll(&pf, 1, left > 50 ? 50 : (int)left);
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                failed = 1;
-                break;
-            }
-            if (pr > 0 && (pf.revents & (POLLIN | POLLHUP | POLLERR))) {
-                for (;;) {
-                    char tmp[4096];
-                    ssize_t r = read(rfd, tmp, sizeof tmp);
-                    if (r > 0) {
-                        if (b.n + (size_t)r > PDF_OCR_MAX_BYTES ||
-                            kl_buf_add(&b, tmp, (size_t)r) != 0) {
-                            failed = 1;
-                            break;
-                        }
-                        continue;
-                    }
-                    if (r == 0) {
-                        close(rfd);
-                        rfd = -1;
-                        break;
-                    }
-                    if (errno == EINTR) continue;
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    close(rfd);
-                    rfd = -1;
-                    break;
-                }
-            }
-        } else if (!done) {
-            struct timespec ts = { 0, 2 * 1000 * 1000 };
-            nanosleep(&ts, NULL);
-        }
-        if (failed) break;
-    }
-    if (failed || !done) {
-        kill(-pid, SIGKILL);
-        if (!done)
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        if (rfd >= 0) close(rfd);
-        kl_buf_free(&b);
+    if (memchr(res.out, 0, res.out_len)) {
+        kl_process_result_free(&res);
         return -1;
     }
-    if (rfd >= 0) close(rfd);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        kl_buf_free(&b);
+    size_t len = res.out_len;
+    while (len > 0 && (res.out[len - 1] == '\n' || res.out[len - 1] == '\r' ||
+                       res.out[len - 1] == '\t' || res.out[len - 1] == ' ' ||
+                       res.out[len - 1] == '\f' || res.out[len - 1] == '\v'))
+        len--;
+    res.out[len] = 0;
+    if (len == 0) {
+        kl_process_result_free(&res);
         return -1;
     }
-    if (!b.p) return -1;
-    if (memchr(b.p, 0, b.n)) {
-        kl_buf_free(&b);
-        return -1;
-    }
-    while (b.n > 0 && (b.p[b.n - 1] == '\n' || b.p[b.n - 1] == '\r' ||
-                       b.p[b.n - 1] == '\t' || b.p[b.n - 1] == ' ' ||
-                       b.p[b.n - 1] == '\f' || b.p[b.n - 1] == '\v'))
-        b.n--;
-    b.p[b.n] = 0;
-    if (b.n == 0) {
-        kl_buf_free(&b);
-        return -1;
-    }
-    *out = b.p;
+    *out = res.out;
+    res.out = NULL;
+    kl_process_result_free(&res);
     return 0;
 }
 
