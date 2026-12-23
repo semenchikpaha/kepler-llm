@@ -1,5 +1,6 @@
 // audio_capture.c — see include/audio_capture.h.
 #include "audio_capture.h"
+#include "kl_platform.h"
 #include "kl_util.h"
 #include "wav_util.h"
 
@@ -36,23 +37,7 @@ static void set_err(const char *fmt, ...) {
 const char *audio_error(void) { return g_err; }
 
 static int have_exe(const char *name) {
-    const char *path = getenv("PATH");
-    if (!path) return 0;
-    char buf[4096];
-    const char *p = path;
-    while (*p) {
-        const char *c = strchr(p, ':');
-        size_t n = c ? (size_t)(c - p) : strlen(p);
-        if (n + strlen(name) + 2 < sizeof buf) {
-            memcpy(buf, p, n);
-            buf[n] = '/';
-            snprintf(buf + n + 1, sizeof buf - n - 1, "%s", name);
-            if (access(buf, X_OK) == 0) return 1;
-        }
-        if (!c) break;
-        p = c + 1;
-    }
-    return 0;
+    return kl_path_find_exe(name, NULL, 0) == 0;
 }
 
 // pw-record wants a node id, not the PulseAudio @DEFAULT_MONITOR@ alias.

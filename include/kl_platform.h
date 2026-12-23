@@ -55,6 +55,12 @@ int kl_platform_self_exe(char *out, size_t cap);
 // when the directory cannot be resolved or does not fit in `out`.
 int kl_platform_cwd(char *out, size_t cap);
 
+// Locate an executable by name. A name with a path separator is checked
+// directly; a bare name is searched in PATH (Windows also tries PATHEXT
+// extensions). Returns 0 and copies the resolved path when `out` is non-NULL,
+// or -1 when no executable file is found.
+int kl_path_find_exe(const char *name, char *out, size_t cap);
+
 // Create `path` and any missing parents (mkdir -p). `mode` is the POSIX mode
 // (e.g. 0755 or 0700); it is ignored on Windows. Returns 0 on success or -1
 // with a concrete reason in err (also when a component exists but is not a

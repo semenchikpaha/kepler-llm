@@ -213,6 +213,110 @@ int kl_platform_cwd(char *out, size_t cap) {
 #endif
 }
 
+int kl_path_find_exe(const char *name, char *out, size_t cap) {
+    if (!name || !*name) return -1;
+    if (out && cap) out[0] = 0;
+#if defined(_WIN32)
+    if (strchr(name, '/') || strchr(name, '\\')) {
+        DWORD a = GetFileAttributesA(name);
+        if (a == INVALID_FILE_ATTRIBUTES ||
+            (a & FILE_ATTRIBUTE_DIRECTORY)) return -1;
+        if (out && cap) {
+            int n = snprintf(out, cap, "%s", name);
+            if (n < 0 || (size_t)n >= cap) return -1;
+        }
+        return 0;
+    }
+    const char *path = getenv("PATH");
+    if (!path) return -1;
+    const char *pe = getenv("PATHEXT");
+    if (!pe || !*pe) pe = ".COM;.EXE;.BAT;.CMD";
+    const char *has_ext = strrchr(name, '.');
+    for (const char *p = path; ; p = strchr(p, ';') ? strchr(p, ';') + 1 : NULL) {
+        const char *semi = p ? strchr(p, ';') : NULL;
+        size_t dlen = semi ? (size_t)(semi - p) : (p ? strlen(p) : 0);
+        if (dlen == 0) dlen = 1;
+        const char *dir = dlen == 1 && (!p || !*p || *p == ';') ? "." : p;
+        char base[1024];
+        int bn = snprintf(base, sizeof base, "%s\\%s", dir, "");
+        if (bn > 0 && (size_t)bn < sizeof base) {
+            size_t bl = (size_t)bn;
+            size_t nl = strlen(name);
+            if (bl + nl + 1 < sizeof base) {
+                memcpy(base + bl, name, nl + 1);
+                if (has_ext) {
+                    DWORD a = GetFileAttributesA(base);
+                    if (a != INVALID_FILE_ATTRIBUTES &&
+                        !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+                        if (out && cap) {
+                            int n = snprintf(out, cap, "%s", base);
+                            if (n < 0 || (size_t)n >= cap) return -1;
+                        }
+                        return 0;
+                    }
+                } else {
+                    for (const char *e = pe; *e; ) {
+                        const char *semi2 = strchr(e, ';');
+                        size_t el = semi2 ? (size_t)(semi2 - e) : strlen(e);
+                        char cand[1200];
+                        int cn = snprintf(cand, sizeof cand, "%s%.*s", base,
+                                          (int)(el > 16 ? 16 : el), e);
+                        if (cn > 0 && (size_t)cn < sizeof cand) {
+                            DWORD a = GetFileAttributesA(cand);
+                            if (a != INVALID_FILE_ATTRIBUTES &&
+                                !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+                                if (out && cap) {
+                                    int n = snprintf(out, cap, "%s", cand);
+                                    if (n < 0 || (size_t)n >= cap) return -1;
+                                }
+                                return 0;
+                            }
+                        }
+                        if (!semi2) break;
+                        e = semi2 + 1;
+                    }
+                }
+            }
+        }
+        if (!semi) break;
+    }
+    return -1;
+#else
+    if (strchr(name, '/')) {
+        if (access(name, X_OK) != 0) return -1;
+        if (out && cap) {
+            int n = snprintf(out, cap, "%s", name);
+            if (n < 0 || (size_t)n >= cap) return -1;
+        }
+        return 0;
+    }
+    const char *path = getenv("PATH");
+    if (!path) return -1;
+    const char sep = kl_path_list_sep();
+    const char *p = path;
+    while (p) {
+        const char *e = strchr(p, sep);
+        size_t dlen = e ? (size_t)(e - p) : strlen(p);
+        char full[4096];
+        int n;
+        if (dlen == 0)
+            n = snprintf(full, sizeof full, "./%s", name);
+        else
+            n = snprintf(full, sizeof full, "%.*s/%s", (int)dlen, p, name);
+        if (n > 0 && (size_t)n < sizeof full && access(full, X_OK) == 0) {
+            if (out && cap) {
+                if ((size_t)n >= cap) return -1;
+                memcpy(out, full, (size_t)n + 1);
+            }
+            return 0;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    return -1;
+#endif
+}
+
 void *kl_dl_open(const char *path, char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (!path || !*path) {

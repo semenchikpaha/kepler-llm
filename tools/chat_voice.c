@@ -5,6 +5,7 @@
 // installed, otherwise an external command from chat.conf, KEPLER_ASR_CMD or
 // the `kepler-asr` wrapper.
 #include "chat_internal.h"
+#include "kl_platform.h"
 #include "audio_capture.h"
 #include "asr.h"
 #include "gpu.h"
@@ -27,23 +28,7 @@ static int voice_ru(const ChatConfig *cfg) {
 // Is `name` an executable on PATH? Used to pick up `kepler-asr` without
 // requiring the user to export KEPLER_ASR_CMD on every run.
 static int on_path(const char *name) {
-    const char *path = getenv("PATH");
-    if (!path || !*name) return 0;
-    char buf[PATH_MAX];
-    const char *p = path;
-    for (;;) {
-        const char *c = strchr(p, ':');
-        size_t n = c ? (size_t)(c - p) : strlen(p);
-        if (n && n + strlen(name) + 2 < sizeof buf) {
-            memcpy(buf, p, n);
-            buf[n] = '/';
-            snprintf(buf + n + 1, sizeof buf - n - 1, "%s", name);
-            if (access(buf, X_OK) == 0) return 1;
-        }
-        if (!c) break;
-        p = c + 1;
-    }
-    return 0;
+    return kl_path_find_exe(name, NULL, 0) == 0;
 }
 
 // Recogniser command: environment wins over chat.conf, then PATH.

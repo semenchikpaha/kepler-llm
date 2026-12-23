@@ -1,5 +1,6 @@
 // kepler_pull.c — `kepler pull`: download GGUF models into the model dir.
 #include "config.h"
+#include "kl_platform.h"
 #include "kepler_pull.h"
 #include "kl_util.h"
 #include <errno.h>
@@ -119,26 +120,7 @@ static int pull_looks_hf_path(const char *s) {
 }
 
 static int pull_have(const char *cmd) {
-    const char *path = getenv("PATH");
-    if (!path) return 0;
-    while (*path) {
-        const char *e = strchr(path, ':');
-        size_t n = e ? (size_t)(e - path) : strlen(path);
-        char buf[1200];
-        if (n == 0) {
-            snprintf(buf, sizeof buf, "./%s", cmd);
-        } else if (n + strlen(cmd) + 2 < sizeof buf) {
-            memcpy(buf, path, n);
-            buf[n] = '/';
-            snprintf(buf + n + 1, sizeof buf - n - 1, "%s", cmd);
-        } else {
-            buf[0] = 0;
-        }
-        if (buf[0] && access(buf, X_OK) == 0) return 1;
-        if (!e) break;
-        path = e + 1;
-    }
-    return 0;
+    return kl_path_find_exe(cmd, NULL, 0) == 0;
 }
 
 static int pull_fetch(const char *url, const char *part) {

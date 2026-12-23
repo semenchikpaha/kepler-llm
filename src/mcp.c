@@ -4,6 +4,7 @@
 // Two transports: a child process with newline-delimited JSON-RPC on its
 // stdin/stdout (stdio), and a Streamable HTTP endpoint (POST + JSON or SSE).
 #include "mcp_internal.h"
+#include "kl_platform.h"
 #include "clocksub.h"
 #include <ctype.h>
 #include <errno.h>
@@ -519,26 +520,7 @@ int mcp_call(McpSet *set, const char *name, const char *args, char **out) {
 // ---- detection -------------------------------------------------------------
 
 int mcp_have_program(const char *prog) {
-    if (!prog || !*prog) return 0;
-    if (strchr(prog, '/')) return access(prog, X_OK) == 0;
-    const char *path = getenv("PATH");
-    if (!path) path = "/usr/local/bin:/usr/bin:/bin";
-    char buf[4096];
-    const char *p = path;
-    while (*p) {
-        const char *colon = strchr(p, ':');
-        size_t len = colon ? (size_t)(colon - p) : strlen(p);
-        if (len < sizeof buf - 1) {
-            memcpy(buf, p, len);
-            buf[len] = 0;
-            char full[4224];
-            snprintf(full, sizeof full, "%s/%s", len ? buf : ".", prog);
-            if (access(full, X_OK) == 0) return 1;
-        }
-        if (!colon) break;
-        p = colon + 1;
-    }
-    return 0;
+    return kl_path_find_exe(prog, NULL, 0) == 0;
 }
 
 static int dirname_parents(char *path) {

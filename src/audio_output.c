@@ -4,6 +4,7 @@
 // the engine owns a pipe. That keeps the build free of ALSA/PipeWire headers
 // and works on plain ALSA, PulseAudio and PipeWire desktops alike.
 #include "audio_output.h"
+#include "kl_platform.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -39,23 +40,7 @@ static void set_err(const char *fmt, ...) {
 const char *audio_output_error(void) { return g_err; }
 
 static int have_exe(const char *name) {
-    const char *path = getenv("PATH");
-    if (!path) return 0;
-    char buf[4096];
-    const char *p = path;
-    while (*p) {
-        const char *c = strchr(p, ':');
-        size_t n = c ? (size_t)(c - p) : strlen(p);
-        if (n && n + strlen(name) + 2 < sizeof buf) {
-            memcpy(buf, p, n);
-            buf[n] = '/';
-            snprintf(buf + n + 1, sizeof buf - n - 1, "%s", name);
-            if (access(buf, X_OK) == 0) return 1;
-        }
-        if (!c) break;
-        p = c + 1;
-    }
-    return 0;
+    return kl_path_find_exe(name, NULL, 0) == 0;
 }
 
 // Raw-PCM stdin for every backend, so the engine writes the same bytes

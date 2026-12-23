@@ -70,6 +70,35 @@ int main(void) {
           kl_platform_cwd(cwdbuf, 2) == -1,
           "current working directory rejects bad buffers");
 
+#if !defined(_WIN32)
+    {
+        char tmp[] = "/tmp/kepler-path-XXXXXX";
+        if (mkdtemp(tmp)) {
+            char exe[512], found[512], oldp[512] = "";
+            const char *op = getenv("PATH");
+            if (op) snprintf(oldp, sizeof oldp, "%s", op);
+            snprintf(exe, sizeof exe, "%s/kepler-test-tool", tmp);
+            FILE *f = fopen(exe, "w");
+            if (f) { fputs("#!/bin/sh\nexit 0\n", f); fclose(f); }
+            chmod(exe, 0755);
+            setenv("PATH", tmp, 1);
+            check(kl_path_find_exe("kepler-test-tool", found, sizeof found) == 0 &&
+                  !strcmp(found, exe),
+                  "path lookup finds an executable in PATH");
+            check(kl_path_find_exe("no-such-kepler-tool", found, sizeof found) == -1,
+                  "path lookup rejects a missing command");
+            check(kl_path_find_exe(exe, found, sizeof found) == 0 &&
+                  !strcmp(found, exe),
+                  "path lookup accepts an explicit executable path");
+            check(kl_path_find_exe("kepler-test-tool", found, 4) == -1,
+                  "path lookup rejects a too-small output buffer");
+            if (oldp[0]) setenv("PATH", oldp, 1); else unsetenv("PATH");
+            unlink(exe);
+            rmdir(tmp);
+        }
+    }
+#endif
+
     char old_xdg[512] = "", old_home[512] = "";
     const char *xdg = getenv("XDG_DATA_HOME");
     const char *home = getenv("HOME");

@@ -7,6 +7,7 @@
 // falls back to a full-desktop capture with an explicit flag instead of
 // pretending it captured the focused window.
 #include "agent_tools.h"
+#include "kl_platform.h"
 #include "agent_tools_internal.h"
 #include "clocksub.h"
 #include "kl_util.h"
@@ -32,23 +33,7 @@
 // ---- small helpers ---------------------------------------------------------
 
 static int have_exe(const char *name) {
-    const char *path = getenv("PATH");
-    if (!path || !name || !*name) return 0;
-    char buf[PATH_MAX];
-    const char *p = path;
-    for (;;) {
-        const char *c = strchr(p, ':');
-        size_t n = c ? (size_t)(c - p) : strlen(p);
-        if (n && n + strlen(name) + 2 < sizeof buf) {
-            memcpy(buf, p, n);
-            buf[n] = '/';
-            snprintf(buf + n + 1, sizeof buf - n - 1, "%s", name);
-            if (access(buf, X_OK) == 0) return 1;
-        }
-        if (!c) break;
-        p = c + 1;
-    }
-    return 0;
+    return kl_path_find_exe(name, NULL, 0) == 0;
 }
 
 static int has_wayland(void) {

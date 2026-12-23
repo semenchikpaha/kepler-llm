@@ -1526,23 +1526,7 @@ oom:
 // ---- desktop notification ---------------------------------------------------
 
 static int have_exe(const char *name) {
-    const char *path = getenv("PATH");
-    if (!path || !name || !*name) return 0;
-    char buf[PATH_MAX];
-    const char *p = path;
-    for (;;) {
-        const char *c = strchr(p, ':');
-        size_t n = c ? (size_t)(c - p) : strlen(p);
-        if (n && n + strlen(name) + 2 < sizeof buf) {
-            memcpy(buf, p, n);
-            buf[n] = '/';
-            snprintf(buf + n + 1, sizeof buf - n - 1, "%s", name);
-            if (access(buf, X_OK) == 0) return 1;
-        }
-        if (!c) break;
-        p = c + 1;
-    }
-    return 0;
+    return kl_path_find_exe(name, NULL, 0) == 0;
 }
 
 // 0 sent, 1 notify-send unavailable, 2 notify-send failed. Title and message
