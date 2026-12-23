@@ -201,6 +201,18 @@ int kl_platform_self_exe(char *out, size_t cap) {
 #endif
 }
 
+int kl_platform_cwd(char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+#if defined(_WIN32)
+    DWORD n = GetCurrentDirectoryA((DWORD)cap, out);
+    if (n == 0 || (size_t)n >= cap) return -1;
+    return 0;
+#else
+    if (!getcwd(out, cap)) return -1;
+    return 0;
+#endif
+}
+
 void *kl_dl_open(const char *path, char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (!path || !*path) {

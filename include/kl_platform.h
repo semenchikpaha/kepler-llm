@@ -51,6 +51,10 @@ int  kl_process_exists(long pid);
 // (the caller may fall back to argv[0]). No shell, no PATH search.
 int kl_platform_self_exe(char *out, size_t cap);
 
+// Current working directory as an absolute path. Returns 0 on success or -1
+// when the directory cannot be resolved or does not fit in `out`.
+int kl_platform_cwd(char *out, size_t cap);
+
 // Create `path` and any missing parents (mkdir -p). `mode` is the POSIX mode
 // (e.g. 0755 or 0700); it is ignored on Windows. Returns 0 on success or -1
 // with a concrete reason in err (also when a component exists but is not a

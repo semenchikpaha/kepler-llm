@@ -1,6 +1,7 @@
 // chat_resume.c — saved sessions (/sessions), retention, KV snapshots and
 // /resume, split out of chat_session.c.
 #include "chat_internal.h"
+#include "kl_platform.h"
 #include "chat_engine.h"
 #include "kl_util.h"
 #include "oneshot.h"
@@ -440,7 +441,7 @@ static char *abs_snap_path(const char *p) {
     if (!p || !*p) return NULL;
     if (p[0] == '/') return strdup(p);
     char cwd[PATH_MAX];
-    if (!getcwd(cwd, sizeof cwd)) return NULL;
+    if (kl_platform_cwd(cwd, sizeof cwd) != 0) return NULL;
     size_t n = strlen(cwd) + strlen(p) + 2;
     char *out = malloc(n);
     if (out) snprintf(out, n, "%s/%s", cwd, p);

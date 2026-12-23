@@ -1,5 +1,6 @@
 // tool_policy.c — see tool_policy.h.
 #include "tool_policy.h"
+#include "kl_platform.h"
 #include "agent_tools.h"
 #include <ctype.h>
 #include <limits.h>
@@ -130,7 +131,7 @@ static int resource_match(const char *pattern, const char *resource) {
     if (pattern[0] && pattern[0] != '/' && pattern[0] != '~' &&
         pattern[0] != '$' && pattern[0] != '*') {
         char cwd[PATH_MAX], joined[1024];
-        if (getcwd(cwd, sizeof cwd) &&
+        if (kl_platform_cwd(cwd, sizeof cwd) == 0 &&
             snprintf(joined, sizeof joined, "%s/%s", cwd, pattern) < (int)sizeof joined &&
             tool_policy_glob(joined, resource))
             return 1;

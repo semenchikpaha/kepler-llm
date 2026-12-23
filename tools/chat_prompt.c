@@ -3,6 +3,7 @@
 //
 // Frontend-private: shared declarations live in chat_internal.h.
 #include "chat_internal.h"
+#include "kl_platform.h"
 #include "agent_tools.h"
 #include "clocksub.h"
 #include "kl_util.h"
@@ -276,7 +277,7 @@ char *mode_rules_alloc(const Chat *c) {
                "summarize. Use session_search/session_read for past chat details.";
     if (!base) return NULL;
     char cwd[PATH_MAX] = ".", home[PATH_MAX] = "", desk[PATH_MAX] = "";
-    if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, ".");
+    if (kl_platform_cwd(cwd, sizeof cwd) != 0) snprintf(cwd, sizeof cwd, ".");
     const char *h = getenv("HOME");
     if (h && *h) snprintf(home, sizeof home, "%s", h);
     if (agent_desktop_dir(desk, sizeof desk) != 0) desk[0] = 0;

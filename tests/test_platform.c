@@ -62,6 +62,14 @@ int main(void) {
           "POSIX absolute path rule");
 #endif
 
+    char cwdbuf[1024];
+    check(kl_platform_cwd(cwdbuf, sizeof cwdbuf) == 0 && cwdbuf[0] &&
+          kl_path_is_abs(cwdbuf),
+          "current working directory resolves to an absolute path");
+    check(kl_platform_cwd(NULL, 10) == -1 && kl_platform_cwd(cwdbuf, 0) == -1 &&
+          kl_platform_cwd(cwdbuf, 2) == -1,
+          "current working directory rejects bad buffers");
+
     char old_xdg[512] = "", old_home[512] = "";
     const char *xdg = getenv("XDG_DATA_HOME");
     const char *home = getenv("HOME");

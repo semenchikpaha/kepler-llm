@@ -1,6 +1,7 @@
 // chat_ui.c — see include/chat_ui.h.
 #define _DEFAULT_SOURCE
 #include "chat_ui_internal.h"
+#include "kl_platform.h"
 #include "clocksub.h"
 #include "kl_util.h"
 
@@ -166,7 +167,7 @@ int cui_start(ChatUI *u, const char *version, const char *model,
     u->ctx = ctx;
 
     char cwd[sizeof u->cwd];
-    if (getcwd(cwd, sizeof cwd)) {
+    if (kl_platform_cwd(cwd, sizeof cwd) == 0) {
         const char *home = getenv("HOME");
         if (home && *home && !strncmp(cwd, home, strlen(home)) &&
             (cwd[strlen(home)] == '/' || cwd[strlen(home)] == 0))

@@ -479,7 +479,7 @@ static int watch_resolve(const char *in, char **out, char **err) {
         joined = strdup(in);
     } else {
         char cwd[PATH_MAX];
-        if (!getcwd(cwd, sizeof cwd))
+        if (kl_platform_cwd(cwd, sizeof cwd) != 0)
             return sched_err(err, "ERROR: cannot resolve relative watch "
                                  "path: %s.", strerror(errno));
         joined = kl_asprintf("%s/%s", cwd, in);

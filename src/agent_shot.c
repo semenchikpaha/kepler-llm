@@ -70,7 +70,7 @@ static int find_py(const char *mod, char *out, size_t cap) {
     if (e && *e) cand[n++] = e;
     const char *v = getenv("VIRTUAL_ENV");
     if (v && *v) { snprintf(venv, sizeof venv, "%s/bin/python", v); cand[n++] = venv; }
-    if (getcwd(cwd, sizeof cwd)) {
+    if (kl_platform_cwd(cwd, sizeof cwd) == 0) {
         static char proj[PATH_MAX];
         snprintf(proj, sizeof proj, "%s/.venv/bin/python", cwd);
         cand[n++] = proj;

@@ -934,7 +934,7 @@ char *agent_tool_resource(const char *name, const char *args) {
             return strdup(raw);
         }
         char cwd[PATH_MAX];
-        if (getcwd(cwd, sizeof cwd)) return strdup(cwd);
+        if (kl_platform_cwd(cwd, sizeof cwd) == 0) return strdup(cwd);
         return strdup(".");
     }
     if (!strcmp(name, "fetch_url")) {
