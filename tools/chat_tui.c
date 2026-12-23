@@ -10,12 +10,10 @@
 #include <stdarg.h>
 #include <string.h>
 #include <errno.h>
-#include <signal.h>
 #include <termios.h>
 #include <unistd.h>
 #include <poll.h>
 #include <sys/ioctl.h>
-#include <sys/wait.h>
 #include <fcntl.h>
 #include <time.h>
 
@@ -184,44 +182,21 @@ void mouse_force_off(void) {
 
 // ---- clipboard for mouse selection ---------------------------------------
 static int clipboard_cmd(const char *const argv[], const char *text, size_t n) {
-    int pfd[2];
-    if (pipe(pfd) != 0) return -1;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]); close(pfd[1]);
-        return -1;
-    }
-    if (pid == 0) {
-        setpgid(0, 0);
-        dup2(pfd[0], STDIN_FILENO);
-        close(pfd[0]); close(pfd[1]);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
-        execvp(argv[0], (char *const *)argv);
-        _exit(127);
-    }
-    close(pfd[0]);
-    // A missing helper (exec fails -> child closes the pipe) must not kill
-    // chat with SIGPIPE while we are still writing the selection.
-    struct sigaction sa_old, sa_ign;
-    memset(&sa_ign, 0, sizeof sa_ign);
-    sa_ign.sa_handler = SIG_IGN;
-    sigemptyset(&sa_ign.sa_mask);
-    sigaction(SIGPIPE, &sa_ign, &sa_old);
-    size_t off = 0;
-    while (off < n) {
-        ssize_t w = write(pfd[1], text + off, n - off);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        off += (size_t)w;
-    }
-    sigaction(SIGPIPE, &sa_old, NULL);
-    close(pfd[1]);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+    KlProcessSpec spec = { 0 };
+    spec.argv = argv;
+    spec.timeout_ms = 5000;
+    spec.max_output = 1;
+    spec.process_group = 1;
+    spec.discard_stderr = 1;
+    spec.stdin_data = text;
+    spec.stdin_len = n;
+    KlProcessResult res = { 0 };
+    char perr[128] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) return -1;
+    int ok = !res.cancelled && !res.timed_out && !res.term_signal &&
+             res.exit_code == 0;
+    kl_process_result_free(&res);
+    return ok ? 0 : -1;
 }
 
 static void osc52_copy(const char *text, size_t n) {
