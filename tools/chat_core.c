@@ -20,7 +20,7 @@
 #include <pthread.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.4.1"
+#define KEPLER_VERSION "0.5.0"
 #endif
 
 // Recursive: hist_push() locks, then calls hist_add(); ctx_clear() locks and

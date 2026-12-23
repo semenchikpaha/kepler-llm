@@ -1,3 +1,28 @@
+## 2026-12-23 — v0.5.0: браузер, плагины памяти, OCR и быстрый GPU-декод
+
+- Собран **v0.5.0**: CDP-чтение `read_page` (`main=true` — основной текст,
+  `errors=true` — консольные/сетевые ошибки через `Log.enable`), управление
+  вкладкой `browser_action` под подтверждением и политикой
+  `tab:<N>:<action>` (`navigate/reload/back/forward/click/fill`), OCR
+  сканов PDF с кэшем tesseract и fallback на страницы-изображения для
+  vision.
+- Память: ABI плагинов хранения (`include/memory_backend.h`,
+  `KEPLER_MEMORY_BACKEND`), опциональный SQLite-плагин
+  (`plugins/memory_sqlite.c`, dlopen `libsqlite3.so.0` без зависимости
+  сборки), гибридный семантический поиск с кэшем `vectors.jsonl` и
+  извлечение кандидатов фактов из диалога (`memory_extract`,
+  `kepler memory suggest`).
+- Сессии и фон: инструменты `session_search`/`session_read`, журналы
+  дочерних headless-сессий с `task_result`, постоянный AF_UNIX-сервис
+  `chatd`; инструмент `calculate`; сжатые сигнатуры 44 инструментов агента
+  и таймаут удалённого completion 180 с.
+- GPU: Q4_0 SoA-8 и pure-LOP zero-I2F GEMV для Q8_0/Q6_K/Q5_K/Q4_K,
+  v2.u32 для Q6_K/Q5_K, R=4 по умолчанию: +18–29% декода на Kepler sm_30
+  без потерь (PR #10 flamesugar, участия учтены в `CONTRIBUTORS.md`).
+- Проверка: `make test-fast` 73/73, строгий `-Werror -fsyntax-only`,
+  `git diff --check`, `make release-tarball`; архив и метаданные
+  показывают версию `0.5.0`.
+
 # История изменений kepler-llm
 
 Краткий журнал: что сделано, зачем и как проверено. Числа относятся к дате

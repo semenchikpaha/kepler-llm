@@ -26,7 +26,7 @@
 #include <sys/stat.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.4.1"
+#define KEPLER_VERSION "0.5.0"
 #endif
 
 // Prefix snapshot: the KV and recurrent state after the start of the last
