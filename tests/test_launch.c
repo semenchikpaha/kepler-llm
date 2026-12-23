@@ -1,5 +1,6 @@
-// test_launch — per-shape launch plan cache loading and cache path naming.
-// No GPU is required: the parser and path helpers do not create a context.
+// test_launch — per-slot launch state, card profiles and cache envelopes.
+// The pure helpers need no GPU; hardware-dependent checks are skipped cleanly
+// when no CUDA device is available.
 #include "gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,7 +9,7 @@
 
 static int fails;
 static void check(int ok, const char *what) {
-    printf("%-58s %s\n", what, ok ? "OK" : "FAIL");
+    printf("%-64s %s\n", what, ok ? "OK" : "FAIL");
     if (!ok) fails++;
 }
 
@@ -17,6 +18,16 @@ static void put(const char *path, const char *text) {
     if (!f) return;
     fputs(text, f);
     fclose(f);
+}
+
+static void make_strict(char *buf, size_t cap, const GpuCacheIdentity *id,
+                        const char *rules) {
+    snprintf(buf, cap,
+             "{\"schema\": %d, \"platform\": \"%s\", \"gpu\": \"%s\", "
+             "\"pci\": \"%s\", \"sm\": %d, \"n_sm\": %d, \"driver\": %d, "
+             "\"kernel_hash\": \"%s\", \"profile\": \"%s\", \"rules\": [%s]}",
+             id->schema, id->platform, id->gpu, id->pci, id->sm, id->n_sm,
+             id->driver, id->kernel_hash, id->profile, rules);
 }
 
 int main(void) {
@@ -32,9 +43,9 @@ int main(void) {
     unsetenv("KLLM_AUTOTUNE_FILE");
     check(gpu_autotune_cache_path(path, sizeof path, "GeForce GT 740M", 12345, 30) == 0,
           "cache path: formats");
-    char want[1200];
-    snprintf(want, sizeof want, "%s/kepler/autotune-GeForce_GT_740M-12345-30.json", dir);
-    check(!strcmp(path, want), "cache path: XDG + sanitised gpu/driver/sm");
+    char want_path[1200];
+    snprintf(want_path, sizeof want_path, "%s/kepler/autotune-GeForce_GT_740M-12345-30.json", dir);
+    check(!strcmp(path, want_path), "cache path: XDG + sanitised gpu/driver/sm");
     check(gpu_autotune_cache_path(path, sizeof path, "a/b:c", 0, 86) == 0 &&
           strstr(path, "autotune-a_b_c-0-86.json") != NULL,
           "cache path: punctuation becomes underscore");
@@ -46,9 +57,10 @@ int main(void) {
           "cache path: HOME fallback");
     setenv("XDG_CACHE_HOME", dir, 1);
 
+    // Legacy parser (sm/driver only) remains available for old callers.
     char fpath[1200];
     snprintf(fpath, sizeof fpath, "%s/cache.json", dir);
-    const char *good =
+    const char *legacy =
         "{\n"
         "  \"sm\": 30, \"gpu\": \"GeForce GT 740M\", \"driver\": 12345,\n"
         "  \"rules\": [\n"
@@ -56,21 +68,20 @@ int main(void) {
         "    {\"fmt\": \"Q4_K\", \"M\": 1024, \"K\": 3584, \"R\": 4, \"W\": 8}\n"
         "  ]\n"
         "}\n";
-    put(fpath, good);
+    put(fpath, legacy);
     gpu_clear_shapes();
     int n = gpu_load_launch_cache(fpath, 30, 12345);
     int R = 0, W = 0;
     const char *src = gpu_shape_cfg(QF_Q6K, 248320, 1024, &R, &W);
-    check(n == 2, "cache: two rules applied");
+    check(n == 2, "legacy cache: two rules applied");
     check(src && !strcmp(src, "tuned") && R == 8 && W == 2,
-          "cache: overrides per-shape Q6_K geometry");
+          "legacy cache: overrides per-shape Q6_K geometry");
     check(gpu_shape_cfg(QF_Q4K, 1024, 3584, &R, &W) != NULL && R == 4 && W == 8,
-          "cache: second rule present");
-
-    check(gpu_load_launch_cache(fpath, 50, 12345) < 0, "cache: wrong sm rejected");
-    check(gpu_load_launch_cache(fpath, 30, 999) < 0, "cache: wrong driver rejected");
+          "legacy cache: second rule present");
+    check(gpu_load_launch_cache(fpath, 50, 12345) < 0, "legacy cache: wrong sm rejected");
+    check(gpu_load_launch_cache(fpath, 30, 999) < 0, "legacy cache: wrong driver rejected");
     check(gpu_load_launch_cache("/no/such/autotune.json", 30, 12345) < 0,
-          "cache: missing file rejected");
+          "legacy cache: missing file rejected");
 
     put(fpath, "{\"sm\": 30, \"driver\": 12345, \"rules\": [{\"fmt\": \"Q6_K\", \"M\": 1, \"K\": 2, \"R\": 4, \"W\": 4}");
     gpu_clear_shapes();
@@ -83,35 +94,137 @@ int main(void) {
     gpu_clear_shapes();
     check(gpu_load_launch_cache(fpath, 30, 12345) == 0, "cache: invalid rules skipped");
 
-    // KLLM_AUTOTUNE_FILE lets a caller point gpu_apply_launch_plan at a cache
-    // without touching the XDG path; KLLM_LAUNCH_PLAN=off keeps the built-in
-    // table out of the way so the rule can only come from the cache.
-    int sm = 0, drv = gpu_driver_version();
-    if (gpu_init() != 0) sm = 0;
-    else gpu_device_caps(&sm, NULL);
-    char custom[1200];
-    snprintf(custom, sizeof custom, "%s/custom.json", dir);
-    char jb[512];
-    snprintf(jb, sizeof jb,
-             "{\"sm\": %d, \"driver\": %d, \"rules\": [{\"fmt\": \"Q6_K\", "
-             "\"M\": 512, \"K\": 1024, \"R\": 8, \"W\": 2}]}",
-             sm ? sm : 30, drv);
-    put(custom, jb);
-    setenv("KLLM_AUTOTUNE_FILE", custom, 1);
-    setenv("KLLM_LAUNCH_PLAN", "off", 1);
-    unsetenv("KLLM_AUTOTUNE");
+    // Strict envelope: every identity field is required and must match.
+    GpuCacheIdentity id;
+    memset(&id, 0, sizeof id);
+    id.schema = GPU_CACHE_SCHEMA;
+    snprintf(id.platform, sizeof id.platform, "linux");
+    snprintf(id.gpu, sizeof id.gpu, "GeForce GT 740M");
+    snprintf(id.pci, sizeof id.pci, "0000:01:00.0");
+    id.sm = 30; id.n_sm = 2; id.driver = 12345;
+    snprintf(id.kernel_hash, sizeof id.kernel_hash, "0123456789abcdef");
+    snprintf(id.profile, sizeof id.profile, "gt-740m");
+    char jb[2048];
+    make_strict(jb, sizeof jb, &id,
+                "{\"fmt\": \"Q6_K\", \"M\": 248320, \"K\": 1024, \"R\": 8, \"W\": 2}");
+    put(fpath, jb);
     gpu_clear_shapes();
-    int an = gpu_apply_launch_plan();
-    check(an == 1 && gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) != NULL &&
-          R == 8 && W == 2, "apply: custom autotune file is applied");
-    setenv("KLLM_AUTOTUNE", "off", 1);
+    check(gpu_load_launch_cache_for(fpath, &id) == 1 &&
+          gpu_shape_cfg(QF_Q6K, 248320, 1024, &R, &W) != NULL && R == 8 && W == 2,
+          "envelope: matching cache applied");
+
+    GpuCacheIdentity bad = id;
+    bad.schema = GPU_CACHE_SCHEMA - 1;
+    check(gpu_load_launch_cache_for(fpath, &bad) < 0, "envelope: wrong schema rejected");
+    bad = id; snprintf(bad.platform, sizeof bad.platform, "windows");
+    check(gpu_load_launch_cache_for(fpath, &bad) < 0, "envelope: wrong platform rejected");
+    bad = id; snprintf(bad.gpu, sizeof bad.gpu, "GeForce GTX 880M");
+    check(gpu_load_launch_cache_for(fpath, &bad) < 0, "envelope: wrong gpu rejected");
+    bad = id; snprintf(bad.pci, sizeof bad.pci, "0000:02:00.0");
+    check(gpu_load_launch_cache_for(fpath, &bad) < 0, "envelope: wrong pci rejected");
+    bad = id; bad.n_sm = 4;
+    check(gpu_load_launch_cache_for(fpath, &bad) < 0, "envelope: wrong n_sm rejected");
+    bad = id; bad.driver = 999;
+    check(gpu_load_launch_cache_for(fpath, &bad) < 0, "envelope: wrong driver rejected");
+    bad = id; snprintf(bad.kernel_hash, sizeof bad.kernel_hash, "fedcba9876543210");
+    check(gpu_load_launch_cache_for(fpath, &bad) < 0, "envelope: wrong kernel_hash rejected");
+
+    // Card identity is the normalized name + hardware facts, not the sm.
+    check(gpu_profile_for_device("NVIDIA GeForce GT 740M", 30, 2) != NULL &&
+          !strcmp(gpu_profile_for_device("NVIDIA GeForce GT 740M", 30, 2), "gt-740m"),
+          "profile: GT 740M matched by normalized name");
+    check(gpu_profile_for_device("GeForce GT 740M", 30, 2) != NULL,
+          "profile: vendor prefix is optional");
+    check(gpu_profile_for_device("NVIDIA GeForce GTX 880M", 30, 8) == NULL,
+          "profile: GTX 880M does not inherit sm_30 GT 740M rows");
+    check(gpu_profile_for_device("NVIDIA GeForce GT 740M", 30, 8) == NULL,
+          "profile: same name with different n_sm rejected");
+    setenv("KLLM_PROFILE", "generic", 1);
+    check(gpu_profile_for_device("NVIDIA GeForce GT 740M", 30, 2) == NULL,
+          "profile: KLLM_PROFILE=generic disables matching");
+    unsetenv("KLLM_PROFILE");
+
     gpu_clear_shapes();
-    check(gpu_apply_launch_plan() == 0 &&
+    check(gpu_apply_builtin_plan("gt-740m") == 3 &&
+          gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) != NULL && R == 8 && W == 2,
+          "plan: built-in rows apply only to their profile");
+    gpu_clear_shapes();
+    check(gpu_apply_builtin_plan("gtx-880m") == 0 &&
           gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) == NULL,
-          "apply: KLLM_AUTOTUNE=off disables cache");
-    unsetenv("KLLM_AUTOTUNE_FILE");
-    unsetenv("KLLM_LAUNCH_PLAN");
-    unsetenv("KLLM_AUTOTUNE");
+          "plan: unknown profile gets no built-in rows");
+
+    // Hardware-backed checks: profile selection, strict cache via env, and
+    // isolation between two slots on the same physical card.
+    int have_gpu = gpu_init() == 0;
+    if (have_gpu) {
+        GpuCacheIdentity cur;
+        check(gpu_cache_identity(&cur) == 0 && cur.schema == GPU_CACHE_SCHEMA &&
+              cur.sm > 0 && cur.kernel_hash[0] && cur.pci[0],
+              "identity: current slot envelope populated");
+        check(cur.sm != 30 || strcmp(cur.gpu, "NVIDIA GeForce GT 740M") ||
+              !strcmp(cur.profile, "gt-740m"),
+              "identity: GT 740M selects its profile");
+
+        char custom[1200];
+        snprintf(custom, sizeof custom, "%s/custom.json", dir);
+        make_strict(jb, sizeof jb, &cur,
+                    "{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024, \"R\": 8, \"W\": 2}");
+        put(custom, jb);
+        setenv("KLLM_AUTOTUNE_FILE", custom, 1);
+        setenv("KLLM_LAUNCH_PLAN", "off", 1);
+        unsetenv("KLLM_AUTOTUNE");
+        gpu_clear_shapes();
+        int an = gpu_apply_launch_plan();
+        check(an == 1 && gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) != NULL &&
+              R == 8 && W == 2, "apply: envelope-matched cache is applied");
+
+        GpuCacheIdentity foreign = cur;
+        snprintf(foreign.pci, sizeof foreign.pci, "0000:ff:00.0");
+        make_strict(jb, sizeof jb, &foreign,
+                    "{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024, \"R\": 8, \"W\": 2}");
+        put(custom, jb);
+        gpu_clear_shapes();
+        check(gpu_apply_launch_plan() == 0 &&
+              gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) == NULL,
+              "apply: foreign-PCI cache ignored");
+
+        make_strict(jb, sizeof jb, &cur,
+                    "{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024, \"R\": 8, \"W\": 2}");
+        put(custom, jb);
+        setenv("KLLM_AUTOTUNE", "off", 1);
+        gpu_clear_shapes();
+        check(gpu_apply_launch_plan() == 0 &&
+              gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) == NULL,
+              "apply: KLLM_AUTOTUNE=off disables cache");
+
+        // Per-slot state: slot 1 must not see slot 0's geometry or rules.
+        int dev = gpu_device_index();
+        if (gpu_slot_init(1, dev) == 0) {
+            gpu_slot_select(0);
+            gpu_set_launch_fmt(QF_Q6K, 8, 2);
+            gpu_clear_shapes();
+            gpu_set_launch_shape(QF_Q6K, 512, 1024, 8, 2);
+            gpu_slot_select(1);
+            gpu_set_launch_fmt(QF_Q6K, 2, 4);
+            gpu_clear_shapes();
+            int r1 = 0, w1 = 0, r0 = 0, w0 = 0;
+            int ok1 = gpu_get_launch_fmt(QF_Q6K, &r1, &w1) == 0 &&
+                      r1 == 2 && w1 == 4 &&
+                      gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) == NULL;
+            gpu_slot_select(0);
+            int ok0 = gpu_get_launch_fmt(QF_Q6K, &r0, &w0) == 0 &&
+                      r0 == 8 && w0 == 2 &&
+                      gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) != NULL &&
+                      R == 8 && W == 2;
+            check(ok1 && ok0, "slots: geometry and shape rules are per-slot");
+            gpu_clear_shapes();
+        }
+        unsetenv("KLLM_AUTOTUNE_FILE");
+        unsetenv("KLLM_LAUNCH_PLAN");
+        unsetenv("KLLM_AUTOTUNE");
+    } else {
+        printf("gpu unavailable: hardware-backed launch checks skipped\n");
+    }
 
     printf("\n%s (%d failures)\n", fails ? "launch: FAILED" : "launch: passed", fails);
     return fails ? 1 : 0;

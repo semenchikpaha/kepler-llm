@@ -1,12 +1,27 @@
-// gpu_tune.c — autotune cache paths/parser and launch-shape planning.
+// gpu_tune.c — autotune cache paths/parser, card profiles and launch-shape
+// planning. Everything here is cold-path: the hot GEMV loop only reads the
+// per-slot ShapeRule/launch config resolved during model setup.
 #include "gpu.h"
 #include "qfmt.h"
 #include "launch_plan.h"
 #include <ctype.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#if defined(_WIN32)
+#define KLLM_PLATFORM "windows"
+#elif defined(__linux__)
+#define KLLM_PLATFORM "linux"
+#elif defined(__APPLE__)
+#define KLLM_PLATFORM "macos"
+#else
+#define KLLM_PLATFORM "unknown"
+#endif
 
 static void cache_tag(const char *in, char *out, size_t cap) {
     if (!out || cap == 0) return;
@@ -46,8 +61,7 @@ int gpu_autotune_path(char *out, size_t cap) {
     }
     char name[128] = "unknown";
     int sm = 0;
-    if (gpu_init() == 0) {
-        gpu_device_name(name, sizeof name);
+    if (gpu_device_name(name, sizeof name) == 0) {
         gpu_device_caps(&sm, NULL);
     } else {
         const char *e = getenv("KLLM_SM");
@@ -56,6 +70,158 @@ int gpu_autotune_path(char *out, size_t cap) {
     return gpu_autotune_cache_path(out, cap, name, gpu_driver_version(), sm);
 }
 
+// ---- card profiles --------------------------------------------------------
+// Normalized identity: lowercase alphanumerics only, without the vendor/model
+// prefix words every NVIDIA board shares. "NVIDIA GeForce GT 740M" and
+// "GT 740M" both become "gt740m"; the SM is a compatibility check, not the
+// identity (GT 740M and GTX 880M are both sm_30 and must not share rows).
+static void profile_norm(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    char tmp[256];
+    size_t j = 0;
+    for (const unsigned char *p = (const unsigned char *)(in ? in : "");
+         *p && j + 1 < sizeof tmp; p++) {
+        if (isalnum(*p)) tmp[j++] = (char)tolower(*p);
+    }
+    tmp[j] = 0;
+    const char *p = tmp;
+    if (!strncmp(p, "nvidia", 6)) p += 6;
+    if (!strncmp(p, "geforce", 7)) p += 7;
+    snprintf(out, cap, "%s", p);
+}
+
+const char *gpu_profile_for_device(const char *gpu_name, int sm, int n_sm) {
+    const char *force = getenv("KLLM_PROFILE");
+    if (force && *force) {
+        if (!strcmp(force, "generic") || !strcmp(force, "off") ||
+            !strcmp(force, "none") || !strcmp(force, "0"))
+            return NULL;
+        for (int i = 0; i < KLLM_CARD_PROFILE_N; i++) {
+            const CardProfile *p = &kllm_card_profiles[i];
+            if (strcasecmp(force, p->id)) continue;
+            if (p->sm && sm && p->sm != sm) return NULL;
+            if (p->n_sm && n_sm && p->n_sm != n_sm) return NULL;
+            return p->id;
+        }
+        return NULL;
+    }
+    if (!gpu_name || !*gpu_name) return NULL;
+    char norm[128], want[128];
+    profile_norm(gpu_name, norm, sizeof norm);
+    if (!norm[0]) return NULL;
+    for (int i = 0; i < KLLM_CARD_PROFILE_N; i++) {
+        const CardProfile *p = &kllm_card_profiles[i];
+        profile_norm(p->name, want, sizeof want);
+        if (strcmp(norm, want)) continue;
+        if (p->sm && sm && p->sm != sm) continue;
+        if (p->n_sm && n_sm && p->n_sm != n_sm) continue;
+        return p->id;
+    }
+    return NULL;
+}
+
+int gpu_current_profile(char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    char name[128] = "";
+    int sm = 0, n_sm = 0;
+    if (gpu_device_name(name, sizeof name) == 0)
+        gpu_device_caps(&sm, &n_sm);
+    const char *id = name[0] ? gpu_profile_for_device(name, sm, n_sm) : NULL;
+    snprintf(out, cap, "%s", id ? id : "generic");
+    return 0;
+}
+
+// ---- kernel-pack identity -------------------------------------------------
+static unsigned long long fnv_bytes(unsigned long long h, const void *p, size_t n) {
+    const unsigned char *b = p;
+    for (size_t i = 0; i < n; i++) {
+        h ^= b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int cmp_strp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+// Fingerprint the selected PTX pack by sorted file name + bytes. Cached per
+// directory: a slot switch with a different sm_<N> pack recomputes it, while
+// every cache read/write in the common single-pack case pays nothing extra.
+static void kernel_pack_hash(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    const char *dir = kllm_kernels_dir();
+    static char cached_dir[4096];
+    static char cached[32];
+    if (!strcmp(dir, cached_dir)) {
+        snprintf(out, cap, "%s", cached);
+        return;
+    }
+    unsigned long long h = 1469598103934665603ULL;
+    DIR *d = opendir(dir);
+    char **names = NULL;
+    size_t n = 0, alloc = 0;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            size_t l = strlen(e->d_name);
+            if (l < 5 || strcmp(e->d_name + l - 4, ".ptx")) continue;
+            if (n == alloc) {
+                size_t na = alloc ? alloc * 2 : 256;
+                char **nn = realloc(names, na * sizeof *names);
+                if (!nn) break;
+                names = nn; alloc = na;
+            }
+            names[n] = strdup(e->d_name);
+            if (!names[n]) break;
+            n++;
+        }
+        closedir(d);
+    }
+    if (n) qsort(names, n, sizeof *names, cmp_strp);
+    for (size_t i = 0; i < n; i++) {
+        char path[4200];
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        FILE *f = fopen(path, "rb");
+        h = fnv_bytes(h, names[i], strlen(names[i]));
+        h = fnv_bytes(h, "\0", 1);
+        if (f) {
+            unsigned char buf[8192];
+            size_t got;
+            while ((got = fread(buf, 1, sizeof buf, f)) > 0)
+                h = fnv_bytes(h, buf, got);
+            fclose(f);
+        } else {
+            h = fnv_bytes(h, "missing", 7);
+        }
+        free(names[i]);
+    }
+    free(names);
+    if (!d) h = fnv_bytes(h, dir, strlen(dir));
+    snprintf(cached, sizeof cached, "%016llx", h);
+    snprintf(cached_dir, sizeof cached_dir, "%s", dir);
+    snprintf(out, cap, "%s", cached);
+}
+
+int gpu_cache_identity(GpuCacheIdentity *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+    // Do not call gpu_init() here: it selects slot 0, while this function
+    // must describe the thread's current slot.
+    if (gpu_device_name(out->gpu, sizeof out->gpu) != 0) return -1;
+    out->schema = GPU_CACHE_SCHEMA;
+    snprintf(out->platform, sizeof out->platform, "%s", KLLM_PLATFORM);
+    if (gpu_device_pci(out->pci, sizeof out->pci) != 0) return -1;
+    int sm = 0, n_sm = 0;
+    gpu_device_caps(&sm, &n_sm);
+    out->sm = sm;
+    out->n_sm = n_sm;
+    out->driver = gpu_driver_version();
+    kernel_pack_hash(out->kernel_hash, sizeof out->kernel_hash);
+    const char *id = gpu_profile_for_device(out->gpu, sm, n_sm);
+    snprintf(out->profile, sizeof out->profile, "%s", id ? id : "generic");
+    return 0;
+}
 
 // ---- autotune cache -------------------------------------------------------
 // Small JSON reader for the cache format written by tools/sweep_model. It is
@@ -179,8 +345,13 @@ static int jp_get_int(const char *obj, const char *key, int *out) {
     return v && jp_int(v, out) ? 0 : -1;
 }
 
-int gpu_load_launch_cache(const char *path, int sm, int driver) {
+// Core cache reader. strict=0 is the legacy sm/driver check used by old
+// callers/tests; strict=1 requires the complete local-machine envelope and
+// compares every identity field before applying a single rule.
+static int cache_load(const char *path, const GpuCacheIdentity *want,
+                      int strict, int req_sm, int req_driver) {
     if (!path || !*path) return -1;
+    if (strict && !want) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
@@ -194,14 +365,45 @@ int gpu_load_launch_cache(const char *path, int sm, int driver) {
     buf[got] = 0;
     const char *root = jp_ws(buf);
     if (*root != '{') { free(buf); return -1; }
-    int fsm = -1;
-    if (jp_get_int(root, "sm", &fsm) != 0) { free(buf); return -1; }
-    if (sm > 0 && fsm != sm) { free(buf); return -1; }
-    int fdrv = -1;
-    if (jp_get_int(root, "driver", &fdrv) == 0 && driver > 0 && fdrv != driver) {
-        free(buf);
-        return -1;
+
+    if (strict) {
+        int schema = -1;
+        if (jp_get_int(root, "schema", &schema) != 0 ||
+            schema != want->schema ||
+            schema != GPU_CACHE_SCHEMA) {
+            free(buf); return -1;
+        }
+        char s_platform[16], s_gpu[128], s_pci[32], s_hash[32];
+        int s_sm = -1, s_nsm = -1, s_drv = -1;
+        if (jp_get_string(root, "platform", s_platform, sizeof s_platform) != 0 ||
+            jp_get_string(root, "gpu", s_gpu, sizeof s_gpu) != 0 ||
+            jp_get_string(root, "pci", s_pci, sizeof s_pci) != 0 ||
+            jp_get_string(root, "kernel_hash", s_hash, sizeof s_hash) != 0 ||
+            jp_get_int(root, "sm", &s_sm) != 0 ||
+            jp_get_int(root, "n_sm", &s_nsm) != 0 ||
+            jp_get_int(root, "driver", &s_drv) != 0) {
+            free(buf); return -1;
+        }
+        if (strcmp(s_platform, want->platform) ||
+            strcmp(s_gpu, want->gpu) ||
+            strcmp(s_pci, want->pci) ||
+            strcmp(s_hash, want->kernel_hash) ||
+            s_sm != want->sm || s_nsm != want->n_sm ||
+            s_drv != want->driver) {
+            free(buf); return -1;
+        }
+    } else {
+        int fsm = -1;
+        if (jp_get_int(root, "sm", &fsm) != 0) { free(buf); return -1; }
+        if (req_sm > 0 && fsm != req_sm) { free(buf); return -1; }
+        int fdrv = -1;
+        if (jp_get_int(root, "driver", &fdrv) == 0 && req_driver > 0 &&
+            fdrv != req_driver) {
+            free(buf);
+            return -1;
+        }
     }
+
     const char *rules = jp_find_key(root, "rules");
     if (!rules || *rules != '[') { free(buf); return -1; }
     const char *p = jp_ws(rules + 1);
@@ -248,46 +450,73 @@ int gpu_load_launch_cache(const char *path, int sm, int driver) {
     return applied;
 }
 
+int gpu_load_launch_cache_for(const char *path, const GpuCacheIdentity *want) {
+    return cache_load(path, want, 1, 0, 0);
+}
+
+int gpu_load_launch_cache(const char *path, int sm, int driver) {
+    return cache_load(path, NULL, 0, sm, driver);
+}
+
+// Built-in rows belong to card profiles, never to an SM-wide default.
+int gpu_apply_builtin_plan(const char *profile_id) {
+    if (!profile_id || !*profile_id || !strcmp(profile_id, "generic")) return 0;
+    int n = 0;
+    for (int i = 0; i < KLLM_LAUNCH_PLAN_N; i++) {
+        const LaunchPlan *p = &kllm_launch_plan[i];
+        if (!p->profile || strcmp(p->profile, profile_id)) continue;
+        if (gpu_set_launch_shape(p->fmt, p->M, p->K, p->R, p->W) == 0) n++;
+    }
+    return n;
+}
+
 // Table lookup for the shapes the model has: see include/launch_plan.h.
 int gpu_apply_launch_plan(void) {
-    // Built-in rows are keyed by SM (currently the measured sm_30 table). On a
-    // different card its per-shape (R,W) is an untested guess; the per-format
-    // defaults stay, unless KLLM_LAUNCH_PLAN=on forces the sm_30 numbers.
-    int sm = 0;
-    gpu_device_caps(&sm, NULL);
+    int sm = 0, n_sm = 0;
+    char name[128] = "", profile[48] = "generic";
+    if (gpu_device_name(name, sizeof name) == 0) {
+        gpu_device_caps(&sm, &n_sm);
+        const char *id = gpu_profile_for_device(name, sm, n_sm);
+        if (id) snprintf(profile, sizeof profile, "%s", id);
+    }
     const char *force = getenv("KLLM_LAUNCH_PLAN");
     int want_force = force && (!strcmp(force, "on") || !strcmp(force, "force"));
     int plan_off = force && (!strcmp(force, "off") || !strcmp(force, "0"));
     int n = 0;
     if (!plan_off) {
-        int skipped = 0;
-        for (int i = 0; i < KLLM_LAUNCH_PLAN_N; i++) {
-            const LaunchPlan *p = &kllm_launch_plan[i];
-            if (p->sm && sm && p->sm != sm && !(want_force && p->sm == 30)) {
-                skipped++;
-                continue;
+        if (want_force) {
+            for (int i = 0; i < KLLM_LAUNCH_PLAN_N; i++) {
+                const LaunchPlan *p = &kllm_launch_plan[i];
+                if (gpu_set_launch_shape(p->fmt, p->M, p->K, p->R, p->W) == 0) n++;
             }
-            if (gpu_set_launch_shape(p->fmt, p->M, p->K, p->R, p->W) == 0) n++;
+        } else {
+            int skipped = 0;
+            for (int i = 0; i < KLLM_LAUNCH_PLAN_N; i++) {
+                const LaunchPlan *p = &kllm_launch_plan[i];
+                if (!p->profile || strcmp(p->profile, profile)) { skipped++; continue; }
+                if (gpu_set_launch_shape(p->fmt, p->M, p->K, p->R, p->W) == 0) n++;
+            }
+            if (skipped && getenv("KLLM_DBG_CFG"))
+                fprintf(stderr, "[cfg] launch plan: %d profile row(s) skipped on %s (sm_%d, %d SM)\n",
+                        skipped, profile, sm, n_sm);
         }
-        if (skipped && getenv("KLLM_DBG_CFG"))
-            fprintf(stderr, "[cfg] launch plan measured on another sm, skipped on sm_%d\n", sm);
     }
     const char *ae = getenv("KLLM_AUTOTUNE");
     int cache_off = ae && (!strcmp(ae, "off") || !strcmp(ae, "0"));
     if (!cache_off) {
         char path[1024];
-        if (gpu_autotune_path(path, sizeof path) == 0) {
-            int drv = gpu_driver_version();
-            int c = gpu_load_launch_cache(path, sm, drv);
+        GpuCacheIdentity id;
+        if (gpu_autotune_path(path, sizeof path) == 0 &&
+            gpu_cache_identity(&id) == 0) {
+            int c = gpu_load_launch_cache_for(path, &id);
             if (c >= 0) {
                 n += c;
                 if (getenv("KLLM_DBG_CFG"))
                     fprintf(stderr, "[cfg] autotune cache: %d shape(s) from %s\n", c, path);
             } else if (access(path, F_OK) == 0 && getenv("KLLM_DBG_CFG")) {
-                fprintf(stderr, "[cfg] autotune cache ignored (stale/bad): %s\n", path);
+                fprintf(stderr, "[cfg] autotune cache ignored (stale/foreign/bad): %s\n", path);
             }
         }
     }
     return n;
 }
-

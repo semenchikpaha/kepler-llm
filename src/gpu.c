@@ -66,6 +66,16 @@ typedef struct {
     CUfunction fnt_q4_soa;
     int fnt_q4_soa_ok;
     int fnt_q4_soa_bad;
+    // Per-slot tuning state. Slots on different devices (or even separate
+    // contexts of the same device) must not share launch geometry, shape
+    // rules or the resolved PTX pack.
+    int cfg_inited;
+    int g_R[QF_NFMT], g_W[QF_NFMT];
+    int g_Rs[QF_NFMT], g_Ws[QF_NFMT];
+    int sm, n_sm;
+    char device_name[128];
+    char pci[32];
+    char kernel_dir[4096];
     ShapeRule g_rule[SHAPE_RULES_MAX];
     int g_nrule;
 } GpuSlot;
@@ -73,19 +83,18 @@ typedef struct {
 static GpuSlot g_slots[GPU_MAX_SLOTS];
 static _Thread_local int g_slot = 0;
 static _Thread_local int g_bound_slot = -1;
-
-// Drop cached single/batch/tile kernels for one format in every slot so a
-// launch-config change loads the new tile (and retries absent tiles).
-static void forget_format(qfmt_t f) {
-    for (int sl = 0; sl < GPU_MAX_SLOTS; sl++) {
-        g_slots[sl].fn_ok[f] = 0;
-        memset(g_slots[sl].fnb_ok[f], 0, sizeof g_slots[sl].fnb_ok[f]);
-        g_slots[sl].fnt_ok[f] = 0;
-        g_slots[sl].fnt_bad[f] = 0;
-    }
-}
 #define GS (&g_slots[g_slot])
 #define S0 (&g_slots[0])
+
+// Drop cached single/batch/tile kernels for one format in the current slot so
+// a launch-config change loads the new tile (and retries absent tiles). Other
+// slots have their own geometry and keep their modules.
+static void forget_format(qfmt_t f) {
+    GS->fn_ok[f] = 0;
+    memset(GS->fnb_ok[f], 0, sizeof GS->fnb_ok[f]);
+    GS->fnt_ok[f] = 0;
+    GS->fnt_bad[f] = 0;
+}
 
 int gpu_use_stream(void) {
     if (GS->stream) return 0;
@@ -299,16 +308,25 @@ int gpu_tensor_pack_host(const QTensor *t, void *dst_s, void *dst_q) {
 // Per-format launch config. Measured on GT 740M (2 SM) after the unroll work:
 // every K-quant prefers 4 rows/warp; only Q8_0 gains from 8 (its 8-bit body is
 // short enough to hide behind more independent rows).
-static int g_R[QF_NFMT] = { [QF_Q4] = 4, [QF_Q4K] = 4, [QF_Q5K] = 4, [QF_Q6K] = 4, [QF_Q8] = 4, [QF_F32] = 2 };
-static int g_W[QF_NFMT] = { [QF_Q4] = 4, [QF_Q4K] = 4, [QF_Q5K] = 4, [QF_Q6K] = 4, [QF_Q8] = 4, [QF_F32] = 4 };
+static const int k_def_R[QF_NFMT] = { [QF_Q4] = 4, [QF_Q4K] = 4, [QF_Q5K] = 4, [QF_Q6K] = 4, [QF_Q8] = 4, [QF_F32] = 2 };
+static const int k_def_W[QF_NFMT] = { [QF_Q4] = 4, [QF_Q4K] = 4, [QF_Q5K] = 4, [QF_Q6K] = 4, [QF_Q8] = 4, [QF_F32] = 4 };
 // Batched kernels can need a different tile than the single-row one: Q8 uses
 // R=8, but B=4 with R=8 needs 292 registers on sm_30. The B=4 Q8 kernel is
 // generated as R=4W4 instead, so remember the tile actually loaded.
 // Shared-memory batched tile (kernels/gen_gemm_smem.py). For B>=3 the x tile
 // lives in shared memory instead of registers, so the 63-register cap no longer
 // limits the batch width. Measured best tile for q4k/q5k/q6k on this card.
-static int g_Rs[QF_NFMT] = { [QF_Q4K] = 2, [QF_Q5K] = 2, [QF_Q6K] = 2 };
-static int g_Ws[QF_NFMT] = { [QF_Q4K] = 32, [QF_Q5K] = 32, [QF_Q6K] = 32 };
+static const int k_def_Rs[QF_NFMT] = { [QF_Q4K] = 2, [QF_Q5K] = 2, [QF_Q6K] = 2 };
+static const int k_def_Ws[QF_NFMT] = { [QF_Q4K] = 32, [QF_Q5K] = 32, [QF_Q6K] = 32 };
+
+static void ensure_cfg(GpuSlot *S) {
+    if (S->cfg_inited) return;
+    memcpy(S->g_R, k_def_R, sizeof S->g_R);
+    memcpy(S->g_W, k_def_W, sizeof S->g_W);
+    memcpy(S->g_Rs, k_def_Rs, sizeof S->g_Rs);
+    memcpy(S->g_Ws, k_def_Ws, sizeof S->g_Ws);
+    S->cfg_inited = 1;
+}
 
 // Launch geometry space shared by the per-shape tuner and tools/sweep_model.
 // 8:8 is deliberately absent: measured 2x slower than 4:4 on every format
@@ -346,16 +364,11 @@ static int dir_readable(const char *d) { return d && *d && access(d, R_OK) == 0;
 // pack whose PTX target is not newer than the card; PTX is forward compatible
 // but a pack for a newer SM will not assemble on an older one. When no pack
 // matches, keep the flat kernels/ directory built for the local GPU.
-static const char *apply_sm_pack(const char *base) {
-    static char pack[4096];
-    static const char *chosen;
-    if (chosen) return chosen;
-
+static void resolve_sm_pack(const char *base, int sm, char *out, size_t cap) {
     const char *force = getenv("KLLM_SM_PACK");
-    int sm = 0;
     if (force && *force) sm = atoi(force);
-    else gpu_device_caps(&sm, NULL);   // 0 when there is no device
-    if (sm <= 0) { chosen = base; return chosen; }
+    if (!out || cap == 0) return;
+    if (sm <= 0) { snprintf(out, cap, "%s", base); return; }
 
     static const int known[] = {
         30, 32, 35, 37, 50, 52, 53, 60, 61, 62, 70, 72, 75,
@@ -364,15 +377,15 @@ static const char *apply_sm_pack(const char *base) {
     // Walk down until a pack that actually exists: a card newer than the
     // newest installed pack still gets the nearest older one, which is
     // forward compatible, instead of falling back to the flat build.
-    chosen = base;
+    snprintf(out, cap, "%s", base);
+    char pack[4096];
     for (int i = (int)(sizeof known / sizeof known[0]) - 1; i >= 0; i--) {
         if (known[i] > sm) continue;
         snprintf(pack, sizeof pack, "%s/sm_%d", base, known[i]);
-        if (dir_readable(pack)) { chosen = pack; break; }
+        if (dir_readable(pack)) { snprintf(out, cap, "%s", pack); break; }
     }
     if (getenv("KLLM_KERNELS_DEBUG"))
-        fprintf(stderr, "[kernels] device sm_%d, base=%s, using %s\n", sm, base, chosen);
-    return chosen;
+        fprintf(stderr, "[kernels] device sm_%d, base=%s, using %s\n", sm, base, out);
 }
 
 
@@ -388,13 +401,13 @@ static int probe_rels(const char *base, char *out, size_t cap) {
     return 0;
 }
 
-// PTX directory. Resolution order:
+// Base PTX directory. Resolution order:
 //   1. $KLLM_KERNELS (explicit override, needed when embedding the .so);
 //   2. next to / one level above the executable (installed `kepler`);
 //   3. next to / one level above libkepler.so (Python/ctypes, any client).
 // The compile-time KLLM_KERNELS_DIR is the fallback, i.e. "kernels" in the
-// build tree.
-const char *kllm_kernels_dir(void) {
+// build tree. The sm_<N> pack is selected per slot from this base.
+static const char *kernels_base_dir(void) {
     static char buf[4096];
     static int done;
     if (done) return buf;
@@ -412,7 +425,7 @@ const char *kllm_kernels_dir(void) {
         char *slash = strrchr(exe, '/');
         if (slash) {
             *slash = 0;
-            if (probe_rels(exe, buf, sizeof buf)) return apply_sm_pack(buf);
+            if (probe_rels(exe, buf, sizeof buf)) return buf;
         }
     }
 
@@ -426,10 +439,18 @@ const char *kllm_kernels_dir(void) {
         char *slash = strrchr(so, '/');
         if (slash) {
             *slash = 0;
-            if (probe_rels(so, buf, sizeof buf)) return apply_sm_pack(buf);
+            if (probe_rels(so, buf, sizeof buf)) return buf;
         }
     }
-    return apply_sm_pack(buf);
+    return buf;
+}
+
+// PTX directory of the current slot's resolved pack. Before a slot exists
+// (e.g. offline lint), return the base directory; once initialized each slot
+// caches its own sm_<N> choice computed from that slot's hardware.
+const char *kllm_kernels_dir(void) {
+    if (GS->kernel_dir[0]) return GS->kernel_dir;
+    return kernels_base_dir();
 }
 
 
@@ -441,13 +462,23 @@ static const char *fmt_file(qfmt_t f) {
     }
 }
 
-int gpu_set_launch(int R, int W) {   // explicit override for every format
-    for (int f = 0; f < QF_NFMT; f++) { g_R[f] = R; g_W[f] = W; forget_format((qfmt_t)f); }
+int gpu_set_launch(int R, int W) {   // explicit override for every format in this slot
+    ensure_cfg(GS);
+    for (int f = 0; f < QF_NFMT; f++) { GS->g_R[f] = R; GS->g_W[f] = W; forget_format((qfmt_t)f); }
     return 0;
 }
 int gpu_set_launch_fmt(qfmt_t f, int R, int W) {
-    g_R[f] = R; g_W[f] = W;
+    if (f < 0 || f >= QF_NFMT) return -1;
+    ensure_cfg(GS);
+    GS->g_R[f] = R; GS->g_W[f] = W;
     forget_format(f);
+    return 0;
+}
+int gpu_get_launch_fmt(qfmt_t f, int *R, int *W) {
+    if (f < 0 || f >= QF_NFMT) return -1;
+    ensure_cfg(GS);
+    if (R) *R = GS->g_R[f];
+    if (W) *W = GS->g_W[f];
     return 0;
 }
 
@@ -455,6 +486,7 @@ int gpu_set_launch_fmt(qfmt_t f, int R, int W) {
 static void parse_cfg(void) {
     const char *env = getenv("KLLM_CFG");
     if (!env) return;
+    ensure_cfg(GS);
     char buf[256];
     snprintf(buf, sizeof buf, "%s", env);
     for (char *tok = strtok(buf, ","); tok; tok = strtok(NULL, ",")) {
@@ -462,7 +494,7 @@ static void parse_cfg(void) {
         if (sscanf(tok, "%15[^=]=%d:%d", name, &R, &W) != 3) continue;
         for (int f = 0; f < QF_NFMT; f++)
             if (!strcmp(name, qf_name((qfmt_t)f))) {
-                g_R[f] = R; g_W[f] = W;
+                GS->g_R[f] = R; GS->g_W[f] = W;
                 forget_format((qfmt_t)f);
             }
     }
@@ -498,6 +530,7 @@ static int load_driver(void) {
     DGS(cuDeviceTotalMem, "cuDeviceTotalMem_v2");
     DGS(cuDeviceGetAttribute, "cuDeviceGetAttribute");
     DGS(cuDriverGetVersion, "cuDriverGetVersion");
+    d->cuDeviceGetPCIBusId = dlsym(culib, "cuDeviceGetPCIBusId");
     d->cuCtxSetSharedMemConfig = dlsym(culib, "cuCtxSetSharedMemConfig");
     // Optional stream/graph/event entry points (CUDA 11+).
     d->cuStreamCreate = dlsym(culib, "cuStreamCreate_v2");
@@ -553,6 +586,34 @@ int gpu_slot_current(void) { return g_slot; }
 int gpu_slot_device_index(int slot) {
     if (slot < 0 || slot >= GPU_MAX_SLOTS || !g_slots[slot].inited) return -1;
     return g_slots[slot].dev_index;
+}
+
+// Fill per-slot hardware identity from the driver before any kernels load.
+// These facts belong to this slot's device, not to the process: a slot on a
+// GTX 880M must resolve its own sm/n_sm/pack even when slot 0 is a GT 740M.
+static void slot_probe_identity(GpuSlot *S) {
+    S->sm = 0; S->n_sm = 0;
+    S->device_name[0] = 0;
+    S->pci[0] = 0;
+    int major = 0, minor = 0, nm = 0;
+    if (g_drv.cuDeviceGetName)
+        g_drv.cuDeviceGetName(S->device_name, sizeof S->device_name, S->dev);
+    if (g_drv.cuDeviceGetAttribute) {
+        g_drv.cuDeviceGetAttribute(&major, 75, S->dev);
+        g_drv.cuDeviceGetAttribute(&minor, 76, S->dev);
+        g_drv.cuDeviceGetAttribute(&nm, 16, S->dev);
+    }
+    if (!major) {
+        const char *e = getenv("KLLM_SM");
+        int v = e ? atoi(e) : 30;
+        major = v / 10; minor = v % 10;
+    }
+    S->sm = major * 10 + minor;
+    S->n_sm = nm;
+    if (g_drv.cuDeviceGetPCIBusId)
+        g_drv.cuDeviceGetPCIBusId(S->pci, sizeof S->pci, S->dev);
+    if (!S->device_name[0]) snprintf(S->device_name, sizeof S->device_name, "unknown");
+    resolve_sm_pack(kernels_base_dir(), S->sm, S->kernel_dir, sizeof S->kernel_dir);
 }
 
 int gpu_slot_init(int slot, int dev_index) {
@@ -612,8 +673,9 @@ int gpu_slot_init(int slot, int dev_index) {
         g_bound_slot = slot;
     }
     g_slot = slot;
+    ensure_cfg(S);
+    slot_probe_identity(S);
     parse_cfg();
-    (void)kllm_kernels_dir();
     return 0;
 }
 
@@ -656,8 +718,27 @@ int gpu_device_name(char *out, int cap) {
     return g_drv.cuDeviceGetName(out, cap, GS->dev) ? -1 : 0;
 }
 
+int gpu_device_pci(char *out, int cap) {
+    if (slot_ready()) return -1;
+    if (!out || cap <= 0) return -1;
+    if (GS->pci[0]) { snprintf(out, (size_t)cap, "%s", GS->pci); return 0; }
+    if (g_drv.cuDeviceGetPCIBusId &&
+        g_drv.cuDeviceGetPCIBusId(GS->pci, sizeof GS->pci, GS->dev) == 0 &&
+        GS->pci[0]) {
+        snprintf(out, (size_t)cap, "%s", GS->pci);
+        return 0;
+    }
+    snprintf(out, (size_t)cap, "unknown");
+    return 0;
+}
+
 int gpu_device_caps(int *sm, int *n_sm) {
     if (slot_ready()) return -1;
+    if (GS->sm > 0 || GS->n_sm > 0) {
+        if (sm) *sm = GS->sm;
+        if (n_sm) *n_sm = GS->n_sm;
+        return 0;
+    }
     int major = 0, minor = 0, nm = 0;
     if (g_drv.cuDeviceGetAttribute) {
         // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR/MINOR and
@@ -675,6 +756,13 @@ int gpu_device_caps(int *sm, int *n_sm) {
     }
     if (sm)   *sm = major * 10 + minor;
     if (n_sm) *n_sm = nm;
+    return 0;
+}
+
+int gpu_slot_caps(int slot, int *sm, int *n_sm) {
+    if (slot < 0 || slot >= GPU_MAX_SLOTS || !g_slots[slot].inited) return -1;
+    if (sm) *sm = g_slots[slot].sm;
+    if (n_sm) *n_sm = g_slots[slot].n_sm;
     return 0;
 }
 
@@ -839,10 +927,11 @@ static char *read_ptx_file(const char *path, size_t *len, int *opened) {
 
 static CUfunction get_fn(qfmt_t f) {
     if (GS->fn_ok[f]) return GS->fn[f];
+    ensure_cfg(GS);
     const char *base = fmt_file(f);
     if (!base) { snprintf(errbuf, sizeof errbuf, "no kernel for fmt %d", f); return NULL; }
     char path[512];
-    snprintf(path, sizeof path, "%s/%s_R%dW%d.ptx", kllm_kernels_dir(), base, g_R[f], g_W[f]);
+    snprintf(path, sizeof path, "%s/%s_R%dW%d.ptx", kllm_kernels_dir(), base, GS->g_R[f], GS->g_W[f]);
     int opened = 0;
     char *ptx = read_ptx_file(path, NULL, &opened);
     if (!ptx) {
@@ -858,7 +947,7 @@ static CUfunction get_fn(qfmt_t f) {
     if (g_drv.cuFuncGetAttribute) {
         int nregs = 0, smem = 0;
         GD->fn_attr(&g_drv, GS->fn[f], 1, &smem); GD->fn_attr(&g_drv, GS->fn[f], 4, &nregs);
-        fprintf(stderr, "[gpu] %-6s regs=%d smem=%d (R=%d W=%d)\n", qf_name(f), nregs, smem, g_R[f], g_W[f]);
+        fprintf(stderr, "[gpu] %-6s regs=%d smem=%d (R=%d W=%d)\n", qf_name(f), nregs, smem, GS->g_R[f], GS->g_W[f]);
     }
     GS->fn_ok[f] = 1;
     return GS->fn[f];
@@ -869,19 +958,20 @@ static CUfunction get_fn(qfmt_t f) {
 // input rows, so the weight load and the nibble/scale decode are amortised.
 static CUfunction get_fnb(qfmt_t f, int B) {
     if (B < 2 || B > 16) { snprintf(errbuf, sizeof errbuf, "unsupported batch %d", B); return NULL; }
+    ensure_cfg(GS);
     int bi = B - 2;
     if (GS->fnb_ok[f][bi]) return GS->fnb[f][bi];
     const char *base = fmt_file(f);
     if (!base) { snprintf(errbuf, sizeof errbuf, "no kernel for fmt %d", f); return NULL; }
     char path[512];
-    int rr = g_R[f], ww = g_W[f];
+    int rr = GS->g_R[f], ww = GS->g_W[f];
     snprintf(path, sizeof path, "%s/gemv_b%d_%s_R%dW%d.ptx", kllm_kernels_dir(), B, base + 5, rr, ww);
     // B>=3: prefer the shared-memory tile when this format has one. It keeps the
     // batch width off the 63-register budget; the register kernel stays the B=2
     // path and the fallback for formats without a shared-memory generator.
     char *ptx = NULL;
-    if (B >= 3 && g_Rs[f] > 0) {
-        int sr = g_Rs[f], sw = g_Ws[f];
+    if (B >= 3 && GS->g_Rs[f] > 0) {
+        int sr = GS->g_Rs[f], sw = GS->g_Ws[f];
         char spath[512];
         snprintf(spath, sizeof spath, "%s/gemv_b%d_%s_R%dW%d.ptx", kllm_kernels_dir(), B, base + 5, sr, sw);
         ptx = read_ptx_file(spath, NULL, NULL);
@@ -1305,10 +1395,11 @@ static int launch_nosync(GpuTensor *g) {
     }
     CUfunction f = get_fn(g->fmt);
     if (!f) return -1;
+    ensure_cfg(GS);
     void *args[] = { &g->s, &g->mn, &g->q, &GS->g_x, &GS->g_y, &g->M, &g->K };
-    unsigned span = (unsigned)(g_W[g->fmt] * g_R[g->fmt]);
+    unsigned span = (unsigned)(GS->g_W[g->fmt] * GS->g_R[g->fmt]);
     unsigned grid = (unsigned)((g->M + span - 1) / span);
-    int r = GD->launch(&g_drv, f, grid, 1, 1, (unsigned)(g_W[g->fmt] * 32), 1, 1, 0, GS->stream, args);
+    int r = GD->launch(&g_drv, f, grid, 1, 1, (unsigned)(GS->g_W[g->fmt] * 32), 1, 1, 0, GS->stream, args);
     if (r) { snprintf(errbuf, sizeof errbuf, "cuLaunchKernel (%d)", r); return -1; }
     return 0;
 }
@@ -1388,7 +1479,8 @@ int gpu_gemv_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev)
     } else {
         f = get_fn(g->fmt);
         if (!f) return -1;
-        R = g_R[g->fmt]; W = g_W[g->fmt];
+        ensure_cfg(GS);
+        R = GS->g_R[g->fmt]; W = GS->g_W[g->fmt];
     }
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
     unsigned span = (unsigned)(W * R);
