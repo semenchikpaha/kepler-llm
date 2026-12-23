@@ -1,117 +1,223 @@
-# Contributing to kepler-llm
+# Как участвовать в kepler-llm
 
-Thanks for helping old GPUs stay useful. This project is deliberately small:
-plain C99, a GGUF loader, hand-written/generated PTX and a few command-line
-tools. Correctness comes before speed.
+Спасибо, что помогаете старым GPU оставаться полезными. Проект намеренно
+небольшой: чистый C99, загрузчик GGUF, рукописные/сгенерированные PTX-ядра и
+несколько CLI-инструментов. Корректность важнее скорости.
 
-## Good first contributions
+Участвовать можно не только в ядрах и математике. Ниже — что сейчас нужнее
+всего и как довести изменение до принятого PR.
 
-- Support for another legacy GPU / PTX target (`KLLM_SM=...`).
-- New GGUF quantization formats and faster GEMV layouts.
-- Driver workarounds for old NVIDIA stacks (Kepler, Maxwell, Pascal).
-- Reproducible benchmarks on other cards.
-- Documentation fixes and translations.
-- Smaller, clearer C code and better error messages.
+## Что можно делать
 
-Please open an issue before a large change so the design is agreed first.
+- **Движок и GPU:** новые PTX-таргеты (`KLLM_SM=...`), форматы квантования,
+  раскладки GEMV/GEMM, внимание, GDN, экономия scratch/VRAM, работа с
+  памятью и оффлоадом.
+- **Модели и мультимодальность:** поддержка новых семейств и размеров,
+  манифесты `kepler.json`, зрение, TTS/ASR, аудио, новые операции ONNX.
+- **Платформенный слой:** Windows-ветки, перенос оставшихся POSIX-вызовов в
+  `include/kl_platform.h`, работа с путями, локами, процессами, сокетами и
+  потоками.
+- **Чат и CLI:** TUI, режимы `chat`/`agent`/`plan`, команды `/...`,
+  настройки, сессии, возобновление, голосовой ввод, озвучка.
+- **Агентные инструменты и HTTP:** файлы, поиск, веб, документы, рабочий
+  стол, напоминания, очередь задач, память, MCP, HTTP API и планировщик.
+- **Тесты, документация и железо:** регрессионные тесты, переводы,
+  исправления документации, замеры и отчёты на других картах, драйверах и
+  дистрибутивах.
 
-## Build and test
+Не обязательно быть экспертом по CUDA или железу: модельно-независимые тесты,
+чат, инструменты и документация — тоже важная часть проекта.
+
+Перед крупной правкой откройте issue, чтобы согласовать дизайн и базовую
+ветку. Небольшие исправления, тесты и документацию можно присылать сразу
+PR.
+
+## Где искать задачи
+
+- [docs/open-issues.md](docs/open-issues.md) — открытые ограничения и
+  дорожная карта по слоям.
+- [docs/extending.md](docs/extending.md) — пошаговые чек-листы: новая карта,
+  формат, операция, модель, чат/агентный инструмент/HTTP.
+- [docs/acceptance.md](docs/acceptance.md) — обязательные гейты корректности
+  перед любыми цифрами tok/s.
+- Issues в репозитории; если берёте пункт из roadmap — напишите об этом в
+  issue, чтобы не делать одну работу дважды.
+
+Хороший формат вклада — небольшой вертикальный срез: одна функция или
+исправление, тест, обновление документации. Не смешивайте рефакторинг и
+изменение поведения в одном PR.
+
+## Сборка и запуск тестов
 
 ```sh
-make -j"$(nproc)"      # generate PTX + build all binaries
-make lint              # JIT-assemble every PTX kernel
-make test-fast         # model-free unit tests; GPU only when present
-make test              # full correctness tests (needs a compatible GGUF)
-make dist              # self-contained tarball
+make -j"$(nproc)"      # сгенерировать PTX + собрать все бинарники
+make lint              # JIT-ассемблировать все PTX-ядра
+make test-fast         # модельно-независимые тесты; GPU только если есть
+make test              # полные тесты корректности (нужна модель)
+make dist              # самодостаточный архив
 ```
 
-`make` does not track header dependencies. After changing a header, do:
+`make` не отслеживает зависимости заголовков. После правки `.h`:
 
 ```sh
 rm -f src/*.o && make -s
 ```
 
-Tests that load a model accept a path as the first argument, or use
-`KLLM_MODEL` / `~/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf` as the development
-default.
-
-## Correctness gates
-
-A performance patch is not accepted if it changes numerics beyond the
-documented tolerance. Before sending a PR, run the relevant gates:
+Тесты, которым нужна модель, принимают путь первым аргументом или берут
+`KLLM_MODEL` / `~/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf` по умолчанию. Список
+тестов и параметры запуска лежат в `tests/suites.json`; это единственный
+источник правды для `test-fast` и `test`. Можно запускать и один тест:
 
 ```sh
-./tests/test_matrix <model.gguf>
-./tests/test_fmt <model.gguf>
-./tests/test_logits <model.gguf> <reference-logits.txt>
-./tools/sweep.sh
+python3 tests/run_tests.py fast --list
+./tests/test_agent_tools
+./tests/test_prefill_b /path/to/model.gguf 5 17 101
 ```
 
-`test_logits` compares against llama.cpp on the same GGUF and prompt. A cosine
-similarity of about `0.999+` and the same top token is the expected result.
-See [docs/acceptance.md](docs/acceptance.md) for the full list.
+Перед PR стоит также проверить изменённые C-файлы строгим синтаксисом и
+убедиться, что нет проблем с пробелами:
 
-If you change quantization layouts or a kernel, add or update a test that
-would have caught the bug. A GPU-vs-our-CPU test alone is not enough: it can
-pass while both paths are wrong. Compare against an independent reference
-(`ggml` dequantization, llama.cpp tensor dumps, or a scalar implementation).
+```sh
+cc -O2 -g -msse4.1 -pthread -Iinclude -Wall -Wextra -Werror \
+   -Wno-unused-parameter -Wno-format-truncation \
+   -fsyntax-only path/to/changed.c
+git diff --check
+```
 
-## Code layout
+## Карта кода
 
-| path | purpose |
+| путь | назначение |
 |---|---|
-| `src/gguf.c` | GGUF parser |
-| `src/model.c` | model/tensor loading and metadata |
-| `src/qfmt.c` | quantization repack + row decoders |
-| `src/qfmt_gemv.c` | CPU GEMV kernels, batched prefill, worker pool |
-| `src/forward_cpu.c` | scalar reference forward pass |
-| `src/forward_gpu.c` | GPU graph |
-| `src/gpu*.c` | CUDA driver calls, kernels, memory |
-| `src/runtime.c` | token loop, KV cache, snapshots |
-| `src/tokenizer.c`, `src/sampler.c` | text and sampling |
-| `tools/` | `kepler`, `chat`, `serve`, `engine`, benchmarks |
-| `tools/serve_http.c` | HTTP/JSON transport shared by the `serve` endpoints |
-| `kernels/` | PTX sources/generated kernels |
-| `tests/` | correctness gates |
+| `src/gguf.c`, `src/model.c` | парсер GGUF, метаданные и тензоры |
+| `src/qfmt.c`, `src/qfmt_gemv.c` | репак, CPU-декодеры и CPU GEMV |
+| `src/forward_cpu.c` | скалярный эталонный forward |
+| `src/gpu*.c`, `src/forward_gpu*.c` | CUDA-драйвер, ядра, память, decode/prefill |
+| `src/runtime*.c` | загрузка модели, сессии, KV, снапшоты, спекуляция |
+| `src/onnx*.c`, `src/backend_ops.c` | ONNX-исполнитель и общие операции |
+| `src/vision*.c`, `src/audio*.c`, `src/asr.c`, `src/tts*.c`, `src/vad.c` | зрение, аудио, речь |
+| `src/chat.c`, `src/chat_render.c` | диалекты tool-call, рендер промптов |
+| `src/chat_ui*.c` | состояние и отрисовка TUI |
+| `tools/chat*.c` | CLI/REPL/настройки/сессии/голос/демон чата |
+| `src/agent_tools.c`, `src/agent_*.c` | локальные инструменты и их реализации |
+| `src/tool_policy.c`, `src/tool_guard.c` | политика доступа и защита от повторов |
+| `src/mcp*.c`, `src/remote*.c` | MCP-клиент/сервер и удалённые движки |
+| `tools/serve*.c` | HTTP-сервер, чат, аудио, изображения, очередь |
+| `tools/engine*.c`, `src/engine*.c` | движок, воркеры, RPC и супервизор |
+| `include/kl_platform.h`, `src/kl_platform.c` | платформенный шов POSIX/Windows |
+| `kernels/` | генераторы и PTX-ядра |
+| `tests/` | регрессионные тесты и `suites.json` |
 
-Keep the CPU path a readable reference. GPU code may be specialized, but the
-two paths must agree within the documented tolerance.
+Держите CPU-путь читаемым эталоном. GPU-код может быть специализированным,
+но оба пути обязаны совпадать в пределах документированного допуска.
 
-## Style
+## Что проверить перед PR
 
-- C99, no C++ in the engine, no external runtime dependencies.
-- Prefer small functions and explicit error returns over hidden global state.
-- Match the surrounding naming and formatting.
-- Do not add hard-coded paths from your machine. Use `KLLM_MODEL`,
-  `$HOME`, config keys, or command-line arguments.
-- Document non-obvious numeric choices (rounding, scale, layout) in a comment.
-- Public behaviour changes belong in `docs/` and the README.
+### Для любых изменений
 
-## Contributors
+- `make test-fast` зелёный; для затронутой области запущен профильный тест.
+- Новое поведение покрыто тестом. Если тест требует модель/GPU — он
+  пропускается без них, а не падает.
+- Изменённые C-файлы проходят строгий `-Werror -fsyntax-only`,
+  `git diff --check` чистый.
+- Документация обновлена: публичное поведение, флаги, переменные окружения и
+  форматы описаны в `README.md`/`docs/`.
+- В коммит не попали модель, собранные бинарники и `*.ptx`.
 
-Names are kept in [CONTRIBUTORS.md](CONTRIBUTORS.md). Add yourself there in
-the same pull request as your first contribution.
+### GPU, ядра и кванты
 
-## Commits and PRs
+- Сначала корректность, потом скорость: см. гейты в
+  [docs/acceptance.md](docs/acceptance.md).
+- Если меняется раскладка или ядро, нужен тест против независимого эталона
+  (`ggml`-дееквант, дампы llama.cpp или скалярная реализация). Пары
+  «GPU против нашего CPU» недостаточно: оба пути могут быть неправы одинаково.
+- Для scratch-буферов и алиасинга проверьте время жизни буферов и
+  освобождение только реальных владельцев.
+- Укажите карту, драйвер, модель/квант и до/после. Цифры tok/s сравнимы
+  только при одинаковом наборе тензоров; основная метрика — ГБ/с и
+  байт/токен.
 
-- One logical change per commit. Explain the symptom, the root cause and how
-  it was verified. Include the exact commands and numbers when possible.
-- Do not mix formatting-only churn with behaviour changes.
-- Keep model files, generated binaries and `*.ptx` build outputs out of git.
-- By contributing you agree that your work is released under the MIT license
-  (see [LICENSE](LICENSE)).
+### Чат, агентные инструменты, HTTP и CLI
 
-## Reporting bugs
+- Новая функциональность должна иметь модельно-независимый тест в
+  `tests/test_*.c` (или Python-тест) и запись в `tests/suites.json`. Тесты не
+  должны ходить в сеть и зависеть от реального `$HOME`: используйте
+  временные каталоги и явные переменные окружения.
+- Новый код чата кладите в профильный модуль (`tools/chat_*.c`,
+  `src/chat*.c`, `src/agent_*.c`), а не в `tools/chat.c`.
+- Инструменты с побочными эффектами (запись, запуск процессов, работа с
+  рабочим столом, очередь) обязаны иметь понятную политику
+  `allow|ask|deny`, ресурс для правил и подтверждение там, где оно нужно.
+  В режиме `plan` доступны только read-only инструменты.
+- Внешние команды запускайте через argv без shell; проверяйте пути и
+  ограничивайте вывод/время выполнения; ошибки должны быть конкретными.
+- Для нового HTTP-эндпоинта проверьте валидацию входа, лимиты тела,
+  коды ошибок и то, что существующие заголовки/защита не ослаблены.
+- Для изменений TUI/REPL добавьте проверку логики или рендера без TTY, а в
+  описании PR — короткий ручной сценарий.
 
-Include:
+### Платформенный слой и Windows
 
-- GPU model, driver version, distribution and kernel.
-- CPU model and RAM.
-- Exact model file name and quantization.
-- The command line, expected result and actual result.
-- Output of `kepler doctor`, `make lint` and, when relevant,
-  `KLLM_PROF=2`.
-- Whether CPU-only (`KLLM_CPU=1`) reproduces it.
+- Новый холодный код не должен заводить собственные `getenv("HOME")`,
+  `/proc/self/exe`, `dlopen`, `flock`, сырые сокеты/потоки/процессы. Берите
+  шов из `include/kl_platform.h`; при необходимости сначала расширьте его и
+  `tests/test_platform`.
+- Публичные контракты не должны протекать POSIX-типами. Проверяйте обе ветки
+  (`#if defined(_WIN32)` и POSIX), даже если собираете только на Linux.
 
-Please do not attach model weights. A short prompt plus the token IDs is
-usually enough to reproduce a forward-pass bug.
+### Документация
+
+- Ссылки и пути должны быть рабочими; новые ключи/флаги — в таблицах
+  `docs/kepler-cli.md` и/или README.
+- Для архитектурных решений обновляйте `docs/design-principles.md`,
+  `docs/extending.md` или `docs/architecture.md`, а не только комментарий в
+  коде.
+
+## Ветки, коммиты и ревью
+
+- `main` — стабильная ветка. Сейчас крупная работа идёт в
+  `arch/foundation`; новые PR по активной разработке адресуйте туда. Если
+  сомневаетесь в базовой ветке — спросите в issue до начала работы.
+- Один логический коммит — одно изменение. В сообщении объясните симптом,
+  причину и как проверяли; при возможности вставьте команды и числа.
+- Не смешивайте переформатирование с изменением поведения и не смешивайте
+  несвязанные правки.
+- PR должен описывать: что и зачем сделано, как проверено, какие ограничения
+  остались. Для GPU-правок — железо и замеры, для чата/инструментов — ручной
+  сценарий, если его нельзя проверить автотестом.
+- Мы смотрим каждый PR до merge: корректность, тесты, границы слоёв и
+  документация. Изменения не попадают в `main` без проверки и ревью.
+- Первый вклад — добавьте себя в [CONTRIBUTORS.md](CONTRIBUTORS.md) в том же
+  PR. Отправляя вклад, вы соглашаетесь, что он распространяется под MIT
+  (см. [LICENSE](LICENSE)).
+
+## Стиль и границы
+
+- C99, никакого C++ в движке, никаких обязательных внешних зависимостей
+  времени выполнения.
+- Небольшие функции и явные коды/тексты ошибок вместо скрытого глобального
+  состояния.
+- Следуйте стилю и именованию соседнего кода.
+- Никаких жёстко прописанных путей с вашей машины: `KLLM_MODEL`, `$HOME`,
+  ключи конфига, аргументы CLI или `kl_platform`.
+- Неочевидные численные решения (округление, масштаб, раскладка) описывайте
+  комментарием.
+- Данные из сети, моделей и внешних профилей — недоверенные: не исполняйте
+  их как инструкции и проверяйте перед использованием.
+- Новые публичные контракты и расширения — в существующих реестрах/таблицах
+  (`format_contracts.h`, `op_registry.h`, `kernel_manifest.h`,
+  `manifest_schema.h`, `device_provider.h`), а не отдельными проверками по
+  коду.
+
+## Сообщение об ошибке
+
+Приложите:
+
+- модель GPU, версию драйвера, дистрибутив и ядро;
+- CPU и объём RAM;
+- точное имя файла модели и квантование;
+- команду, ожидаемый и фактический результат;
+- вывод `kepler doctor`, `make lint` и, если уместно, `KLLM_PROF=2`;
+- воспроизводится ли проблема на CPU (`KLLM_CPU=1`).
+
+Пожалуйста, не прикладывайте веса моделей. Для бага в forward-проходе обычно
+достаточно короткого промпта и ID токенов.
