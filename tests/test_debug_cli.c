@@ -112,7 +112,9 @@ int main(void) {
        (strstr(out, "\"available\":false") ||
         (strstr(out, "\"profile\":") && strstr(out, "\"kernel_hash\":") &&
          strstr(out, "\"cache_state\":") && strstr(out, "\"builtin_rows\":") &&
-         strstr(out, "\"overlay_rows\":") && strstr(out, "\"overlay_files\":"))),
+         strstr(out, "\"overlay_rows\":") && strstr(out, "\"overlay_files\":") &&
+         strstr(out, "\"kernel_candidates\":") &&
+         strstr(out, "\"default_kernel\":"))),
        "debug tuning --json explains profile, pack and cache");
     free(out);
 

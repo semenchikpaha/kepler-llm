@@ -182,6 +182,17 @@ int main(void) {
           gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) != NULL &&
           R == 4 && W == 8,
           "overlay: rows apply only for their profile");
+    check(gpu_shape_kernel(QF_Q6K, 512, 1024) != NULL &&
+          !strcmp(gpu_shape_kernel(QF_Q6K, 512, 1024), "ptx-gemv"),
+          "kernel: rows name the default trusted candidate");
+    check(gpu_set_launch_shape_kernel(QF_Q6K, 512, 1024, 4, 4, "evil") < 0 &&
+          gpu_set_launch_shape_kernel(QF_Q6K, 512, 1024, 9, 4,
+                                      "ptx-gemv") < 0,
+          "kernel: unknown id or out-of-range R/W rejected");
+    check(gpu_set_launch_shape_kernel(QF_Q6K, 512, 1024, 4, 4,
+                                      "ptx-gemv") == 0 &&
+          gpu_shape_kernel(QF_Q6K, 512, 1024) != NULL,
+          "kernel: known trusted id accepted");
     gpu_clear_shapes();
     check(gpu_apply_overlay_plan("gt-740m") == 0 &&
           gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) == NULL,
@@ -266,7 +277,25 @@ int main(void) {
         " \"rows\": [{\"fmt\": \"Q6_K\", \"M\": 1, \"K\": 2,"
         " \"R\": 4, \"W\": 4, \"kernel\": \"evil\"}]}");
     check(gpu_profile_for_device(bad_alias, 30, 2) == NULL,
-          "overlay: unknown row field rejects the file");
+          "overlay: unknown kernel candidate rejects the file");
+    put(pfile,
+        "{\"schema\": 1, \"id\": \"bad-card\","
+        " \"aliases\": [\"NVIDIA GeForce Overlay Bad\"],"
+        " \"rows\": [{\"fmt\": \"Q6_K\", \"M\": 1, \"K\": 2,"
+        " \"R\": 4, \"W\": 4, \"ptx\": \"evil.ptx\"}]}");
+    check(gpu_profile_for_device(bad_alias, 30, 2) == NULL,
+          "overlay: raw ptx path field rejects the file");
+    put(pfile,
+        "{\"schema\": 1, \"id\": \"ok-card\","
+        " \"aliases\": [\"NVIDIA GeForce Overlay Good\"],"
+        " \"rows\": [{\"fmt\": \"Q6_K\", \"M\": 1, \"K\": 2,"
+        " \"R\": 4, \"W\": 4, \"kernel\": \"ptx-gemv\"}]}");
+    check(gpu_profile_for_device("NVIDIA GeForce Overlay Good", 30, 2) != NULL &&
+          gpu_apply_overlay_plan("ok-card") == 1 &&
+          gpu_shape_kernel(QF_Q6K, 1, 2) != NULL &&
+          !strcmp(gpu_shape_kernel(QF_Q6K, 1, 2), "ptx-gemv"),
+          "overlay: known trusted kernel id is accepted");
+    remove(pfile);
     put(pfile,
         "{\"schema\": 1, \"id\": \"bad-card\","
         " \"aliases\": [\"NVIDIA GeForce Overlay Bad\"], \"rows\": [");
@@ -289,6 +318,25 @@ int main(void) {
         " \"aliases\": [\"NVIDIA GeForce Text File\"], \"rows\": []}");
     check(gpu_profile_for_device("NVIDIA GeForce Text File", 30, 2) == NULL,
           "overlay: non-json files ignored");
+    // Autotune cache rows may also pin a trusted kernel candidate; an unknown
+    // id is dropped without breaking the rest of the envelope.
+    put(fpath,
+        "{\"sm\": 30, \"gpu\": \"GeForce GT 740M\", \"driver\": 12345,"
+        " \"rules\": [{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024,"
+        " \"R\": 4, \"W\": 4, \"kernel\": \"ptx-gemv\"}]}");
+    gpu_clear_shapes();
+    check(gpu_load_launch_cache(fpath, 30, 12345) == 1 &&
+          gpu_shape_kernel(QF_Q6K, 512, 1024) != NULL &&
+          !strcmp(gpu_shape_kernel(QF_Q6K, 512, 1024), "ptx-gemv"),
+          "cache: trusted kernel id accepted and stored");
+    put(fpath,
+        "{\"sm\": 30, \"gpu\": \"GeForce GT 740M\", \"driver\": 12345,"
+        " \"rules\": [{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024,"
+        " \"R\": 4, \"W\": 4, \"kernel\": \"evil\"}]}");
+    gpu_clear_shapes();
+    check(gpu_load_launch_cache(fpath, 30, 12345) == 0 &&
+          gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) == NULL,
+          "cache: unknown kernel candidate row is dropped");
     unsetenv("KLLM_PROFILES_DIR");
     unsetenv("KLLM_PROFILES");
 
@@ -321,8 +369,10 @@ int main(void) {
         check(gpu_tuning_report(&tr) == 0 &&
               tr.cache_state == GPU_TUNING_CACHE_VALID && tr.cache_rules == 1 &&
               tr.id.sm == cur.sm && tr.kernel_dir[0] &&
+              tr.kernel_candidates >= 1 &&
+              !strcmp(tr.default_kernel, "ptx-gemv") &&
               (!strcmp(cur.profile, "generic") || tr.builtin_rows > 0),
-              "report: valid cache + pack + profile facts");
+              "report: valid cache + pack + kernel manifest + profile facts");
 
         // Runtime apply combines the matched profile's built-in and overlay
         // rows; a later autotune cache still wins because it is loaded after.

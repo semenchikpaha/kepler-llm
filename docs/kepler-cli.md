@@ -180,7 +180,7 @@ VAD (`gigaam-vad`) проверяется отдельно (`vad` в JSON ста
 kepler debug paths         # home/data/cache/config/state/tmp/models/runs/sessions
 kepler debug config        # путь к kepler.conf и действующие значения
 kepler debug agents        # режимы chat/agent/plan, инструменты, policy
-kepler debug tuning        # профиль карты, оверлеи, PTX-пак, хэш и статус autotune-кэша
+kepler debug tuning        # профиль карты, оверлеи, PTX-пак/kernels, хэш и статус autotune-кэша
 kepler debug paths --json
 kepler debug tuning --json
 ```

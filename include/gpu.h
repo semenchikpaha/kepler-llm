@@ -82,6 +82,8 @@ typedef struct {
     int builtin_rows;       // built-in plan rows for this card profile
     int overlay_rows;       // trusted external overlay rows for this profile
     int overlay_files;      // trusted overlay files that matched this profile
+    int kernel_candidates;  // trusted kernel manifest entries in this build
+    char default_kernel[48];// fallback candidate id for rows without explicit id
     int profile_forced;     // KLLM_PROFILE explicitly selected the profile id
 } GpuTuningReport;
 int  gpu_tuning_report(GpuTuningReport *out);
@@ -142,6 +144,13 @@ int  gpu_set_launch_fmt(qfmt_t f, int R, int W);
 int  gpu_gemv_cfg(GpuTensor *g, int R, int W,
                   unsigned long long xdev, unsigned long long ydev);
 int  gpu_set_launch_shape(qfmt_t f, int M, int K, int R, int W);
+// Same as gpu_set_launch_shape, but select a trusted kernel candidate by id
+// from include/kernel_manifest.h. Unknown/incompatible ids are rejected.
+int  gpu_set_launch_shape_kernel(qfmt_t f, int M, int K, int R, int W,
+                                 const char *kernel_id);
+// Candidate id stored on a tuned shape rule, or NULL when the format default
+// applies (or no rule exists for this shape).
+const char *gpu_shape_kernel(qfmt_t f, int M, int K);
 int  gpu_apply_launch_plan(void);   // include/launch_plan.h + autotune cache -> shape rules
 // Apply only built-in rows for an explicit profile id to the current slot.
 int  gpu_apply_builtin_plan(const char *profile_id);

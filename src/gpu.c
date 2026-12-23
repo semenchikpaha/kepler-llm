@@ -1,6 +1,7 @@
 // gpu.c — minimal libcuda driver wrapper (no CUDA toolkit needed).
 #define _GNU_SOURCE   // dladdr(), for locating kernels next to libkepler.so
 #include "gpu.h"
+#include "kernel_manifest.h"
 #include "kl_device.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,7 @@ static int g_driver_loaded;
 #define SHAPE_RULES_MAX 32
 typedef struct {
     qfmt_t f; int M, K, R, W;
+    const KernelCandidate *cand; // trusted manifest entry for this rule
     CUfunction fn;   // loaded on first use; NULL until then
 } ShapeRule;
 
@@ -351,6 +353,11 @@ const char *gpu_shape_cfg(qfmt_t f, int M, int K, int *R, int *W) {
     if (!r) return NULL;
     *R = r->R; *W = r->W;
     return "tuned";
+}
+
+const char *gpu_shape_kernel(qfmt_t f, int M, int K) {
+    ShapeRule *r = shape_find(f, M, K);
+    return r && r->cand ? r->cand->id : NULL;
 }
 
 #ifndef KLLM_KERNELS_DIR
@@ -1468,6 +1475,12 @@ int gpu_gemv_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev)
     int R, W;
     ShapeRule *rule = shape_find(g->fmt, g->M, g->K);
     if (rule) {
+        if (rule->cand && rule->cand != kllm_kernel_default_candidate()) {
+            snprintf(errbuf, sizeof errbuf,
+                     "kernel candidate %s is not executable by this backend",
+                     rule->cand->id);
+            return -1;
+        }
         if (!rule->fn) {
             char path[512];
             const char *base = fmt_file(rule->f);
@@ -1504,19 +1517,29 @@ int gpu_gemv_cfg(GpuTensor *g, int R, int W,
     return 0;
 }
 
-int gpu_set_launch_shape(qfmt_t f, int M, int K, int R, int W) {
-    if (f < 0 || f >= QF_NFMT || R <= 0 || W <= 0) return -1;
+int gpu_set_launch_shape_kernel(qfmt_t f, int M, int K, int R, int W,
+                                const char *kernel_id) {
+    ensure_cfg(GS);
+    const KernelCandidate *cand = kernel_id && *kernel_id
+                                ? kllm_kernel_candidate(kernel_id)
+                                : kllm_kernel_default_candidate();
+    if (!cand || !kllm_kernel_candidate_supports(cand, f, GS->sm, R, W))
+        return -1;
     ShapeRule *r = shape_find(f, M, K);
     if (r) {
         if (getenv("KLLM_DBG_CFG") && (r->R != R || r->W != W))
             fprintf(stderr, "[cfg] %-5s M=%-6d K=%-5d %d:%d -> %d:%d\n",
                     qf_name(f), M, K, r->R, r->W, R, W);
-        r->R = R; r->W = W; r->fn = NULL; return 0;
+        r->R = R; r->W = W; r->cand = cand; r->fn = NULL; return 0;
     }
     if (GS->g_nrule >= SHAPE_RULES_MAX) return -1;
-    GS->g_rule[GS->g_nrule] = (ShapeRule){f, M, K, R, W, NULL};
+    GS->g_rule[GS->g_nrule] = (ShapeRule){f, M, K, R, W, cand, NULL};
     GS->g_nrule++;
     return 0;
+}
+
+int gpu_set_launch_shape(qfmt_t f, int M, int K, int R, int W) {
+    return gpu_set_launch_shape_kernel(f, M, K, R, W, NULL);
 }
 
 void gpu_clear_shapes(void) {

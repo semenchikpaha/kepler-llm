@@ -415,6 +415,9 @@ static void print_tuning(void) {
            r.id.sm, r.id.n_sm, r.id.pci);
     printf("  pack:     %s (hash %s), %d built-in + %d overlay plan row(s)\n",
            r.kernel_dir, r.id.kernel_hash, r.builtin_rows, r.overlay_rows);
+    printf("  kernels:  %d trusted candidate(s), default %s\n",
+           r.kernel_candidates,
+           r.default_kernel[0] ? r.default_kernel : "(none)");
     const char *cs = r.cache_state == GPU_TUNING_CACHE_VALID ? "valid" :
                      r.cache_state == GPU_TUNING_CACHE_REJECTED ? "ignored (stale/foreign/bad)" :
                      "not written yet";

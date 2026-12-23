@@ -4,6 +4,7 @@
 #include "gpu.h"
 #include "qfmt.h"
 #include "launch_plan.h"
+#include "kernel_manifest.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -436,6 +437,7 @@ static int jp_object_keys_strict(const char *obj, const char *const *keys,
 typedef struct {
     qfmt_t f;
     int M, K, R, W;
+    const KernelCandidate *cand;
 } ProfileRow;
 
 typedef struct {
@@ -560,16 +562,18 @@ static int profile_parse_file(const char *path, ProfileOverlay *out,
     if (!rp || *rp != '[') PROFILE_FAIL("rows must be an array");
     rp = jp_ws(rp + 1);
     if (*rp != ']') {
-        static const char *const row_keys[] = { "fmt", "M", "K", "R", "W" };
+        static const char *const row_keys[] = {
+            "fmt", "M", "K", "R", "W", "kernel"
+        };
         for (;;) {
             rp = jp_ws(rp);
             if (*rp != '{') PROFILE_FAIL("invalid row");
             const char *rend = jp_skip(rp);
             if (!rend) PROFILE_FAIL("invalid row");
             unsigned rseen = 0;
-            if (jp_object_keys_strict(rp, row_keys, 5, &rseen) != 0 ||
-                rseen != 0x1fu)
-                PROFILE_FAIL("row needs unique fmt,M,K,R,W only");
+            if (jp_object_keys_strict(rp, row_keys, 6, &rseen) != 0 ||
+                (rseen & 0x1fu) != 0x1fu)
+                PROFILE_FAIL("row needs unique fmt,M,K,R,W and optional kernel");
             const char *fp = jp_find_key(rp, "fmt");
             char fname[16];
             int M = 0, K = 0, R = 0, W = 0;
@@ -589,10 +593,23 @@ static int profile_parse_file(const char *path, ProfileOverlay *out,
                     break;
                 }
             if (fmt == QF_NFMT) PROFILE_FAIL("unknown row fmt");
+            const char *kp = jp_find_key(rp, "kernel");
+            const KernelCandidate *cand = kllm_kernel_default_candidate();
+            if (kp) {
+                char kname[48];
+                if (!jp_string_exact(kp, kname, sizeof kname))
+                    PROFILE_FAIL("invalid kernel candidate id");
+                cand = kllm_kernel_candidate(kname);
+                if (!cand)
+                    PROFILE_FAIL("unknown trusted kernel candidate");
+            }
+            if (!cand || !kllm_kernel_candidate_supports(cand, fmt, 0, R, W))
+                PROFILE_FAIL("kernel candidate does not support this row");
             if (out->n_row >= PROFILE_OVERLAY_ROWS)
                 PROFILE_FAIL("too many rows");
             ProfileRow *row = &out->rows[out->n_row++];
             row->f = fmt; row->M = M; row->K = K; row->R = R; row->W = W;
+            row->cand = cand;
             rp = jp_ws(rend);
             if (*rp == ',') { rp++; continue; }
             if (*rp == ']') break;
@@ -775,7 +792,8 @@ static void visit_apply(const ProfileOverlay *ov, const char *path,
     if (a->profile && strcmp(a->profile, ov->id)) return;
     for (int i = 0; i < ov->n_row; i++) {
         const ProfileRow *r = &ov->rows[i];
-        if (gpu_set_launch_shape(r->f, r->M, r->K, r->R, r->W) == 0)
+        if (gpu_set_launch_shape_kernel(r->f, r->M, r->K, r->R, r->W,
+                                        r->cand->id) == 0)
             a->applied++;
     }
 }
@@ -880,7 +898,10 @@ static int cache_load_ex(const char *path, const GpuCacheIdentity *want,
     const char *rules = jp_find_key(root, "rules");
     if (!rules || *rules != '[') { free(buf); return -1; }
     const char *p = jp_ws(rules + 1);
-    struct { qfmt_t f; int M, K, R, W; } pend[64];
+    struct {
+        qfmt_t f; int M, K, R, W;
+        const KernelCandidate *cand;
+    } pend[64];
     int npend = 0, bad = 0;
     for (;;) {
         p = jp_ws(p);
@@ -899,9 +920,23 @@ static int cache_load_ex(const char *path, const GpuCacheIdentity *want,
             qfmt_t fmt = QF_NFMT;
             for (int i = 0; i < QF_NFMT; i++)
                 if (!strcmp(name, qf_name((qfmt_t)i))) { fmt = (qfmt_t)i; break; }
-            if (fmt != QF_NFMT) {
+            const KernelCandidate *cand = kllm_kernel_default_candidate();
+            int kernel_ok = 1;
+            const char *kp = jp_find_key(obj, "kernel");
+            if (kp) {
+                char kname[48];
+                if (!jp_string_exact(kp, kname, sizeof kname)) {
+                    kernel_ok = 0;
+                } else {
+                    cand = kllm_kernel_candidate(kname);
+                    if (!cand) kernel_ok = 0;
+                }
+            }
+            if (fmt != QF_NFMT && kernel_ok && cand &&
+                kllm_kernel_candidate_supports(cand, fmt, 0, R, W)) {
                 pend[npend].f = fmt; pend[npend].M = M; pend[npend].K = K;
-                pend[npend].R = R; pend[npend].W = W; npend++;
+                pend[npend].R = R; pend[npend].W = W;
+                pend[npend].cand = cand; npend++;
             }
         }
         p = jp_ws(end);
@@ -918,8 +953,9 @@ static int cache_load_ex(const char *path, const GpuCacheIdentity *want,
     int applied = 0;
     if (apply) {
         for (int i = 0; i < npend; i++)
-            if (gpu_set_launch_shape(pend[i].f, pend[i].M, pend[i].K,
-                                     pend[i].R, pend[i].W) == 0) applied++;
+            if (gpu_set_launch_shape_kernel(pend[i].f, pend[i].M, pend[i].K,
+                                            pend[i].R, pend[i].W,
+                                            pend[i].cand->id) == 0) applied++;
     } else {
         applied = npend;
     }
@@ -949,6 +985,10 @@ int gpu_tuning_report(GpuTuningReport *out) {
     }
     gpu_profile_overlay_stats(out->id.profile, &out->overlay_rows,
                               &out->overlay_files);
+    out->kernel_candidates = KLLM_KERNEL_CANDIDATE_N;
+    const KernelCandidate *defc = kllm_kernel_default_candidate();
+    if (defc) snprintf(out->default_kernel, sizeof out->default_kernel,
+                       "%s", defc->id);
     const char *force = getenv("KLLM_PROFILE");
     out->profile_forced = force && *force &&
                           strcmp(force, "generic") && strcmp(force, "off") &&

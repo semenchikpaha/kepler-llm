@@ -282,8 +282,12 @@ static int cmd_tuning(int json) {
         fputs(",\"kernel_hash\":", stdout);
         json_str(stdout, r.id.kernel_hash);
         fputs(",\"builtin_rows\":", stdout);
-        printf("%d,\"overlay_rows\":%d,\"overlay_files\":%d,\"cache_path\":",
-               r.builtin_rows, r.overlay_rows, r.overlay_files);
+        printf("%d,\"overlay_rows\":%d,\"overlay_files\":%d,"
+               "\"kernel_candidates\":%d,\"default_kernel\":",
+               r.builtin_rows, r.overlay_rows, r.overlay_files,
+               r.kernel_candidates);
+        json_str(stdout, r.default_kernel);
+        fputs(",\"cache_path\":", stdout);
         json_str(stdout, r.cache_path);
         fputs(",\"cache_state\":", stdout);
         json_str(stdout, cache_state_name(r.cache_state));
@@ -297,6 +301,9 @@ static int cmd_tuning(int json) {
     printf("kernel pack  %s (hash %s)\n", r.kernel_dir, r.id.kernel_hash);
     printf("plan         %d built-in + %d overlay row(s) from %d file(s) for profile %s\n",
            r.builtin_rows, r.overlay_rows, r.overlay_files, r.id.profile);
+    printf("kernels      %d trusted candidate(s), default %s\n",
+           r.kernel_candidates,
+           r.default_kernel[0] ? r.default_kernel : "(none)");
     printf("autotune     %s (%s", r.cache_path[0] ? r.cache_path : "(no path)",
            cache_state_name(r.cache_state));
     if (r.cache_state == GPU_TUNING_CACHE_VALID)
