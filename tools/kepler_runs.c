@@ -2,6 +2,7 @@
 // ps/stop commands for the kepler CLI (split from kepler.c).
 #define _GNU_SOURCE
 #include "kepler_internal.h"
+#include "kl_platform.h"
 #include "config.h"
 #include "slots.h"
 #include "model_dir.h"
@@ -44,7 +45,7 @@ static void run_path(const char *name, char *out, size_t cap) {
     snprintf(out, cap, "%s/%s.json", g_dir, name);
 }
 
-static int alive(int pid) { return pid > 0 && kill(pid, 0) == 0; }
+static int alive(int pid) { return pid > 0 && kl_process_exists(pid) == 1; }
 
 static int run_load(const char *path, Run *r) {
     FILE *f = fopen(path, "r");
@@ -649,10 +650,10 @@ static void kill_engine_child(const char *path, const Run *r, void *ctx) {
     (void)ctx;
     if (strcmp(r->owner, "engine")) return;
     if (alive(r->pid)) {
-        kill(r->pid, SIGTERM);
+        kl_process_terminate(r->pid, 0);
         if (!wait_exit_ms(r->pid, stop_grace_ms())) {
             fprintf(stderr, "kepler: backend pid %d did not stop; forcing\n", r->pid);
-            kill(r->pid, SIGKILL);
+            kl_process_terminate(r->pid, 1);
         }
     }
     unlink(path);
@@ -661,11 +662,11 @@ static void kill_engine_child(const char *path, const Run *r, void *ctx) {
 static int engine_stop_wait(int quiet) {
     Run r;
     if (!engine_running(&r)) { if (!quiet) puts("engine is not running"); return 0; }
-    kill(r.pid, SIGTERM);
+    kl_process_terminate(r.pid, 0);
     // The engine itself waits up to the backend grace period before exiting.
     if (!wait_exit_ms(r.pid, stop_grace_ms() + 5000)) {
         fprintf(stderr, "kepler: engine pid %d did not stop; forcing\n", r.pid);
-        kill(r.pid, SIGKILL);
+        kl_process_terminate(r.pid, 1);
     }
     char p[600];
     engine_path(p, sizeof p);
@@ -682,10 +683,10 @@ static void stop_one(const char *name) {
     Run r;
     if (run_load(path, &r)) { fprintf(stderr, "kepler: no instance '%s'\n", name); return; }
     if (alive(r.pid)) {
-        kill(r.pid, SIGTERM);
+        kl_process_terminate(r.pid, 0);
         if (!wait_exit_ms(r.pid, stop_grace_ms())) {
             fprintf(stderr, "kepler: %s pid %d did not stop; forcing\n", r.name, r.pid);
-            kill(r.pid, SIGKILL);
+            kl_process_terminate(r.pid, 1);
         }
         printf("stopped %s (pid %d)\n", r.name, r.pid);
     } else {

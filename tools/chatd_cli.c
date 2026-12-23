@@ -133,7 +133,7 @@ static int chatd_stop_daemon(const char *sock, int *was_running,
                    chatd_reply_ok(sreply);
     free(sd);
     free(sreply);
-    if (!graceful && kill((pid_t)pid, SIGTERM) != 0 && errno != ESRCH) {
+    if (!graceful && kl_process_terminate(pid, 0) != 0) {
         if (err && errcap)
             snprintf(err, errcap, "cannot signal chatd pid %lld: %s", pid,
                      strerror(errno));
@@ -415,7 +415,7 @@ static int chatd_start_run(KeplerConfig *c, const ChatdStartOpts *o,
     }
     free(ping);
     if (!started) {
-        if (!exited) kill(pid, SIGTERM);
+        if (!exited) kl_process_terminate(pid, 0);
         if (!exited) waitpid(pid, &status, 0);
         if (json) {
             chatd_cli_err(prog, 1, "chatd failed to start (log: %s)", log_path);

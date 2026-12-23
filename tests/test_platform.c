@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #endif
 
 static int fails;
@@ -92,6 +93,17 @@ int main(void) {
                   "path lookup accepts an explicit executable path");
             check(kl_path_find_exe("kepler-test-tool", found, 4) == -1,
                   "path lookup rejects a too-small output buffer");
+            pid_t tp = fork();
+            if (tp == 0) {
+                for (;;) pause();
+            }
+            int tst = 0;
+            check(tp > 0 && kl_process_terminate(tp, 1) == 0 &&
+                  waitpid(tp, &tst, 0) == tp,
+                  "process terminate stops a child process");
+            check(kl_process_terminate(0, 0) == -1 &&
+                  kl_process_terminate(-5, 1) == -1,
+                  "process terminate rejects invalid pids");
             if (oldp[0]) setenv("PATH", oldp, 1); else unsetenv("PATH");
             unlink(exe);
             rmdir(tmp);

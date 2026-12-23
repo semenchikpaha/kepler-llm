@@ -46,6 +46,10 @@ int kl_platform_tmp_dir(char *out, size_t cap);
 long kl_process_id(void);
 // Non-destructive liveness probe for a process id (1 = alive, 0 = gone).
 int  kl_process_exists(long pid);
+// Ask a process to stop: `hard` 0 requests a graceful termination (SIGTERM on
+// POSIX), `hard` 1 forces it (SIGKILL / TerminateProcess). Returns 0 when the
+// request was delivered or the process is already gone, -1 on failure.
+int  kl_process_terminate(long pid, int hard);
 
 // Absolute path of the running executable, or -1 when it cannot be resolved
 // (the caller may fall back to argv[0]). No shell, no PATH search.

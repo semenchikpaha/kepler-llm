@@ -611,7 +611,7 @@ static void stop_pids(pid_t *pids, int n) {
     int reaped[ENG_MAX_WORKERS] = {0};
     int left = 0;
     for (int i = 0; i < n; i++) {
-        if (pids[i] > 0) { kill(pids[i], SIGTERM); left++; }
+        if (pids[i] > 0) { kl_process_terminate(pids[i], 0); left++; }
         else reaped[i] = 1;
     }
     uint64_t t0 = now_ms();
@@ -632,7 +632,7 @@ static void stop_pids(pid_t *pids, int n) {
         if (reaped[i]) continue;
         fprintf(stderr, "engine: backend pid %d did not stop in %d ms; forcing\n",
                 (int)pids[i], grace_ms);
-        kill(pids[i], SIGKILL);
+        kl_process_terminate(pids[i], 1);
         waitpid(pids[i], NULL, 0);
     }
 }

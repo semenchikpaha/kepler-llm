@@ -70,6 +70,28 @@ int kl_process_exists(long pid) {
 #endif
 }
 
+int kl_process_terminate(long pid, int hard) {
+    if (pid <= 0) return -1;
+#if defined(_WIN32)
+    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
+    if (!h) return GetLastError() == ERROR_INVALID_PARAMETER ? 0 : -1;
+    BOOL ok = TerminateProcess(h, hard ? 1u : 15u);
+    DWORD e = GetLastError();
+    CloseHandle(h);
+    if (ok) return 0;
+    HANDLE q = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                           (DWORD)pid);
+    if (!q) return e == ERROR_INVALID_PARAMETER ? 0 : -1;
+    DWORD code = 0;
+    int gone = GetExitCodeProcess(q, &code) && code != STILL_ACTIVE;
+    CloseHandle(q);
+    return gone ? 0 : -1;
+#else
+    if (kill((pid_t)pid, hard ? SIGKILL : SIGTERM) == 0) return 0;
+    return errno == ESRCH ? 0 : -1;
+#endif
+}
+
 char kl_path_list_sep(void) {
 #if defined(_WIN32)
     return ';';
