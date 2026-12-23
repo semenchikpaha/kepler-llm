@@ -1310,10 +1310,14 @@ list is in [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
 ## Contributing
 
-Contributions are welcome — especially support for other legacy GPUs, new
-quantization formats and old-driver workarounds. Please read
-[CONTRIBUTING.md](CONTRIBUTING.md) first: correctness gates come before
-performance numbers.
+Contributions are welcome — not only kernels, quant formats and old-driver
+workarounds, but also platform/Windows work, models and multimodality, the chat
+and CLI, agent tools, HTTP, tests, documentation and hardware reports. Start
+with [docs/open-issues.md](docs/open-issues.md) and
+[docs/extending.md](docs/extending.md), then read
+[CONTRIBUTING.md](CONTRIBUTING.md) (in Russian): it covers build and test
+commands, PR expectations, review before merge and style rules. Correctness
+gates come before performance numbers.
 
 ## License
 
