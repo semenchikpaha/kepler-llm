@@ -44,19 +44,30 @@ static int have_exe(const char *name) {
 // Ask WirePlumber for the default sink; its monitor is what pw-record
 // captures when targeted at that node.
 static int resolve_default_sink(char *out, size_t cap) {
-    FILE *p = popen("wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null", "r");
-    if (!p) return -1;
-    char line[256];
+    const char *av[] = { "wpctl", "inspect", "@DEFAULT_AUDIO_SINK@", NULL };
+    KlProcessSpec spec = { 0 };
+    spec.argv = av;
+    spec.timeout_ms = 2000;
+    spec.max_output = 16 * 1024;
+    spec.process_group = 1;
+    spec.discard_stderr = 1;
+    KlProcessResult res = { 0 };
+    char perr[128] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) return -1;
     int ok = -1;
-    while (fgets(line, sizeof line, p)) {
-        unsigned id;
-        if (sscanf(line, "id %u", &id) == 1) {
-            snprintf(out, cap, "%u", id);
-            ok = 0;
-            break;
+    if (!res.timed_out && !res.cancelled && res.exit_code == 0 && res.out) {
+        char *save = NULL;
+        for (char *line = strtok_r(res.out, "\n", &save); line;
+             line = strtok_r(NULL, "\n", &save)) {
+            unsigned id;
+            if (sscanf(line, "id %u", &id) == 1) {
+                snprintf(out, cap, "%u", id);
+                ok = 0;
+                break;
+            }
         }
     }
-    pclose(p);
+    kl_process_result_free(&res);
     return ok;
 }
 
