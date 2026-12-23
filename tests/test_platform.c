@@ -3,9 +3,11 @@
 // the same helpers carry the Windows branches.
 #include "kl_platform.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #if !defined(_WIN32)
@@ -285,6 +287,63 @@ int main(void) {
         check(rc == 0 && pr.timed_out == 1 && pr.exit_code == 124,
               "process timeout kills the child and reports 124");
         kl_process_result_free(&pr);
+
+        const char *av_big[] = {
+            "/bin/sh", "-c", "i=0; while [ $i -lt 50 ]; do printf 1234567890; i=$((i+1)); done",
+            NULL
+        };
+        ps.argv = av_big;
+        ps.timeout_ms = 3000;
+        ps.max_output = 100;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.truncated == 1 && pr.out_len == 100 &&
+              pr.exit_code == 0,
+              "process output cap sets truncated and keeps exit status");
+        kl_process_result_free(&pr);
+        ps.max_output = 0;
+
+#if !defined(_WIN32)
+        volatile sig_atomic_t cancel = 1;
+        const char *av_cancel[] = { "/bin/sh", "-c", "sleep 5", NULL };
+        ps.argv = av_cancel;
+        ps.timeout_ms = 1000;
+        ps.cancel = &cancel;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.cancelled == 1 && !pr.timed_out &&
+              pr.exit_code == 130,
+              "process cancel stops the child before the timeout");
+        kl_process_result_free(&pr);
+        ps.cancel = NULL;
+        cancel = 0;
+
+        const char *av_sig[] = { "/bin/sh", "-c", "kill -TERM $$", NULL };
+        ps.argv = av_sig;
+        ps.timeout_ms = 3000;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.term_signal == 15 && pr.exit_code == 128 + 15,
+              "process signal exit reports term_signal");
+        kl_process_result_free(&pr);
+
+        const char *av_pg[] = {
+            "/bin/sh", "-c", "sleep 30 & echo $!; wait", NULL
+        };
+        ps.argv = av_pg;
+        ps.timeout_ms = 200;
+        ps.process_group = 1;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        int child_pid = pr.out ? atoi(pr.out) : 0;
+        int gone = 0;
+        for (int i = 0; i < 50 && rc == 0 && child_pid > 0; i++) {
+            if (!kl_process_exists(child_pid)) { gone = 1; break; }
+            struct timespec ts = { 0, 10 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+        check(rc == 0 && pr.timed_out == 1 && pr.exit_code == 124 &&
+              child_pid > 0 && gone,
+              "process timeout kills the whole process group");
+        kl_process_result_free(&pr);
+        ps.process_group = 0;
+#endif
 
         ps.argv = NULL;
         ps.timeout_ms = 0;

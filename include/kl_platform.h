@@ -9,6 +9,7 @@
 #ifndef KLLM_KL_PLATFORM_H
 #define KLLM_KL_PLATFORM_H
 
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -79,15 +80,23 @@ void kl_dir_list_free(KlDirList *list);
 // `env_unset` lists variable names removed first. timeout_ms <= 0 waits
 // without a timeout; max_output == 0 keeps up to 128 KiB (extra bytes are
 // drained, not buffered). Returns 0 when the child was started and waited for
-// (inspect exit_code/timed_out), or -1 on infrastructure failure with a
-// concrete reason in err. A missing executable exits with code 127; a timeout
-// kills the child and reports exit_code 124 and timed_out = 1.
+// (inspect exit_code/timed_out/cancelled/term_signal), or -1 on infrastructure
+// failure with a concrete reason in err. A missing executable exits with code
+// 127; a timeout kills the child and reports exit_code 124 and timed_out = 1.
+//
+// Optional fields: `process_group` starts the child in its own process group
+// (POSIX setsid-like child group; Windows CREATE_NEW_PROCESS_GROUP) so a
+// timeout or cancel also terminates descendants where the platform supports
+// it; `cancel` points to a frontend flag that is polled while waiting (a
+// non-zero value kills the child and sets cancelled = 1, exit_code = 130).
 typedef struct {
     const char *const *argv;
     const char *const *env_set;
     const char *const *env_unset;
     int timeout_ms;
     size_t max_output;
+    int process_group;
+    const volatile sig_atomic_t *cancel;
 } KlProcessSpec;
 
 typedef struct {
@@ -95,6 +104,9 @@ typedef struct {
     int timed_out;
     char *out;
     size_t out_len;
+    int cancelled;      // stopped via spec->cancel
+    int term_signal;    // POSIX signal that killed the child, or 0
+    int truncated;      // output exceeded max_output and was capped
 } KlProcessResult;
 
 int  kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,

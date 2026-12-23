@@ -7,19 +7,13 @@
 // diff/textconv programs are rejected. The child gets no stdin, git runs with
 // GIT_OPTIONAL_LOCKS=0 and no pager, and output and time are capped.
 #include "agent_tools_internal.h"
-#include "clocksub.h"
+#include "kl_platform.h"
 #include "kl_util.h"
 
 #include <ctype.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #define CHECK_MAX_ARGS   64
 #define CHECK_MAX_CMD    2048
@@ -348,22 +342,6 @@ static int check_simple_args(const char *prog, int argc, char **argv,
     return 0;
 }
 
-static int out_add(char **buf, size_t *n, size_t *cap, const char *p,
-                   size_t k) {
-    if (*n + k + 1 > *cap) {
-        size_t nc = *cap ? *cap * 2 : 4096;
-        while (nc < *n + k + 1) nc *= 2;
-        char *nb = realloc(*buf, nc);
-        if (!nb) return -1;
-        *buf = nb;
-        *cap = nc;
-    }
-    memcpy(*buf + *n, p, k);
-    *n += k;
-    (*buf)[*n] = 0;
-    return 0;
-}
-
 int agent_check_command(const char *command, char **out) {
     if (out) *out = NULL;
     if (!command || !out) return -1;
@@ -434,162 +412,46 @@ int agent_check_command(const char *command, char **out) {
     }
     exec_argv[k] = NULL;
 
-    fflush(NULL);
-    int pfd[2];
-    if (pipe(pfd) != 0) {
-        *out = kl_asprintf("ERROR: pipe: %s", strerror(errno));
+    const char *env_set[] = {
+        "GIT_OPTIONAL_LOCKS=0", "GIT_PAGER=cat", "PAGER=cat",
+        "GIT_TERMINAL_PROMPT=0", NULL
+    };
+    const char *env_unset[] = { "GIT_EXTERNAL_DIFF", NULL };
+    KlProcessSpec spec = { 0 };
+    spec.argv = (const char *const *)exec_argv;
+    spec.env_set = env_set;
+    spec.env_unset = env_unset;
+    spec.timeout_ms = CHECK_TIMEOUT_MS;
+    spec.max_output = CHECK_MAX_BYTES;
+    spec.process_group = 1;
+    spec.cancel = agent_tools_interrupt_flag();
+    KlProcessResult res;
+    char perr[160] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) {
+        *out = kl_asprintf("ERROR: %s", perr[0] ? perr : "command failed to start");
         return -1;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        *out = kl_asprintf("ERROR: fork: %s", strerror(errno));
-        return -1;
-    }
-    if (pid == 0) {
-        setpgid(0, 0);
-        int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
-        dup2(pfd[1], STDOUT_FILENO);
-        dup2(pfd[1], STDERR_FILENO);
-        close(pfd[0]);
-        if (pfd[1] > STDERR_FILENO) close(pfd[1]);
-        setenv("GIT_OPTIONAL_LOCKS", "0", 1);
-        setenv("GIT_PAGER", "cat", 1);
-        setenv("PAGER", "cat", 1);
-        setenv("GIT_TERMINAL_PROMPT", "0", 1);
-        unsetenv("GIT_EXTERNAL_DIFF");
-        execvp(exec_argv[0], exec_argv);
-        dprintf(STDERR_FILENO, "ERROR: cannot run %s: %s\n", exec_argv[0],
-                strerror(errno));
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    close(pfd[1]);
-    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
-
-    char *ob = NULL;
-    size_t on = 0, ocap = 0;
-    int truncated = 0, oom = 0;
-    long long deadline = kllm_mono_ms() + CHECK_TIMEOUT_MS;
-    volatile sig_atomic_t *flag = agent_tools_interrupt_flag();
-    int status = 0, exited = 0, timed = 0, intr = 0, rfd = pfd[0];
-    while (!exited || rfd >= 0) {
-        if (!exited && waitpid(pid, &status, WNOHANG) == pid) exited = 1;
-        if (flag && *flag) { intr = 1; break; }
-        long long left = deadline - kllm_mono_ms();
-        if (left <= 0) { timed = 1; break; }
-        if (rfd >= 0) {
-            struct pollfd pf = { rfd, POLLIN, 0 };
-            int pr = poll(&pf, 1, left > 50 ? 50 : (int)left);
-            if (pr < 0 && errno != EINTR) break;
-            if (pr > 0 && (pf.revents & (POLLIN | POLLHUP | POLLERR))) {
-                for (;;) {
-                    char tmp[4096];
-                    ssize_t r = read(rfd, tmp, sizeof tmp);
-                    if (r > 0) {
-                        size_t take = (size_t)r;
-                        if (on < CHECK_MAX_BYTES) {
-                            if (take > CHECK_MAX_BYTES - on)
-                                take = CHECK_MAX_BYTES - on;
-                            if (out_add(&ob, &on, &ocap, tmp, take) != 0) {
-                                oom = 1;
-                                break;
-                            }
-                        }
-                        if (take < (size_t)r) truncated = 1;
-                        continue;
-                    }
-                    if (r == 0) { close(rfd); rfd = -1; break; }
-                    if (errno == EINTR) continue;
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    close(rfd);
-                    rfd = -1;
-                    break;
-                }
-            }
-        } else if (!exited) {
-            usleep(5 * 1000);
-        }
-        if (oom) break;
-    }
-    if (rfd >= 0) {
-        for (;;) {
-            char tmp[4096];
-            ssize_t r = read(rfd, tmp, sizeof tmp);
-            if (r > 0) {
-                if (on < CHECK_MAX_BYTES) {
-                    size_t take = (size_t)r;
-                    if (take > CHECK_MAX_BYTES - on)
-                        take = CHECK_MAX_BYTES - on;
-                    if (out_add(&ob, &on, &ocap, tmp, take) != 0) {
-                        oom = 1;
-                        break;
-                    }
-                    if (take < (size_t)r) truncated = 1;
-                } else truncated = 1;
-                continue;
-            }
-            if (r < 0 && errno == EINTR) continue;
-            break;
-        }
-        close(rfd);
-        rfd = -1;
-    }
-    if (timed || intr || oom) {
-        kill(-pid, SIGKILL);
-        waitpid(pid, &status, 0);
-        exited = 1;
-    } else if (!exited) {
-        if (waitpid(pid, &status, 0) == pid) exited = 1;
-    }
-    if (oom) {
-        free(ob);
-        *out = strdup("ERROR: out of memory");
-        return -1;
-    }
-    if (!ob) ob = strdup("");
-    if (!ob) {
-        *out = strdup("ERROR: out of memory");
-        return -1;
-    }
-
-    const char *trunc = truncated
+    const char *trunc = res.truncated
         ? "\n[truncated: output capped at 32 KiB]\n" : "";
     char tailbuf[64];
     const char *tail = "";
-    if (intr) tail = "\n[interrupted: command killed]\n";
-    else if (timed) tail = "\n[timeout: command killed]\n";
-    else if (WIFSIGNALED(status)) {
+    if (res.cancelled) tail = "\n[interrupted: command killed]\n";
+    else if (res.timed_out) tail = "\n[timeout: command killed]\n";
+    else if (res.term_signal) {
         snprintf(tailbuf, sizeof tailbuf, "\n[exit: signal %d]\n",
-                 WTERMSIG(status));
-        tail = tailbuf;
-    } else if (WIFEXITED(status)) {
-        snprintf(tailbuf, sizeof tailbuf, "\n[exit: %d]\n",
-                 WEXITSTATUS(status));
+                 res.term_signal);
         tail = tailbuf;
     } else {
-        snprintf(tailbuf, sizeof tailbuf, "\n[exit: unknown]\n");
+        snprintf(tailbuf, sizeof tailbuf, "\n[exit: %d]\n", res.exit_code);
         tail = tailbuf;
     }
-    size_t tn = strlen(trunc), tl = strlen(tail);
-    char *res = malloc(on + tn + tl + 1);
-    if (!res) {
-        free(ob);
+    const char *body = res.out ? res.out : "";
+    *out = kl_asprintf("%s%s%s", body, trunc, tail);
+    int ok = !res.cancelled && !res.timed_out && res.exit_code == 0;
+    kl_process_result_free(&res);
+    if (!*out) {
         *out = strdup("ERROR: out of memory");
         return -1;
     }
-    memcpy(res, ob, on);
-    memcpy(res + on, trunc, tn);
-    memcpy(res + on + tn, tail, tl);
-    res[on + tn + tl] = 0;
-    free(ob);
-    *out = res;
-    int ok = exited && !intr && !timed && WIFEXITED(status) &&
-             WEXITSTATUS(status) == 0;
     return ok ? 0 : -1;
 }
