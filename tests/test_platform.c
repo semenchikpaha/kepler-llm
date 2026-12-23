@@ -1,0 +1,122 @@
+// test_platform — the cold-path platform seam: platform name, path rules,
+// per-user app dirs and executable resolution. Linux is the reference build;
+// the same helpers carry the Windows branches.
+#include "kl_platform.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int fails;
+static void check(int ok, const char *what) {
+    printf("%-62s %s\n", what, ok ? "OK" : "FAIL");
+    if (!ok) fails++;
+}
+
+int main(void) {
+    const char *name = kl_platform_name();
+    check(name && (!strcmp(name, "linux") || !strcmp(name, "windows") ||
+                   !strcmp(name, "macos") || !strcmp(name, "unknown")),
+          "platform name is one of the documented ids");
+#if defined(_WIN32)
+    check(kl_path_list_sep() == ';', "Windows uses ';' in path lists");
+    check(kl_path_is_abs("C:\\kepler") && kl_path_is_abs("/x") &&
+          kl_path_is_abs("\\\\server\\share"), "Windows absolute paths");
+    check(!kl_path_is_abs("profiles") && !kl_path_is_abs("C:rel") &&
+          !kl_path_is_abs(""), "Windows relative paths are rejected");
+#else
+    check(kl_path_list_sep() == ':', "POSIX uses ':' in path lists");
+    check(kl_path_is_abs("/etc/kepler") && !kl_path_is_abs("profiles") &&
+          !kl_path_is_abs("") && !kl_path_is_abs(NULL),
+          "POSIX absolute path rule");
+#endif
+
+    char old_xdg[512] = "", old_home[512] = "";
+    const char *xdg = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    if (xdg) snprintf(old_xdg, sizeof old_xdg, "%s", xdg);
+    if (home) snprintf(old_home, sizeof old_home, "%s", home);
+
+    char out[512];
+    setenv("HOME", "/home/tester", 1);
+    unsetenv("XDG_DATA_HOME");
+    unsetenv("XDG_CONFIG_HOME");
+    unsetenv("XDG_CACHE_HOME");
+    unsetenv("XDG_STATE_HOME");
+#if !defined(_WIN32)
+    check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/home/tester/.local/share/kepler"),
+          "data dir: HOME/.local/share/kepler");
+    check(kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/home/tester/.cache/kepler"),
+          "cache dir: HOME/.cache/kepler");
+    check(kl_platform_app_dir(KLLM_APPDIR_CONFIG, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/home/tester/.config/kepler"),
+          "config dir: HOME/.config/kepler");
+    check(kl_platform_app_dir(KLLM_APPDIR_STATE, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/home/tester/.local/state/kepler"),
+          "state dir: HOME/.local/state/kepler");
+
+    setenv("XDG_DATA_HOME", "/xdg/data", 1);
+    setenv("XDG_CACHE_HOME", "/xdg/cache", 1);
+    setenv("XDG_CONFIG_HOME", "/xdg/config", 1);
+    setenv("XDG_STATE_HOME", "/xdg/state", 1);
+    check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/xdg/data/kepler") &&
+          kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/xdg/cache/kepler") &&
+          kl_platform_app_dir(KLLM_APPDIR_CONFIG, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/xdg/config/kepler") &&
+          kl_platform_app_dir(KLLM_APPDIR_STATE, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/xdg/state/kepler"),
+          "XDG overrides win for every app dir");
+    unsetenv("XDG_DATA_HOME");
+    unsetenv("XDG_CACHE_HOME");
+    unsetenv("XDG_CONFIG_HOME");
+    unsetenv("XDG_STATE_HOME");
+
+    unsetenv("HOME");
+    check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "./kepler"),
+          "without HOME, non-cache dirs fall back to the current directory");
+    char expect[128];
+    snprintf(expect, sizeof expect, "/tmp/kepler-%ld", (long)getuid());
+    check(kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, expect),
+          "without HOME, cache falls back to a per-uid temp dir");
+#endif
+
+    check(kl_platform_app_dir(KLLM_APPDIR_DATA, "", out, sizeof out) == -1 &&
+          kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", NULL, 0) == -1 &&
+          kl_platform_app_dir((KllmAppDir)99, "kepler", out, sizeof out) == -1,
+          "bad app-dir arguments are rejected");
+    check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, 4) == -1,
+          "truncating app dir returns -1");
+
+    setenv("TMPDIR", "/var/tmp/test-tmp", 1);
+    check(kl_platform_tmp_dir(out, sizeof out) == 0 &&
+          !strcmp(out, "/var/tmp/test-tmp"),
+          "TMPDIR overrides the temp directory");
+    unsetenv("TMPDIR");
+#if !defined(_WIN32)
+    check(kl_platform_tmp_dir(out, sizeof out) == 0 && !strcmp(out, "/tmp"),
+          "temp dir falls back to /tmp");
+    char exe[4096], real[4096];
+    ssize_t n = readlink("/proc/self/exe", real, sizeof real - 1);
+    if (n > 0) {
+        real[n] = 0;
+        check(kl_platform_self_exe(exe, sizeof exe) == 0 &&
+              !strcmp(exe, real), "self_exe matches /proc/self/exe");
+    }
+#endif
+    check(kl_platform_tmp_dir(NULL, 0) == -1 && kl_platform_self_exe(NULL, 0) == -1,
+          "bad temp/exe arguments are rejected");
+
+    if (old_xdg[0]) setenv("XDG_DATA_HOME", old_xdg, 1);
+    if (old_home[0]) setenv("HOME", old_home, 1);
+
+    printf(fails ? "test_platform: %d failure(s)\n" : "test_platform: all checks passed\n",
+           fails);
+    return fails ? 1 : 0;
+}

@@ -7,6 +7,7 @@
 #include "onnx_exec.h"
 #include "manifest_schema.h"
 #include "model_dir.h"
+#include "kl_platform.h"
 #include "kl_util.h"
 #include "session_log.h"
 #include <stdio.h>
@@ -16,6 +17,7 @@
 
 static const char *home_dir(void) {
     const char *h = getenv("HOME");
+    if (!h || !*h) h = getenv("USERPROFILE");
     return h && *h ? h : ".";
 }
 
@@ -25,12 +27,9 @@ static void json_str(FILE *f, const char *s) {
     fputc('"', f);
 }
 
-// <base>/kepler, or an env override. `env_name` is the XDG variable.
-static void xdg_kepler(const char *env_name, const char *fallback,
-                       char *out, size_t cap) {
-    const char *e = getenv(env_name);
-    if (e && *e) { snprintf(out, cap, "%s/kepler", e); return; }
-    snprintf(out, cap, "%s/%s/kepler", home_dir(), fallback);
+static void app_dir(KllmAppDir which, char *out, size_t cap) {
+    if (kl_platform_app_dir(which, "kepler", out, cap) != 0)
+        snprintf(out, cap, "%s", ".");
 }
 
 static void config_file(const char *env_name, const char *name,
@@ -48,20 +47,19 @@ typedef struct {
 
 static int cmd_paths(const KeplerConfig *c, int json) {
     char data[1024], cache[1024], config[1024], state[1024];
-    xdg_kepler("XDG_DATA_HOME", ".local/share", data, sizeof data);
-    xdg_kepler("XDG_CACHE_HOME", ".cache", cache, sizeof cache);
-    xdg_kepler("XDG_CONFIG_HOME", ".config", config, sizeof config);
-    xdg_kepler("XDG_STATE_HOME", ".local/state", state, sizeof state);
+    app_dir(KLLM_APPDIR_DATA, data, sizeof data);
+    app_dir(KLLM_APPDIR_CACHE, cache, sizeof cache);
+    app_dir(KLLM_APPDIR_CONFIG, config, sizeof config);
+    app_dir(KLLM_APPDIR_STATE, state, sizeof state);
     char tmp[1024], runs[1200], sessions[1200], chatc[1200], mcpc[1200], exe[1200];
-    const char *td = getenv("TMPDIR");
-    snprintf(tmp, sizeof tmp, "%s", td && *td ? td : "/tmp");
+    if (kl_platform_tmp_dir(tmp, sizeof tmp) != 0) snprintf(tmp, sizeof tmp, "%s", ".");
     snprintf(runs, sizeof runs, "%s/runs", data);
     if (slog_default_dir(sessions, sizeof sessions) != 0)
         snprintf(sessions, sizeof sessions, "%s/sessions", data);
     config_file("KLLM_CHAT_CONFIG", "chat.conf", config, chatc, sizeof chatc);
     config_file("KLLM_MCP_CONFIG", "mcp.conf", config, mcpc, sizeof mcpc);
-    ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (el > 0) exe[el] = 0; else snprintf(exe, sizeof exe, "kepler");
+    if (kl_platform_self_exe(exe, sizeof exe) != 0)
+        snprintf(exe, sizeof exe, "kepler");
 
     PathRow rows[] = {
         { "home",         "",        0 },

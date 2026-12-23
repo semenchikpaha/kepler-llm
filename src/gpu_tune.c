@@ -5,6 +5,7 @@
 #include "qfmt.h"
 #include "launch_plan.h"
 #include "kernel_manifest.h"
+#include "kl_platform.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -13,16 +14,6 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#if defined(_WIN32)
-#define KLLM_PLATFORM "windows"
-#elif defined(__linux__)
-#define KLLM_PLATFORM "linux"
-#elif defined(__APPLE__)
-#define KLLM_PLATFORM "macos"
-#else
-#define KLLM_PLATFORM "unknown"
-#endif
 
 static void cache_tag(const char *in, char *out, size_t cap) {
     if (!out || cap == 0) return;
@@ -40,12 +31,9 @@ static void cache_tag(const char *in, char *out, size_t cap) {
 int gpu_autotune_cache_path(char *out, size_t cap, const char *gpu,
                             int driver, int sm) {
     if (!out || cap == 0) return -1;
-    const char *xdg = getenv("XDG_CACHE_HOME");
-    const char *home = getenv("HOME");
     char base[768];
-    if (xdg && *xdg) snprintf(base, sizeof base, "%s/kepler", xdg);
-    else if (home && *home) snprintf(base, sizeof base, "%s/.cache/kepler", home);
-    else snprintf(base, sizeof base, "/tmp/kepler-%ld", (long)getuid());
+    if (kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", base, sizeof base) != 0)
+        return -1;
     char tag[96];
     cache_tag(gpu, tag, sizeof tag);
     int n = snprintf(out, cap, "%s/autotune-%s-%d-%d.json",
@@ -225,7 +213,7 @@ int gpu_cache_identity(GpuCacheIdentity *out) {
     // must describe the thread's current slot.
     if (gpu_device_name(out->gpu, sizeof out->gpu) != 0) return -1;
     out->schema = GPU_CACHE_SCHEMA;
-    snprintf(out->platform, sizeof out->platform, "%s", KLLM_PLATFORM);
+    snprintf(out->platform, sizeof out->platform, "%s", kl_platform_name());
     if (gpu_device_pci(out->pci, sizeof out->pci) != 0) return -1;
     int sm = 0, n_sm = 0;
     gpu_device_caps(&sm, &n_sm);
@@ -621,24 +609,9 @@ static int profile_parse_file(const char *path, ProfileOverlay *out,
     return 0;
 }
 
-static int profile_path_abs(const char *p) {
-#if defined(_WIN32)
-    return (isalpha((unsigned char)p[0]) && p[1] == ':') ||
-           p[0] == '\\' || p[0] == '/';
-#else
-    return p[0] == '/';
-#endif
-}
-
-#if defined(_WIN32)
-#define PROFILE_PATH_SEP ';'
-#else
-#define PROFILE_PATH_SEP ':'
-#endif
-
 static void profile_add_dir(char dirs[][1024], int *ndir, int max,
                             const char *s) {
-    if (!s || !*s || !profile_path_abs(s) || *ndir >= max) return;
+    if (!s || !*s || !kl_path_is_abs(s) || *ndir >= max) return;
     for (int i = 0; i < *ndir; i++)
         if (!strcmp(dirs[i], s)) return;
     int n = snprintf(dirs[*ndir], 1024, "%s", s);
@@ -658,7 +631,7 @@ static void profile_collect_dirs(char dirs[][1024], int *ndir, int max) {
     if (env && *env) {
         const char *p = env;
         while (*p && *ndir < max) {
-            const char *e = strchr(p, PROFILE_PATH_SEP);
+            const char *e = strchr(p, kl_path_list_sep());
             size_t n = e ? (size_t)(e - p) : strlen(p);
             if (n > 0 && n < 1024) {
                 char tmp[1024];
@@ -671,17 +644,22 @@ static void profile_collect_dirs(char dirs[][1024], int *ndir, int max) {
         }
         return;
     }
+#if defined(_WIN32)
+    const char *pd = getenv("ProgramData");
+    if (pd && *pd) {
+        char sysdir[1024];
+        snprintf(sysdir, sizeof sysdir, "%s\\kepler\\profiles.d", pd);
+        profile_add_dir(dirs, ndir, max, sysdir);
+    }
+#else
     profile_add_dir(dirs, ndir, max, "/etc/kepler/profiles.d");
-    char user[1024];
-    const char *xdg = getenv("XDG_CONFIG_HOME");
-    const char *home = getenv("HOME");
-    if (xdg && *xdg && profile_path_abs(xdg))
-        snprintf(user, sizeof user, "%s/kepler/profiles.d", xdg);
-    else if (home && *home && profile_path_abs(home))
-        snprintf(user, sizeof user, "%s/.config/kepler/profiles.d", home);
-    else
-        user[0] = 0;
-    if (user[0]) profile_add_dir(dirs, ndir, max, user);
+#endif
+    char user_base[1024], user[1100];
+    if (kl_platform_app_dir(KLLM_APPDIR_CONFIG, "kepler", user_base,
+                            sizeof user_base) == 0) {
+        snprintf(user, sizeof user, "%s/profiles.d", user_base);
+        profile_add_dir(dirs, ndir, max, user);
+    }
 }
 
 typedef void (*ProfileVisitFn)(const ProfileOverlay *ov, const char *path,
