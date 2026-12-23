@@ -26,6 +26,12 @@ static int atomic_fail(FILE *f, void *ctx) {
     return -1;
 }
 
+static void *thread_worker(void *arg) {
+    int *v = arg;
+    *v = 42;
+    return NULL;
+}
+
 int main(void) {
     const char *name = kl_platform_name();
     check(name && (!strcmp(name, "linux") || !strcmp(name, "windows") ||
@@ -276,6 +282,28 @@ int main(void) {
               perr[0], "process capture rejects a missing argv");
         kl_process_result_free(&pr);
         kl_process_result_free(NULL);
+    }
+
+    // Thread seam: start, idempotent join, handle free and bad arguments.
+    {
+        int value = 0;
+        char terr[256] = "";
+        KlThread *th = kl_thread_start(thread_worker, &value, terr, sizeof terr);
+        check(th != NULL, "thread start launches a worker");
+        if (th) {
+            check(kl_thread_join(th, terr, sizeof terr) == 0 && value == 42,
+                  "thread join waits for the worker and observes its result");
+            check(kl_thread_join(th, terr, sizeof terr) == 0,
+                  "thread join is idempotent");
+            kl_thread_free(th);
+        }
+        terr[0] = 0;
+        check(kl_thread_start(NULL, NULL, terr, sizeof terr) == NULL &&
+              terr[0], "thread start rejects a NULL function");
+        terr[0] = 0;
+        check(kl_thread_join(NULL, terr, sizeof terr) == -1 && terr[0],
+              "thread join rejects a NULL handle");
+        kl_thread_free(NULL);
     }
 
     // Mutex/condvar seam: lock/unlock and a monotonic timed wait.

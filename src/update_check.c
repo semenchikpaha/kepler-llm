@@ -224,9 +224,9 @@ static void *check_worker(void *arg) {
     char latest[64] = "", err[128] = "";
     if (update_check_fetch(latest, sizeof latest, err, sizeof err) == 0 &&
         update_version_cmp(latest, uc->current) > 0) {
-        pthread_mutex_lock(&uc->mtx);
+        kl_mutex_lock(uc->mtx);
         snprintf(uc->latest, sizeof uc->latest, "%s", latest);
-        pthread_mutex_unlock(&uc->mtx);
+        kl_mutex_unlock(uc->mtx);
         if (uc->notify) uc->notify(uc->ctx, latest);
     }
     return NULL;
@@ -236,7 +236,8 @@ int update_check_start(UpdateCheck *uc, const char *current,
                        UpdateCheckNotify notify, void *ctx) {
     if (!uc) return -1;
     memset(uc, 0, sizeof *uc);
-    if (pthread_mutex_init(&uc->mtx, NULL) != 0) return -1;
+    uc->mtx = kl_mutex_new();
+    if (!uc->mtx) return -1;
     uc->inited = 1;
     const char *off = getenv("KLLM_UPDATE_CHECK");
     if (off && (!strcmp(off, "0") || !strcmp(off, "off") ||
@@ -245,7 +246,8 @@ int update_check_start(UpdateCheck *uc, const char *current,
     snprintf(uc->current, sizeof uc->current, "%s", current ? current : "0");
     uc->notify = notify;
     uc->ctx = ctx;
-    if (pthread_create(&uc->thr, NULL, check_worker, uc) != 0) return -1;
+    uc->thr = kl_thread_start(check_worker, uc, NULL, 0);
+    if (!uc->thr) return -1;
     uc->started = 1;
     return 0;
 }
@@ -253,22 +255,25 @@ int update_check_start(UpdateCheck *uc, const char *current,
 void update_check_stop(UpdateCheck *uc) {
     if (!uc || !uc->inited) return;
     if (uc->started) {
-        pthread_join(uc->thr, NULL);
+        kl_thread_join(uc->thr, NULL, 0);
+        kl_thread_free(uc->thr);
+        uc->thr = NULL;
         uc->started = 0;
     }
-    pthread_mutex_destroy(&uc->mtx);
+    kl_mutex_free(uc->mtx);
+    uc->mtx = NULL;
     uc->inited = 0;
 }
 
 int update_check_target(UpdateCheck *uc, char *out, size_t cap) {
     if (!uc || !uc->inited || !out || cap == 0) return 0;
     int found = 0;
-    pthread_mutex_lock(&uc->mtx);
+    kl_mutex_lock(uc->mtx);
     if (uc->latest[0]) {
         snprintf(out, cap, "%s", uc->latest);
         found = 1;
     }
-    pthread_mutex_unlock(&uc->mtx);
+    kl_mutex_unlock(uc->mtx);
     return found;
 }
 

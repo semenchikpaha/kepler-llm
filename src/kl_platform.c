@@ -441,6 +441,120 @@ int kl_dir_create_p(const char *path, int mode, char *err, size_t cap) {
     return 0;
 }
 
+// ---- threads --------------------------------------------------------------
+#if defined(_WIN32)
+struct KlThread {
+    HANDLE handle;
+    KlThreadFn fn;
+    void *arg;
+    int joined;
+};
+
+static DWORD WINAPI platform_thread_entry(LPVOID p) {
+    KlThread *t = (KlThread *)p;
+    t->fn(t->arg);
+    return 0;
+}
+
+KlThread *kl_thread_start(KlThreadFn fn, void *arg, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!fn) {
+        if (err && cap) snprintf(err, cap, "%s", "thread function is NULL");
+        return NULL;
+    }
+    KlThread *t = calloc(1, sizeof *t);
+    if (!t) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    t->fn = fn;
+    t->arg = arg;
+    t->handle = CreateThread(NULL, 0, platform_thread_entry, t, 0, NULL);
+    if (!t->handle) {
+        if (err && cap) snprintf(err, cap, "CreateThread failed: %lu",
+                                 (unsigned long)GetLastError());
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+int kl_thread_join(KlThread *t, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!t) {
+        if (err && cap) snprintf(err, cap, "%s", "thread handle is NULL");
+        return -1;
+    }
+    if (t->joined) return 0;
+    DWORD rc = WaitForSingleObject(t->handle, INFINITE);
+    if (rc != WAIT_OBJECT_0) {
+        if (err && cap) snprintf(err, cap, "WaitForSingleObject failed: %lu",
+                                 (unsigned long)GetLastError());
+        return -1;
+    }
+    CloseHandle(t->handle);
+    t->handle = NULL;
+    t->joined = 1;
+    return 0;
+}
+
+void kl_thread_free(KlThread *t) {
+    if (!t) return;
+    if (!t->joined) (void)kl_thread_join(t, NULL, 0);
+    if (t->handle) CloseHandle(t->handle);
+    free(t);
+}
+#else
+struct KlThread {
+    pthread_t tid;
+    int joined;
+};
+
+KlThread *kl_thread_start(KlThreadFn fn, void *arg, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!fn) {
+        if (err && cap) snprintf(err, cap, "%s", "thread function is NULL");
+        return NULL;
+    }
+    KlThread *t = calloc(1, sizeof *t);
+    if (!t) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    int rc = pthread_create(&t->tid, NULL, fn, arg);
+    if (rc != 0) {
+        if (err && cap) snprintf(err, cap, "pthread_create failed: %s",
+                                 strerror(rc));
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+int kl_thread_join(KlThread *t, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!t) {
+        if (err && cap) snprintf(err, cap, "%s", "thread handle is NULL");
+        return -1;
+    }
+    if (t->joined) return 0;
+    int rc = pthread_join(t->tid, NULL);
+    if (rc != 0) {
+        if (err && cap) snprintf(err, cap, "pthread_join failed: %s",
+                                 strerror(rc));
+        return -1;
+    }
+    t->joined = 1;
+    return 0;
+}
+
+void kl_thread_free(KlThread *t) {
+    if (!t) return;
+    if (!t->joined) (void)kl_thread_join(t, NULL, 0);
+    free(t);
+}
+#endif
+
 #if defined(_WIN32)
 struct KlMutex { CRITICAL_SECTION cs; };
 struct KlCond { CONDITION_VARIABLE cv; };

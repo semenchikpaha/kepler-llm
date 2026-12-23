@@ -95,6 +95,18 @@ int  kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
                             char *err, size_t cap);
 void kl_process_result_free(KlProcessResult *res);
 
+// ---- threads --------------------------------------------------------------
+// Joinable worker threads for cold/background work. kl_thread_start launches
+// `fn(arg)` and returns an opaque handle (NULL with a concrete reason in err).
+// kl_thread_join waits for the worker and returns 0 (idempotent); free the
+// handle with kl_thread_free, which joins first when needed.
+typedef struct KlThread KlThread;
+typedef void *(*KlThreadFn)(void *arg);
+
+KlThread *kl_thread_start(KlThreadFn fn, void *arg, char *err, size_t cap);
+int  kl_thread_join(KlThread *t, char *err, size_t cap);
+void kl_thread_free(KlThread *t);
+
 // ---- mutexes and condition variables -------------------------------------
 // Opaque synchronization primitives for cold/worker coordination. Timed waits
 // use the monotonic clock (same base as kl_mono_ms()); a deadline <= 0 waits
