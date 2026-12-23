@@ -5,6 +5,7 @@
 // readable with grep. Writes go to a .tmp file and are renamed into place, so
 // a reader never sees half a descriptor.
 #include "slots.h"
+#include "kl_platform.h"
 #include "kl_util.h"
 
 #include <ctype.h>
@@ -84,9 +85,7 @@ static unsigned long long proc_start_of(int pid) {
 }
 
 static int pid_alive(int pid) {
-    if (pid <= 0) return 0;
-    if (kill(pid, 0) == 0) return 1;
-    return errno == EPERM;
+    return pid > 0 && kl_process_exists(pid) == 1;
 }
 
 static int slot_alive(const Slot *s) {

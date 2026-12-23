@@ -792,7 +792,7 @@ static int embed_engine_port(void) {
         else if (!strcmp(line, "port")) port = atoi(v);
     }
     fclose(f);
-    if (pid > 0 && kill((pid_t)pid, 0) != 0 && errno != EPERM) return 0;
+    if (pid > 0 && kl_process_exists(pid) != 1) return 0;
     if (port <= 0 || port > 65535) return 0;
     return port;
 }
