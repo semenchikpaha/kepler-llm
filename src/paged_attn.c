@@ -1,5 +1,6 @@
 // paged_attn.c — exact CPU paged attention over KvPool page tables.
 #include "paged_attn.h"
+#include "kv_fmt.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -87,12 +88,8 @@ int paged_attention_cpu(const PagedAttnSpec *spec, int B,
 
 size_t paged_q8_row_bytes(const PagedAttnSpec *spec) {
     if (!spec || spec->n_kv_head <= 0 || spec->head_dim <= 0) return 0;
-    size_t data = (size_t)spec->n_kv_head * (size_t)spec->head_dim;
-    size_t scales = (size_t)spec->n_kv_head * sizeof(float);
-    if (data > (size_t)-1 - scales) return 0;
-    size_t raw = scales + data;
-    if (raw > (size_t)-1 - 3) return 0;
-    return (raw + 3) & ~(size_t)3;
+    return kv_paged_row_bytes(KV_PAGED_Q8, (size_t)spec->n_kv_head,
+                              (size_t)spec->head_dim);
 }
 
 void paged_q8_pack_row(const PagedAttnSpec *spec, unsigned char *dst,

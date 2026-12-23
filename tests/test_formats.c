@@ -99,6 +99,15 @@ int main(void) {
     check(kv_code("f16") == KV_F16 && kv_code("q4_0") == KV_Q4 &&
           kv_code("q6_0") == KV_Q6 && kv_code("q8_0") == KV_Q8,
           "kv_code agrees with KV contract ids");
+    // Paged KV rows share one size helper between the model and CPU reference.
+    check(kv_paged_row_bytes(KV_PAGED_F32, 2, 8) == 2 * 8 * 4 &&
+          kv_paged_row_bytes(KV_PAGED_Q8, 2, 8) == 2 * 4 + 2 * 8 &&
+          kv_paged_row_bytes(KV_PAGED_Q8, 1, 2) == 8 &&
+          kv_paged_row_bytes(KV_PAGED_Q8, 0, 8) == 0 &&
+          kv_paged_row_bytes(KV_PAGED_F32, 1, 0) == 0 &&
+          kv_paged_row_bytes(99, 2, 8) == 0 &&
+          kv_paged_row_bytes(KV_PAGED_Q8, (size_t)-1, 8) == 0,
+          "paged KV row bytes match layout, padding and rejection rules");
     check((kllm_format_for_kv(KV_Q4)->flags & KLLM_FMT_F_BLOCKED) &&
           (kllm_format_for_kv(KV_Q6)->flags & KLLM_FMT_F_BLOCKED) &&
           !(kllm_format_for_kv(KV_F16)->flags & KLLM_FMT_F_BLOCKED),
