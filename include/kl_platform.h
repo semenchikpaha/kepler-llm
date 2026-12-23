@@ -41,6 +41,9 @@ int kl_platform_app_dir(KllmAppDir which, const char *app, char *out,
 // fallback on POSIX; "." on Windows when neither variable is set).
 int kl_platform_tmp_dir(char *out, size_t cap);
 
+// Process id of the current process (for scratch/lock names and diagnostics).
+long kl_process_id(void);
+
 // Absolute path of the running executable, or -1 when it cannot be resolved
 // (the caller may fall back to argv[0]). No shell, no PATH search.
 int kl_platform_self_exe(char *out, size_t cap);
@@ -118,6 +121,21 @@ int  kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
 int  kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
                             char *err, size_t cap);
 int  kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap);
+// Wait for readiness on one or more endpoints. Each item sets `events` and
+// receives `revents` using KL_SOCKET_POLL_*; timeout_ms < 0 waits forever, 0
+// polls immediately. Returns the number of ready items, 0 on timeout, or -1
+// with a concrete reason in err. EINTR is retried internally.
+#define KL_SOCKET_POLL_READ (1u << 0)
+#define KL_SOCKET_POLL_HUP  (1u << 1)
+#define KL_SOCKET_POLL_ERR  (1u << 2)
+typedef struct {
+    KlSocket sock;
+    unsigned events;
+    unsigned revents;
+} KlSocketPoll;
+
+int  kl_socket_poll(KlSocketPoll *items, int n, int timeout_ms,
+                    char *err, size_t cap);
 long kl_socket_read(KlSocket s, void *buf, size_t n, char *err, size_t cap);
 long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
                      size_t cap);

@@ -46,6 +46,14 @@ const char *kl_platform_name(void) {
 #endif
 }
 
+long kl_process_id(void) {
+#if defined(_WIN32)
+    return (long)GetCurrentProcessId();
+#else
+    return (long)getpid();
+#endif
+}
+
 char kl_path_list_sep(void) {
 #if defined(_WIN32)
     return ';';
@@ -566,6 +574,48 @@ int kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap) {
     }
 }
 
+int kl_socket_poll(KlSocketPoll *items, int n, int timeout_ms,
+                   char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!items || n < 0) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid poll arguments");
+        return -1;
+    }
+    if (n == 0) return 0;
+    WSAPOLLFD *pf = calloc((size_t)n, sizeof *pf);
+    if (!pf) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        pf[i].fd = (SOCKET)items[i].sock;
+        pf[i].events = 0;
+        if (items[i].events & KL_SOCKET_POLL_READ) pf[i].events |= POLLRDNORM;
+        items[i].revents = 0;
+    }
+    int rc;
+    for (;;) {
+        rc = WSAPoll(pf, (ULONG)n, timeout_ms);
+        if (rc >= 0) break;
+        if (WSAGetLastError() == WSAEINTR) continue;
+        socket_set_err(err, cap, "WSAPoll");
+        free(pf);
+        return -1;
+    }
+    if (rc > 0) {
+        for (int i = 0; i < n; i++) {
+            if (pf[i].revents & (POLLRDNORM | POLLIN))
+                items[i].revents |= KL_SOCKET_POLL_READ;
+            if (pf[i].revents & POLLHUP)
+                items[i].revents |= KL_SOCKET_POLL_HUP;
+            if (pf[i].revents & (POLLERR | POLLNVAL))
+                items[i].revents |= KL_SOCKET_POLL_ERR;
+        }
+    }
+    free(pf);
+    return rc;
+}
+
 long kl_socket_read(KlSocket s, void *buf, size_t n, char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (s == KL_SOCKET_INVALID || (!buf && n)) {
@@ -710,6 +760,48 @@ int kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap) {
         if (err && cap) snprintf(err, cap, "accept failed: %s", strerror(errno));
         return -1;
     }
+}
+
+int kl_socket_poll(KlSocketPoll *items, int n, int timeout_ms,
+                   char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!items || n < 0) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid poll arguments");
+        return -1;
+    }
+    if (n == 0) return 0;
+    struct pollfd *pf = calloc((size_t)n, sizeof *pf);
+    if (!pf) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        pf[i].fd = (int)items[i].sock;
+        pf[i].events = 0;
+        if (items[i].events & KL_SOCKET_POLL_READ) pf[i].events |= POLLIN;
+        items[i].revents = 0;
+    }
+    int rc;
+    for (;;) {
+        rc = poll(pf, (nfds_t)n, timeout_ms);
+        if (rc >= 0) break;
+        if (errno == EINTR) continue;
+        if (err && cap) snprintf(err, cap, "poll failed: %s", strerror(errno));
+        free(pf);
+        return -1;
+    }
+    if (rc > 0) {
+        for (int i = 0; i < n; i++) {
+            if (pf[i].revents & POLLIN)
+                items[i].revents |= KL_SOCKET_POLL_READ;
+            if (pf[i].revents & POLLHUP)
+                items[i].revents |= KL_SOCKET_POLL_HUP;
+            if (pf[i].revents & (POLLERR | POLLNVAL))
+                items[i].revents |= KL_SOCKET_POLL_ERR;
+        }
+    }
+    free(pf);
+    return rc;
 }
 
 long kl_socket_read(KlSocket s, void *buf, size_t n, char *err, size_t cap) {

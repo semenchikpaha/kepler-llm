@@ -123,8 +123,9 @@ capabilities, а не на россыпь проверок `sm` по коду.
   правила абсолютных путей и разделителя списка, `kl_dir_list` (сортированный
   обход каталога с фильтром суффикса и regular-only), `kl_process_run_capture`
   (argv без shell, env-override/unset, захват вывода, таймаут),
-  `kl_socket_local_connect/listen/accept`, `kl_socket_read/write/close`
-  (локальный потоковый транспорт), `kl_thread_start`/`kl_thread_join`/
+  `kl_process_id`, `kl_socket_local_connect/listen/accept`,
+  `kl_socket_poll/read/write/shutdown/close` (локальный потоковый
+  транспорт), `kl_thread_start`/`kl_thread_join`/
   `kl_thread_free`, `kl_mutex_*`/`kl_cond_*` с монотонным timed wait,
   `kl_dir_create_p`
   (mkdir -p с проверкой компонентов), `kl_file_lock/unlock` поверх

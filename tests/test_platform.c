@@ -37,6 +37,7 @@ int main(void) {
     check(name && (!strcmp(name, "linux") || !strcmp(name, "windows") ||
                    !strcmp(name, "macos") || !strcmp(name, "unknown")),
           "platform name is one of the documented ids");
+    check(kl_process_id() > 0, "process id is positive");
 #if defined(_WIN32)
     check(kl_path_list_sep() == ';', "Windows uses ';' in path lists");
     check(kl_path_is_abs("C:\\kepler") && kl_path_is_abs("/x") &&
@@ -305,8 +306,20 @@ int main(void) {
         rc = kl_socket_accept(ls, &as, serr, sizeof serr);
         check(rc == 0 && as != KL_SOCKET_INVALID,
               "local socket accept returns a connected endpoint");
+        KlSocketPoll pp[2] = {
+            { .sock = as, .events = KL_SOCKET_POLL_READ },
+            { .sock = cs, .events = KL_SOCKET_POLL_READ },
+        };
+        serr[0] = 0;
+        check(kl_socket_poll(pp, 2, 20, serr, sizeof serr) == 0 &&
+              pp[0].revents == 0 && pp[1].revents == 0,
+              "socket poll reports a timeout when no endpoint is ready");
         check(kl_socket_write(cs, "ping", 4, serr, sizeof serr) == 4,
               "socket write transfers the payload");
+        serr[0] = 0;
+        check(kl_socket_poll(pp, 2, 1000, serr, sizeof serr) >= 1 &&
+              (pp[0].revents & KL_SOCKET_POLL_READ),
+              "socket poll wakes on readable accepted endpoint");
         char sbuf[16] = "";
         check(kl_socket_read(as, sbuf, sizeof sbuf, serr, sizeof serr) == 4 &&
               !memcmp(sbuf, "ping", 4),
@@ -336,6 +349,9 @@ int main(void) {
               "socket I/O rejects an invalid endpoint");
         check(kl_socket_shutdown(KL_SOCKET_INVALID) == -1,
               "shutdown rejects an invalid endpoint");
+        serr[0] = 0;
+        check(kl_socket_poll(NULL, 1, 0, serr, sizeof serr) == -1 && serr[0],
+              "socket poll rejects missing items");
         kl_socket_close(KL_SOCKET_INVALID);
     }
 
