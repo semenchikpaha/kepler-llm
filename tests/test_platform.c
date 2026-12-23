@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 static int fails;
 static void check(int ok, const char *what) {
@@ -176,6 +177,44 @@ int main(void) {
     check(kl_file_lock("", 1, 1, lerr, sizeof lerr) == NULL && lerr[0],
           "empty lock path fails with a concrete error");
     kl_file_unlock(NULL);
+
+    // Directory creation seam: nested parents, idempotence, and a concrete
+    // error when a path component is a regular file.
+    char dbase[256], dnested[512], dfile[512];
+    snprintf(dbase, sizeof dbase, "/tmp/kepler-dir-test-%ld", (long)getpid());
+    snprintf(dnested, sizeof dnested, "%s/a/b/c", dbase);
+    snprintf(dfile, sizeof dfile, "%s/file", dbase);
+    char derr[256] = "";
+    check(kl_dir_create_p(dnested, 0700, derr, sizeof derr) == 0,
+          "nested directory tree is created");
+    struct stat dst;
+    check(stat(dnested, &dst) == 0 && S_ISDIR(dst.st_mode),
+          "created directory exists as a directory");
+    check(kl_dir_create_p(dnested, 0700, derr, sizeof derr) == 0,
+          "creating an existing directory succeeds");
+    check(kl_dir_create_p("/", 0755, derr, sizeof derr) == 0,
+          "root path is accepted");
+    FILE *df = fopen(dfile, "wb");
+    if (df) { fputs("x", df); fclose(df); }
+    derr[0] = 0;
+    check(kl_dir_create_p(dfile, 0700, derr, sizeof derr) == -1 && derr[0],
+          "regular file cannot be used as a directory");
+    derr[0] = 0;
+    check(kl_dir_create_p("", 0700, derr, sizeof derr) == -1 && derr[0] &&
+          kl_dir_create_p(NULL, 0700, derr, sizeof derr) == -1,
+          "empty directory path fails with a concrete error");
+    unlink(dfile);
+    rmdir(dnested);
+    char up[strlen(dnested) + 1];
+    snprintf(up, sizeof up, "%s", dnested);
+    for (;;) {
+        char *sl = strrchr(up, '/');
+        if (!sl) break;
+        *sl = 0;
+        rmdir(up);
+        if (!strcmp(up, dbase)) break;
+    }
+    rmdir(dbase);
 
     // Atomic replacement: success, overwrite, and a failed writer preserving
     // the previous contents.

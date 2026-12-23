@@ -44,6 +44,12 @@ int kl_platform_tmp_dir(char *out, size_t cap);
 // (the caller may fall back to argv[0]). No shell, no PATH search.
 int kl_platform_self_exe(char *out, size_t cap);
 
+// Create `path` and any missing parents (mkdir -p). `mode` is the POSIX mode
+// (e.g. 0755 or 0700); it is ignored on Windows. Returns 0 on success or -1
+// with a concrete reason in err (also when a component exists but is not a
+// directory).
+int kl_dir_create_p(const char *path, int mode, char *err, size_t cap);
+
 // ---- dynamic libraries ----------------------------------------------------
 // Thin wrappers over dlopen/dlsym/dlclose (POSIX) and
 // LoadLibraryA/GetProcAddress/FreeLibrary (Windows). Callers still spell the

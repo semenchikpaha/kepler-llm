@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "kl_platform.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -103,16 +104,7 @@ static inline char *kl_asprintf(const char *fmt, ...) {
 
 static inline void kl_mkdir_p(const char *path) {
     if (!path || !*path) return;
-    char tmp[PATH_MAX];
-    int n = snprintf(tmp, sizeof tmp, "%s", path);
-    if (n < 0 || (size_t)n >= sizeof tmp) return;
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        mkdir(tmp, 0755);
-        *p = '/';
-    }
-    mkdir(tmp, 0755);
+    kl_dir_create_p(path, 0755, NULL, 0);
 }
 
 // Back a byte cut off a UTF-8 continuation byte so a slice never ends inside

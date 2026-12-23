@@ -299,13 +299,10 @@ int chatc_load_from(ChatConfig *c, const ChatConfig *base) {
 static int mkparents(const char *path) {
     char tmp[1024];
     snprintf(tmp, sizeof tmp, "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        if (mkdir(tmp, 0755) && errno != EEXIST) return -1;
-        *p = '/';
-    }
-    return 0;
+    char *slash = strrchr(tmp, '/');
+    if (!slash || slash == tmp) return 0;
+    *slash = 0;
+    return kl_dir_create_p(tmp, 0755, NULL, 0);
 }
 
 static int chatc_write_body(FILE *f, void *ctx) {

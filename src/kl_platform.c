@@ -8,6 +8,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <direct.h>
 #include <io.h>
 #include <process.h>
 #else
@@ -15,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <limits.h>
 #endif
@@ -369,6 +371,66 @@ int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
         return -1;
     }
 #endif
+    free(tmp);
+    return 0;
+}
+
+static int dir_is_directory(const char *path) {
+#if defined(_WIN32)
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+int kl_dir_create_p(const char *path, int mode, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "empty directory path");
+        return -1;
+    }
+    char *tmp = strdup(path);
+    if (!tmp) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    size_t len = strlen(tmp);
+    while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\'))
+        tmp[--len] = 0;
+    size_t start = 0;
+#if defined(_WIN32)
+    if (len >= 2 && tmp[1] == ':') start = 2;
+    if (len >= 3 && (tmp[2] == '/' || tmp[2] == '\\')) start = 3;
+#endif
+    for (char *p = tmp + start; ; p++) {
+        int sep = *p == '/' || *p == '\\';
+        if (*p && !sep) continue;
+        char saved = *p;
+        *p = 0;
+        if (tmp[0] && !dir_is_directory(tmp)) {
+#if defined(_WIN32)
+            int rc = _mkdir(tmp);
+#else
+            int rc = mkdir(tmp, (mode_t)mode);
+#endif
+            if (rc != 0 && errno != EEXIST) {
+                int e = errno;
+                if (err && cap) snprintf(err, cap, "create %s: %s", tmp,
+                                         strerror(e));
+                free(tmp);
+                return -1;
+            }
+            if (!dir_is_directory(tmp)) {
+                if (err && cap) snprintf(err, cap, "%s exists and is not a directory", tmp);
+                free(tmp);
+                return -1;
+            }
+        }
+        *p = saved;
+        if (saved == 0) break;
+    }
     free(tmp);
     return 0;
 }

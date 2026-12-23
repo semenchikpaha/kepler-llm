@@ -227,19 +227,7 @@ static char *mem_dir(void) {
 }
 
 static int mem_mkdir_p(const char *dir) {
-    if (!dir || !*dir || strlen(dir) >= PATH_MAX) return -1;
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof tmp, "%s", dir);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
-        *p = '/';
-    }
-    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
-    struct stat st;
-    if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
-    return 0;
+    return kl_dir_create_p(dir, 0700, NULL, 0);
 }
 
 static int json_nonneg_ll(KlJsonCur v, long long *out) {

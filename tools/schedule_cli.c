@@ -2,6 +2,7 @@
 // the foreground `kepler daemon` loop over the local reminder store.
 #define _POSIX_C_SOURCE 200809L
 
+#include "kl_platform.h"
 #include "schedule_cli.h"
 #include "schedule_speak.h"
 #include "planner_serve.h"
@@ -482,30 +483,12 @@ static int cmd_path(int argc, char **argv, int json) {
 // render a self-contained HTML dashboard from the schedule and queue stores.
 static int mkdir_parents(const char *path) {
     if (!path || !strchr(path, '/')) return 0;
-    char *dir = strdup(path);
-    if (!dir) return -1;
+    char dir[1024];
+    if (snprintf(dir, sizeof dir, "%s", path) >= (int)sizeof dir) return -1;
     char *slash = strrchr(dir, '/');
-    if (slash == dir) { free(dir); return 0; }
+    if (!slash || slash == dir) return 0;
     *slash = 0;
-    for (char *p = dir + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
-            int e = errno;
-            free(dir);
-            errno = e;
-            return -1;
-        }
-        *p = '/';
-    }
-    if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
-        int e = errno;
-        free(dir);
-        errno = e;
-        return -1;
-    }
-    free(dir);
-    return 0;
+    return kl_dir_create_p(dir, 0700, NULL, 0);
 }
 
 static int write_planner_file(const char *path, const char *data, size_t len) {

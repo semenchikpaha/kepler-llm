@@ -7,6 +7,7 @@
 // voice capture feeds the same ask queue. All state lives in the Chat and in
 // the append-only journal; nothing extra is persisted here.
 #define _GNU_SOURCE
+#include "kl_platform.h"
 #include "chat_internal.h"
 #include "chatd_proto.h"
 #include "clocksub.h"
@@ -78,17 +79,7 @@ static long long chatd_watchdog_half_ms(void) {
 }
 
 static int mkdir_path_0700(const char *path) {
-    char tmp[PATH_MAX];
-    int n = snprintf(tmp, sizeof tmp, "%s", path ? path : "");
-    if (n < 0 || (size_t)n >= sizeof tmp) return -1;
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
-        *p = '/';
-    }
-    if (*tmp && mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
-    return 0;
+    return kl_dir_create_p(path, 0700, NULL, 0);
 }
 
 static int mkdir_parent_0700(const char *file) {

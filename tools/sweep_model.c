@@ -23,17 +23,7 @@ typedef struct { qfmt_t f; int M, K; } Shape;
 typedef struct { qfmt_t f; int M, K, R, W; double ms; } Best;
 
 static int mkdir_p(const char *dir) {
-    char tmp[1024];
-    if (!dir || !*dir || strlen(dir) >= sizeof tmp) return -1;
-    snprintf(tmp, sizeof tmp, "%s", dir);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        if (mkdir(tmp, 0755) && errno != EEXIST) return -1;
-        *p = '/';
-    }
-    if (mkdir(tmp, 0755) && errno != EEXIST) return -1;
-    return 0;
+    return kl_dir_create_p(dir, 0755, NULL, 0);
 }
 
 static void json_puts(FILE *f, const char *s) {

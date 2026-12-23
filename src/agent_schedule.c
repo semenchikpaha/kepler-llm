@@ -9,6 +9,7 @@
 // that slept through several occurrences fires once and records how many
 // were collapsed. Store mutations take an exclusive flock so the daemon and
 // CLI/agent edits cannot drop each other's changes.
+#include "kl_platform.h"
 #include "agent_tools_internal.h"
 #include "kl_json.h"
 #include "kl_util.h"
@@ -898,19 +899,7 @@ static char *sched_dir(void) {
 }
 
 static int sched_mkdir_p(const char *dir) {
-    if (!dir || !*dir || strlen(dir) >= PATH_MAX) return -1;
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof tmp, "%s", dir);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
-        *p = '/';
-    }
-    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
-    struct stat st;
-    if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
-    return 0;
+    return kl_dir_create_p(dir, 0700, NULL, 0);
 }
 
 static int sched_read_file(const char *dir, const char *name, size_t max,

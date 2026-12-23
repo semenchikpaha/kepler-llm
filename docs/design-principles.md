@@ -120,8 +120,9 @@ capabilities, а не на россыпь проверок `sm` по коду.
   потоки, процессы и сокеты. Публичные контракты не используют POSIX-типы.
   Шов — `include/kl_platform.h` (`kl_platform_name`,
   `kl_platform_app_dir`, `kl_platform_tmp_dir`, `kl_platform_self_exe`,
-  правила абсолютных путей и разделителя списка, `kl_file_lock/unlock`
-  поверх `flock`/`LockFileEx`, `kl_write_file_atomic` (tmp+fsync+rename/
+  правила абсолютных путей и разделителя списка, `kl_dir_create_p`
+  (mkdir -p с проверкой компонентов), `kl_file_lock/unlock` поверх
+  `flock`/`LockFileEx`, `kl_write_file_atomic` (tmp+fsync+rename/
   `MoveFileEx`), а также `kl_dl_open/sym/close/suffix` поверх
   `dlopen`/`LoadLibraryA`): им уже пользуются
   autotune-кэш, поиск overlay-профилей, `kepler debug paths`, загрузка

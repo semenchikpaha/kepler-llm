@@ -272,12 +272,12 @@ int kc_load_default(KeplerConfig *c) {
 }
 
 static void mkdir_parents(const char *path) {
-    char tmp[600];
+    char tmp[1024];
     snprintf(tmp, sizeof tmp, "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0; mkdir(tmp, 0755); *p = '/';
-    }
+    char *slash = strrchr(tmp, '/');
+    if (!slash || slash == tmp) return;
+    *slash = 0;
+    kl_dir_create_p(tmp, 0755, NULL, 0);
 }
 
 static int kc_write_body(FILE *f, void *ctx) {
