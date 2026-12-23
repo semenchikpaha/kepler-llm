@@ -54,22 +54,28 @@ static void asr_env(const ChatConfig *cfg) {
 static char *asr_run(const char *cmd, const char *suffix) {
     char line[4096];
     snprintf(line, sizeof line, "%s %s", cmd, suffix);
-    FILE *p = popen(line, "r");
-    char *out = NULL;
-    size_t n = 0;
-    if (p) {
-        char buf[1024];
-        size_t r;
-        while ((r = fread(buf, 1, sizeof buf, p)) > 0) {
-            char *np = realloc(out, n + r + 1);
-            if (!np) break;
-            out = np;
-            memcpy(out + n, buf, r);
-            n += r;
-        }
-        pclose(p);
+    const char *av[] = { "/bin/sh", "-c", line, NULL };
+    KlProcessSpec spec = { 0 };
+    spec.argv = av;
+    spec.timeout_ms = 120000;
+    spec.max_output = 256 * 1024;
+    spec.process_group = 1;
+    spec.discard_stderr = 1;
+    KlProcessResult res = { 0 };
+    char perr[128] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) return NULL;
+    if (res.cancelled || res.timed_out || res.term_signal || res.exit_code != 0) {
+        kl_process_result_free(&res);
+        return NULL;
     }
-    if (!out) return NULL;
+    if (!res.out || !res.out_len) {
+        kl_process_result_free(&res);
+        return NULL;
+    }
+    char *out = res.out;
+    res.out = NULL;
+    kl_process_result_free(&res);
+    size_t n = strlen(out);
     while (n && (out[n - 1] == '\n' || out[n - 1] == '\r' ||
                  out[n - 1] == ' ' || out[n - 1] == '\t'))
         out[--n] = 0;
@@ -934,5 +940,16 @@ int chat_voice_asr_pull(const ChatConfig *cfg, const char *model) {
     asr_env(cfg);
     char line[4096];
     snprintf(line, sizeof line, "%s %s", cmd, arg);
-    return system(line) == 0 ? 0 : 1;
+    const char *av[] = { "/bin/sh", "-c", line, NULL };
+    KlProcessSpec spec = { 0 };
+    spec.argv = av;
+    spec.process_group = 1;
+    spec.inherit_stdio = 1;
+    KlProcessResult res = { 0 };
+    char perr[128] = "";
+    int rc = kl_process_run_capture(&spec, &res, perr, sizeof perr);
+    int ok = rc == 0 && !res.cancelled && !res.timed_out && !res.term_signal &&
+             res.exit_code == 0;
+    kl_process_result_free(&res);
+    return ok ? 0 : 1;
 }
