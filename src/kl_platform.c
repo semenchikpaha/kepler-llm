@@ -8,6 +8,8 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <io.h>
+#include <process.h>
 #else
 #include <dlfcn.h>
 #include <errno.h>
@@ -305,4 +307,68 @@ void kl_file_unlock(void *lock) {
     close(*tok);
     free(tok);
 #endif
+}
+
+int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
+                         char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path || !write) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid atomic-write argument");
+        return -1;
+    }
+    static unsigned counter;
+#if defined(_WIN32)
+    unsigned long pid = (unsigned long)_getpid();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    unsigned seq = ++counter;
+    size_t plen = strlen(path);
+    size_t tcap = plen + 48;
+    char *tmp = malloc(tcap);
+    if (!tmp) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    snprintf(tmp, tcap, "%s.tmp.%lu.%u", path, pid, seq);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        if (err && cap) snprintf(err, cap, "open %s: %s", tmp,
+                                 strerror(errno));
+        free(tmp);
+        return -1;
+    }
+    int bad = write(f, ctx) != 0;
+    if (fflush(f) != 0 || ferror(f)) bad = 1;
+#if defined(_WIN32)
+    if (!bad && _commit(_fileno(f)) != 0) bad = 1;
+#else
+    if (!bad && fsync(fileno(f)) != 0) bad = 1;
+#endif
+    if (fclose(f) != 0) bad = 1;
+    if (bad) {
+        if (err && cap) snprintf(err, cap, "write %s failed", tmp);
+        unlink(tmp);
+        free(tmp);
+        return -1;
+    }
+#if defined(_WIN32)
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+        if (err && cap) snprintf(err, cap, "replace %s failed: %lu", path,
+                                 (unsigned long)GetLastError());
+        DeleteFileA(tmp);
+        free(tmp);
+        return -1;
+    }
+#else
+    if (rename(tmp, path) != 0) {
+        if (err && cap) snprintf(err, cap, "replace %s: %s", path,
+                                 strerror(errno));
+        unlink(tmp);
+        free(tmp);
+        return -1;
+    }
+#endif
+    free(tmp);
+    return 0;
 }

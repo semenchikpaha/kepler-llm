@@ -10,6 +10,7 @@
 #define KLLM_KL_PLATFORM_H
 
 #include <stddef.h>
+#include <stdio.h>
 
 // "windows", "linux", "macos" or "unknown".
 const char *kl_platform_name(void);
@@ -68,5 +69,15 @@ const char *kl_dl_suffix(void);
 void *kl_file_lock(const char *path, int exclusive, int nonblock,
                    char *err, size_t cap);
 void kl_file_unlock(void *lock);
+
+// ---- atomic file replacement ----------------------------------------------
+// Writes a sibling temporary file, flushes/fsyncs it and renames it over
+// `path`, so readers never see a partial file. The callback returns 0 on
+// success; a non-zero result or any I/O failure removes the temporary file
+// and leaves the old `path` untouched. Parent directories are the caller's
+// responsibility. Returns 0 on success, -1 on failure (err filled when set).
+typedef int (*KlAtomicWriteFn)(FILE *f, void *ctx);
+int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
+                         char *err, size_t cap);
 
 #endif

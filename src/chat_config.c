@@ -1,6 +1,7 @@
 // chat_config.c — layered settings for the terminal chat (frontend code).
 #include "chat_config.h"
 #include "kl_util.h"
+#include "kl_platform.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdint.h>
@@ -307,15 +308,8 @@ static int mkparents(const char *path) {
     return 0;
 }
 
-int chatc_save(const ChatConfig *c) {
-    char path[1024];
-    if (!c || chatc_user_path(path, sizeof path)) return -1;
-    if (mkparents(path)) return -1;
-
-    char tmp[1100];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return -1;
+static int chatc_write_body(FILE *f, void *ctx) {
+    const ChatConfig *c = ctx;
     int bad = 0;
     bad |= fprintf(f, "# kepler chat settings v2 — written by /settings and /set\n") < 0;
     if (c->model[0]) bad |= fprintf(f, "model %s\n", c->model) < 0;
@@ -366,10 +360,17 @@ int chatc_save(const ChatConfig *c) {
         bad |= fprintf(f, "policy %s %s %s\n", r->tool, r->resource,
                        tool_policy_effect_name((ToolPolicyEffect)r->effect)) < 0;
     }
-    if (fflush(f) || ferror(f)) bad = 1;
-    if (fclose(f)) bad = 1;
-    if (bad) { unlink(tmp); return -1; }
-    if (rename(tmp, path)) { unlink(tmp); return -1; }
+    return bad ? -1 : 0;
+}
+
+int chatc_save(const ChatConfig *c) {
+    char path[1024];
+    if (!c || chatc_user_path(path, sizeof path)) return -1;
+    if (mkparents(path)) return -1;
+    char err[256];
+    if (kl_write_file_atomic(path, chatc_write_body, (void *)c,
+                             err, sizeof err) != 0)
+        return -1;
     return 0;
 }
 

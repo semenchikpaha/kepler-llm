@@ -14,6 +14,17 @@ static void check(int ok, const char *what) {
     if (!ok) fails++;
 }
 
+static int atomic_ok(FILE *f, void *ctx) {
+    const char *s = ctx;
+    return fputs(s, f) < 0 ? -1 : 0;
+}
+
+static int atomic_fail(FILE *f, void *ctx) {
+    (void)ctx;
+    fputs("partial", f);
+    return -1;
+}
+
 int main(void) {
     const char *name = kl_platform_name();
     check(name && (!strcmp(name, "linux") || !strcmp(name, "windows") ||
@@ -165,6 +176,39 @@ int main(void) {
     check(kl_file_lock("", 1, 1, lerr, sizeof lerr) == NULL && lerr[0],
           "empty lock path fails with a concrete error");
     kl_file_unlock(NULL);
+
+    // Atomic replacement: success, overwrite, and a failed writer preserving
+    // the previous contents.
+    char apath[256];
+    snprintf(apath, sizeof apath, "/tmp/kepler-atomic-test-%ld.txt",
+             (long)getpid());
+    unlink(apath);
+    char aerr[256] = "";
+    check(kl_write_file_atomic(apath, atomic_ok, (void *)"hello", aerr,
+                               sizeof aerr) == 0,
+          "atomic write creates a new file");
+    char abuf[128] = "";
+    FILE *af = fopen(apath, "rb");
+    if (af) { size_t n = fread(abuf, 1, sizeof abuf - 1, af); abuf[n] = 0; fclose(af); }
+    check(!strcmp(abuf, "hello"), "atomic write stores the full content");
+    check(kl_write_file_atomic(apath, atomic_ok, (void *)"world!", aerr,
+                               sizeof aerr) == 0,
+          "atomic write replaces an existing file");
+    abuf[0] = 0;
+    af = fopen(apath, "rb");
+    if (af) { size_t n = fread(abuf, 1, sizeof abuf - 1, af); abuf[n] = 0; fclose(af); }
+    check(!strcmp(abuf, "world!"), "replacement content is visible whole");
+    check(kl_write_file_atomic(apath, atomic_fail, NULL, aerr,
+                               sizeof aerr) != 0 && aerr[0],
+          "failed writer reports an error");
+    abuf[0] = 0;
+    af = fopen(apath, "rb");
+    if (af) { size_t n = fread(abuf, 1, sizeof abuf - 1, af); abuf[n] = 0; fclose(af); }
+    check(!strcmp(abuf, "world!"), "failed writer leaves the old file intact");
+    check(kl_write_file_atomic("", atomic_ok, NULL, aerr, sizeof aerr) == -1 &&
+          kl_write_file_atomic(apath, NULL, NULL, aerr, sizeof aerr) == -1,
+          "atomic write rejects bad arguments");
+    unlink(apath);
 
     if (old_xdg[0]) setenv("XDG_DATA_HOME", old_xdg, 1);
     if (old_home[0]) setenv("HOME", old_home, 1);
