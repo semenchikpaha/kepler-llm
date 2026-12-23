@@ -92,7 +92,7 @@ static void help(FILE *f) {
 "  ask    TEXT...            one prompt through the running chatd service\n"
 "  planner [--month YYYY-MM] [--out FILE] [--open]  visual HTML dashboard\n"
 "  planner --serve [--port N]             interactive loopback planner UI\n"
-"  debug  paths|config|agents  resolved paths, effective config, agent modes\n"
+"  debug  paths|config|agents|tuning|formats  resolved paths/config, modes, GPU tuning, format contracts\n"
 "  ps                       what is running: engine, servers, model slots\n"
 "  stop   [name|all|engine] stop one model, the engine, or everything\n"
 "  config [show|init|set k v|path]\n"

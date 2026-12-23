@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "debug_cli.h"
 #include "gpu.h"
+#include "format_contracts.h"
 #include "kl_util.h"
 #include "session_log.h"
 #include <stdio.h>
@@ -312,12 +313,94 @@ static int cmd_tuning(int json) {
     return 0;
 }
 
+static void format_flags_json(FILE *f, unsigned flags) {
+    static const struct { unsigned bit; const char *name; } names[] = {
+        { KLLM_FMT_F_CPU_REF, "cpu_ref" },
+        { KLLM_FMT_F_GPU_KERNEL, "gpu_kernel" },
+        { KLLM_FMT_F_PACKED, "packed" },
+        { KLLM_FMT_F_HAS_MIN, "has_min" },
+        { KLLM_FMT_F_BLOCKED, "blocked" },
+    };
+    fputc('[', f);
+    int first = 1;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        if (!(flags & names[i].bit)) continue;
+        if (!first) fputc(',', f);
+        json_str(f, names[i].name);
+        first = 0;
+    }
+    fputc(']', f);
+}
+
+static void format_flags_text(char *out, size_t cap, unsigned flags) {
+    static const struct { unsigned bit; const char *name; } names[] = {
+        { KLLM_FMT_F_CPU_REF, "cpu_ref" },
+        { KLLM_FMT_F_GPU_KERNEL, "gpu_kernel" },
+        { KLLM_FMT_F_PACKED, "packed" },
+        { KLLM_FMT_F_HAS_MIN, "has_min" },
+        { KLLM_FMT_F_BLOCKED, "blocked" },
+    };
+    size_t n = 0;
+    out[0] = 0;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        if (!(flags & names[i].bit)) continue;
+        int w = snprintf(out + n, n < cap ? cap - n : 0, "%s%s",
+                         n ? "," : "", names[i].name);
+        if (w > 0) n += (size_t)w;
+    }
+}
+
+static int cmd_formats(int json) {
+    int n = kllm_format_count();
+    if (json) {
+        fputs("{\"formats\":[", stdout);
+        for (int i = 0; i < n; i++) {
+            const KllmFormatInfo *f = kllm_format_at(i);
+            if (!f) continue;
+            if (i) fputc(',', stdout);
+            fputs("{\"id\":", stdout);
+            json_str(stdout, f->id);
+            fputs(",\"kind\":", stdout);
+            json_str(stdout, kllm_format_kind_name(f->kind));
+            printf(",\"code\":%d,\"ggml_type\":%d,\"block_vals\":%d,"
+                   "\"block_bytes\":%d,\"internal_block_vals\":%d,"
+                   "\"internal_block_bytes\":%d,\"scale_bytes\":%d,"
+                   "\"flags\":",
+                   f->code, f->ggml_type, f->block_vals, f->block_bytes,
+                   f->internal_block_vals, f->internal_block_bytes,
+                   f->scale_bytes);
+            format_flags_json(stdout, f->flags);
+            fputs(",\"note\":", stdout);
+            json_str(stdout, f->note);
+            fputc('}', stdout);
+        }
+        fputs("]}\n", stdout);
+        return 0;
+    }
+    for (int kind = 0; kind < KLLM_FMT_KIND_N; kind++) {
+        printf("%s formats:\n", kllm_format_kind_name((KllmFormatKind)kind));
+        for (int i = 0; i < n; i++) {
+            const KllmFormatInfo *f = kllm_format_at(i);
+            if (!f || f->kind != (KllmFormatKind)kind) continue;
+            char flags[128];
+            format_flags_text(flags, sizeof flags, f->flags);
+            printf("  %-8s code=%-2d ggml=%-3d block=%d/%dB internal=%d/%dB "
+                   "scale=%dB flags=%s  %s\n",
+                   f->id, f->code, f->ggml_type, f->block_vals, f->block_bytes,
+                   f->internal_block_vals, f->internal_block_bytes,
+                   f->scale_bytes, flags, f->note);
+        }
+    }
+    return 0;
+}
+
 int debug_cmd(int argc, char **argv, const KeplerConfig *c, int json) {
     const char *sub = argc > 0 ? argv[0] : "paths";
     if (!strcmp(sub, "paths") || !strcmp(sub, "path")) return cmd_paths(c, json);
     if (!strcmp(sub, "config") || !strcmp(sub, "cfg")) return cmd_config(c, json);
     if (!strcmp(sub, "agents") || !strcmp(sub, "agent")) return cmd_agents(json);
     if (!strcmp(sub, "tuning") || !strcmp(sub, "gpu")) return cmd_tuning(json);
-    fprintf(stderr, "usage: kepler debug paths|config|agents|tuning [--json]\n");
+    if (!strcmp(sub, "formats") || !strcmp(sub, "format")) return cmd_formats(json);
+    fprintf(stderr, "usage: kepler debug paths|config|agents|tuning|formats [--json]\n");
     return 1;
 }

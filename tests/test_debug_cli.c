@@ -125,6 +125,26 @@ int main(void) {
        "debug tuning prints a plain summary");
     free(out);
 
+    snprintf(cmd, sizeof cmd, "%s debug formats --json", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && out[0] == '{' &&
+       strstr(out, "\"formats\":") && strstr(out, "\"id\":\"Q4_K\"") &&
+       strstr(out, "\"kind\":\"weight\"") &&
+       strstr(out, "\"kind\":\"activation\"") &&
+       strstr(out, "\"id\":\"q8_K256\"") &&
+       strstr(out, "\"kind\":\"kv\"") &&
+       strstr(out, "\"id\":\"q6_0\""),
+       "debug formats --json lists weight, activation and KV contracts");
+    free(out);
+
+    snprintf(cmd, sizeof cmd, "%s debug formats", bin);
+    out = run(cmd, &rc);
+    ok(rc == 0 && out && strstr(out, "weight formats:") &&
+       strstr(out, "activation formats:") && strstr(out, "kv formats:") &&
+       strstr(out, "Q4_K") && strstr(out, "q8_K256") && strstr(out, "q6_0"),
+       "debug formats prints a plain table");
+    free(out);
+
     snprintf(cmd, sizeof cmd, "%s debug nonsense", bin);
     out = run(cmd, &rc);
     ok(rc != 0, "debug rejects an unknown subcommand");
