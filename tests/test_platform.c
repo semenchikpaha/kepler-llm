@@ -141,6 +141,31 @@ int main(void) {
 #endif
     kl_dl_close(NULL);
 
+    // Advisory whole-file locks: one exclusive holder, wait/fail semantics.
+    char lockpath[256];
+    snprintf(lockpath, sizeof lockpath, "/tmp/kepler-lock-test-%ld.lock",
+             (long)getpid());
+    unlink(lockpath);
+    char lerr[256] = "";
+    void *lk = kl_file_lock(lockpath, 1, 0, lerr, sizeof lerr);
+    check(lk != NULL, "file lock creates and acquires a lock file");
+    char lerr2[256] = "";
+    void *lk2 = kl_file_lock(lockpath, 1, 1, lerr2, sizeof lerr2);
+    check(lk2 == NULL && lerr2[0] && strstr(lerr2, "locked"),
+          "second non-blocking exclusive lock reports the holder");
+    if (lk2) kl_file_unlock(lk2);
+    kl_file_unlock(lk);
+    lk = kl_file_lock(lockpath, 1, 1, lerr, sizeof lerr);
+    check(lk != NULL, "lock is released after unlock");
+    kl_file_unlock(lk);
+    lk = kl_file_lock(lockpath, 0, 1, lerr, sizeof lerr);
+    check(lk != NULL, "shared lock succeeds when uncontended");
+    kl_file_unlock(lk);
+    unlink(lockpath);
+    check(kl_file_lock("", 1, 1, lerr, sizeof lerr) == NULL && lerr[0],
+          "empty lock path fails with a concrete error");
+    kl_file_unlock(NULL);
+
     if (old_xdg[0]) setenv("XDG_DATA_HOME", old_xdg, 1);
     if (old_home[0]) setenv("HOME", old_home, 1);
 

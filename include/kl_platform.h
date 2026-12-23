@@ -60,4 +60,13 @@ const char *kl_dl_error(void);
 // Shared-library suffix for this platform: ".so", ".dll" or ".dylib".
 const char *kl_dl_suffix(void);
 
+// ---- advisory file locks --------------------------------------------------
+// Whole-file advisory lock used by single-writer state (autotune cache,
+// schedules, queues, journals). Opens/creates `path` and locks it. Returns an
+// opaque token, or NULL on failure with a concrete reason in err.
+// `exclusive` selects write vs read lock; `nonblock` fails instead of waiting.
+void *kl_file_lock(const char *path, int exclusive, int nonblock,
+                   char *err, size_t cap);
+void kl_file_unlock(void *lock);
+
 #endif

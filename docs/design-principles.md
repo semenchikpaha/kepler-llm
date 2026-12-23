@@ -113,8 +113,9 @@ capabilities, а не на россыпь проверок `sm` по коду.
   потоки, процессы и сокеты. Публичные контракты не используют POSIX-типы.
   Шов — `include/kl_platform.h` (`kl_platform_name`,
   `kl_platform_app_dir`, `kl_platform_tmp_dir`, `kl_platform_self_exe`,
-  правила абсолютных путей и разделителя списка, а также `kl_dl_open/sym/
-  close/suffix` поверх `dlopen`/`LoadLibraryA`): им уже пользуются
+  правила абсолютных путей и разделителя списка, `kl_file_lock/unlock`
+  поверх `flock`/`LockFileEx`, а также `kl_dl_open/sym/close/suffix` поверх
+  `dlopen`/`LoadLibraryA`): им уже пользуются
   autotune-кэш, поиск overlay-профилей, `kepler debug paths`, загрузка
   CUDA-драйвера и memory-плагинов. Новые холодные вызовы не должны
   заводить собственные `getenv("HOME")`/`readlink("/proc/self/exe")`/

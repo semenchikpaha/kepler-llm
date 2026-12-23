@@ -10,6 +10,9 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #include <limits.h>
 #endif
@@ -219,5 +222,87 @@ const char *kl_dl_suffix(void) {
     return ".dylib";
 #else
     return ".so";
+#endif
+}
+
+void *kl_file_lock(const char *path, int exclusive, int nonblock,
+                   char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "empty lock path");
+        return NULL;
+    }
+#if defined(_WIN32)
+    HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err && cap) snprintf(err, cap, "open %s failed: %lu", path,
+                                 (unsigned long)GetLastError());
+        return NULL;
+    }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0) |
+                  (nonblock ? LOCKFILE_FAIL_IMMEDIATELY : 0);
+    if (!LockFileEx(h, flags, 0, MAXDWORD, MAXDWORD, &ov)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        if (err && cap) {
+            if (nonblock && (e == ERROR_LOCK_VIOLATION ||
+                             e == ERROR_SHARING_VIOLATION))
+                snprintf(err, cap, "%s is locked by another process", path);
+            else
+                snprintf(err, cap, "lock %s failed: %lu", path,
+                         (unsigned long)e);
+        }
+        return NULL;
+    }
+    return (void *)h;
+#else
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (err && cap) snprintf(err, cap, "open %s: %s", path,
+                                 strerror(errno));
+        return NULL;
+    }
+    int op = (exclusive ? LOCK_EX : LOCK_SH) | (nonblock ? LOCK_NB : 0);
+    for (;;) {
+        if (flock(fd, op) == 0) break;
+        if (errno == EINTR) continue;
+        int e = errno;
+        close(fd);
+        if (err && cap) {
+            if (nonblock && (e == EWOULDBLOCK || e == EAGAIN))
+                snprintf(err, cap, "%s is locked by another process", path);
+            else
+                snprintf(err, cap, "lock %s: %s", path, strerror(e));
+        }
+        return NULL;
+    }
+    int *tok = malloc(sizeof *tok);
+    if (!tok) {
+        flock(fd, LOCK_UN);
+        close(fd);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
+    *tok = fd;
+    return tok;
+#endif
+}
+
+void kl_file_unlock(void *lock) {
+    if (!lock) return;
+#if defined(_WIN32)
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    UnlockFileEx((HANDLE)lock, 0, MAXDWORD, MAXDWORD, &ov);
+    CloseHandle((HANDLE)lock);
+#else
+    int *tok = lock;
+    flock(*tok, LOCK_UN);
+    close(*tok);
+    free(tok);
 #endif
 }

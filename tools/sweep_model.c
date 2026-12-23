@@ -3,6 +3,7 @@
 // synthetic matrix.
 #include "model.h"
 #include "gpu.h"
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,13 +71,13 @@ static int write_cache(const Best *best, int nb) {
     // new JSON is renamed over the old one only after a clean flush.
     char lockpath[1100];
     snprintf(lockpath, sizeof lockpath, "%s.lock", path);
-    int lockfd = open(lockpath, O_CREAT | O_RDWR, 0644);
-    if (lockfd < 0) { perror(lockpath); return -1; }
-    if (flock(lockfd, LOCK_EX)) { perror("flock autotune cache"); close(lockfd); return -1; }
+    char lerr[256];
+    void *lock = kl_file_lock(lockpath, 1, 0, lerr, sizeof lerr);
+    if (!lock) { fprintf(stderr, "autotune cache lock: %s\n", lerr); return -1; }
     char tmp[1100];
     snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
     FILE *f = fopen(tmp, "wb");
-    if (!f) { perror(tmp); flock(lockfd, LOCK_UN); close(lockfd); return -1; }
+    if (!f) { perror(tmp); kl_file_unlock(lock); return -1; }
     fprintf(f, "{\n  \"schema\": %d,\n  \"platform\": ", id.schema);
     json_puts(f, id.platform);
     fprintf(f, ",\n  \"gpu\": ");
@@ -99,12 +100,10 @@ static int write_cache(const Best *best, int nb) {
     if (bad || rename(tmp, path)) {
         perror("write autotune cache");
         unlink(tmp);
-        flock(lockfd, LOCK_UN);
-        close(lockfd);
+        kl_file_unlock(lock);
         return -1;
     }
-    flock(lockfd, LOCK_UN);
-    close(lockfd);
+    kl_file_unlock(lock);
     printf("autotune cache: %d rule(s) -> %s\n", nb, path);
     return 0;
 }
