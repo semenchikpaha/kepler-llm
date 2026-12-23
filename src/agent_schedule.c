@@ -19,15 +19,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1557,60 +1554,48 @@ static int sched_notify(const char *title, const char *message, char *err,
         if (err) snprintf(err, errcap, "notify-send is not installed or not on PATH");
         return 1;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        if (err) snprintf(err, errcap, "fork failed: %s", strerror(errno));
+    const char *av[] = { "notify-send", "--app-name=Kepler", "--",
+                         title, message, NULL };
+    KlProcessSpec spec = { 0 };
+    spec.argv = av;
+    spec.timeout_ms = 2000;
+    spec.max_output = 1;
+    spec.process_group = 1;
+    spec.discard_stderr = 1;
+    KlProcessResult res;
+    char perr[128] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) {
+        if (err) snprintf(err, errcap, "notify-send failed: %s",
+                          perr[0] ? perr : "cannot start");
         return 2;
     }
-    if (pid == 0) {
-        setpgid(0, 0);
-        int dn = open("/dev/null", O_RDWR);
-        if (dn >= 0) {
-            dup2(dn, STDIN_FILENO);
-            dup2(dn, STDOUT_FILENO);
-            dup2(dn, STDERR_FILENO);
-            close(dn);
-        }
-        char *av[] = { "notify-send", "--app-name=Kepler", "--",
-                       (char *)title, (char *)message, NULL };
-        execvp(av[0], av);
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    long deadline = kl_mono_ms() + 2000;
-    int status = 0, done = 0, timed_out = 0;
-    for (;;) {
-        pid_t w = waitpid(pid, &status, WNOHANG);
-        if (w == pid) { done = 1; break; }
-        if (w < 0 && errno != EINTR) break;
-        if (kl_mono_ms() >= deadline) { timed_out = 1; break; }
-        poll(NULL, 0, 10);
-    }
-    if (!done) {
-        kill(-pid, SIGKILL);
-        kill(pid, SIGKILL);
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        if (timed_out) {
-            if (err) snprintf(err, errcap, "notify-send timed out");
-            return 2;
-        }
-        if (err) snprintf(err, errcap, "waitpid failed: %s", strerror(errno));
+    if (res.timed_out) {
+        kl_process_result_free(&res);
+        if (err) snprintf(err, errcap, "notify-send timed out");
         return 2;
     }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+    if (res.cancelled) {
+        kl_process_result_free(&res);
+        if (err) snprintf(err, errcap, "notify-send was interrupted");
+        return 2;
+    }
+    if (res.exit_code == 0) {
+        kl_process_result_free(&res);
+        return 0;
+    }
+    if (res.exit_code == 127) {
+        kl_process_result_free(&res);
         if (err) snprintf(err, errcap, "notify-send could not be executed");
         return 1;
     }
-    if (WIFEXITED(status)) {
-        if (err) snprintf(err, errcap, "notify-send exited with status %d",
-                          WEXITSTATUS(status));
-    } else if (WIFSIGNALED(status)) {
+    if (res.term_signal) {
         if (err) snprintf(err, errcap, "notify-send was killed by signal %d",
-                          WTERMSIG(status));
+                          res.term_signal);
     } else {
-        if (err) snprintf(err, errcap, "notify-send failed");
+        if (err) snprintf(err, errcap, "notify-send exited with status %d",
+                          res.exit_code);
     }
+    kl_process_result_free(&res);
     return 2;
 }
 
