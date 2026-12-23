@@ -1541,6 +1541,41 @@ static int win_drain_pipe(HANDLE rd, KlProcessResult *res, size_t maxout) {
     return got_any;
 }
 
+static HANDLE proc_stdin_temp(const KlProcessSpec *spec) {
+    if (!spec->stdin_data || spec->stdin_len == 0) return INVALID_HANDLE_VALUE;
+    char tmp[MAX_PATH], path[MAX_PATH];
+    DWORD tn = GetTempPathA((DWORD)sizeof tmp, tmp);
+    if (tn == 0 || tn >= sizeof tmp) return INVALID_HANDLE_VALUE;
+    if (!GetTempFileNameA(tmp, "klp", 0, path)) return INVALID_HANDLE_VALUE;
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                           &sa, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                           NULL);
+    DeleteFileA(path);
+    if (h == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    const char *p = (const char *)spec->stdin_data;
+    size_t off = 0;
+    while (off < spec->stdin_len) {
+        DWORD chunk = spec->stdin_len - off > 0x40000000u
+            ? 0x40000000u : (DWORD)(spec->stdin_len - off);
+        DWORD wrote = 0;
+        if (!WriteFile(h, p + off, chunk, &wrote, NULL) || wrote == 0) {
+            CloseHandle(h);
+            return INVALID_HANDLE_VALUE;
+        }
+        off += wrote;
+    }
+    if (SetFilePointer(h, 0, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) {
+        CloseHandle(h);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
 int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
                            char *err, size_t cap) {
     if (err && cap) err[0] = 0;
@@ -1624,6 +1659,16 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE stdinh = proc_stdin_temp(spec);
+    if (spec->stdin_data && spec->stdin_len &&
+        stdinh == INVALID_HANDLE_VALUE) {
+        if (err && cap) snprintf(err, cap, "%s",
+                                 "cannot create stdin temp file");
+        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+        CloseHandle(rd); CloseHandle(wr);
+        free(cmd); free(envblk);
+        return -1;
+    }
     HANDLE errnul = INVALID_HANDLE_VALUE;
     if (spec->discard_stderr)
         errnul = CreateFileA("NUL", GENERIC_WRITE,
@@ -1635,7 +1680,7 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     memset(&pi, 0, sizeof pi);
     si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = nul;
+    si.hStdInput = stdinh != INVALID_HANDLE_VALUE ? stdinh : nul;
     si.hStdOutput = wr;
     si.hStdError = errnul != INVALID_HANDLE_VALUE ? errnul : wr;
     DWORD flags = CREATE_NO_WINDOW |
@@ -1644,6 +1689,7 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
                              envblk, NULL, &si, &pi);
     DWORD ce = ok ? 0 : GetLastError();
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (stdinh != INVALID_HANDLE_VALUE) CloseHandle(stdinh);
     if (errnul != INVALID_HANDLE_VALUE) CloseHandle(errnul);
     CloseHandle(wr);
     free(cmd); free(envblk);
@@ -1887,6 +1933,24 @@ void kl_child_free(KlChild *child) {
 #else
 extern char **environ;
 
+static ssize_t proc_write_no_sigpipe(int fd, const void *buf, size_t n) {
+    sigset_t set, old, pend;
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    sigprocmask(SIG_BLOCK, &set, &old);
+    ssize_t w = write(fd, buf, n);
+    int e = errno;
+    sigpending(&pend);
+    if (sigismember(&pend, SIGPIPE)) {
+        struct timespec ts = { 0, 0 };
+        while (sigtimedwait(&set, NULL, &ts) < 0 && errno == EINTR) {}
+    }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    errno = e;
+    return w;
+}
+
+
 static char *proc_env_lookup(const char *const *list, const char *name,
                              size_t nlen, int *found) {
     *found = 0;
@@ -1979,6 +2043,7 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
         return -1;
     }
     int pfd[2] = { -1, -1 };
+    int inpipe[2] = { -1, -1 };
     if (!spec->inherit_stdio) {
         res->out = malloc(maxout + 1);
         if (!res->out) {
@@ -1998,12 +2063,24 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
             free(res->out); res->out = NULL;
             return -1;
         }
+        if (spec->stdin_data && spec->stdin_len && pipe(inpipe) != 0) {
+            if (err && cap) snprintf(err, cap, "pipe failed: %s", strerror(errno));
+            if (envp) {
+                for (char **e = envp; *e; e++) free(*e);
+                free(envp);
+            }
+            close(pfd[0]); close(pfd[1]);
+            free(res->out); res->out = NULL;
+            return -1;
+        }
     }
     pid_t pid = fork();
     if (pid < 0) {
         int e = errno;
         if (pfd[0] >= 0) close(pfd[0]);
         if (pfd[1] >= 0) close(pfd[1]);
+        if (inpipe[0] >= 0) close(inpipe[0]);
+        if (inpipe[1] >= 0) close(inpipe[1]);
         if (envp) {
             for (char **e2 = envp; *e2; e2++) free(*e2);
             free(envp);
@@ -2017,7 +2094,13 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
         if (!spec->inherit_stdio) {
             close(pfd[0]);
             int nullfd = open("/dev/null", O_RDWR);
-            if (nullfd >= 0) dup2(nullfd, STDIN_FILENO);
+            if (inpipe[0] >= 0) {
+                dup2(inpipe[0], STDIN_FILENO);
+                if (inpipe[0] > STDERR_FILENO) close(inpipe[0]);
+                if (inpipe[1] > STDERR_FILENO) close(inpipe[1]);
+            } else if (nullfd >= 0) {
+                dup2(nullfd, STDIN_FILENO);
+            }
             dup2(pfd[1], STDOUT_FILENO);
             if (spec->discard_stderr && nullfd >= 0)
                 dup2(nullfd, STDERR_FILENO);
@@ -2034,11 +2117,18 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     }
     if (spec->process_group) setpgid(pid, pid);
     int fd = -1;
+    int wfd = -1;
     if (!spec->inherit_stdio) {
         close(pfd[1]);
         fd = pfd[0];
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+        if (inpipe[0] >= 0) {
+            close(inpipe[0]);
+            wfd = inpipe[1];
+            fcntl(wfd, F_SETFL, fcntl(wfd, F_GETFL, 0) | O_NONBLOCK);
+        }
     }
+    size_t in_off = 0;
     int status = 0, done = 0, reaped = 0;
     long long deadline = spec->timeout_ms > 0
         ? platform_mono_ms() + spec->timeout_ms : 0;
@@ -2053,22 +2143,53 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
             if (left <= 0) { res->timed_out = 1; break; }
             if (left < wait) wait = (int)left;
         }
-        if (fd >= 0) {
-            struct pollfd p = { fd, POLLIN, 0 };
-            int pr = poll(&p, 1, wait);
-            if (pr > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
-                for (;;) {
-                    char buf[4096];
-                    ssize_t n = read(fd, buf, sizeof buf);
-                    if (n > 0) {
-                        capture_append(res, maxout, buf, (size_t)n);
-                        continue;
+        if (fd >= 0 || wfd >= 0) {
+            struct pollfd p[2];
+            int nf = 0, ri = -1, wi = -1;
+            if (fd >= 0) {
+                p[nf].fd = fd; p[nf].events = POLLIN; p[nf].revents = 0;
+                ri = nf++;
+            }
+            if (wfd >= 0) {
+                p[nf].fd = wfd; p[nf].events = POLLOUT; p[nf].revents = 0;
+                wi = nf++;
+            }
+            int pr = poll(p, (nfds_t)nf, wait);
+            if (pr > 0) {
+                if (wi >= 0 &&
+                    (p[wi].revents & (POLLOUT | POLLHUP | POLLERR | POLLNVAL))) {
+                    const char *data = (const char *)spec->stdin_data;
+                    while (in_off < spec->stdin_len) {
+                        ssize_t nw = proc_write_no_sigpipe(
+                            wfd, data + in_off, spec->stdin_len - in_off);
+                        if (nw > 0) { in_off += (size_t)nw; continue; }
+                        if (nw < 0 && errno == EINTR) continue;
+                        if (nw < 0 &&
+                            (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                        in_off = spec->stdin_len;
+                        break;
                     }
-                    if (n == 0) { close(fd); fd = -1; break; }
-                    if (errno == EINTR) continue;
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    close(fd); fd = -1;
-                    break;
+                    if (in_off >= spec->stdin_len ||
+                        (p[wi].revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                        close(wfd);
+                        wfd = -1;
+                    }
+                }
+                if (ri >= 0 &&
+                    (p[ri].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                    for (;;) {
+                        char buf[4096];
+                        ssize_t n = read(fd, buf, sizeof buf);
+                        if (n > 0) {
+                            capture_append(res, maxout, buf, (size_t)n);
+                            continue;
+                        }
+                        if (n == 0) { close(fd); fd = -1; break; }
+                        if (errno == EINTR) continue;
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                        close(fd); fd = -1;
+                        break;
+                    }
                 }
             }
         } else {
@@ -2076,6 +2197,7 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
             nanosleep(&ts, NULL);
         }
     }
+    if (wfd >= 0) close(wfd);
     if (res->timed_out || res->cancelled) {
         if (spec->process_group) kill(-pid, SIGKILL);
         else kill(pid, SIGKILL);

@@ -348,6 +348,45 @@ int main(void) {
         kl_process_result_free(&pr);
         ps.inherit_stdio = 0;
 
+        const char *av_stdin[] = { "/bin/sh", "-c", "tr a-z A-Z", NULL };
+        const char *sin = "hello stdin\n";
+        ps.argv = av_stdin;
+        ps.timeout_ms = 3000;
+        ps.stdin_data = sin;
+        ps.stdin_len = strlen(sin);
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.exit_code == 0 && pr.out &&
+              !strcmp(pr.out, "HELLO STDIN\n"),
+              "process capture feeds stdin to the child");
+        kl_process_result_free(&pr);
+
+        char big_in[140000];
+        for (size_t i = 0; i < sizeof big_in; i++) big_in[i] = (char)('a' + (i % 26));
+        const char *av_cat[] = { "/bin/cat", NULL };
+        ps.argv = av_cat;
+        ps.max_output = sizeof big_in + 1;
+        ps.stdin_data = big_in;
+        ps.stdin_len = sizeof big_in;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.exit_code == 0 && pr.out_len == sizeof big_in &&
+              !memcmp(pr.out, big_in, sizeof big_in),
+              "process capture writes large stdin without deadlocking");
+        kl_process_result_free(&pr);
+        ps.stdin_data = NULL;
+        ps.stdin_len = 0;
+        ps.max_output = 0;
+
+        const char *av_epipe[] = { "/bin/sh", "-c", "exit 0", NULL };
+        ps.argv = av_epipe;
+        ps.stdin_data = big_in;
+        ps.stdin_len = sizeof big_in;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.exit_code == 0,
+              "process capture ignores a closed stdin pipe");
+        kl_process_result_free(&pr);
+        ps.stdin_data = NULL;
+        ps.stdin_len = 0;
+
         const char *av_big[] = {
             "/bin/sh", "-c", "i=0; while [ $i -lt 50 ]; do printf 1234567890; i=$((i+1)); done",
             NULL

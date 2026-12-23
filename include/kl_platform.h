@@ -103,6 +103,9 @@ void kl_dir_list_free(KlDirList *list);
 // `out` (useful when stdout is data and stderr is diagnostics);
 // `inherit_stdio` leaves the child attached to the parent's stdio instead of
 // capturing it (`out` stays empty), for interactive download/progress tools.
+// `stdin_data`/`stdin_len` feed the child's standard input when output is
+// captured (ignored with inherit_stdio); writing never blocks on a full pipe
+// and never raises SIGPIPE if the child exits early.
 typedef struct {
     const char *const *argv;
     const char *const *env_set;
@@ -113,6 +116,8 @@ typedef struct {
     const volatile sig_atomic_t *cancel;
     int discard_stderr;
     int inherit_stdio;
+    const void *stdin_data;
+    size_t stdin_len;
 } KlProcessSpec;
 
 typedef struct {
