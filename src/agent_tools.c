@@ -2930,99 +2930,43 @@ static int tool_run_command(const char *args, char **out) {
     if (refuse_image_overwrite(cmd, out)) { free(cmd); return -1; }
     char *fixed = quote_cd_paths(cmd);
     if (fixed) { free(cmd); cmd = fixed; }
-    int pfd[2];
-    if (pipe(pfd)) {
+    const char *sh_argv[] = { "/bin/sh", "-c", cmd, NULL };
+    KlProcessSpec spec = { 0 };
+    spec.argv = sh_argv;
+    spec.timeout_ms = RUN_TIMEOUT_MS;
+    spec.max_output = RUN_MAX_BYTES;
+    spec.process_group = 1;
+    spec.cancel = agent_tools_interrupt_flag();
+    KlProcessResult res;
+    char perr[160] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) {
+        *out = kl_asprintf("ERROR: %s", perr[0] ? perr : "command failed to start");
         free(cmd);
-        *out = kl_asprintf("ERROR: pipe: %s", strerror(errno));
         return -1;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]); close(pfd[1]);
-        free(cmd);
-        *out = kl_asprintf("ERROR: fork: %s", strerror(errno));
-        return -1;
-    }
-    if (pid == 0) {
-        setpgid(0, 0);
-        dup2(pfd[1], STDOUT_FILENO);
-        dup2(pfd[1], STDERR_FILENO);
-        close(pfd[0]); close(pfd[1]);
-        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    close(pfd[1]);
     free(cmd);
-
-    Buf b = {0};
-    char tmp[4096];
-    long deadline = kllm_mono_ms() + RUN_TIMEOUT_MS;
-    int timed_out = 0, interrupted = 0;
-    for (;;) {
-        volatile sig_atomic_t *intr = agent_tools_interrupt_flag();
-        if (intr && *intr) { interrupted = 1; break; }
-        long left = deadline - kllm_mono_ms();
-        if (left <= 0) { timed_out = 1; break; }
-        struct pollfd p = { pfd[0], POLLIN, 0 };
-        int pr = poll(&p, 1, left > 200 ? 200 : (int)left);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (pr == 0) continue;
-        ssize_t r = read(pfd[0], tmp, sizeof tmp);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (r == 0) break;
-        if (b.n < RUN_MAX_BYTES) {
-            size_t take = (size_t)r;
-            if (take > RUN_MAX_BYTES - b.n) take = RUN_MAX_BYTES - b.n;
-            if (kl_buf_add(&b, tmp, take)) break;
-        }
-    }
-    close(pfd[0]);
-
-    int status = 0;
-    if (timed_out || interrupted) {
-        // Kill the whole process group: a shell may have started children.
-        kill(-pid, SIGTERM);
-        usleep(100 * 1000);
-        kill(-pid, SIGKILL);
-        waitpid(pid, &status, 0);
-    } else {
-        // The child may still be alive if reading stopped early; drain it.
-        kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
-    }
-
-    if (!b.p) b.p = strdup("");
-    if (!b.p) { *out = strdup("ERROR: out of memory"); return -1; }
-
     Buf r = {0};
-    if (interrupted) {
-        kl_buf_s(&r, b.p);
+    kl_buf_s(&r, res.out ? res.out : "");
+    if (res.cancelled) {
         kl_buf_s(&r, "\n[interrupted: command killed]\n");
-    } else if (timed_out) {
-        kl_buf_s(&r, b.p);
+    } else if (res.timed_out) {
         kl_buf_s(&r, "\n[timeout: command killed]\n");
-    } else if (WIFSIGNALED(status)) {
-        kl_buf_s(&r, b.p);
+    } else if (res.term_signal) {
         char tail[64];
-        snprintf(tail, sizeof tail, "\n[exit: signal %d]\n", WTERMSIG(status));
+        snprintf(tail, sizeof tail, "\n[exit: signal %d]\n",
+                 res.term_signal);
         kl_buf_s(&r, tail);
     } else {
-        kl_buf_s(&r, b.p);
         char tail[64];
-        snprintf(tail, sizeof tail, "\n[exit: %d]\n", WEXITSTATUS(status));
+        snprintf(tail, sizeof tail, "\n[exit: %d]\n", res.exit_code);
         kl_buf_s(&r, tail);
     }
-    free(b.p);
+    int ok = !res.cancelled && !res.timed_out && !res.term_signal &&
+             res.exit_code == 0;
+    kl_process_result_free(&res);
     if (!r.p) { *out = strdup("ERROR: out of memory"); return -1; }
     *out = r.p;
-    return interrupted || timed_out || WIFSIGNALED(status) || WEXITSTATUS(status) != 0 ? -1 : 0;
+    return ok ? 0 : -1;
 }
 
 static int tool_check_command(const char *args, char **out) {
