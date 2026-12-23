@@ -173,24 +173,24 @@ static int run_kepler_voice_pull(int need_asr, int need_tts) {
             access(kpath, X_OK) == 0)
             sibling = 1;
     }
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        char *av[8];
-        int n = 0;
-        av[n++] = (char *)"kepler";
-        av[n++] = (char *)"voice";
-        av[n++] = (char *)"pull";
-        if (need_asr) av[n++] = (char *)"gigaam-v4-ctc";
-        if (need_tts) av[n++] = (char *)"silero-v5-6-ru";
-        av[n] = NULL;
-        if (sibling) execv(kpath, av);
-        else execvp("kepler", av);
-        _exit(127);
-    }
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+    const char *av[8];
+    int n = 0;
+    av[n++] = sibling ? kpath : "kepler";
+    av[n++] = "voice";
+    av[n++] = "pull";
+    if (need_asr) av[n++] = "gigaam-v4-ctc";
+    if (need_tts) av[n++] = "silero-v5-6-ru";
+    av[n] = NULL;
+    KlProcessSpec spec = { 0 };
+    spec.argv = av;
+    spec.inherit_stdio = 1;
+    KlProcessResult res = { 0 };
+    char perr[128] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) return -1;
+    int ok = !res.cancelled && !res.timed_out && !res.term_signal &&
+             res.exit_code == 0;
+    kl_process_result_free(&res);
+    return ok ? 0 : -1;
 }
 
 int main(int argc, char **argv) {
