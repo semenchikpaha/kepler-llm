@@ -1350,33 +1350,40 @@ static int fetch_url(const char *url, const char *dest, char *err, size_t cap) {
         snprintf(err, cap, "neither curl nor wget found in PATH");
         return -1;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        snprintf(err, cap, "fork: %s", strerror(errno));
+    const char *av[16];
+    int n = 0;
+    if (use_curl) {
+        av[n++] = "curl"; av[n++] = "-fL"; av[n++] = "--retry"; av[n++] = "3";
+        av[n++] = "--connect-timeout"; av[n++] = "30";
+        av[n++] = "-sS"; av[n++] = "-C"; av[n++] = "-";
+        av[n++] = "-o"; av[n++] = dest;
+    } else {
+        av[n++] = "wget"; av[n++] = "-q"; av[n++] = "-c";
+        av[n++] = "-O"; av[n++] = dest;
+    }
+    av[n++] = url;
+    av[n] = NULL;
+    KlProcessSpec spec = { 0 };
+    spec.argv = av;
+    spec.inherit_stdio = 1;
+    KlProcessResult res = { 0 };
+    char perr[128] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) {
+        snprintf(err, cap, "cannot start download: %s",
+                 perr[0] ? perr : "unknown error");
         return -1;
     }
-    if (pid == 0) {
-        if (use_curl) {
-            execlp("curl", "curl", "-fL", "--retry", "3", "--connect-timeout",
-                   "30", "-sS", "-C", "-", "-o", dest, url, (char *)NULL);
-        } else {
-            execlp("wget", "wget", "-q", "-c", "-O", dest, url, (char *)NULL);
-        }
-        _exit(127);
-    }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0)
-        if (errno != EINTR) {
-            snprintf(err, cap, "waitpid: %s", strerror(errno));
-            return -1;
-        }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
+    int ok = !res.cancelled && !res.timed_out && !res.term_signal &&
+             res.exit_code == 0;
+    int code = res.exit_code;
+    int sig = res.term_signal;
+    kl_process_result_free(&res);
+    if (ok) return 0;
     unlink(dest);
-    if (WIFEXITED(status))
-        snprintf(err, cap, "download failed (exit %d): %s",
-                 WEXITSTATUS(status), url);
-    else
+    if (sig)
         snprintf(err, cap, "download interrupted: %s", url);
+    else
+        snprintf(err, cap, "download failed (exit %d): %s", code, url);
     return -1;
 }
 
