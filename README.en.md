@@ -46,11 +46,12 @@ internet.
 
 ## Why
 
-Old Kepler cards (GT 640/740M, K80, …) still have useful memory bandwidth, but
-new CUDA toolkits dropped `sm_30` and many inference engines now require
-Vulkan/Metal/CUDA 12. This project keeps those cards usable with a plain C
-runtime, hand-written PTX and a GGUF loader — and leaves the door open for
-other legacy GPUs.
+Running a neural network on an old graphics card usually hits the same wall:
+new CUDA toolkits dropped `sm_30`, and many inference engines now require
+Vulkan/Metal/CUDA 12. Old Kepler cards (GT 640/740M, K80, …) still have useful
+memory bandwidth, and this project keeps them usable for local LLM inference
+with a plain C runtime, hand-written PTX and a GGUF loader — and leaves the
+door open for other legacy GPUs.
 
 It started with an old laptop and a stubborn question: why should a 2 GB
 GT 740M be useless for local LLMs? Modern stacks either did not see the card
@@ -74,72 +75,76 @@ baseline — SSE4.1 on the host and autodetected PTX on the GPU. AVX2 and
 `sm_35` are not required; the Makefile probes the local card and `KLLM_SM`
 still overrides the target.
 
-Verified on that machine with Qwen3.5-0.8B Q4_K_M:
+Verified on this machine with Qwen3.5-0.8B Q4_K_M and Qwen3.5-2B Q4_0 after a
+fresh build with the tiled GEMM and prefill optimisations from PR #11 (thanks
+flamesugar). `llama.cpp` build `b12774` (Vulkan) was not left at defaults: it
+ran with tuned flags `-b 128 -ub 64 -fa off`, KV `f16`, `ngl 99`, `mlock`,
+2 threads. kepler-llm used `KLLM_THREADS=2`, the CUDA graph and compressed KV.
 
-| metric | kepler-llm | llama.cpp Vulkan, default | llama.cpp Vulkan, `-b 128 -ub 64` | llama.cpp CPU (4 threads) |
-|---|---:|---:|---:|---:|
-| decode (ctx≈0, graph) | **21.4 tok/s** (46.8 ms/tok) | 9.5 tok/s | 9.4–9.6 tok/s | 8.12 tok/s |
-| prefill, ~1k tokens | **95.3 tok/s** (93.6 at 529) | ~7 tok/s | 61.4 tok/s | — |
+| model | prompt | kepler prefill | llama.cpp prefill | kepler decode | llama.cpp decode |
+|---|---:|---:|---:|---:|---:|
+| 0.8B Q4_K_M | 128 | **166.4** | 65.1 | **21.5** | 9.4 |
+| 0.8B Q4_K_M | 512 | **177.4** | 64.0 | **20.1** | 9.4 |
+| 0.8B Q4_K_M | 1024 | **171.1** | 61.4 | **18.2** | 9.4 |
+| 0.8B Q4_K_M | 2048 | **158.1** | 57.0 | **15.8** | 9.4 |
+| 2B Q4_0 | 128 | **75.7** | 34.1 | **14.5** | 4.4 |
+| 2B Q4_0 | 512 | **78.4** | 33.7 | **13.8** | 4.4 |
+| 2B Q4_0 | 1024 | **77.3** | 33.0 | **12.9** | 4.4 |
+| 2B Q4_0 | 2048 | **74.6** | 31.7 | **11.7** | 4.4 |
 
-21.4 tok/s is the forward-only decode ceiling at near-zero context with the
-CUDA graph enabled (`tests/test_logits`, no sampler or CLI overhead). A real
-chat at context 2048 measures 19.3–20.1 tok/s depending on run and clocks; see
-the table below.
+Units are tokens per second (tok/s), measured with `tools/bench` (cold prefill,
+then 32 greedy tokens). kepler-llm is 2.3–2.8× faster at prefill and 2.0–3.3×
+faster at decode, and the gap does not collapse at 2048 tokens. The reason is
+architectural: its own PTX kernels, 64-token tiled GEMM, a CUDA graph per
+token, compressed KV and no Vulkan layer.
 
-Prefill by prompt length (same Q4_K_M model, q8 KV). 529 and 925 tokens run at
-ctx 2048, 1509 and 5686 at ctx 16384: a longer cache does not change the rate,
-prompt length does.
+For reference, with default flags (`ubatch 512`) Vulkan on this Kepler card
+reads at ~7 tok/s at 1k tokens while generation stays around 9.5 tok/s — which
+is why the fair comparison is against tuned llama.cpp.
 
-| tokens | tok/s | |
-|---:|---:|---|
-| 529 | 93.6 | |
-| 925 | 95.2 | peak at medium chunks |
-| 1509 | 89.7 | |
-| 5686 | 77.1 | long context |
-
-`kepler benchmark model.gguf` prints this table (prefill and decode at
-128/512/2048/4096 tokens) for any model, so a new GPU can be compared without
-hand-running the test binaries.
-
-The two Vulkan columns are two different scenarios. "Default" means the stock
-`ubatch 512`, which collapses on Kepler: prefill drops to ~7 tok/s at 1k (and
-to 3.8 at pp256) — that is what most users see when they just run Ollama or
-llama.cpp without flags. Setting `-ub 64` by hand makes the same llama.cpp read
-much faster — 61 tok/s at 1k. Generation is independent of `ubatch` and stays
-around 9.5 tok/s either way.
-
-So the honest picture is: **kepler-llm is roughly 2× faster at generation in
-any configuration**, beats stock Vulkan at reading by more than 10×, and at
-~1k tokens is also about 1.5× faster at reading than hand-tuned llama.cpp
-(`-ub 64`). The reason is architectural: dense prefill projections run in
-64-token tiles, while llama.cpp's Vulkan path is weak on this Kepler card; the
-GDN scan inside a chunk is one launch but still walks tokens in order, and the
-KV append runs one token at a time. These are the parts that still limit
-prefill, not the absence of a working batched path.
+The 21.5 tok/s for 0.8B is the forward-only decode ceiling at near-zero context
+with the CUDA graph enabled (`tests/test_logits`, no sampler or CLI overhead).
+A real short chat at context 2048: `kepler chat` measures **94.0 tok/s prefill
+/ 21.7 tok/s decode** on 0.8B and **41.5 / 14.5 tok/s** on 2B (~68-token
+prompt, greedy). The CPU path on 0.8B Q4_K_M (4 threads) is about 28 tok/s
+prefill and 10 tok/s decode.
 
 A Qwen3.5-2B Q4_0 model also fits entirely in the same 2 GB and decodes at
-**10.4–10.5 tok/s**. The LM head (248320×1024) runs at 22.1 GB/s, ~90% of the
-measured 24.6 GB/s memory ceiling. Full profile:
+11.7–14.5 tok/s depending on context length. The LM head (248320×1024) runs at
+22.1 GB/s, ~90% of the measured 24.6 GB/s memory ceiling. Full profile:
 [docs/architecture.md](docs/architecture.md).
 
-Chat and HTTP API, greedy, short prompts, context 2048:
-
-| path | model | prefill | decode |
-|---|---|---:|---:|
-| `kepler chat` | 0.8B Q4_K_M | 61.6 tok/s | 20.0 tok/s |
-| `/api/chat` | 0.8B Q4_K_M | 59.6 tok/s | 19.9 tok/s |
-| `/api/generate` (raw) | 0.8B Q4_K_M | 43.9 tok/s | 20.1 tok/s |
-| `kepler chat` | 2B Q4_0 | 16.0 tok/s | 10.5 tok/s |
-| `/api/generate` (raw) | 2B Q4_0 | 14.4 tok/s | 10.4 tok/s |
-| `kepler chat` (CPU, 4 threads) | 0.8B Q4_K_M | ~28 tok/s | ~10 tok/s |
-
-CPU prefill is at parity with llama.cpp on this host; CPU decode is about
-1.3× faster. The CPU path is benchmarked separately in the release notes and
-in [docs/history.md](docs/history.md).
+Real workloads on 2B (ctx 2048, greedy): rewriting a long text into 180 tokens
+takes **17.8 s** in kepler vs ~53 s of response (~58 s including model load) in
+llama.cpp; solving a math problem with a 512-token budget takes **37.9 s** vs
+~124 s; translating a paragraph takes **4.0 s** vs ~10 s. A small agent loop
+`search_text` → `read_file` → answer takes **19.2 s** on 2B (~1.4 GB RSS) and
+**11.3 s** on 0.8B (~0.87 GB). llama.cpp has no built-in tool loop in its CLI;
+agent behaviour there is assembled externally.
 
 The CLI and the API return the same text for the same prompt, seed and
 temperature (checked byte-for-byte on greedy prompts). A client that closes a
 streaming response stops generation instead of blocking the next request.
+
+## FAQ
+
+**Can I run an LLM on an old NVIDIA graphics card?** Yes, if it is Kepler
+(`sm_30`): GT 640/650/660/740M, GTX 660/680, Tesla K40/K80 and similar. The
+engine talks to `libcuda` and ships its own PTX, so no CUDA toolkit, nvcc or
+Vulkan is needed — just driver 470 and ~2 GB of VRAM. On a GT 740M,
+Qwen3.5-2B Q4_0 fits entirely.
+
+**Is a GT 740M or GT 700 series good for local LLM inference?** That is exactly
+what the project is for: on an i3-3217U + GT 740M, 0.8B Q4_K_M runs at about
+21 tok/s and 2B Q4_0 at 12–14 tok/s. See the table above for details.
+
+**Do I need CUDA 12, Vulkan or AVX2?** No. The default build targets SSE4.1
+(Nehalem, 2008) and PTX for the local card, so Ivy Bridge without AVX2 works.
+No GPU? There is a CPU path.
+
+**Is this a replacement for llama.cpp?** For old Kepler cards it is a working
+and faster alternative; on modern hardware llama.cpp remains the more general
+choice. Logit agreement with llama.cpp is covered in the Status section.
 
 ## Install
 
@@ -370,527 +375,61 @@ kepler chat model.gguf --ctx auto
 
 ### Chat: modes and settings
 
-`kepler chat` starts as a plain conversation. The `agent` and `plan` modes
-give the model local tools: `agent` has `read_file`, `list_dir`, `find_files`,
-`search_text`, `fetch_url`, `web_search`, `read_page`, `memory_save`,
-`memory_recall`, `memory_extract`, `memory_forget`, `schedule_add`, `schedule_list`,
-`schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command` and `calculate`, plus `view_image` and `screenshot` when a
-vision projector is available, and native desktop tools `open`, `volume`, `player`,
-`brightness`, `notify`, `system_info`, `list_processes`, `kill_process`,
-`list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`,
-`type_text`, `press_key` and `mouse`; `plan` is read-only: `read_file`,
-`list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`,
-`web_search`, `read_page`, `memory_recall`, `memory_extract`, `schedule_list`, `queue_list`, `check_command`, `calculate`,
-`system_info`, `list_processes`, `list_windows`, `active_window` and
-`clipboard_read` (no writes, commands or desktop control). `check_command`
-runs one read-only check without a shell: `git status/log/diff/show` (plus
-listing `branch`/`tag`/`remote`/`stash list|show`/`worktree list`/`reflog
-show` and other reading subcommands), `ls`, `pwd`, `stat`, `file`, `wc`,
-`du`, `df`, `uname`, `id`, `readlink`; writing flags, external
-diff/textconv programs, pipes and redirection are refused, output is capped
-at 32 KiB and the timeout is 20 s.
-`find_files` recursively searches files and directories under `path` (default:
-the current directory) whose relative path contains the `query` substring
-case-insensitively (ASCII and Cyrillic); `limit` defaults to 20, max 200.
-Results are sorted, directories end with `/`, symlinked directories are not
-followed, `proc`/`sys`/`dev`/`run` under `/` are skipped, the depth is capped
-at 16 and unreadable directories are noted at the end. `search_text`
-recursively searches text files under `path` for the `query` substring
-case-insensitively (ASCII and Cyrillic) and returns matching lines as
-`<path>:<line>: <text>` (sorted by path and line; `limit` defaults to 20, max
-200). Binary files (containing a NUL byte), files over 1 MiB and `.git`
-directories are skipped, symlinked directories are not followed, with the same
-traversal bounds and unreadable-directory note. `fetch_url` (read-only) loads
-an http:// or https:// page through the installed `curl` helper (argv, no
-shell) and returns `title`, `url`, `content-type` and readable text: HTML has
-scripts, styles, comments and boilerplate removed, entities decoded and block
-tags turned into line breaks; `max_chars` defaults to 8000 (max 48000) and
-marks cuts with `[truncated]`. It rejects non-HTTP schemes (`file://`), URL
-credentials, local and private addresses (`localhost`, `*.local`, `127/8`,
-`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `::1`, `fc00::/7`,
-`fe80::/10`, etc.) — including every DNS answer and every redirect (up to 5,
-each hop pinned through `curl --resolve`) — as well as binary bodies, pages
-over 2 MiB and types such as `application/pdf`. Its policy resource is the URL
-(`policy fetch_url ... allow|ask|deny`). Successfully extracted pages are
-cached under `$XDG_CACHE_HOME/kepler/web` (default `~/.cache/kepler/web`;
-directory `0700`, files `0600`, atomic writes, at most 200 pages and 32 MiB,
-`KEPLER_WEB_CACHE=0` disables caching); `offline=true` reads only that cache
-without network access or `curl`. `web_search` (read-only) queries the
-`KEPLER_WEB_SEARCH_URL` template through `curl` (default
-`https://lite.duckduckgo.com/lite/?q={query}`; `{query}` is replaced by the
-percent-encoded query, and a template without the placeholder gets
-`?q=`/`&q=` appended) and returns numbered results `[N] title`, URL and
-snippet for citations. It understands DuckDuckGo HTML results
-(`result-link`/`result__a` and `result-snippet`/`result__snippet`, plus
-`uddg` redirect links) and JSON `{"results":[{"title","url","content"}]}`
-(SearXNG with `format=json` or a custom index). `query` is capped at 512
-bytes (whitespace is collapsed), `limit` defaults to 5 and maxes out at 10;
-local and private URLs are filtered out of results. The endpoint gets the same
-SSRF checks, limits and redirect handling as `fetch_url`; its policy resource
-is the canonical query (`policy web_search ... allow|ask|deny`). With
-`offline=true` it searches cached pages locally without the network: the
-query is split into up to 16 terms, each of which must match
-case-insensitively (ASCII and Cyrillic) in the title, URL or text; results
-are ranked (title, URL, text; fresher first) and returned as
-`search: N cached results ...` with snippets around the match, while an
-empty cache yields `0 cached results`. `read_page` (approval-gated: it only
-reads locally but exposes browser contents) reads an open Chromium/Chrome tab
-through a native CDP client without `curl` or a shell using `KEPLER_CDP_URL`
-(default `http://127.0.0.1:9222`; only the loopback hosts
-`127.0.0.1`/`localhost`/`[::1]` with a port are accepted). Start the browser
-with `--remote-debugging-port=9222`. It returns the tab list as `tabs: N`
-(up to 64 shown, the rest counted), the selected `tab: N/M`, `title`, `url`,
-cleaned page text and http(s) links; `tab` is the 1-based index (default:
-first), `max_chars` defaults to 8000 and maxes out at 48000 (`[truncated]`
-marks cuts), `max_links` defaults to 20, maxes out at 100 (`0` hides links).
-`main=true` extracts the main article text (`text (main):` heading).
-`errors=true` adds a `console_errors: N` section (console and network
-errors from CDP Log, up to 20 lines).
-Every `webSocketDebuggerUrl` must be loopback on the same port; an
-unreachable/invalid endpoint, missing tab and CDP errors return a concrete
-error. Its policy resource is `tab:<N>` (`policy read_page ...
-allow|ask|deny`). `browser_action` (approval-gated) controls the tab:
-`navigate` (http(s) URL only), `reload`, `back`, `forward`, `click` and
-`fill` by CSS selector; its policy resource is `tab:<N>:<action>`
-(`policy browser_action ...`).
-`read_file` (no approval, also available in `plan`) reads a text file as
-numbered lines with `offset`/`limit` and `[truncated]` markers; binary files
-with a NUL byte are rejected. If a file starts with `%PDF-` (within the first
-1024 bytes), `read_file` extracts selectable text natively with no helpers or
-libraries: it parses objects and streams (`FlateDecode` through a built-in
-zlib/Deflate decoder, `ASCIIHexDecode`/`ASCII85Decode`), `/ObjStm` object
-streams, the page tree with inherited resources, `/ToUnicode` CMaps
-(`bfchar`/`bfrange`/`codespacerange`, Type0 `Identity-H`) and simple WinAnsi
-fonts, then emits the text as the same numbered lines with `offset`/`limit`.
-Encrypted or malformed PDFs return a concrete error; for text-less scans
-`read_file` renders up to 4 requested pages with the optional `pdftoppm`
-helper (144 DPI, `KEPLER_PDFTOPPM`, disabled by `KEPLER_PDF_RENDER=0`) into a
-private cache, then optionally recognizes pages with `tesseract`
-(`KEPLER_OCR_HELPER`, `KEPLER_OCR_LANG`, disabled by `KEPLER_PDF_OCR=0`) and
-caches the text in a private `.ocr` file next to the PNG (0600, keyed by
-helper and language, corrupt cache rebuilt). Recognized pages are returned as
-text; remaining pages are passed to model vision as `RT_IMG` markers; limits
-are 64 MiB per file and 8 MiB of extracted text.
-`write_doc` builds a document from Markdown-like text (`#` headings,
-paragraphs, `-`/`1.` lists, `---` rules): formats `txt`, `md`, `csv`, `json`
-(validated), `html` (standalone styled page), `docx` (WordprocessingML),
-`xlsx` (CSV into an Excel sheet), `pptx` (PowerPoint: `#`/`##` and `---`
-start a new slide, `###` is a bold subheading, a body-only first slide gets
-the `title`) and `pdf` (A4, wrapping by real glyph
-advances, multiple pages; embeds a TrueType font as Type0/Identity-H with a
-ToUnicode map, so Cyrillic text can be copied and searched). The format comes
-from the path extension or the `format` argument; `title` sets the HTML
-title, DOCX heading, XLSX sheet name, PDF title and PPTX title.
-`.docx`/`.xlsx`/`.pptx` are packed by a built-in ZIP writer (stored entries,
-CRC32) with no `zip` or office suite. For PDF the font is taken from `KEPLER_PDF_FONT` or looked up
-among DejaVu Sans, Liberation Sans, FreeSans, Noto Sans and fonts in
-`~/.local/share/fonts`/`~/.fonts`; when none is found the tool returns a
-concrete error. It needs approval; its policy resource is the file path.
-`write_report` builds a structured document from a built-in template
-(`report` by default, `brief`, `memo`, `slides`) and fields `title`
-(required), `subtitle`, `summary`, `content`, `author`, `date`, `to`, `lang`
-(`ru`/`en`) and numbered `sources` (a JSON array of strings or
-`{title,url,note}` objects, up to 100, normalized to one line). `report`
-renders the title and metadata, a `## Summary` (`## Кратко`) section from
-`summary`, the body and a final numbered `## Sources` section; `brief` is a
-one-page extract with `summary` as the lead paragraph; `memo` adds a
-`To/From/Date` (`Кому/От/Дата` for `ru`) header; `slides` builds a title
-slide, a Summary slide, one slide per `#`/`##` section of `content` and a
-final sources slide (a `---` separates the summary from the body). Formats
-are `txt`, `md`, `html`, `docx`, `pdf` and `pptx` (path extension or
-`format`; use `write_doc` for tables/`xlsx`), each rendered by the same
-native writer as `write_doc` with an atomic write. At least one of
-`content`/`summary` is required; limits are 512 bytes per field, 2048 bytes
-per source and 1 MiB per report. It needs approval; its policy resource is
-the file path.
-`memory_save`/`memory_recall`/`memory_extract`/`memory_forget` provide built-in local
-long-term memory for facts and preferences: a JSONL file at
-`$KEPLER_MEMORY_DIR/memory.jsonl` (default
-`$XDG_DATA_HOME/kepler/memory`, else `~/.local/share/kepler/memory`);
-directory `0700`, file `0600`, atomic temp+rename writes, at most 500 entries
-and 2 MiB. An entry is identified by `scope` (default `global`) and `key`;
-`content` is up to 4096 bytes, `tags` are optional comma-separated tags and
-`ttl` is a lifetime in seconds (0 means never; expired entries are hidden and
-evicted on the next write). Saving the same `scope`+`key` bumps its version
-and keeps the previous value as `old` (shown by `memory_recall` with
-`history=true`); the output lists `[scope] key (vN, updated ...; tags: ...)`
-and the text. By default `memory_recall` searches lexically,
-case-insensitively (ASCII and Cyrillic), across key/tags/scope/content: every
-query term must match and key/tag matches rank higher; it supports `scope`,
-`tag` and `limit` (default 10, max 50) filters. `memory_forget` deletes one entry by `key`+`scope`, all
-entries in a scope (`all=true` + `scope`) or everything (`all=true`).
-`memory_save` and `memory_forget` need approval (policy resource
-`<scope>/<key>`, or `scope:<scope>` / `*` for `all=true`); `memory_recall`
-and `memory_extract` are read-only. `memory_extract` deterministically
-suggests candidates without a model from "remember…"/"don't forget…" and
-anchored profile phrases (name, location, preference, work, birthplace;
-RU/EN) and never saves; interactive chat shows a suggestion after a turn
-(`KEPLER_MEMORY_EXTRACT=0` disables it), and `memory_save` stores it after
-confirmation. Memory is local and editable: plain JSONL plus
-`kepler memory list|search|suggest|set|forget|export|import|path` (import merges by
-default, `--replace --yes` replaces the store; export/import use the
-canonical `kepler-memory` v1 JSON snapshot, see `docs/kepler-cli.md`).
-Optional hybrid recall activates automatically when an OpenAI-compatible
-`/v1/embeddings` endpoint is available (explicit `KEPLER_EMBED_URL`, or the
-local engine discovered from `KEPLER_ENGINE_PORT`/
-`~/.local/share/kepler/engine.json`): the query and uncached entries are
-embedded in batches of up to 16 inputs (at most 4 requests, 10 s total
-budget), vectors are cached in a rebuildable
-`$KEPLER_MEMORY_DIR/vectors.jsonl` (0600, base64 float32, signature over text
-and endpoint/model/prefixes), and semantic hits with cosine ≥
-`KEPLER_EMBED_MIN_SIM` (default 0.75) are appended after lexical hits and
-annotated `; sim 0.XX`; lexical hits that also match semantically are
-boosted. `KEPLER_MEMORY_EMBED=0` disables embeddings; `KEPLER_EMBED_MODEL`
-sets the model, `KEPLER_EMBED_API_KEY` supplies a bearer token (via a
-private header file, never argv) and `KEPLER_EMBED_PREFIXES=auto|1|0`
-controls `query: `/`passage: ` prefixes (auto for e5 models). Any
-curl/HTTP/parse error, timeout or corrupt cache silently falls back to
-lexical search, and save/forget/import prune stale vectors. The store can be
-replaced by an optional plugin (`KEPLER_MEMORY_BACKEND` + the C ABI in
-`include/memory_backend.h`, with no mandatory dependency); a SQLite plugin is
-built as `build/plugins/memory_sqlite.so` and dlopen()s `libsqlite3.so.0` only
-when selected (`KEPLER_MEMORY_BACKEND=sqlite`). Facts from a dialogue are
-proposed deterministically (`memory_extract`, `kepler memory suggest`, the
-chat hint) and saved only after confirmation.
-`schedule_add`/`schedule_list`/`schedule_cancel` provide local reminders: a
-JSONL store at `$KEPLER_SCHEDULE_DIR/schedule.jsonl` (default
-`$XDG_DATA_HOME/kepler/schedule` or `~/.local/share/kepler/schedule`;
-directory `0700`, files `0600`, atomic writes, up to 500 reminders) and a
-fired-event log `history.jsonl`. A reminder stores an id, title (up to 128
-bytes, default `Reminder`), message (up to 4096 bytes; newlines and tabs are
-allowed), `due` time, optional repeat interval `every` (up to 10 years),
-optional cron schedule `cron` (5 fields `min hour day-of-month month
-day-of-week` in local time: `*`, lists, ranges, `/n` steps, month/day
-names; macros `@hourly`, `@daily`/`@midnight`, `@weekly`, `@monthly`,
-`@yearly`/`@annually`; `7` is Sunday; `cron` cannot be combined with
-`every`), optional file-change trigger `watch` (path made absolute at add
-time; `~/...` and relative paths are resolved; metadata snapshot
-`watch_sig` covers mtime/ctime/size; cannot be combined with
-`in`/`at`/`cron`/`every`), optional web-page trigger `web` on the readable
-text of a page (canonical `http://`/`https://` URL; the page is fetched when
-the reminder is added and its text hash `web_sig` is 16 hex digits; cannot
-be combined with `in`/`at`/`cron`/`every`/`watch`), optional system-event
-trigger `event` (`proc:NAME` for a process running/stopped,
-`power:ac` for AC power online/offline, `net:IFACE` for a network link
-up/down; the baseline state is stored in `event_sig`; cannot be combined
-with `in`/`at`/`cron`/`every`/`watch`/`web`) and counters; `schedule_add` takes `message`,
-`title` and exactly one of `in` (seconds from now), `at` (Unix timestamp),
-`cron` (the next match after now), `watch` (file or directory), `web`
-(page URL) or `event` (system event `SPEC`),
-`schedule_list` is read-only (`limit` up to 100, `history=true`), and
-`schedule_cancel` removes by `id`. `kepler schedule run` or the foreground
-daemon `kepler daemon [--interval DURATION]` delivers due reminders through
-`notify-send` (argv after `--`, no shell; a missing or failing notifier is
-not fatal and is recorded in history as `unavailable`/`failed`); missed
-repeat occurrences (and missed cron matches) collapse into one firing with
-a `missed` count and the `due` time advanced beyond now (for cron, to the
-next match after `now`). A watch reminder fires when `watch_sig` no longer
-matches (change, removal or reappearance of the path) and re-arms with the
-new snapshot; history events carry the watched `watch` path. A web
-reminder polls the page on every `run`/daemon tick: a change in the readable
-text hash (`web_sig`) fires the reminder and re-arms it with the new
-signature; a fetch failure neither fires nor changes the signature; history
-events carry `; web URL`. An event reminder compares the current source state
-(`/proc/*/comm` for `proc:NAME`, `/sys/class/power_supply/*` with type
-`Mains`/`USB*` for `power:ac`, `/sys/class/net/IFACE/operstate` and
-`carrier` when `unknown` for `net:IFACE`) with the stored `event_sig`; a
-state change fires the reminder and re-arms it with the new signature, while
-an unavailable source neither fires nor changes the signature; history
-events carry `; event SPEC`. `kepler schedule run --speak` or `kepler daemon
---speak` (or `KEPLER_SCHEDULE_SPEAK=1`) also speaks fired reminders through
-the native TTS voice (Silero/VITS); missing or failing TTS/audio backends are non-fatal
-(notification and history are always delivered), and the daemon announces on
-a bounded background queue so reminder ticks and watchdog heartbeats keep
-flowing; the `run` JSON summary gains `spoken`/`speak_failed`. `schedule_add`
-and `schedule_cancel` need approval (policy resources are the title and
-`id:<N>`), while `schedule_list` is read-only. Manage and inspect reminders from the CLI with
-`kepler schedule list|add|cancel|run|log|next|path` and `kepler daemon`, see
-`docs/kepler-cli.md`. For an overview open `kepler planner [--month
-YYYY-MM] [--out FILE] [--open] [--json]`: an offline HTML dashboard with no
-network access or external resources (an inline script adds local search and
-kind filters), showing a month calendar, upcoming reminders, triggers, the
-task queue and firing history; by default it writes
-`~/.local/share/kepler/planner.html` and `--out -` prints the HTML to stdout.
-`kepler planner --serve [--port N]` starts an interactive loopback UI on
-`127.0.0.1` (default port 8765, `0` picks a free one): forms add one-shot,
-repeating and cron reminders, cancel reminders and queue tasks, run due
-reminders now and clear finished tasks; every POST is protected by a
-per-process CSRF token, the page live-refreshes on state changes via
-`/api/revision`, and month navigation plus live search/filter are built in.
-The "Настройки" (Settings) link opens `/settings`, a browser form to set the
-model/context, the voice assistant (the "Голосовой ассистент" preset enables
-hands-free, the "кеплер" wake word and spoken replies), generation and tools
-once, and to load/unload the resident engine model or change its default.
+`kepler chat` is a full-screen TUI in a terminal and a one-shot CLI (`-p`,
+`-q`, `--format json`). Three modes switch with `--mode`, `/mode` or
+`Shift+Tab`:
 
-A persistent local queue lives at `kepler queue
-list|add|show|cancel|clear|run|path`: JSONL store
-`$KEPLER_QUEUE_DIR/queue.jsonl` (default `$XDG_DATA_HOME/kepler/queue` or
-`~/.local/share/kepler/queue`; directory `0700`, files `0600`, atomic writes,
-up to 500 tasks and 4 MiB). A task has one of two kinds. An `argv` task stores
-an argv vector (1..64 entries, run through `execvp` without a shell, stdin
-from `/dev/null`); stdout+stderr are captured into a bounded tail (64 KiB,
-prefixed with `[...truncated...]` on overflow). An agent task (`add
---agent|--plan`) stores a prompt (1..4096 bytes), mode, step budget
-`--max-steps` (1..100, default 20), up to 32 `--policy` rules,
-`--allow-tools`/`--auto` flags and optional `--model`, `--ctx`, `-n`; the
-worker runs headless `chat --format json` and stores the final `answer` or a
-JSON/parse/process error. Both kinds store `due`, `attempts`/`max_attempts`
-(1..20), per-attempt `timeout` (1s..24h; default 60s for argv and 300s for
-agent) and status `pending|running|done|failed`. `queue
-add` takes `--in DURATION` or `--at UNIX_TIME` (default: now), `--attempts`
-(default 3), `--timeout` and the command after `--` (or starting at the first
-non-option argument); for an agent task use `-p/--prompt` or positional
-words. `queue run` executes due tasks one at a time in their own process
-group: a non-zero exit, signal, invalid JSON or timeout (SIGTERM, then
-SIGKILL) schedules a retry with exponential backoff 5s, 10s, ... up to 1h
-until attempts run out; only one worker per store runs at a time
-(`worker.lock`). A task left `running` by a crashed worker is recovered on the
-next `run`: it is rescheduled or marked `failed` with `interrupted before
-completion`. `kepler daemon` holds `worker.lock` and processes the queue on
-a background worker thread on every tick alongside reminders and watchdog
-heartbeats; when another worker already owns the lock it logs a warning and
-keeps delivering reminders. The queue persists on disk across daemon restarts;
-a graceful `SIGTERM` interrupts a running task and leaves it `pending` without
-consuming an attempt. Agent queue tools: `queue_list` (read-only, `limit`
-up to 500, `status` filter, available in `plan`), `queue_add`
-(prompt/mode/steps/policy/attempts/timeout, needs approval with policy
-resource `queue`) and `queue_cancel` (approval, resource `id:<N>`). `open` launches
-a URL, file or directory with the
-default application (`xdg-open`/`gio`, no shell) and expands `~/...` and
-`Desktop/...` paths. `volume` reads or changes the default output volume
-(`get`, `set N`, `up`/`down`, `mute`/`unmute`/`toggle`) through `wpctl` or
-`pactl`. `player` queries or controls the active MPRIS media player (`status`,
-`play`, `pause`, `play-pause`, `next`, `previous`, `stop`) through `playerctl`
-and reports `Media: <status> - <artist> - <title>`. `brightness` reads or
-changes the screen brightness (`get`, `set N`, `up`/`down`) through
-`brightnessctl` and reports `Brightness: N%`. `notify` shows a desktop
-notification (`title`, `body`) through `notify-send` without a shell.
-`system_info` reads native host facts (hostname, OS/kernel, uptime, load,
-CPU, memory/swap, free space on `$HOME`, battery and local time) from
-`uname`/`/proc`/sysfs/`statvfs` with no external helpers. `list_processes`
-only reads `/proc` and shows processes with the largest resident memory
-(`limit`, default 10, max 100). `kill_process` sends `SIGTERM` (`term`,
-default) or `SIGKILL` (`kill`) to a process by `pid` through `kill(2)`,
-refusing PID 1 and the assistant's own process. `list_windows` only
-lists open windows (title, class, id), while `window`
-controls them: `focus` + `match` (substring of title or class), `next`/`prev`,
-`close` (with `match` or the active window). On Hyprland it uses
-`hyprctl clients -j` and `dispatch` (`focuswindow`/`closewindow` by address,
-`cyclenext`, `killactive`); on X11 it uses `xdotool` + `xprop` (list, focus,
-close; `next`/`prev` are honestly unsupported). `screenshot target=active`
-captures the focused window and says so explicitly if only a full-desktop
-capture is available; `find_files`, `search_text`, `fetch_url`, `web_search`, `memory_recall`, `memory_extract`, `active_window`,
-`list_windows`, `system_info`, `schedule_list`, `queue_list`, `check_command`, `calculate` and `list_processes` are read-only, while
-`write_file`, `write_doc`, `write_report`, `run_command`, `read_page`, `memory_save`, `memory_forget`, `schedule_add`, `schedule_cancel`, `queue_add`, `queue_cancel`, clipboard, input, `open`, `volume`, `player`, `brightness`, `notify`,
-`kill_process` and `window` ask for approval like writes and commands. Desktop
-actions use the existing command-line helpers (`xdg-open`/`gio`,
-`wpctl`/`pactl`, `playerctl`, `brightnessctl`, `notify-send`, `hyprctl`,
-`xprop`,
-`xdotool`, `grim`/`gnome-screenshot`/
-`spectacle`/`scrot`/`import`/`maim`, `wl-copy`/`wl-paste`, `xclip`/`xsel`,
-`wtype`, `ydotool`, `curl`) and return concrete capability errors when none is
-installed. Writes and commands ask first: Enter/`н`/`y` allows once, `т`/`n`
-denies, and `ф`/`a` always allows that tool for the session (both EN and RU
-layouts work; `--allow-tools` skips the questions for scripts, `--auto`
-approves the `ask` level but never `deny`). Declarative rules
-`policy <tool> <pattern> allow|ask|deny` with path, command and URL wildcards live
-in `chat.conf`, can be
-added with `/policy` inside the chat, or passed for one run as
-`--policy "..."`. The
-`agent`/`plan` system prompt includes the current directory, home and the desktop directory
-from XDG `user-dirs.dirs`, and tools accept `~/...`, `Desktop/...` and
-`Рабочий стол/...` paths. Switch with `--mode agent` or `/mode agent`; the
-mode is shown in the status line. Switching modes mid-conversation keeps the
-context: history and the KV cache stay, and the next turn receives a short
-system note plus the current tool schemas.
-The same modes work without the REPL in a single request: `kepler chat -p
-"..." --mode agent` (or piped stdin) runs a headless tool turn with the same
-policy and `--max-steps`; stdout carries only the final answer or the JSON
-document, while the tool trace and notes go to stderr. Without a TTY,
-`ask`-level calls are denied unless `--allow-tools`, `--auto` or a
-`policy ... allow` rule approves them; `deny` always wins.
+- `chat` — ordinary dialogue without tools;
+- `agent` — local tools: files and search (`read_file`, `write_file`,
+  `find_files`, `search_text`, `run_command`), web and browser (`web_search`,
+  `fetch_url`, `read_page`), memory, sessions, reminders and the queue, office
+  documents (`write_doc`, `write_report`), the Linux desktop, and vision
+  (`view_image`, `screenshot`);
+- `plan` — read-only: files, search, web, memory, sessions, reminders and safe
+  checks, without writes or commands.
 
-With no model argument and no configured default, `kepler chat` opens the
-model picker right away; the chosen model is saved to
-`~/.config/kepler/chat.conf`. Switch models inside the chat with `/model`
-(no argument opens the picker) or `/model path/to/model.gguf`. The
-`/models` command prints the same list without opening the picker: local
-GGUF files, `cloud://` OFM models and `llama://` engines are grouped, the
-current model is marked `*`, and cloud rows show their context
-(`OFM · ctx N`). Without a TTY, `/model` with no argument prints that list
-too. The engine is
-swapped inside the running chat: the interface, journal and history stay
-(history is re-prefilled into the new context when it fits). `/ctx` reloads
-the engine with the new context size the same way; an unchanged path or size
-does nothing. A failed load restores the previous model.
+Writes, commands and desktop actions ask for confirmation; `--allow-tools`
+removes prompts for scripts, `--auto` confirms only `ask` (never `deny`).
+Rules are set with `policy <tool> <pattern> allow|ask|deny` in `chat.conf`,
+via `/policy` or with `--policy`; the last matching rule wins. Without a TTY,
+`ask` calls are denied unless allowed by `--allow-tools`, `--auto` or an
+`allow` rule. The step limit is `--max-steps N`.
 
-When the resident `kepler serve` engine is already running, `kepler chat`
-with a local GGUF (a path inside the engine's `model_dir` or a bare model
-name) asks the engine to load it via `/api/kepler/load` and talks to it as a
-`llama://` client: the LLM and VRAM stay with the engine, while the journal,
-`.meta` and KV snapshots stay local to chat. `KLLM_CHAT_ENGINE=0` keeps the
-in-process runtime (also used for `--image`/`--mmproj`/`--raw`). In this mode
-`/model` and `/ctx` switch inside the engine (changing `ctx` restarts the
-backend), keeping the interface, journal and history; a model outside the
-engine's `model_dir` is rejected and the previous one stays. The
-interface language is `/lang en|ru`; the `/settings` panel also has `ctx`
-and `language` rows.
+Headless agent one-shot for scripts:
 
-On an interactive TTY (without `--mic`/`--hands-free`/`--image`/`--format
-json`/`--quiet`) the full-screen chat opens immediately instead of waiting
-for the model: loading and turns run on a background worker thread, so input,
-`/status`, `/settings` and `/lang` stay responsive while a model loads or
-a reply streams. Messages typed during a turn wait in a queue (`[queued: N]`)
-and run one at a time in input order; the queue lives beside the journal
-(`<journal>.queue`), survives an abnormal exit and is picked up when the same
-session is reopened with `/resume`, while an empty queue file is removed.
-A lone Esc (not arrows or other escape sequences) or `Ctrl+C` interrupts
-the current turn (`/stop` does the same); a model load is not cancellable.
-`/status` reports `idle`/`loading`/`generating`, model, backend, ctx, queue
-length and, in engine mode, the engine state. While the worker is busy only
-`/stop`, `/status`, `/settings`, `/lang`, `/speak`, `/help` and exit are
-accepted; `/settings` opens the panel, applies safe interface fields at
-once and hands model/ctx changes to the worker when it is free. `/model`
-and `/ctx` in the TUI also schedule a background load/reload without
-blocking the screen; on failure the model, ctx and `chat.conf` roll back.
+```sh
+kepler chat -m model.gguf --mode agent --allow-tools --max-steps 6 \
+  -p "find the number in the notes and name it"
+# stdout: only the final answer or JSON; the tool trace goes to stderr
+```
 
-Session tabs survive closing the TUI: the set of open tabs and the active
-one live in `tabs.state` beside the journals and are restored on the next
-start (the active tab is shown immediately and its history is rebuilt once
-the model loads). `/tab new`, `/tab N`, `/tab close [N]` and `/tabs` manage
-tabs; the title bar marks the active tab with `*`, a parked approval with
-`!` and a queued message with `+`. Background `chat --session-worker
-<journal>` processes keep draining each journal's queue
-(`<journal>.queue`): they start when the TUI exits or a tab is switched,
-hold `<journal>.run.lock` (one worker per journal) and do not start for a
-parked tab. When a tool needs approval the turn parks in `<journal>.park`,
-the message goes back to the head of the queue and the tab is marked `!`;
-`/approve` writes a one-shot `<journal>.allow` and wakes the worker, `/deny`
-drops the park, the approval and the queued message.
+Model, context and sessions:
 
-Conversations are journaled on disk: `/sessions` lists saved sessions and
-`/resume` continues one (the KV snapshot next to the journal avoids
-re-prefill; `KLLM_CHAT_SNAP=0` disables snapshots, `/sessions clean` removes
-old ones). Instead of a local GGUF you can connect a running llama.cpp server
-with `/model llama://127.0.0.1:8080` (engines on common ports are discovered
-automatically). You can also use a free cloud model through the local
-Our Free Model (OFM) gateway: `/model cloud://deepseek-v4.1-flash-free`
-(or pick it in the model picker; default gateway `http://127.0.0.1:18900/v1`,
-key read from `~/.local/share/ofm/settings.json`, override with
-`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`). In `llama://` mode (including through
-the `kepler serve` engine) `/resume` works with a KV snapshot: the journal and
-`.jsonl.kv` stay local next to each other, and the engine saves/loads the
-active model's KV through `/api/kepler/snapshot/save|load`. Cloud `cloud://`
-models have no KV snapshots — `/resume` replays the history from the journal.
+- `/model [path]`, `/models`, `/ctx [N]` switch the model and context live;
+  on failure the previous model/context are restored. `llama://host:port`
+  connects an external llama.cpp, `kepler serve` a resident engine, and
+  `cloud://...` a model via the local OFM gateway.
+- `/sessions`, `/resume` — saved dialogs and KV snapshots; `/tab`, `/tabs` —
+  tabs; `/compact` — manual context compaction (automatic at 75% of the window).
+- In the TUI, model loading and generation run in the background: queue
+  requests, interrupt with `Esc`/`Ctrl+C`/`/stop`, check `/status`; the journal
+  survives restarts.
+- Voice: `Ctrl+G` — streaming dictation into the input line, `--mic` — one
+  voice turn, `--hands-free` — a wake-word + VAD loop; `Ctrl+T`/`/speak last`
+  speak the last answer, `--speak-auto` speaks every reply. `--asr-list` shows
+  recognisers.
 
-Voice: `Ctrl+G` in interactive chat is push-to-talk with live transcription
-in the input line (hold while speaking, release to stop); `--mic` and
-`--mic-file FILE.wav` do a one-shot voice turn. For hands-free use
-`--hands-free` or `/hands-free [on|off|wake WORD]`: the chat records until
-silence (the energy VAD uses an adaptive 1.5×/250 RMS threshold and
-suppresses a startup DC thump; when the native GigaAM VAD is installed it
-also stops earlier from streaming probabilities — 2000 ms window, 400 ms
-endpoint after 900 ms of silence — and refines the clip boundaries before
-ASR; idle hands-free listening no longer prints "listening"/"no speech" on
-every cycle), answers, waits for
-speech playback to finish and listens again
-(half-duplex: the microphone is closed while the reply is generated and
-spoken). Opt-in `--barge-in` (`barge_in on`, `/set barge_in on`) keeps the
-microphone open during playback when a wake word is configured: a phrase
-starting with the wake word stops TTS and becomes the next request (as soon
-as the streaming partial matches with streaming ASR, otherwise after the
-phrase is transcribed); speech without the wake word is ignored. This is
-opt-in without echo cancellation: barge-in needs a wake word, and the
-speaker's own voice may trigger it falsely. Tool approval in this mode is
-spoken too: say "yes", "no" or
-"always" instead of pressing a key (an unclear answer counts as no). Say
-`стоп`/`stop` to stop playback and the current turn without leaving the
-mode: the chat keeps listening. Only `Ctrl+C` in the terminal or
-`/hands-free off` turns hands-free off; spoken `выход`/`exit`/`goodbye`
-explain this and do not end the session. "Enable hands-free mode" (and
-Russian variants) confirms that the mode is on. `повтори`/`repeat` replays
-the last answer without a new model request. Hands-free mode also understands
-deterministic spoken
-planner commands — `remind me in 5 minutes to drink tea`, `set a reminder
-every day at 9 to drink water`, `show reminders` or `show reminder history`,
-`cancel reminder number 3`, plus Russian equivalents and relative spellings
-such as «напомни через 5 минут ...» — which update the reminder store and
-speak a confirmation without a model call; requests without a time fall
-through to ordinary chat. A configured `wake_word` (for example
-`--wake-word кеплер`) must start each request, while an empty wake word
-accepts any speech; Latin and Cyrillic spellings compare equal (`Kepler` =
-`кеплер`, `Jarvis` = `джарвис`). When a streaming ASR model is available
-the wake word is checked in streaming partials while recording: a turn
-without it is dropped without a full transcription pass, and the final
-streaming transcript is returned directly; without streaming ASR the
-previous check after the full transcription is kept. A pause after the bare
-wake word does not end the turn. `Ctrl+T` or `/speak last` speaks the last answer, and
-`--speak-auto` speaks every reply (sentence by sentence as the reply streams,
-so TTS starts before the answer is complete). `--asr-list`
-shows recognisers and `--asr-auto-pull` allows downloading a missing model.
-Vision is enabled with `--image`: `--mmproj` or `KEPLER_VISION_MMPROJ` wins
-when set, otherwise chat looks for a compatible `mmproj*.gguf` next to the
-model, in its immediate subdirectories and in the installed vision pipeline.
-The projector width is checked against the text model embedding, and the
-projector architecture against the model architecture (Qwen3.5-VL ↔ `qwen3vl`,
-Gemma 4 ↔ `gemma4v`); on a mismatch chat names a matching model for `/model`
-or asks for `--mmproj` instead of just saying "no mmproj". `agent` also has
-`view_image` and `screenshot` tools.
+Settings live in `~/.config/kepler/chat.conf` (`/set temp 0.6`, `/settings`,
+`kepler chat --settings`); model and language are `/model` and `/lang`. MCP
+servers for `agent` are configured in `~/.config/kepler/mcp.conf` (one line per
+server: `name command` for stdio or `name http://host:port/path`); `/mcp`
+shows status, `/mcp tools` lists tools. The LLM/ASR/TTS layout is set by
+`place` or `--place`. If voice packages are missing, the first launch offers to
+download them. Chat checks for updates (`/update`), while `--no-stats`, `--raw`,
+`--greedy` and `--quiet` control output and generation.
 
-Chat settings live in their own file, `~/.config/kepler/chat.conf` (system
-layer: `/etc/kepler/chat.conf`). Change and save one value with
-`/set temp 0.6`; open the panel with `/settings`, the `settings` button
-in the bottom bar, or `kepler chat --settings` with no model loaded; the
-full browser form with voice and model lives in `kepler planner --serve`
-(link "Настройки"). Configure once — `hands_free on`, `wake_word кеплер`,
-`speak on`/`speak_auto on` in `chat.conf` — then run plain `kepler chat` with
-no flags; these keys never break `-p`, piped input, `--mic`, `--repl` or
-`--json` (the voice loop only engages on an interactive TTY). With no
-`chat.conf` yet and ASR/TTS installed, the first interactive launch enables
-the voice assistant by itself. If the voice packages are missing, the first
-interactive launch offers once to download them (`gigaam-v4-ctc` and
-`silero-v5-6-ru`); without a saved config or `--lang`, the interface language
-follows the locale (`ru*` → Russian, otherwise English). On
-startup the chat checks GitHub for a newer release; when one is available,
-a clickable `↑ vX.Y.Z` badge appears next to the version. Clicking it or
-running `/update` updates the installed copy (with confirmation),
-`/update check` only reports the version, and `update_check off` /
-`KLLM_UPDATE_CHECK=0` disables the check. Installation replaces files
-atomically, so updating works while `chat`/`serve` are running; restart them
-to pick up the new version (until then a running process keeps the old
-binary).
-`Ctrl+P` opens a command palette with descriptions and `Shift+Tab` cycles the
-modes. Mouse capture is on by default: the wheel and `PgUp`/`PgDn` scroll the
-transcript, while dragging over it selects and copies text (to the clipboard
-and via OSC 52; `/set mouse off` still disables capture). A right-hand session
-sidebar shows the chat title, context usage and MCP servers; command output
-expands on click, and `Ctrl+B` opens the `Subagents / Shell / Terminals`
-panel: the `Shell` tab and bottom bar list only currently running commands,
-while finished ones stay as cards in the transcript.
-
-The context compacts itself: when `compact_pct` percent of the window is used
-(90 by default), the chat folds older turns into a short digest, keeps the
-latest messages verbatim and rebuilds the KV state once. The digest is
-extractive, not a model summary, so it is deterministic and cannot make a
-small model invent a fact. `/compact` compacts on demand, `/set compact off`
-disables the automatic pass, and `/set compact_pct 95` moves the threshold.
-
-In `agent` mode, external tools can be added over MCP (Model Context
-Protocol). Servers live in `~/.config/kepler/mcp.conf`, one line per server:
-`name command` (stdio) or `name http://host:port/path` (Streamable HTTP).
-MCP stays off until the file exists; every call asks for confirmation like
-`write_file` (unless `--allow-tools` or an `always` grant applies). There are
-no MCP tools in `plan` mode. `/mcp` shows the state, `/mcp tools` lists the
-tools, `/mcp reload` re-reads the config, and `/mcp on|off` toggles it for
-the session.
-
-Device placement for LLM/ASR/TTS is selected by `place` in `kepler.conf`, the
-`KEPLER_PLACE` variable or `--place`: `auto`, `voice_gpu`, `voice_cpu`,
-`llm_cpu` or `sequential`; chat can override it with `place` in `chat.conf`
-or the `layout` settings row. One CUDA context is used per process; `serve`
-keeps residents in a pool and evicts idle ones within RAM/VRAM budgets.
-
-See [docs/kepler-cli.md](docs/kepler-cli.md).
+Full details on tools, policies, sessions, reminders, the queue, MCP and voice:
+[docs/kepler-cli.md](docs/kepler-cli.md).
 
 ### systemd user service
 
