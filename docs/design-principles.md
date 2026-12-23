@@ -120,7 +120,8 @@ capabilities, а не на россыпь проверок `sm` по коду.
   потоки, процессы и сокеты. Публичные контракты не используют POSIX-типы.
   Шов — `include/kl_platform.h` (`kl_platform_name`,
   `kl_platform_app_dir`, `kl_platform_tmp_dir`, `kl_platform_self_exe`,
-  правила абсолютных путей и разделителя списка, `kl_process_run_capture`
+  правила абсолютных путей и разделителя списка, `kl_dir_list` (сортированный
+  обход каталога с фильтром суффикса и regular-only), `kl_process_run_capture`
   (argv без shell, env-override/unset, захват вывода, таймаут),
   `kl_mutex_*`/`kl_cond_*` с монотонным timed wait, `kl_dir_create_p`
   (mkdir -p с проверкой компонентов), `kl_file_lock/unlock` поверх

@@ -178,6 +178,47 @@ int main(void) {
           "empty lock path fails with a concrete error");
     kl_file_unlock(NULL);
 
+    // Directory listing seam: suffix filter, regular-only and sorted order.
+    {
+        char base[256], f1[300], f2[300], f3[300], sub[300], lnk[300];
+        snprintf(base, sizeof base, "/tmp/kepler-list-test-%ld", (long)getpid());
+        kl_dir_create_p(base, 0700, NULL, 0);
+        snprintf(f1, sizeof f1, "%s/b.json", base);
+        snprintf(f2, sizeof f2, "%s/a.json", base);
+        snprintf(f3, sizeof f3, "%s/c.txt", base);
+        snprintf(sub, sizeof sub, "%s/dir.json", base);
+        snprintf(lnk, sizeof lnk, "%s/z.json", base);
+        kl_dir_create_p(sub, 0700, NULL, 0);
+        FILE *lf;
+        lf = fopen(f1, "wb"); if (lf) fclose(lf);
+        lf = fopen(f2, "wb"); if (lf) fclose(lf);
+        lf = fopen(f3, "wb"); if (lf) fclose(lf);
+        symlink(f2, lnk);
+        KlDirList dl;
+        char derr2[256] = "";
+        int lrc = kl_dir_list(base, ".json", 1, &dl, derr2, sizeof derr2);
+        check(lrc == 0 && dl.count == 2 && !strcmp(dl.names[0], "a.json") &&
+              !strcmp(dl.names[1], "b.json"),
+              "dir list filters suffix/regular files and sorts names");
+        kl_dir_list_free(&dl);
+        check(kl_dir_list(base, NULL, 0, &dl, derr2, sizeof derr2) == 0 &&
+              dl.count == 5,
+              "dir list without filters includes files, symlinks and subdirectories");
+        kl_dir_list_free(&dl);
+        derr2[0] = 0;
+        check(kl_dir_list("/definitely/no/such/dir", NULL, 0, &dl, derr2,
+                          sizeof derr2) == -1 && derr2[0],
+              "dir list reports a missing directory");
+        check(kl_dir_list(base, NULL, 0, NULL, derr2, sizeof derr2) == -1,
+              "dir list rejects a NULL output");
+        check(kl_dir_list("", NULL, 0, &dl, derr2, sizeof derr2) == -1,
+              "dir list rejects an empty path");
+        unlink(lnk);
+        unlink(f1); unlink(f2); unlink(f3);
+        rmdir(sub); rmdir(base);
+        kl_dir_list_free(NULL);
+    }
+
     // Child-process seam: argv without shell, captured output, exit status,
     // environment overrides/unset, timeout and missing executable.
     {

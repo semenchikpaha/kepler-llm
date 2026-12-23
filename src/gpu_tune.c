@@ -8,7 +8,6 @@
 #include "resolved_plan.h"
 #include "kl_platform.h"
 #include <ctype.h>
-#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,10 +144,6 @@ static unsigned long long fnv_bytes(unsigned long long h, const void *p, size_t 
     return h;
 }
 
-static int cmp_strp(const void *a, const void *b) {
-    return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
-
 // Fingerprint the selected PTX pack by sorted file name + bytes. Cached per
 // directory: a slot switch with a different sm_<N> pack recomputes it, while
 // every cache read/write in the common single-pack case pays nothing extra.
@@ -162,46 +157,29 @@ static void kernel_pack_hash(char *out, size_t cap) {
         return;
     }
     unsigned long long h = 1469598103934665603ULL;
-    DIR *d = opendir(dir);
-    char **names = NULL;
-    size_t n = 0, alloc = 0;
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d))) {
-            size_t l = strlen(e->d_name);
-            if (l < 5 || strcmp(e->d_name + l - 4, ".ptx")) continue;
-            if (n == alloc) {
-                size_t na = alloc ? alloc * 2 : 256;
-                char **nn = realloc(names, na * sizeof *names);
-                if (!nn) break;
-                names = nn; alloc = na;
+    KlDirList list;
+    int listed = kl_dir_list(dir, ".ptx", 0, &list, NULL, 0) == 0;
+    if (listed) {
+        for (size_t i = 0; i < list.count; i++) {
+            char path[4200];
+            snprintf(path, sizeof path, "%s/%s", dir, list.names[i]);
+            FILE *f = fopen(path, "rb");
+            h = fnv_bytes(h, list.names[i], strlen(list.names[i]));
+            h = fnv_bytes(h, "\0", 1);
+            if (f) {
+                unsigned char buf[8192];
+                size_t got;
+                while ((got = fread(buf, 1, sizeof buf, f)) > 0)
+                    h = fnv_bytes(h, buf, got);
+                fclose(f);
+            } else {
+                h = fnv_bytes(h, "missing", 7);
             }
-            names[n] = strdup(e->d_name);
-            if (!names[n]) break;
-            n++;
         }
-        closedir(d);
+        kl_dir_list_free(&list);
+    } else {
+        h = fnv_bytes(h, dir, strlen(dir));
     }
-    if (n) qsort(names, n, sizeof *names, cmp_strp);
-    for (size_t i = 0; i < n; i++) {
-        char path[4200];
-        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
-        FILE *f = fopen(path, "rb");
-        h = fnv_bytes(h, names[i], strlen(names[i]));
-        h = fnv_bytes(h, "\0", 1);
-        if (f) {
-            unsigned char buf[8192];
-            size_t got;
-            while ((got = fread(buf, 1, sizeof buf, f)) > 0)
-                h = fnv_bytes(h, buf, got);
-            fclose(f);
-        } else {
-            h = fnv_bytes(h, "missing", 7);
-        }
-        free(names[i]);
-    }
-    free(names);
-    if (!d) h = fnv_bytes(h, dir, strlen(dir));
     snprintf(cached, sizeof cached, "%016llx", h);
     snprintf(cached_dir, sizeof cached_dir, "%s", dir);
     snprintf(out, cap, "%s", cached);
@@ -670,33 +648,12 @@ static void profile_scan(ProfileVisitFn visit, void *ctx) {
     int ndir = 0;
     profile_collect_dirs(dirs, &ndir, 16);
     for (int di = 0; di < ndir; di++) {
-        DIR *d = opendir(dirs[di]);
-        if (!d) continue;
-        char **names = NULL;
-        size_t n = 0, alloc = 0;
-        struct dirent *e;
-        while ((e = readdir(d)) && n < 256) {
-            size_t l = strlen(e->d_name);
-            if (l < 6 || strcmp(e->d_name + l - 5, ".json")) continue;
-            if (n == alloc) {
-                size_t na = alloc ? alloc * 2 : 32;
-                char **nn = realloc(names, na * sizeof *names);
-                if (!nn) break;
-                names = nn;
-                alloc = na;
-            }
-            names[n] = strdup(e->d_name);
-            if (!names[n]) break;
-            n++;
-        }
-        closedir(d);
-        if (n) qsort(names, n, sizeof *names, cmp_strp);
-        for (size_t i = 0; i < n; i++) {
+        KlDirList list;
+        if (kl_dir_list(dirs[di], ".json", 1, &list, NULL, 0) != 0) continue;
+        for (size_t i = 0; i < list.count && i < 256; i++) {
             char path[4096];
-            int pn = snprintf(path, sizeof path, "%s/%s", dirs[di], names[i]);
-            struct stat st;
-            if (pn > 0 && (size_t)pn < sizeof path &&
-                lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            int pn = snprintf(path, sizeof path, "%s/%s", dirs[di], list.names[i]);
+            if (pn > 0 && (size_t)pn < sizeof path) {
                 ProfileOverlay ov;
                 char why[128];
                 if (profile_parse_file(path, &ov, why, sizeof why) != 0) {
@@ -705,9 +662,8 @@ static void profile_scan(ProfileVisitFn visit, void *ctx) {
                     visit(&ov, path, ctx);
                 }
             }
-            free(names[i]);
         }
-        free(names);
+        kl_dir_list_free(&list);
     }
 }
 

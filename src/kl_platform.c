@@ -12,6 +12,7 @@
 #include <io.h>
 #include <process.h>
 #else
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -932,4 +933,109 @@ void kl_process_result_free(KlProcessResult *res) {
     if (!res) return;
     free(res->out);
     memset(res, 0, sizeof *res);
+}
+
+static int dir_name_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+int kl_dir_list(const char *path, const char *suffix, int regular_only,
+                KlDirList *out, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out) {
+        if (err && cap) snprintf(err, cap, "%s", "directory list output is NULL");
+        return -1;
+    }
+    out->names = NULL;
+    out->count = 0;
+    if (!path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "empty directory path");
+        return -1;
+    }
+    size_t slen = suffix ? strlen(suffix) : 0;
+#if defined(_WIN32)
+    size_t plen = strlen(path);
+    char *pat = malloc(plen + 3);
+    if (!pat) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    snprintf(pat, plen + 3, "%s/*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    free(pat);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err && cap) snprintf(err, cap, "open directory %s failed: %lu",
+                                 path, (unsigned long)GetLastError());
+        return -1;
+    }
+    size_t n = 0, acap = 0;
+    char **names = NULL;
+    do {
+        const char *nm = fd.cFileName;
+        if (!strcmp(nm, ".") || !strcmp(nm, "..")) continue;
+        size_t l = strlen(nm);
+        if (slen && (l < slen || strcmp(nm + l - slen, suffix))) continue;
+        if (regular_only &&
+            (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY |
+                                    FILE_ATTRIBUTE_REPARSE_POINT)))
+            continue;
+        if (n == acap) {
+            size_t na = acap ? acap * 2 : 16;
+            char **nn = realloc(names, na * sizeof *nn);
+            if (!nn) break;
+            names = nn; acap = na;
+        }
+        names[n] = strdup(nm);
+        if (!names[n]) break;
+        n++;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(path);
+    if (!d) {
+        if (err && cap) snprintf(err, cap, "open directory %s: %s", path,
+                                 strerror(errno));
+        return -1;
+    }
+    size_t n = 0, acap = 0;
+    char **names = NULL;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        const char *nm = e->d_name;
+        if (!strcmp(nm, ".") || !strcmp(nm, "..")) continue;
+        size_t l = strlen(nm);
+        if (slen && (l < slen || strcmp(nm + l - slen, suffix))) continue;
+        if (regular_only) {
+            char full[4096];
+            int pn = snprintf(full, sizeof full, "%s/%s", path, nm);
+            struct stat st;
+            if (pn <= 0 || (size_t)pn >= sizeof full ||
+                lstat(full, &st) != 0 || !S_ISREG(st.st_mode))
+                continue;
+        }
+        if (n == acap) {
+            size_t na = acap ? acap * 2 : 16;
+            char **nn = realloc(names, na * sizeof *nn);
+            if (!nn) break;
+            names = nn; acap = na;
+        }
+        names[n] = strdup(nm);
+        if (!names[n]) break;
+        n++;
+    }
+    closedir(d);
+#endif
+    if (n > 1) qsort(names, n, sizeof *names, dir_name_cmp);
+    out->names = names;
+    out->count = n;
+    return 0;
+}
+
+void kl_dir_list_free(KlDirList *list) {
+    if (!list) return;
+    for (size_t i = 0; i < list->count; i++) free(list->names[i]);
+    free(list->names);
+    list->names = NULL;
+    list->count = 0;
 }

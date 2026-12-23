@@ -50,6 +50,22 @@ int kl_platform_self_exe(char *out, size_t cap);
 // directory).
 int kl_dir_create_p(const char *path, int mode, char *err, size_t cap);
 
+// ---- directory listing ----------------------------------------------------
+// List entry names of `path`, optionally filtered by a required suffix (e.g.
+// ".json"; NULL keeps all) and optionally restricted to regular files (symlinks
+// and special files are skipped). Names are sorted bytewise so overlay/profile
+// and pack-hash iteration is deterministic. Returns 0 on success or -1 with a
+// concrete reason in err (including a missing/unreadable directory). Free with
+// kl_dir_list_free().
+typedef struct {
+    char **names;
+    size_t count;
+} KlDirList;
+
+int  kl_dir_list(const char *path, const char *suffix, int regular_only,
+                 KlDirList *out, char *err, size_t cap);
+void kl_dir_list_free(KlDirList *list);
+
 // ---- child processes ------------------------------------------------------
 // Run an argv program without a shell, capturing merged stdout+stderr.
 // `argv` is NULL-terminated (argv[0] required); `env_set` optionally lists
