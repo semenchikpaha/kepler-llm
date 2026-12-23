@@ -43,4 +43,21 @@ int kl_platform_tmp_dir(char *out, size_t cap);
 // (the caller may fall back to argv[0]). No shell, no PATH search.
 int kl_platform_self_exe(char *out, size_t cap);
 
+// ---- dynamic libraries ----------------------------------------------------
+// Thin wrappers over dlopen/dlsym/dlclose (POSIX) and
+// LoadLibraryA/GetProcAddress/FreeLibrary (Windows). Callers still spell the
+// library name for their backend ("libcuda.so.1" / "nvcuda.dll"); these
+// helpers only remove the platform API split and report concrete errors.
+
+// Open a shared library with local symbol visibility. Returns NULL on failure
+// and writes a short reason into err (when err && cap).
+void *kl_dl_open(const char *path, char *err, size_t cap);
+// Resolve one symbol, or NULL when absent.
+void *kl_dl_sym(void *lib, const char *name);
+void kl_dl_close(void *lib);
+// Last error text from the platform loader, or "" when none.
+const char *kl_dl_error(void);
+// Shared-library suffix for this platform: ".so", ".dll" or ".dylib".
+const char *kl_dl_suffix(void);
+
 #endif

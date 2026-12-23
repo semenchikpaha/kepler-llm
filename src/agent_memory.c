@@ -8,6 +8,7 @@
 // is written atomically (temp+rename, 0600 in a 0700 directory) and is capped
 // by entries and size. Search is lexical (case-insensitive ASCII/Cyrillic),
 // ranking key/tag matches above content matches.
+#include "kl_platform.h"
 #include "agent_tools_internal.h"
 #include "kl_json.h"
 #include "kl_util.h"
@@ -356,26 +357,29 @@ static int store_open(MemStore *st, char **err) {
     }
     if (!strcmp(spec, "sqlite")) spec = "memory_sqlite";
     char *path = NULL;
+    const char *sfx = kl_dl_suffix();
+    size_t sfl = strlen(sfx);
     if (strchr(spec, '/')) {
         path = strdup(spec);
     } else {
         const char *pdir = getenv("KEPLER_MEMORY_PLUGIN_DIR");
         size_t sl = strlen(spec);
-        int has_so = sl > 3 && !strcmp(spec + sl - 3, ".so");
+        int has_ext = sl > sfl && !strcmp(spec + sl - sfl, sfx);
         if (pdir && *pdir) {
             size_t n = strlen(pdir);
             while (n > 1 && pdir[n - 1] == '/') n--;
-            path = has_so ? kl_asprintf("%.*s/%s", (int)n, pdir, spec)
-                          : kl_asprintf("%.*s/%s.so", (int)n, pdir, spec);
+            path = has_ext ? kl_asprintf("%.*s/%s", (int)n, pdir, spec)
+                           : kl_asprintf("%.*s/%s%s", (int)n, pdir, spec, sfx);
         } else {
-            path = has_so ? strdup(spec) : kl_asprintf("%s.so", spec);
+            path = has_ext ? strdup(spec) : kl_asprintf("%s%s", spec, sfx);
         }
     }
     if (!path) {
         free(dir);
         return mem_err(err, "ERROR: out of memory.");
     }
-    void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    char dlerr[256];
+    void *dl = kl_dl_open(path, dlerr, sizeof dlerr);
     if (!dl && !strchr(spec, '/') && !(getenv("KEPLER_MEMORY_PLUGIN_DIR") &&
                                        *getenv("KEPLER_MEMORY_PLUGIN_DIR"))) {
         // Bare name not found by the loader: try the default install prefix
@@ -385,14 +389,14 @@ static int store_open(MemStore *st, char **err) {
             size_t n = strlen(home);
             while (n > 1 && home[n - 1] == '/') n--;
             size_t sl = strlen(spec);
-            int has_so = sl > 3 && !strcmp(spec + sl - 3, ".so");
-            char *alt = has_so
+            int has_ext = sl > sfl && !strcmp(spec + sl - sfl, sfx);
+            char *alt = has_ext
                 ? kl_asprintf("%.*s/.local/lib/kepler-llm/plugins/%s",
                               (int)n, home, spec)
-                : kl_asprintf("%.*s/.local/lib/kepler-llm/plugins/%s.so",
-                              (int)n, home, spec);
+                : kl_asprintf("%.*s/.local/lib/kepler-llm/plugins/%s%s",
+                              (int)n, home, spec, sfx);
             if (alt) {
-                void *dl2 = dlopen(alt, RTLD_NOW | RTLD_LOCAL);
+                void *dl2 = kl_dl_open(alt, NULL, 0);
                 if (dl2) {
                     free(path);
                     path = alt;
@@ -404,17 +408,17 @@ static int store_open(MemStore *st, char **err) {
         }
     }
     if (!dl) {
-        const char *de = dlerror();
         int rc = mem_err(err, "ERROR: cannot load memory backend plugin "
-                              "\"%s\": %s.", path, de ? de : "dlopen failed");
+                              "\"%s\": %s.", path,
+                         dlerr[0] ? dlerr : "dlopen failed");
         free(path);
         free(dir);
         return rc;
     }
     kepler_memory_backend_init_fn init =
-        (kepler_memory_backend_init_fn)dlsym(dl, KEPLER_MEMORY_BACKEND_SYMBOL);
+        (kepler_memory_backend_init_fn)kl_dl_sym(dl, KEPLER_MEMORY_BACKEND_SYMBOL);
     if (!init) {
-        dlclose(dl);
+        kl_dl_close(dl);
         int rc = mem_err(err, "ERROR: memory backend plugin \"%s\" has no %s "
                               "symbol.", path, KEPLER_MEMORY_BACKEND_SYMBOL);
         free(path);
@@ -427,7 +431,7 @@ static int store_open(MemStore *st, char **err) {
     free(dir);
     if (irc != 0) {
         if (st->kb.close) st->kb.close(&st->kb);
-        dlclose(dl);
+        kl_dl_close(dl);
         int rc;
         if (perr) rc = mem_err(err, "%s", perr);
         else rc = mem_err(err, "ERROR: memory backend plugin \"%s\" failed "
@@ -441,7 +445,7 @@ static int store_open(MemStore *st, char **err) {
     if (st->kb.abi_version != KEPLER_MEMORY_BACKEND_ABI || !st->kb.name ||
         !st->kb.load || !st->kb.save) {
         if (st->kb.close) st->kb.close(&st->kb);
-        dlclose(dl);
+        kl_dl_close(dl);
         int rc = mem_err(err, "ERROR: memory backend plugin \"%s\" has "
                               "incompatible ABI (need %u, got %u).", path,
                          KEPLER_MEMORY_BACKEND_ABI, st->kb.abi_version);
@@ -457,7 +461,7 @@ static int store_open(MemStore *st, char **err) {
 static void store_close(MemStore *st) {
     if (st->plugin) {
         if (st->kb.close) st->kb.close(&st->kb);
-        if (st->dl) dlclose(st->dl);
+        if (st->dl) kl_dl_close(st->dl);
     }
     free(st->plugin_path);
     memset(st, 0, sizeof *st);

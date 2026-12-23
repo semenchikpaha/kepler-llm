@@ -9,6 +9,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <dlfcn.h>
 #include <unistd.h>
 #include <limits.h>
 #endif
@@ -153,5 +154,70 @@ int kl_platform_self_exe(char *out, size_t cap) {
     buf[n] = 0;
     int m = snprintf(out, cap, "%s", buf);
     return m > 0 && (size_t)m < cap ? 0 : -1;
+#endif
+}
+
+void *kl_dl_open(const char *path, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "empty library path");
+        return NULL;
+    }
+#if defined(_WIN32)
+    HMODULE h = LoadLibraryA(path);
+    if (!h) {
+        DWORD e = GetLastError();
+        if (err && cap) snprintf(err, cap, "LoadLibrary(%s) failed: %lu",
+                                 path, (unsigned long)e);
+        return NULL;
+    }
+    return (void *)h;
+#else
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        const char *de = dlerror();
+        if (err && cap) snprintf(err, cap, "%s", de ? de : "dlopen failed");
+        return NULL;
+    }
+    return h;
+#endif
+}
+
+void *kl_dl_sym(void *lib, const char *name) {
+    if (!lib || !name || !*name) return NULL;
+#if defined(_WIN32)
+    return (void *)GetProcAddress((HMODULE)lib, name);
+#else
+    return dlsym(lib, name);
+#endif
+}
+
+void kl_dl_close(void *lib) {
+    if (!lib) return;
+#if defined(_WIN32)
+    FreeLibrary((HMODULE)lib);
+#else
+    dlclose(lib);
+#endif
+}
+
+const char *kl_dl_error(void) {
+#if defined(_WIN32)
+    static char buf[64];
+    snprintf(buf, sizeof buf, "error %lu", (unsigned long)GetLastError());
+    return buf;
+#else
+    const char *de = dlerror();
+    return de ? de : "";
+#endif
+}
+
+const char *kl_dl_suffix(void) {
+#if defined(_WIN32)
+    return ".dll";
+#elif defined(__APPLE__)
+    return ".dylib";
+#else
+    return ".so";
 #endif
 }

@@ -3,10 +3,13 @@
 #include "gpu.h"
 #include "kernel_manifest.h"
 #include "kl_device.h"
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <dlfcn.h>
+#endif
 #include <unistd.h>
 #include <time.h>
 #include "clocksub.h"
@@ -25,7 +28,7 @@ static GpuDriver g_drv;
 static void *culib;
 static char errbuf[256];
 static void *csym(const char *n) {
-    void *p = dlsym(culib, n);
+    void *p = kl_dl_sym(culib, n);
     if (!p) { snprintf(errbuf, sizeof errbuf, "missing symbol %s", n); return NULL; }
     return p;
 }
@@ -440,6 +443,7 @@ static const char *kernels_base_dir(void) {
     // to this shared object instead. dladdr does not resolve for a static
     // build; the exe probe above already covers that case.
     Dl_info info;
+#if !defined(_WIN32)
     if (dladdr((void *)kllm_kernels_dir, &info) && info.dli_fname && info.dli_fname[0]) {
         char so[4096];
         snprintf(so, sizeof so, "%s", info.dli_fname);
@@ -449,6 +453,7 @@ static const char *kernels_base_dir(void) {
             if (probe_rels(so, buf, sizeof buf)) return buf;
         }
     }
+#endif
     return buf;
 }
 
@@ -513,8 +518,13 @@ static void parse_cfg(void) {
 static int load_driver(void) {
     if (g_driver_loaded) return culib ? 0 : -1;
     g_driver_loaded = 1;
-    culib = dlopen("libcuda.so.1", RTLD_NOW);
-    if (!culib) { snprintf(errbuf, sizeof errbuf, "%s", dlerror()); return -1; }
+#if defined(_WIN32)
+    const char *cuda_lib = "nvcuda.dll";
+#else
+    const char *cuda_lib = "libcuda.so.1";
+#endif
+    culib = kl_dl_open(cuda_lib, errbuf, sizeof errbuf);
+    if (!culib) return -1;
     GpuDriver *d = &g_drv;
     #define DGS(f, s) d->f = csym(s)
     DGS(cuInit, "cuInit");
@@ -537,32 +547,32 @@ static int load_driver(void) {
     DGS(cuDeviceTotalMem, "cuDeviceTotalMem_v2");
     DGS(cuDeviceGetAttribute, "cuDeviceGetAttribute");
     DGS(cuDriverGetVersion, "cuDriverGetVersion");
-    d->cuDeviceGetPCIBusId = dlsym(culib, "cuDeviceGetPCIBusId");
-    d->cuCtxSetSharedMemConfig = dlsym(culib, "cuCtxSetSharedMemConfig");
+    d->cuDeviceGetPCIBusId = kl_dl_sym(culib, "cuDeviceGetPCIBusId");
+    d->cuCtxSetSharedMemConfig = kl_dl_sym(culib, "cuCtxSetSharedMemConfig");
     // Optional stream/graph/event entry points (CUDA 11+).
-    d->cuStreamCreate = dlsym(culib, "cuStreamCreate_v2");
-    if (!d->cuStreamCreate) d->cuStreamCreate = dlsym(culib, "cuStreamCreate");
-    d->cuStreamDestroy = dlsym(culib, "cuStreamDestroy_v2");
-    d->cuStreamSynchronize = dlsym(culib, "cuStreamSynchronize");
-    d->cuStreamWaitEvent = dlsym(culib, "cuStreamWaitEvent");
-    d->cuMemcpyHtoDAsync = dlsym(culib, "cuMemcpyHtoDAsync_v2");
-    d->cuMemcpyDtoHAsync = dlsym(culib, "cuMemcpyDtoHAsync_v2");
-    d->cuMemAllocHost = dlsym(culib, "cuMemAllocHost_v2");
-    if (!d->cuMemAllocHost) d->cuMemAllocHost = dlsym(culib, "cuMemAllocHost");
-    d->cuMemFreeHost = dlsym(culib, "cuMemFreeHost");
-    d->cuStreamBeginCapture = dlsym(culib, "cuStreamBeginCapture");
-    d->cuStreamEndCapture = dlsym(culib, "cuStreamEndCapture");
-    d->cuGraphInstantiate = dlsym(culib, "cuGraphInstantiate");
-    d->cuGraphInstantiateWithFlags = dlsym(culib, "cuGraphInstantiateWithFlags");
-    d->cuGraphLaunch = dlsym(culib, "cuGraphLaunch");
-    d->cuGraphExecDestroy = dlsym(culib, "cuGraphExecDestroy");
-    d->cuGraphDestroy = dlsym(culib, "cuGraphDestroy");
-    d->cuEventCreate = dlsym(culib, "cuEventCreate");
-    d->cuEventRecord = dlsym(culib, "cuEventRecord");
-    d->cuEventSynchronize = dlsym(culib, "cuEventSynchronize");
-    d->cuEventElapsedTime = dlsym(culib, "cuEventElapsedTime");
-    d->cuEventDestroy = dlsym(culib, "cuEventDestroy");
-    d->cuModuleLoadDataEx = dlsym(culib, "cuModuleLoadDataEx");
+    d->cuStreamCreate = kl_dl_sym(culib, "cuStreamCreate_v2");
+    if (!d->cuStreamCreate) d->cuStreamCreate = kl_dl_sym(culib, "cuStreamCreate");
+    d->cuStreamDestroy = kl_dl_sym(culib, "cuStreamDestroy_v2");
+    d->cuStreamSynchronize = kl_dl_sym(culib, "cuStreamSynchronize");
+    d->cuStreamWaitEvent = kl_dl_sym(culib, "cuStreamWaitEvent");
+    d->cuMemcpyHtoDAsync = kl_dl_sym(culib, "cuMemcpyHtoDAsync_v2");
+    d->cuMemcpyDtoHAsync = kl_dl_sym(culib, "cuMemcpyDtoHAsync_v2");
+    d->cuMemAllocHost = kl_dl_sym(culib, "cuMemAllocHost_v2");
+    if (!d->cuMemAllocHost) d->cuMemAllocHost = kl_dl_sym(culib, "cuMemAllocHost");
+    d->cuMemFreeHost = kl_dl_sym(culib, "cuMemFreeHost");
+    d->cuStreamBeginCapture = kl_dl_sym(culib, "cuStreamBeginCapture");
+    d->cuStreamEndCapture = kl_dl_sym(culib, "cuStreamEndCapture");
+    d->cuGraphInstantiate = kl_dl_sym(culib, "cuGraphInstantiate");
+    d->cuGraphInstantiateWithFlags = kl_dl_sym(culib, "cuGraphInstantiateWithFlags");
+    d->cuGraphLaunch = kl_dl_sym(culib, "cuGraphLaunch");
+    d->cuGraphExecDestroy = kl_dl_sym(culib, "cuGraphExecDestroy");
+    d->cuGraphDestroy = kl_dl_sym(culib, "cuGraphDestroy");
+    d->cuEventCreate = kl_dl_sym(culib, "cuEventCreate");
+    d->cuEventRecord = kl_dl_sym(culib, "cuEventRecord");
+    d->cuEventSynchronize = kl_dl_sym(culib, "cuEventSynchronize");
+    d->cuEventElapsedTime = kl_dl_sym(culib, "cuEventElapsedTime");
+    d->cuEventDestroy = kl_dl_sym(culib, "cuEventDestroy");
+    d->cuModuleLoadDataEx = kl_dl_sym(culib, "cuModuleLoadDataEx");
     #undef DGS
     if (!d->cuInit || !d->cuDeviceGet || !d->cuCtxCreate ||
         !d->cuModuleLoadData || !d->cuModuleGetFunction ||
@@ -1733,7 +1743,7 @@ int gpu_lint_file(const char *path, const char *entry, int *regs, int *smem, cha
         return -1;
     }
     CUmodule mod;
-    if (!g_drv.cuModuleLoadDataEx) g_drv.cuModuleLoadDataEx = (void*)dlsym(culib, "cuModuleLoadDataEx");
+    if (!g_drv.cuModuleLoadDataEx) g_drv.cuModuleLoadDataEx = (void*)kl_dl_sym(culib, "cuModuleLoadDataEx");
     CUresult r;
     if (g_drv.cuModuleLoadDataEx) {
         int opts[2] = { 5, 6 };              /* ERROR_LOG_BUFFER, ERROR_LOG_BUFFER_SIZE */

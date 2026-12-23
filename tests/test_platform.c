@@ -113,6 +113,34 @@ int main(void) {
     check(kl_platform_tmp_dir(NULL, 0) == -1 && kl_platform_self_exe(NULL, 0) == -1,
           "bad temp/exe arguments are rejected");
 
+    // Dynamic-library seam: concrete loader errors and a real symbol lookup.
+    char dl_err[256] = "untouched";
+    check(kl_dl_open("", dl_err, sizeof dl_err) == NULL && dl_err[0] &&
+          kl_dl_open(NULL, dl_err, sizeof dl_err) == NULL,
+          "empty library path fails with a concrete error");
+    check(kl_dl_open("/definitely/no/such/libkepler-test.so", dl_err,
+                     sizeof dl_err) == NULL && dl_err[0],
+          "missing library reports the loader error");
+    check(kl_dl_sym(NULL, "x") == NULL && kl_dl_sym((void *)1, NULL) == NULL,
+          "bad symbol lookup arguments return NULL");
+    const char *sfx = kl_dl_suffix();
+    check(sfx && sfx[0] == '.',
+          "shared-library suffix is reported");
+#if defined(__linux__)
+    void *libc = kl_dl_open("libc.so.6", dl_err, sizeof dl_err);
+    check(libc != NULL, "dynamic-library seam opens libc");
+    if (libc) {
+        typedef size_t (*strlen_fn)(const char *);
+        strlen_fn f = (strlen_fn)kl_dl_sym(libc, "strlen");
+        check(f && f("kepler") == 6, "dynamic-library seam resolves and calls strlen");
+        check(kl_dl_sym(libc, "no_such_symbol_kepler") == NULL,
+              "missing symbol resolves to NULL");
+        kl_dl_close(libc);
+    }
+    (void)kl_dl_error();
+#endif
+    kl_dl_close(NULL);
+
     if (old_xdg[0]) setenv("XDG_DATA_HOME", old_xdg, 1);
     if (old_home[0]) setenv("HOME", old_home, 1);
 

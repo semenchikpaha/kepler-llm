@@ -111,12 +111,14 @@ capabilities, а не на россыпь проверок `sm` по коду.
   силами контрибьюторов, без обещания паритета.
 - Платформенный слой изолирует динамические библиотеки, пути, кэш, lock,
   потоки, процессы и сокеты. Публичные контракты не используют POSIX-типы.
-  Первый срез шва — `include/kl_platform.h` (`kl_platform_name`,
+  Шов — `include/kl_platform.h` (`kl_platform_name`,
   `kl_platform_app_dir`, `kl_platform_tmp_dir`, `kl_platform_self_exe`,
-  правила абсолютных путей и разделителя списка): им уже пользуются
-  autotune-кэш, поиск overlay-профилей и `kepler debug paths`. Новые
-  холодные вызовы не должны заводить собственные `getenv("HOME")`/
-  `readlink("/proc/self/exe")`.
+  правила абсолютных путей и разделителя списка, а также `kl_dl_open/sym/
+  close/suffix` поверх `dlopen`/`LoadLibraryA`): им уже пользуются
+  autotune-кэш, поиск overlay-профилей, `kepler debug paths`, загрузка
+  CUDA-драйвера и memory-плагинов. Новые холодные вызовы не должны
+  заводить собственные `getenv("HOME")`/`readlink("/proc/self/exe")`/
+  `dlopen`.
 - Windows: `nvcuda.dll`, `%LOCALAPPDATA%`/`%APPDATA%`, WDDM TDR (чанки и
   восстановление после потери контекста), LLP64-типы.
 - PTX-паки — внешние данные рядом с бинарником; основные бинарники и

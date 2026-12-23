@@ -84,9 +84,11 @@ make lint-packs SM_PACKS="30 61 86 89"
 профили, оверлеи и autotune-кэш могут только ссылаться на id из этого
 списка; пути к PTX, имена символов и сырые инструкции в данных запрещены.
 Пути и каталоги (кэш, конфиг, overlay-профили, временные файлы, путь к
-исполняемому файлу) берутся через `include/kl_platform.h`, а не через
-`XDG_*`/`HOME`/`/proc/self/exe` в конкретном вызове: на Windows те же
-функции дают `%LOCALAPPDATA%`/`%APPDATA%` и `GetModuleFileNameA`.
+исполняемому файлу) и загрузка динамических библиотек берутся через
+`include/kl_platform.h`, а не через `XDG_*`/`HOME`/`/proc/self/exe`/
+`dlopen` в конкретном вызове: на Windows те же функции дают
+`%LOCALAPPDATA%`/`%APPDATA%`, `GetModuleFileNameA` и `LoadLibraryA`/
+`GetProcAddress`.
 
 Новый провайдер исполнения (ROCm/HIP, NPU-рантайм, другой ускоритель)
 начинается с записи в `include/device_provider.h`: id, рантайм, вид пака,
