@@ -2,21 +2,22 @@
 // per-user app dirs and executable resolution. Linux is the reference build;
 // the same helpers carry the Windows branches.
 #include "kl_platform.h"
+#include "test_util.h"
 
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
-#include <sys/stat.h>
 #if !defined(_WIN32)
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <fcntl.h>
+#include <unistd.h>
 #endif
 
 static int fails;
@@ -192,12 +193,16 @@ int main(void) {
                                       sizeof terr) == -1,
                   "temp-file seam rejects invalid arguments");
             {
-                char apath[256], aerr[128] = "";
-                snprintf(apath, sizeof apath, "/tmp/kepler-append-%ld", (long)getpid());
-                unlink(apath);
-                FILE *af = kl_file_open_append(apath, 0600, 1, aerr, sizeof aerr);
-                int arc = af && fputs("one", af) >= 0 && fclose(af) == 0;
-                af = kl_file_open_append(apath, 0600, 0, aerr, sizeof aerr);
+                char apath[768] = "", aerr[128] = "";
+                int arc = kl_temp_file_create("kepler-append", ".tmp", apath,
+                                              sizeof apath, aerr,
+                                              sizeof aerr) == 0;
+                if (arc) kl_file_remove(apath, NULL, 0);
+                FILE *af = arc ? kl_file_open_append(apath, 0600, 1, aerr,
+                                                     sizeof aerr) : NULL;
+                arc = arc && af && fputs("one", af) >= 0 && fclose(af) == 0;
+                af = arc ? kl_file_open_append(apath, 0600, 0, aerr,
+                                              sizeof aerr) : NULL;
                 arc = arc && af && fputs("two", af) >= 0 && fclose(af) == 0;
                 char *abuf = NULL; size_t alen = 0;
                 int ard = kl_file_read_all(apath, 16, 0, &abuf, &alen, aerr,
@@ -391,12 +396,21 @@ int main(void) {
     check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, 4) == -1,
           "truncating app dir returns -1");
 
+#if defined(_WIN32)
+    kl_env_set("TEMP", "/var/tmp/test-tmp");
+    kl_env_set("TMP", NULL);
+    check(kl_platform_tmp_dir(out, sizeof out) == 0 &&
+          !strcmp(out, "/var/tmp/test-tmp"),
+          "TEMP overrides the temp directory");
+    kl_env_set("TEMP", NULL);
+    check(kl_platform_tmp_dir(out, sizeof out) == 0 && out[0] != 0,
+          "temp dir falls back to the system temp directory");
+#else
     kl_env_set("TMPDIR", "/var/tmp/test-tmp");
     check(kl_platform_tmp_dir(out, sizeof out) == 0 &&
           !strcmp(out, "/var/tmp/test-tmp"),
           "TMPDIR overrides the temp directory");
     kl_env_set("TMPDIR", NULL);
-#if !defined(_WIN32)
     check(kl_platform_tmp_dir(out, sizeof out) == 0 && !strcmp(out, "/tmp"),
           "temp dir falls back to /tmp");
     char exe[4096], real[4096];
@@ -425,9 +439,10 @@ int main(void) {
     // Path canonicalization seam.
     {
         char rp[1024] = "";
-        check(kl_path_real("/tmp", rp, sizeof rp) == 0 && rp[0] == '/' &&
-              kl_path_real("/definitely/no/such/path", rp, sizeof rp) == -1 &&
-              kl_path_real("/tmp", NULL, 0) == -1 &&
+        check(kl_path_real(cwdbuf, rp, sizeof rp) == 0 &&
+              kl_path_is_abs(rp) &&
+              kl_path_real("kepler-no-such-path-xyz", rp, sizeof rp) == -1 &&
+              kl_path_real(cwdbuf, NULL, 0) == -1 &&
               kl_path_real("", rp, sizeof rp) == -1,
               "path real resolves existing paths and rejects missing ones");
     }
@@ -518,12 +533,13 @@ int main(void) {
     kl_dl_close(NULL);
 
     // Advisory whole-file locks: one exclusive holder, wait/fail semantics.
-    char lockpath[256];
-    snprintf(lockpath, sizeof lockpath, "/tmp/kepler-lock-test-%ld.lock",
-             (long)getpid());
-    unlink(lockpath);
+    char lockpath[768] = "", ltmp_err[128] = "";
+    int lt = kl_temp_file_create("kepler-lock", ".lock", lockpath,
+                                 sizeof lockpath, ltmp_err,
+                                 sizeof ltmp_err) == 0;
+    if (lt) kl_file_remove(lockpath, NULL, 0);
     char lerr[256] = "";
-    void *lk = kl_file_lock(lockpath, 1, 0, lerr, sizeof lerr);
+    void *lk = lt ? kl_file_lock(lockpath, 1, 0, lerr, sizeof lerr) : NULL;
     check(lk != NULL, "file lock creates and acquires a lock file");
     char lerr2[256] = "";
     void *lk2 = kl_file_lock(lockpath, 1, 1, lerr2, sizeof lerr2);
@@ -569,49 +585,55 @@ int main(void) {
           "lock descriptor handoff is unavailable on Windows");
 #endif
     kl_file_unlock(lk);
-    unlink(lockpath);
+    kl_file_remove(lockpath, NULL, 0);
     check(kl_file_lock("", 1, 1, lerr, sizeof lerr) == NULL && lerr[0],
           "empty lock path fails with a concrete error");
     kl_file_unlock(NULL);
 
     // Directory listing seam: suffix filter, regular-only and sorted order.
     {
-        char base[256], f1[300], f2[300], f3[300], sub[300], lnk[300];
-        snprintf(base, sizeof base, "/tmp/kepler-list-test-%ld", (long)getpid());
-        kl_dir_create_p(base, 0700, NULL, 0);
-        snprintf(f1, sizeof f1, "%s/b.json", base);
-        snprintf(f2, sizeof f2, "%s/a.json", base);
-        snprintf(f3, sizeof f3, "%s/c.txt", base);
-        snprintf(sub, sizeof sub, "%s/dir.json", base);
-        snprintf(lnk, sizeof lnk, "%s/z.json", base);
-        kl_dir_create_p(sub, 0700, NULL, 0);
-        FILE *lf;
-        lf = fopen(f1, "wb"); if (lf) fclose(lf);
-        lf = fopen(f2, "wb"); if (lf) fclose(lf);
-        lf = fopen(f3, "wb"); if (lf) fclose(lf);
-        kl_file_symlink(f2, lnk);
-        KlDirList dl;
-        char derr2[256] = "";
-        int lrc = kl_dir_list(base, ".json", 1, &dl, derr2, sizeof derr2);
-        check(lrc == 0 && dl.count == 2 && !strcmp(dl.names[0], "a.json") &&
-              !strcmp(dl.names[1], "b.json"),
-              "dir list filters suffix/regular files and sorts names");
-        kl_dir_list_free(&dl);
-        check(kl_dir_list(base, NULL, 0, &dl, derr2, sizeof derr2) == 0 &&
-              dl.count == 5,
-              "dir list without filters includes files, symlinks and subdirectories");
-        kl_dir_list_free(&dl);
-        derr2[0] = 0;
-        check(kl_dir_list("/definitely/no/such/dir", NULL, 0, &dl, derr2,
-                          sizeof derr2) == -1 && derr2[0],
-              "dir list reports a missing directory");
-        check(kl_dir_list(base, NULL, 0, NULL, derr2, sizeof derr2) == -1,
-              "dir list rejects a NULL output");
-        check(kl_dir_list("", NULL, 0, &dl, derr2, sizeof derr2) == -1,
-              "dir list rejects an empty path");
-        unlink(lnk);
-        unlink(f1); unlink(f2); unlink(f3);
-        rmdir(sub); rmdir(base);
+        char *base = test_mkdtemp("kepler-list-test");
+        if (base) {
+            char f1[1024], f2[1024], f3[1024], sub[1024], lnk[1024];
+            snprintf(f1, sizeof f1, "%s/b.json", base);
+            snprintf(f2, sizeof f2, "%s/a.json", base);
+            snprintf(f3, sizeof f3, "%s/c.txt", base);
+            snprintf(sub, sizeof sub, "%s/dir.json", base);
+            snprintf(lnk, sizeof lnk, "%s/z.json", base);
+            kl_dir_create_p(sub, 0700, NULL, 0);
+            FILE *lf;
+            lf = fopen(f1, "wb"); if (lf) fclose(lf);
+            lf = fopen(f2, "wb"); if (lf) fclose(lf);
+            lf = fopen(f3, "wb"); if (lf) fclose(lf);
+            int linked = kl_file_symlink(f2, lnk) == 0;
+            KlDirList dl;
+            char derr2[256] = "";
+            int lrc = kl_dir_list(base, ".json", 1, &dl, derr2, sizeof derr2);
+            check(lrc == 0 && dl.count == 2 && !strcmp(dl.names[0], "a.json") &&
+                  !strcmp(dl.names[1], "b.json"),
+                  "dir list filters suffix/regular files and sorts names");
+            kl_dir_list_free(&dl);
+            check(kl_dir_list(base, NULL, 0, &dl, derr2, sizeof derr2) == 0 &&
+                  dl.count == (linked ? 5 : 4),
+                  "dir list without filters includes files, symlinks and subdirectories");
+            kl_dir_list_free(&dl);
+            derr2[0] = 0;
+            check(kl_dir_list("/definitely/no/such/dir", NULL, 0, &dl, derr2,
+                              sizeof derr2) == -1 && derr2[0],
+                  "dir list reports a missing directory");
+            check(kl_dir_list(base, NULL, 0, NULL, derr2, sizeof derr2) == -1,
+                  "dir list rejects a NULL output");
+            check(kl_dir_list("", NULL, 0, &dl, derr2, sizeof derr2) == -1,
+                  "dir list rejects an empty path");
+            if (linked) kl_file_remove(lnk, NULL, 0);
+            kl_file_remove(f1, NULL, 0);
+            kl_file_remove(f2, NULL, 0);
+            kl_file_remove(f3, NULL, 0);
+            test_rmtree(base);
+            free(base);
+        } else {
+            check(0, "dir list temp dir");
+        }
         kl_dir_list_free(NULL);
     }
 
@@ -1187,11 +1209,10 @@ int main(void) {
     // Stream-socket seam: stale-path cleanup, listen/accept/connect, I/O and
     // concrete errors for a missing endpoint or an overlong path.
     {
-        char spath[256];
-        snprintf(spath, sizeof spath, "/tmp/kepler-sock-test-%ld.sock",
-                 (long)getpid());
-        unlink(spath);
-        FILE *sf = fopen(spath, "wb");
+        char *sockdir = test_mkdtemp("kepler-sock");
+        char spath[1024] = "";
+        if (sockdir) snprintf(spath, sizeof spath, "%s/s.sock", sockdir);
+        FILE *sf = spath[0] ? fopen(spath, "wb") : NULL;
         if (sf) fclose(sf);
         KlSocket ls = KL_SOCKET_INVALID, cs = KL_SOCKET_INVALID;
         KlSocket as = KL_SOCKET_INVALID;
@@ -1243,7 +1264,7 @@ int main(void) {
         check(kl_socket_read(as, sbuf, sizeof sbuf, serr, sizeof serr) == 0,
               "socket read reports clean EOF after peer shutdown");
         kl_socket_close(cs); kl_socket_close(as); kl_socket_close(ls);
-        unlink(spath);
+        kl_file_remove(spath, NULL, 0);
 
         serr[0] = 0;
         check(kl_socket_local_connect(&cs, spath, 0, serr, sizeof serr) == -1 &&
@@ -1300,6 +1321,10 @@ int main(void) {
         serr[0] = 0;
         check(kl_socket_pair_local(NULL, serr, sizeof serr) == -1 && serr[0],
               "local socket pair rejects a missing output");
+        if (sockdir) {
+            test_rmtree(sockdir);
+            free(sockdir);
+        }
 
         // Local datagram send seam: deliver one state line to a bound socket.
 #if !defined(_WIN32)
@@ -1366,7 +1391,7 @@ int main(void) {
         check(dth != NULL, "thread start for detach launches a worker");
         if (dth) {
             kl_thread_detach(dth);
-            for (int i = 0; i < 200 && !seen; i++) usleep(5000);
+            for (int i = 0; i < 200 && !seen; i++) kl_sleep_ms(5);
             check(seen == 42,
                   "detached thread keeps running after handle release");
         }
@@ -1469,63 +1494,69 @@ int main(void) {
 
     // Directory creation seam: nested parents, idempotence, and a concrete
     // error when a path component is a regular file.
-    char dbase[256], dnested[512], dfile[512];
-    snprintf(dbase, sizeof dbase, "/tmp/kepler-dir-test-%ld", (long)getpid());
-    snprintf(dnested, sizeof dnested, "%s/a/b/c", dbase);
-    snprintf(dfile, sizeof dfile, "%s/file", dbase);
+    char *dbase = test_mkdtemp("kepler-dir-test");
+    char dnested[1024], dfile[1024];
+    if (dbase) {
+        snprintf(dnested, sizeof dnested, "%s/a/b/c", dbase);
+        snprintf(dfile, sizeof dfile, "%s/file", dbase);
+    } else {
+        dnested[0] = dfile[0] = 0;
+    }
     char derr[256] = "";
-    check(kl_dir_create_p(dnested, 0700, derr, sizeof derr) == 0,
+    check(dbase != NULL &&
+          kl_dir_create_p(dnested, 0700, derr, sizeof derr) == 0,
           "nested directory tree is created");
-    struct stat dst;
-    check(stat(dnested, &dst) == 0 && S_ISDIR(dst.st_mode),
+    check(dbase != NULL && kl_file_directory(dnested),
           "created directory exists as a directory");
-    check(kl_dir_create_p(dnested, 0700, derr, sizeof derr) == 0,
+    check(dbase != NULL &&
+          kl_dir_create_p(dnested, 0700, derr, sizeof derr) == 0,
           "creating an existing directory succeeds");
-    check(kl_dir_create_p("/", 0755, derr, sizeof derr) == 0,
-          "root path is accepted");
-    FILE *df = fopen(dfile, "wb");
+    check(kl_dir_create_p(cwdbuf, 0755, derr, sizeof derr) == 0,
+          "existing directory path is accepted");
+    FILE *df = dbase ? fopen(dfile, "wb") : NULL;
     if (df) { fputs("x", df); fclose(df); }
     derr[0] = 0;
-    check(kl_dir_create_p(dfile, 0700, derr, sizeof derr) == -1 && derr[0],
+    check(dbase != NULL &&
+          kl_dir_create_p(dfile, 0700, derr, sizeof derr) == -1 && derr[0],
           "regular file cannot be used as a directory");
     derr[0] = 0;
     check(kl_dir_create_p("", 0700, derr, sizeof derr) == -1 && derr[0] &&
           kl_dir_create_p(NULL, 0700, derr, sizeof derr) == -1,
           "empty directory path fails with a concrete error");
-    unlink(dfile);
-    rmdir(dnested);
-    char up[strlen(dnested) + 1];
-    snprintf(up, sizeof up, "%s", dnested);
-    for (;;) {
-        char *sl = strrchr(up, '/');
-        if (!sl) break;
-        *sl = 0;
-        rmdir(up);
-        if (!strcmp(up, dbase)) break;
+    if (dbase) {
+        test_rmtree(dbase);
+        free(dbase);
     }
-    rmdir(dbase);
 
     // Hard link seam: a new name resolves to the same underlying file.
-    char lsrc[256], ldst[256];
-    snprintf(lsrc, sizeof lsrc, "/tmp/kepler-link-src-%ld", (long)getpid());
-    snprintf(ldst, sizeof ldst, "/tmp/kepler-link-dst-%ld", (long)getpid());
-    unlink(lsrc); unlink(ldst);
-    FILE *lf = fopen(lsrc, "wb");
-    if (lf) { fputs("link", lf); fclose(lf); }
-    check(kl_file_hardlink(lsrc, ldst) == 0 &&
-          kl_file_hardlink("", ldst) == -1 &&
-          kl_file_hardlink(lsrc, ldst) == -1,
-          "hardlink seam links existing files and rejects bad calls");
-    unlink(lsrc); unlink(ldst);
+    {
+        char *lbase = test_mkdtemp("kepler-link");
+        char lsrc[1024], ldst[1024];
+        if (lbase) {
+            snprintf(lsrc, sizeof lsrc, "%s/src", lbase);
+            snprintf(ldst, sizeof ldst, "%s/dst", lbase);
+            FILE *lf = fopen(lsrc, "wb");
+            if (lf) { fputs("link", lf); fclose(lf); }
+            check(kl_file_hardlink(lsrc, ldst) == 0 &&
+                  kl_file_hardlink("", ldst) == -1 &&
+                  kl_file_hardlink(lsrc, ldst) == -1,
+                  "hardlink seam links existing files and rejects bad calls");
+            test_rmtree(lbase);
+            free(lbase);
+        } else {
+            check(0, "hardlink seam temp dir");
+        }
+    }
 
     // Atomic replacement: success, overwrite, and a failed writer preserving
     // the previous contents.
-    char apath[256];
-    snprintf(apath, sizeof apath, "/tmp/kepler-atomic-test-%ld.txt",
-             (long)getpid());
-    unlink(apath);
+    char *abase = test_mkdtemp("kepler-atomic-test");
+    char apath[1024];
+    if (abase) snprintf(apath, sizeof apath, "%s/atomic.txt", abase);
+    else apath[0] = 0;
     char aerr[256] = "";
-    check(kl_write_file_atomic(apath, atomic_ok, (void *)"hello", aerr,
+    check(abase != NULL &&
+          kl_write_file_atomic(apath, atomic_ok, (void *)"hello", aerr,
                                sizeof aerr) == 0,
           "atomic write creates a new file");
     char abuf[128] = "";
@@ -1552,11 +1583,13 @@ int main(void) {
     check(kl_write_file_atomic_mode(apath, atomic_ok, (void *)"hello", 0600,
                                     aerr, sizeof aerr) == 0,
           "atomic write with an explicit mode succeeds");
+#if !defined(_WIN32)
     {
         struct stat mst;
         check(stat(apath, &mst) == 0 && (mst.st_mode & 0777) == 0600,
               "atomic mode write applies the requested permissions");
     }
+#endif
     {
         FILE *gf = tmpfile();
         char *gline = NULL; size_t gcap = 0;
@@ -1606,7 +1639,10 @@ int main(void) {
     check(kl_platform_cpu_count() >= 1 && kl_platform_page_size() > 0 &&
           kl_process_uid() >= 0,
           "platform facts report cpu count, page size and uid");
-    unlink(apath);
+    if (abase) {
+        test_rmtree(abase);
+        free(abase);
+    }
 
     // Time seam: known epoch round-trips through UTC and local conversions.
     struct tm tmv;
