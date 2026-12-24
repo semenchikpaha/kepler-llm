@@ -8,20 +8,11 @@
 #include "clocksub.h"
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
 
 // ---- tiny JSON reader ------------------------------------------------------
 
@@ -65,19 +56,12 @@ static int srv_read_line(Server *s, char **line, int timeout_ms) {
         if (s->rn > MCP_LINE_MAX) return -1;
         long left = deadline - kllm_mono_ms();
         if (left <= 0) return -1;
-        struct pollfd p = { s->out_fd, POLLIN, 0 };
-        int pr = poll(&p, 1, left > 500 ? 500 : (int)left);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
+        int pr = kl_pipe_poll(s->out_fd, left > 500 ? 500 : (int)left);
+        if (pr < 0) return -1;
         if (pr == 0) continue;
         char tmp[8192];
-        ssize_t r = read(s->out_fd, tmp, sizeof tmp);
-        if (r < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
-            return -1;
-        }
+        long r = kl_pipe_read(s->out_fd, tmp, sizeof tmp);
+        if (r < 0) return -1;
         if (r == 0) return -1;
         if (s->rn + (size_t)r + 1 > s->rcap) {
             size_t c = (s->rn + (size_t)r + 1) * 2;
@@ -92,57 +76,41 @@ static int srv_read_line(Server *s, char **line, int timeout_ms) {
 }
 
 static void srv_close(Server *s) {
-    if (s->in_fd >= 0) close(s->in_fd);
-    if (s->out_fd >= 0) close(s->out_fd);
-    s->in_fd = s->out_fd = -1;
+    if (s->in_fd != KL_PIPE_INVALID) kl_pipe_close(s->in_fd);
+    if (s->out_fd != KL_PIPE_INVALID) kl_pipe_close(s->out_fd);
+    s->in_fd = s->out_fd = KL_PIPE_INVALID;
     if (s->pid > 0) {
-        kill(-s->pid, SIGTERM);
-        usleep(50 * 1000);
-        kill(-s->pid, SIGKILL);
-        int status = 0;
-        waitpid(s->pid, &status, 0);
+        kl_process_terminate_group(s->pid, 0);
+        kl_sleep_ms(50);
+        kl_process_terminate_group(s->pid, 1);
+        kl_process_wait_pid(s->pid, NULL);
         s->pid = 0;
     }
 }
 
 static int srv_spawn(Server *s) {
-    int pin[2] = { -1, -1 }, pout[2] = { -1, -1 };
-    if (pipe(pin) || pipe(pout)) {
-        if (pin[0] >= 0) close(pin[0]);
-        if (pin[1] >= 0) close(pin[1]);
-        if (pout[0] >= 0) close(pout[0]);
-        if (pout[1] >= 0) close(pout[1]);
+    int debug = getenv("KLLM_MCP_DEBUG") != NULL;
+#if defined(_WIN32)
+    const char *av[] = { "cmd.exe", "/c", s->cmd, NULL };
+#else
+    const char *av[] = { "/bin/sh", "-c", s->cmd, NULL };
+#endif
+    KlPipeSpec spec = { 0 };
+    spec.argv = av;
+    spec.process_group = 1;
+    spec.pipe_stdin = 1;
+    spec.pipe_stdout = 1;
+    spec.discard_stderr = !debug;
+    KlPipeChild child;
+    char perr[128] = "";
+    if (kl_process_spawn_pipes(&spec, &child, perr, sizeof perr) != 0)
         return -1;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pin[0]); close(pin[1]);
-        close(pout[0]); close(pout[1]);
-        return -1;
-    }
-    if (pid == 0) {
-        setpgid(0, 0);
-        dup2(pin[0], STDIN_FILENO);
-        dup2(pout[1], STDOUT_FILENO);
-        if (!getenv("KLLM_MCP_DEBUG")) {
-            int nul = open("/dev/null", O_WRONLY);
-            if (nul >= 0) { dup2(nul, STDERR_FILENO); close(nul); }
-        }
-        close(pin[0]); close(pin[1]);
-        close(pout[0]); close(pout[1]);
-        execl("/bin/sh", "sh", "-c", s->cmd, (char *)NULL);
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    close(pin[0]);
-    close(pout[1]);
-    s->pid = pid;
-    s->in_fd = pin[1];
-    s->out_fd = pout[0];
-    // If the chat execs itself (a model/ctx reload), the pipes must close so
-    // the server does not outlive this process.
-    fcntl(s->in_fd, F_SETFD, FD_CLOEXEC);
-    fcntl(s->out_fd, F_SETFD, FD_CLOEXEC);
+    // The seam marks the parent pipe ends CLOEXEC, so if the chat execs
+    // itself (a model/ctx reload) the pipes close and the server does not
+    // outlive this process.
+    s->pid = child.pid;
+    s->in_fd = child.in;
+    s->out_fd = child.out;
     return 0;
 }
 
@@ -171,13 +139,13 @@ int mcp_rpc_reply(const char *line, long long id, char **result) {
 static int srv_rpc(Server *s, const char *method, const char *params,
                    int timeout_ms, char **result) {
     if (result) *result = NULL;
-    if (s->in_fd < 0 || s->out_fd < 0) return -1;
+    if (s->in_fd == KL_PIPE_INVALID || s->out_fd == KL_PIPE_INVALID) return -1;
     long long id = ++s->next_id;
     char *req = kl_asprintf(
         "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"method\":\"%s\",\"params\":%s}\n",
         id, method, params ? params : "{}");
     if (!req) return -1;
-    int wr = kl_write_all(s->in_fd, req, strlen(req));
+    int wr = kl_pipe_write(s->in_fd, req, strlen(req)) < 0;
     free(req);
     if (wr) return -1;
 
@@ -253,7 +221,7 @@ static int srv_start(Server *s) {
     // The server is ready to hear requests only after this notification.
     static const char note[] =
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
-    if (kl_write_all(s->in_fd, note, sizeof note - 1)) {
+    if (kl_pipe_write(s->in_fd, note, sizeof note - 1) < 0) {
         s->err = strdup("server closed after initialize");
         return -1;
     }
@@ -299,7 +267,9 @@ McpSet *mcp_open(const char *conf_path, char **err) {
     if (err) *err = NULL;
     // A server may die between our write and its read; never let that kill
     // the chat with SIGPIPE.
+#if !defined(_WIN32)
     signal(SIGPIPE, SIG_IGN);
+#endif
     FILE *f = conf_path && *conf_path ? fopen(conf_path, "rb") : NULL;
     if (!f) {
         if (err && conf_path && *conf_path)
@@ -323,7 +293,7 @@ McpSet *mcp_open(const char *conf_path, char **err) {
         Server *srv = &set->v[set->n];
         srv->name = strdup(s);
         srv->cmd = strdup(sp);
-        srv->in_fd = srv->out_fd = -1;
+        srv->in_fd = srv->out_fd = KL_PIPE_INVALID;
         if (!strncasecmp(sp, "http://", 7) ||
             !strncasecmp(sp, "https://", 8)) {
             srv->http = 1;

@@ -4,7 +4,7 @@
 #include "mcp.h"
 #include "kl_util.h"
 #include "kl_json.h"
-#include <sys/types.h>
+#include "kl_platform.h"
 
 #define MCP_LINE_MAX     (8u * 1024 * 1024)
 #define MCP_HTTP_MAX     (16u * 1024 * 1024)
@@ -21,8 +21,8 @@ typedef struct {
     char *host, *port, *path; // parsed from an http:// URL
     char *session;            // Mcp-Session-Id, when the server assigned one
     char *proto;              // negotiated MCP-Protocol-Version
-    pid_t pid;
-    int in_fd, out_fd;
+    long pid;
+    KlPipe in_fd, out_fd;
     long long next_id;
     int ok;
     char *err;
