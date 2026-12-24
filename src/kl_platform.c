@@ -1573,6 +1573,44 @@ int kl_temp_dir_create(const char *tag, char *path, size_t path_cap,
     return -1;
 }
 
+FILE *kl_file_open_append(const char *path, int mode, int create,
+                          char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "empty file path");
+        return NULL;
+    }
+#if defined(_WIN32)
+    int flags = _O_WRONLY | _O_APPEND | _O_BINARY;
+    if (create) flags |= _O_CREAT;
+    int fd = _open(path, flags, _S_IREAD | _S_IWRITE);
+    if (fd < 0) {
+        if (err && cap) snprintf(err, cap, "open %s: %s", path, strerror(errno));
+        return NULL;
+    }
+    FILE *f = _fdopen(fd, "ab");
+    if (!f) {
+        if (err && cap) snprintf(err, cap, "fdopen %s: %s", path, strerror(errno));
+        _close(fd);
+    }
+    return f;
+#else
+    int flags = O_WRONLY | O_APPEND;
+    if (create) flags |= O_CREAT;
+    int fd = open(path, flags, (mode_t)mode);
+    if (fd < 0) {
+        if (err && cap) snprintf(err, cap, "open %s: %s", path, strerror(errno));
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "a");
+    if (!f) {
+        if (err && cap) snprintf(err, cap, "fdopen %s: %s", path, strerror(errno));
+        close(fd);
+    }
+    return f;
+#endif
+}
+
 int kl_file_truncate(const char *path, unsigned long long size) {
     if (!path || !*path) return -1;
 #if defined(_WIN32)

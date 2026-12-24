@@ -169,6 +169,11 @@ int  kl_file_rename(const char *from, const char *to);
 // Create a hard link at `newpath` pointing at the existing file `existing`.
 // Returns 0 on success or -1 when the filesystem/API cannot link them.
 int  kl_file_hardlink(const char *existing, const char *newpath);
+// Open a file for binary append. With `create` nonzero a missing file is
+// created using the POSIX `mode` bits (ignored on Windows); otherwise the
+// file must already exist. Returns a FILE* or NULL with a reason in err.
+FILE *kl_file_open_append(const char *path, int mode, int create,
+                          char *err, size_t cap);
 // Truncate an existing file to `size` bytes (grow/keep/extend accepted).
 int  kl_file_truncate(const char *path, unsigned long long size);
 // Create an empty, uniquely named file under the platform temp directory.

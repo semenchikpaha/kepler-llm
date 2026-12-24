@@ -181,6 +181,25 @@ int main(void) {
                   kl_temp_file_create("tag", ".tmp", NULL, 0, terr,
                                       sizeof terr) == -1,
                   "temp-file seam rejects invalid arguments");
+            {
+                char apath[256], aerr[128] = "";
+                snprintf(apath, sizeof apath, "/tmp/kepler-append-%ld", (long)getpid());
+                unlink(apath);
+                FILE *af = kl_file_open_append(apath, 0600, 1, aerr, sizeof aerr);
+                int arc = af && fputs("one", af) >= 0 && fclose(af) == 0;
+                af = kl_file_open_append(apath, 0600, 0, aerr, sizeof aerr);
+                arc = arc && af && fputs("two", af) >= 0 && fclose(af) == 0;
+                char *abuf = NULL; size_t alen = 0;
+                int ard = kl_file_read_all(apath, 16, 0, &abuf, &alen, aerr,
+                                           sizeof aerr) == 0 &&
+                          alen == 6 && abuf && !memcmp(abuf, "onetwo", 6);
+                free(abuf);
+                kl_file_remove(apath, NULL, 0);
+                aerr[0] = 0;
+                check(arc && ard &&
+                      kl_file_open_append("", 0600, 1, aerr, sizeof aerr) == NULL,
+                      "append seam creates and appends to files");
+            }
             char tdir[768] = "", tdir2[768] = "";
             int drc = kl_temp_dir_create("kepler-test-dir", tdir,
                                          sizeof tdir, terr, sizeof terr);
