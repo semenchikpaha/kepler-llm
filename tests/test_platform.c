@@ -1335,6 +1335,19 @@ int main(void) {
     }
     rmdir(dbase);
 
+    // Hard link seam: a new name resolves to the same underlying file.
+    char lsrc[256], ldst[256];
+    snprintf(lsrc, sizeof lsrc, "/tmp/kepler-link-src-%ld", (long)getpid());
+    snprintf(ldst, sizeof ldst, "/tmp/kepler-link-dst-%ld", (long)getpid());
+    unlink(lsrc); unlink(ldst);
+    FILE *lf = fopen(lsrc, "wb");
+    if (lf) { fputs("link", lf); fclose(lf); }
+    check(kl_file_hardlink(lsrc, ldst) == 0 &&
+          kl_file_hardlink("", ldst) == -1 &&
+          kl_file_hardlink(lsrc, ldst) == -1,
+          "hardlink seam links existing files and rejects bad calls");
+    unlink(lsrc); unlink(ldst);
+
     // Atomic replacement: success, overwrite, and a failed writer preserving
     // the previous contents.
     char apath[256];

@@ -166,6 +166,9 @@ int  kl_file_read_all(const char *path, size_t max, int nofollow,
 int  kl_file_remove(const char *path, char *err, size_t cap);
 // Rename/replace `from` with `to` on the same filesystem. Returns 0 or -1.
 int  kl_file_rename(const char *from, const char *to);
+// Create a hard link at `newpath` pointing at the existing file `existing`.
+// Returns 0 on success or -1 when the filesystem/API cannot link them.
+int  kl_file_hardlink(const char *existing, const char *newpath);
 // Truncate an existing file to `size` bytes (grow/keep/extend accepted).
 int  kl_file_truncate(const char *path, unsigned long long size);
 // Create an empty, uniquely named file under the platform temp directory.

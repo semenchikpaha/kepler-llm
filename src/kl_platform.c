@@ -1549,6 +1549,19 @@ int kl_file_rename(const char *from, const char *to) {
 #endif
 }
 
+int kl_file_hardlink(const char *existing, const char *newpath) {
+    if (!existing || !*existing || !newpath || !*newpath) return -1;
+#if defined(_WIN32)
+    if (!CreateHardLinkA(newpath, existing, NULL)) {
+        errno = EEXIST;
+        return -1;
+    }
+    return 0;
+#else
+    return link(existing, newpath);
+#endif
+}
+
 int kl_file_remove(const char *path, char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (!path || !*path) {
