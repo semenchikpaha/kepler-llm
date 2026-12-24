@@ -1,5 +1,6 @@
 // model.c — load a Qwen3.5 GGUF into internal layouts.
 #include "model.h"
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,13 +71,14 @@ __attribute__((noinline)) static void mat_split(QTensor *src, QTensor *lower, QT
         o->fmt = src->fmt; o->K = K; o->nb = nb;
         o->M = rows; o->Mp = (rows + QF_PAD - 1) / QF_PAD * QF_PAD;
         if (src->fmt == QF_F32) {
-            o->f32 = calloc((size_t)o->Mp * K, 4);
+            o->f32 = kl_aligned_alloc(64, (size_t)o->Mp * K * 4);
             o->raw = o->f32;
+            if (o->f32) memset(o->f32, 0, (size_t)o->Mp * K * 4);
             if (o->f32) memcpy(o->f32, src->f32 + (size_t)r0 * K, (size_t)rows * K * 4);
             continue;
         }
         const size_t ssz = qf_row_bytes(src), w = (size_t)rows * ssz;
-        o->raw = malloc(scb + scb * (src->mn != NULL) + qb);
+        o->raw = kl_aligned_alloc(64, scb + scb * (src->mn != NULL) + qb);
         if (!o->raw) continue;
         memset(o->raw, 0, scb + scb * (src->mn != NULL) + qb);
         o->sc = (uint16_t *)o->raw;
@@ -91,8 +93,8 @@ __attribute__((noinline)) static void mat_split(QTensor *src, QTensor *lower, QT
             const size_t kdsz = (size_t)o->Mp * nsb * 4;
             const int has_min = src->kdmf != NULL;
             const size_t ktotal = kb * (has_min ? 2 : 1) + kdsz * (has_min ? 2 : 1);
-            void *km = NULL;
-            if (posix_memalign(&km, 64, ktotal ? ktotal : 1)) { qf_free(o); continue; }
+            void *km = kl_aligned_alloc(64, ktotal ? ktotal : 1);
+            if (!km) { qf_free(o); continue; }
             memset(km, 0, ktotal ? ktotal : 1);
             o->kraw = km;
             o->ksc  = (int8_t *)km;
@@ -141,8 +143,9 @@ static void mat_deinterleave_qgate(QTensor *t, int H, int D) {
     }
     // One new block for the dense copy: scales, (negated scales), quants.
     size_t scb = (size_t)t->Mp * nb * 2, qb = (size_t)t->Mp * rb;
-    uint8_t *blk = calloc(scb * (t->mn ? 2 : 1) + qb, 1);
+    uint8_t *blk = kl_aligned_alloc(64, scb * (t->mn ? 2 : 1) + qb);
     if (!blk) return;
+    memset(blk, 0, scb * (t->mn ? 2 : 1) + qb);
     uint16_t *sc = (uint16_t *)blk;
     uint16_t *mn = t->mn ? (uint16_t *)(blk + scb) : NULL;
     uint8_t  *q  = blk + scb * (t->mn ? 2 : 1);
@@ -167,8 +170,8 @@ static void mat_deinterleave_qgate(QTensor *t, int H, int D) {
         const size_t kdsz = (size_t)t->Mp * nsb * 4;
         const int has_min = t->kdmf != NULL;
         const size_t ktotal = kb * (has_min ? 2 : 1) + kdsz * (has_min ? 2 : 1);
-        void *km = NULL;
-        if (posix_memalign(&km, 64, ktotal ? ktotal : 1)) { free(blk); return; }
+        void *km = kl_aligned_alloc(64, ktotal ? ktotal : 1);
+        if (!km) { kl_aligned_free(blk); return; }
         memset(km, 0, ktotal ? ktotal : 1);
         int8_t *ksc = (int8_t *)km;
         int8_t *kmn  = has_min ? (int8_t *)km + kb : NULL;
@@ -183,7 +186,7 @@ static void mat_deinterleave_qgate(QTensor *t, int H, int D) {
                 if (kdmf) memcpy(kdmf + dq * nsb, t->kdmf + so * nsb, (size_t)D * nsb * 4);
             }
         }
-        free(t->kraw);
+        kl_aligned_free(t->kraw);
         t->kraw = km; t->ksc = ksc; t->km = kmn; t->kdf = kdf; t->kdmf = kdmf;
     }
     // The GPU attention kernel consumes q|gate interleaved per head, so keep
@@ -197,7 +200,7 @@ static void mat_deinterleave_qgate(QTensor *t, int H, int D) {
     uint8_t *old = t->raw;
     t->raw = blk; t->sc = sc; t->mn = mn; t->q = q;
     if (t->scf) { free(t->scf); t->scf = NULL; t->mnf = NULL; }  // stale order
-    free(old);
+    kl_aligned_free(old);
 }
 
 static char *tn(const char *fmt, int il, const char *suffix) {
@@ -386,7 +389,7 @@ static int load_impl(QwModel *m, const char *path) {
                 QTensor *ba = OW(QW_OWN_BA);
                 ba->fmt = QF_F32;
                 ba->M = 2 * R; ba->K = K; ba->Mp = 2 * R; ba->nb = 1;
-                ba->f32 = malloc((size_t)2 * R * K * 4);
+                ba->f32 = kl_aligned_alloc(64, (size_t)2 * R * K * 4);
                 ba->raw = ba->f32;
                 for (int r = 0; r < R; r++) {
                     qf_row_f32(&wb, r, ba->f32 + (size_t)(2 * r) * K);
@@ -436,9 +439,9 @@ static int load_impl(QwModel *m, const char *path) {
 // truthful answer. Mirrors qf_free(), which lives with the layout code.
 static void qf_drop_data(QTensor *t) {
     if (!t) return;
-    if (t->raw) free(t->raw);
+    if (t->raw) kl_aligned_free(t->raw);
     if (t->scf) free(t->scf);
-    if (t->kraw) free(t->kraw);
+    if (t->kraw) kl_aligned_free(t->kraw);
     if (t->f32 && t->f32 != t->raw) free(t->f32);
     if (t->f32_il) free(t->f32_il);
     if (t->raw_il) free(t->raw_il);

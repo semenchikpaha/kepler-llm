@@ -121,7 +121,7 @@ static int http_read_body(Hr *r, const char *te, long long clen,
             r->pos += take;
             clen -= (long long)take;
         }
-    } else if (te && strcasestr(te, "chunked")) {
+    } else if (te && kl_strcasestr(te, "chunked")) {
         for (;;) {
             char line[128];
             if (hr_line(r, line, sizeof line)) goto fail;
@@ -213,7 +213,7 @@ static int http_read_response(Hr *r, int need_body, HttpReply *p, char **err) {
             free(p->session); p->session = strdup(v);
         }
     }
-    int framed = p->clen >= 0 || (p->te && strcasestr(p->te, "chunked"));
+    int framed = p->clen >= 0 || (p->te && kl_strcasestr(p->te, "chunked"));
     if (p->status == 204 || (p->status == 202 && !framed)) need_body = 0;
     if (need_body && framed) {
         if (http_read_body(r, p->te, p->clen, &p->body, &p->blen)) {
@@ -273,7 +273,7 @@ static int http_reply_message(const HttpReply *p, long long id,
     if (!want_reply) return 0;
     const char *body = p->body ? p->body : "";
     size_t n = p->blen;
-    int sse = p->ctype && strcasestr(p->ctype, "text/event-stream");
+    int sse = p->ctype && kl_strcasestr(p->ctype, "text/event-stream");
     if (sse) {
         const char *q = body, *e = body + n;
         char *ev = NULL;

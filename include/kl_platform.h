@@ -113,6 +113,10 @@ int kl_platform_battery(int *percent, char *status, size_t cap);
 // WebSocket handshakes, temporary names). Returns 0 on success or -1 when the
 // OS random source is unavailable; `out == NULL` with `n > 0` is rejected.
 int kl_random_bytes(void *out, size_t n);
+// Allocate `size` bytes aligned to `alignment` (power of two, >= sizeof(void*)).
+// Must be released with kl_aligned_free; on Windows this is _aligned_malloc.
+void *kl_aligned_alloc(size_t alignment, size_t size);
+void  kl_aligned_free(void *p);
 // Monotonic time from an arbitrary platform epoch (never decreases during the
 // process) and Unix-epoch wall-clock milliseconds.
 long long kl_platform_mono_ns(void);

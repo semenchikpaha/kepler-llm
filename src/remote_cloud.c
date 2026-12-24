@@ -457,7 +457,7 @@ int rm_cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
                     const char *lp = memchr(p, '(', ln);
                     if (lp && lp > p) { nm = p; nmlen = (size_t)(lp - p); }
                 } else if (ln > 10 && p[0] == '{') {
-                    const char *k = memmem(p, ln, "\"name\":\"", 8);
+                    const char *k = kl_memmem(p, ln, "\"name\":\"", 8);
                     if (k) {
                         const char *q = k + 8;
                         const char *qe = memchr(q, '\"', (size_t)((p + ln) - q));

@@ -378,7 +378,7 @@ int read_header(KlSocket fd, char *buf, size_t cap) {
 #define SERVE_MAX_BODY (64u << 20)   // same ceiling as the engine front-end
 
 int get_content_length(const char *head) {
-    const char *p = strcasestr(head, "content-length:");
+    const char *p = kl_strcasestr(head, "content-length:");
     if (!p) return 0;
     p += 15;
     while (*p == ' ') p++;

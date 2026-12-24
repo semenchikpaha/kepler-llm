@@ -1,6 +1,7 @@
 // par.c — persistent parallel-for pool (see par.h).
 #include "par.h"
 #include "kl_platform.h"
+#include <stdint.h>
 #include <stdlib.h>
 
 #define PAR_MAX 8
@@ -38,7 +39,7 @@ static int par_want_threads(void) {
 }
 
 static void *par_worker(void *arg) {
-    int id = (int)(long)arg;
+    int id = (int)(intptr_t)arg;
     g_tid = id;
     kl_mutex_lock(g_mu);
     for (;;) {
@@ -72,7 +73,7 @@ static void par_init(void) {
     if (g_nthr <= 1) return;
     for (int i = 1; i < g_nthr; i++) {
         g_seen[i] = 0;
-        g_th[i] = kl_thread_start(par_worker, (void *)(long)i, NULL, 0);
+        g_th[i] = kl_thread_start(par_worker, (void *)(intptr_t)i, NULL, 0);
         if (!g_th[i])
             g_nthr = i;                 // keep only the workers that started
     }

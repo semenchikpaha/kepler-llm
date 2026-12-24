@@ -688,7 +688,7 @@ static int handle(Worker *w, const ErpcHeader *h, ErpcReader *r,
 
 int engine_worker_serve(KlSocket fd, char *err, size_t errcap) {
     if (err && errcap) err[0] = 0;
-    if (fd < 0) {
+    if (fd == KL_SOCKET_INVALID) {
         if (err && errcap) snprintf(err, errcap, "engine_worker: bad fd");
         return -1;
     }

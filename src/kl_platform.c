@@ -11,6 +11,14 @@
 #include <time.h>
 
 #if defined(_WIN32)
+// This file uses the ANSI Win32 entry points explicitly; a UNICODE build
+// (e.g. -municode) would otherwise macro-rename GetEnvironmentStrings.
+#ifdef UNICODE
+#undef UNICODE
+#endif
+#ifdef _UNICODE
+#undef _UNICODE
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <afunix.h>
@@ -19,6 +27,7 @@
 #include <direct.h>
 #include <fcntl.h>
 #include <io.h>
+#include <malloc.h>
 #include <process.h>
 #include <sys/stat.h>
 #else
@@ -286,6 +295,27 @@ int kl_env_set(const char *name, const char *value) {
     return _putenv_s(name, value ? value : "") == 0 ? 0 : -1;
 #else
     return (value ? setenv(name, value, 1) : unsetenv(name)) == 0 ? 0 : -1;
+#endif
+}
+
+void *kl_aligned_alloc(size_t alignment, size_t size) {
+    if (alignment < sizeof(void *)) alignment = sizeof(void *);
+    if ((alignment & (alignment - 1)) != 0) return NULL;
+    if (size == 0) size = 1;
+#if defined(_WIN32)
+    return _aligned_malloc(size, alignment);
+#else
+    void *p = NULL;
+    return posix_memalign(&p, alignment, size) == 0 ? p : NULL;
+#endif
+}
+
+void kl_aligned_free(void *p) {
+    if (!p) return;
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    free(p);
 #endif
 }
 
@@ -4051,8 +4081,10 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
         DWORD ce = GetLastError();
         if (err && cap) snprintf(err, cap, "CreatePipe failed: %lu",
                                  (unsigned long)ce);
-        if (rd) CloseHandle(rd); if (wr) CloseHandle(wr);
-        if (erd) CloseHandle(erd); if (erw) CloseHandle(erw);
+        if (rd) CloseHandle(rd);
+        if (wr) CloseHandle(wr);
+        if (erd) CloseHandle(erd);
+        if (erw) CloseHandle(erw);
         free(cmd); free(envblk);
         cap_buf_free(&outcap);
         if (split) cap_buf_free(&errcap);

@@ -20,6 +20,9 @@
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+#ifndef NAME_MAX
+#define NAME_MAX 255
+#endif
 
 // Monotonic milliseconds as an integer. Do not compare two absolute samples
 // across threads (see clocksub.h); use it for deadlines and elapsed totals.
@@ -47,6 +50,33 @@ static inline void kl_expand_tilde_home(const char *in, char *out, size_t cap,
 
 static inline void kl_expand_tilde(const char *in, char *out, size_t cap) {
     kl_expand_tilde_home(in, out, cap, kl_home());
+}
+
+// Case-insensitive substring search returning a pointer into `hay` (the
+// POSIX strcasestr without needing _GNU_SOURCE). Empty needle matches `hay`.
+static inline const char *kl_strcasestr(const char *hay, const char *needle) {
+    if (!hay || !needle) return NULL;
+    size_t nl = strlen(needle);
+    if (!nl) return hay;
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < nl && hay[i] &&
+               tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == nl) return hay;
+    }
+    return NULL;
+}
+
+// Binary substring search (the GNU memmem without needing _GNU_SOURCE).
+static inline const void *kl_memmem(const void *hay, size_t hl,
+                                    const void *needle, size_t nl) {
+    if (!nl) return hay;
+    if (!hay || !needle || hl < nl) return NULL;
+    const unsigned char *h = hay, *n = needle;
+    for (size_t i = 0; i + nl <= hl; i++)
+        if (h[i] == n[0] && memcmp(h + i, n, nl) == 0) return h + i;
+    return NULL;
 }
 
 // Case-insensitive substring search; an empty needle always matches.

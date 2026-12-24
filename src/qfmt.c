@@ -337,8 +337,9 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
 
     if (type == GG_F32 || type == GG_F16 || type == GG_BF16) {
         t->fmt = QF_F32;
-        t->f32 = calloc((size_t)t->Mp * K, 4);
+        t->f32 = kl_aligned_alloc(64, (size_t)t->Mp * K * 4);
         if (!t->f32) return -1;
+        memset(t->f32, 0, (size_t)t->Mp * K * 4);
         t->raw = t->f32;
         for (size_t i = 0; i < (size_t)M * K; i++) {
             if (type == GG_F32) memcpy(&t->f32[i], src + i * 4, 4);
@@ -365,9 +366,9 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
     // that a future kernel may use without straddling a line. Scale tables
     // come first and are sized in whole 64-byte multiples for the model
     // dimensions, so t->q lands on the same 64-byte boundary.
-    void *mem = NULL;
     size_t need = total ? total : 1;
-    if (posix_memalign(&mem, 64, need)) return -1;
+    void *mem = kl_aligned_alloc(64, need);
+    if (!mem) return -1;
     memset(mem, 0, need);
     uint8_t *blk = mem;
     t->raw = blk;
@@ -387,8 +388,8 @@ int qf_repack(QTensor *t, int type, const uint8_t *src, int M, int K) {
         const size_t kdsz = (size_t)t->Mp * nsb * 4;
         const int has_min = (t->fmt == QF_Q4K || t->fmt == QF_Q5K);
         const size_t ktotal = kb * (has_min ? 2 : 1) + kdsz * (has_min ? 2 : 1);
-        void *km = NULL;
-        if (posix_memalign(&km, 64, ktotal ? ktotal : 1)) { qf_free(t); return -1; }
+        void *km = kl_aligned_alloc(64, ktotal ? ktotal : 1);
+        if (!km) { qf_free(t); return -1; }
         memset(km, 0, ktotal ? ktotal : 1);
         t->kraw = km;
         t->ksc  = (int8_t *)km;
@@ -564,9 +565,9 @@ static int qf_convert_rows(QTensor *t, int type, const uint8_t *src, int r0, int
 void qf_free(QTensor *t) {
     // One allocation per tensor: the packed block (`raw`, holding sc/mn/q) and
     // the fp32 scale cache (`scf`, holding scf/mnf).  Dense tensors own f32.
-    if (t->raw) free(t->raw);
+    if (t->raw) kl_aligned_free(t->raw);
     if (t->scf) free(t->scf);
-    if (t->kraw) free(t->kraw);
+    if (t->kraw) kl_aligned_free(t->kraw);
     // Dense tensors alias f32 with raw (single allocation); only free f32
     // separately when it is genuinely a different block.
     if (t->f32 && t->f32 != t->raw) free(t->f32);
@@ -628,9 +629,10 @@ int qf_requant_q4(QTensor *dst, const QTensor *src) {
     size_t qb  = (size_t)dst->Mp * dst->nb * 16;
     // One allocation per tensor, the same convention as qf_repack, so qf_free
     // releases everything through `raw`.
-    uint8_t *blk = calloc(scb + qb, 1);
+    uint8_t *blk = kl_aligned_alloc(64, scb + qb);
     float *row = malloc((size_t)src->K * 4);
-    if (!blk || !row) { free(blk); free(row); return -1; }
+    if (!blk || !row) { kl_aligned_free(blk); free(row); return -1; }
+    memset(blk, 0, scb + qb);
     dst->raw = blk;
     dst->sc = (uint16_t *)blk;
     dst->q  = blk + scb;

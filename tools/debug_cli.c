@@ -1,5 +1,4 @@
 // debug_cli.c — see debug_cli.h.
-#define _GNU_SOURCE
 #include "debug_cli.h"
 #include "gpu.h"
 #include "format_contracts.h"
@@ -117,8 +116,19 @@ static int cmd_config(const KeplerConfig *c, int json) {
     int exists = path[0] && kl_file_readable(path);
     char *text = NULL;
     size_t tn = 0;
-    FILE *mem = open_memstream(&text, &tn);
-    if (mem) { kc_print(mem, c); fclose(mem); }
+    FILE *mem = tmpfile();
+    if (mem) {
+        kc_print(mem, c);
+        long long sz = kl_file_tell(mem);
+        if (sz > 0 && kl_file_seek(mem, 0, SEEK_SET) == 0) {
+            text = malloc((size_t)sz + 1);
+            if (text) {
+                tn = fread(text, 1, (size_t)sz, mem);
+                text[tn] = 0;
+            }
+        }
+        fclose(mem);
+    }
     if (json) {
         fputs("{\"path\":", stdout);
         json_str(stdout, path);
