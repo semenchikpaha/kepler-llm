@@ -143,6 +143,10 @@ int  kl_process_terminate(long pid, int hard);
 // (the caller may fall back to argv[0]). No shell, no PATH search.
 int kl_platform_self_exe(char *out, size_t cap);
 
+// Directory containing the loaded module (executable or shared library) that
+// owns `sym`, into `out`. Returns 0 or -1 when unresolved or too long.
+int kl_platform_module_dir(const void *sym, char *out, size_t cap);
+
 // Current working directory as an absolute path. Returns 0 on success or -1
 // when the directory cannot be resolved or does not fit in `out`.
 int kl_platform_cwd(char *out, size_t cap);

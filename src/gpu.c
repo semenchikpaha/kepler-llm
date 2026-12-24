@@ -1,5 +1,4 @@
 // gpu.c — minimal libcuda driver wrapper (no CUDA toolkit needed).
-#define _GNU_SOURCE   // dladdr(), for locating kernels next to libkepler.so
 #include "gpu.h"
 #include "kernel_manifest.h"
 #include "resolved_plan.h"
@@ -8,9 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
 #include <time.h>
 #include "clocksub.h"
 
@@ -438,20 +434,13 @@ static const char *kernels_base_dir(void) {
     }
 
     // Embedding: the host executable is python or some app, so look relative
-    // to this shared object instead. dladdr does not resolve for a static
-    // build; the exe probe above already covers that case.
-    Dl_info info;
-#if !defined(_WIN32)
-    if (dladdr((void *)kllm_kernels_dir, &info) && info.dli_fname && info.dli_fname[0]) {
-        char so[4096];
-        snprintf(so, sizeof so, "%s", info.dli_fname);
-        char *slash = strrchr(so, '/');
-        if (slash) {
-            *slash = 0;
-            if (probe_rels(so, buf, sizeof buf)) return buf;
-        }
-    }
-#endif
+    // to this shared object instead. Module resolution does not work for a
+    // static build; the exe probe above already covers that case.
+    char so[4096];
+    if (kl_platform_module_dir((const void *)kllm_kernels_dir, so,
+                               sizeof so) == 0 &&
+        probe_rels(so, buf, sizeof buf))
+        return buf;
     return buf;
 }
 

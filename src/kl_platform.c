@@ -1,4 +1,7 @@
 // kl_platform.c — see kl_platform.h.
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   // dladdr() for module_dir
+#endif
 #include "kl_platform.h"
 
 #include <ctype.h>
@@ -797,6 +800,42 @@ int kl_platform_self_exe(char *out, size_t cap) {
     int m = snprintf(out, cap, "%s", buf);
     return m > 0 && (size_t)m < cap ? 0 : -1;
 #endif
+}
+
+int kl_platform_module_dir(const void *sym, char *out, size_t cap) {
+    if (!sym || !out || cap == 0) return -1;
+#if defined(_WIN32)
+    HMODULE mod = NULL;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)sym, &mod) || !mod)
+        return -1;
+    char buf[4096];
+    DWORD n = GetModuleFileNameA(mod, buf, sizeof buf);
+    if (n == 0 || (size_t)n >= sizeof buf) return -1;
+    buf[n] = 0;
+    char *slash = strrchr(buf, '\\');
+    char *fwd = strrchr(buf, '/');
+    if (fwd && (!slash || fwd > slash)) slash = fwd;
+    if (!slash) return -1;
+    if (slash == buf) slash[1] = 0;
+    else *slash = 0;
+#else
+    Dl_info info;
+    if (!dladdr(sym, &info) || !info.dli_fname || !info.dli_fname[0]) return -1;
+    char buf[4096];
+    int n = snprintf(buf, sizeof buf, "%s", info.dli_fname);
+    if (n <= 0 || (size_t)n >= sizeof buf) return -1;
+    char *slash = strrchr(buf, '/');
+    if (!slash) return -1;
+    if (slash == buf) slash[1] = 0;
+    else *slash = 0;
+#endif
+    char real[4096];
+    if (kl_path_real(buf, real, sizeof real) == 0)
+        snprintf(buf, sizeof buf, "%s", real);
+    int m = snprintf(out, cap, "%s", buf);
+    return m > 0 && (size_t)m < cap ? 0 : -1;
 }
 
 int kl_platform_cwd(char *out, size_t cap) {

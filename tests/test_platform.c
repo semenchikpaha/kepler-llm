@@ -383,6 +383,18 @@ int main(void) {
     check(kl_platform_tmp_dir(NULL, 0) == -1 && kl_platform_self_exe(NULL, 0) == -1,
           "bad temp/exe arguments are rejected");
 
+    // Module directory for an address in the running image.
+    {
+        char mod[4096] = "";
+        check(kl_platform_module_dir((const void *)main, mod, sizeof mod) == 0 &&
+              kl_path_is_abs(mod) && mod[0],
+              "module_dir resolves the directory of this image");
+        check(kl_platform_module_dir(NULL, mod, sizeof mod) == -1 &&
+              kl_platform_module_dir((const void *)main, NULL, 0) == -1 &&
+              kl_platform_module_dir((const void *)main, mod, 1) == -1,
+              "module_dir rejects bad arguments and short buffers");
+    }
+
     // Path canonicalization seam.
     {
         char rp[1024] = "";
