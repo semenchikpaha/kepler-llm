@@ -18,7 +18,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/stat.h>
 
 #define PDF_PAGE_W      595.0
 #define PDF_PAGE_H      842.0
