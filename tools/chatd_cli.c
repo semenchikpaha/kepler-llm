@@ -47,10 +47,11 @@ static void chatd_cli_err(const char *prog, int json, const char *fmt, ...) {
 }
 
 static int chatd_thread_sleep_ms(long ms) {
-    struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (ms % 1000) * 1000000L;
-    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    while (ms > 0) {
+        int step = ms > 60000 ? 60000 : (int)ms;
+        kl_sleep_ms(step);
+        ms -= step;
+    }
     return 0;
 }
 
@@ -84,15 +85,16 @@ static int chatd_reply_ok(const char *reply) {
 static int chatd_lock_free(const char *sock) {
     char lp[PATH_MAX];
     if (snprintf(lp, sizeof lp, "%s.lock", sock) >= (int)sizeof lp) return 1;
-    int fd = open(lp, O_RDWR | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT ? 1 : 1;
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-        flock(fd, LOCK_UN);
-        close(fd);
+    FILE *probe = fopen(lp, "rb");
+    if (!probe) return 1;
+    fclose(probe);
+    char lerr[256] = "";
+    void *lk = kl_file_lock(lp, 1, 1, lerr, sizeof lerr);
+    if (lk) {
+        kl_file_unlock(lk);
         return 1;
     }
-    close(fd);
-    return errno == EWOULDBLOCK || errno == EAGAIN ? 0 : 1;
+    return strstr(lerr, "locked") ? 0 : 1;
 }
 
 // Stop the daemon owning `sock` (if any) and wait until its socket and lock

@@ -116,7 +116,7 @@ typedef struct Daemon {
     char lock_path[PATH_MAX];
     char journal[PATH_MAX];
     int listen_fd;
-    int lock_fd;
+    void *lock;
     int wake_pipe[2];
     time_t started;
 
@@ -463,8 +463,7 @@ static void *voice_thread_fn(void *arg) {
         pthread_mutex_unlock(&d->state_mu);
         int speaking = chat_speak_busy();
         if (busy) {
-            struct timespec ts = { 0, 100 * 1000 * 1000 };
-            nanosleep(&ts, NULL);
+            kl_sleep_ms(100);
             continue;
         }
 
@@ -472,8 +471,7 @@ static void *voice_thread_fn(void *arg) {
         voice_snapshot_cfg(d, &cfg);
         if (speaking) {
             if (!(cfg.barge_in && cfg.wake_word[0])) {
-                struct timespec ts = { 0, 100 * 1000 * 1000 };
-                nanosleep(&ts, NULL);
+                kl_sleep_ms(100);
                 continue;
             }
             VoiceBarge b = { d, 0 };
@@ -991,9 +989,9 @@ static void *notify_thread_fn(void *arg) {
 static void chatd_cleanup(Daemon *d) {
     if (!d) return;
     if (d->sock_path[0]) unlink(d->sock_path);
-    if (d->lock_fd >= 0) {
-        close(d->lock_fd);
-        d->lock_fd = -1;
+    if (d->lock) {
+        kl_file_unlock(d->lock);
+        d->lock = NULL;
     }
     if (d->lock_path[0]) unlink(d->lock_path);
 }
@@ -1030,7 +1028,7 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     memset(&d, 0, sizeof d);
     d.c = c;
     d.listen_fd = -1;
-    d.lock_fd = -1;
+    d.lock = NULL;
     d.wake_pipe[0] = d.wake_pipe[1] = -1;
     if (chatd_default_socket(socket_override, d.sock_path, sizeof d.sock_path) != 0) {
         fprintf(stderr, "chatd: bad socket path\n");
@@ -1055,31 +1053,30 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
                 strerror(errno));
         goto fail;
     }
-    d.lock_fd = open(d.lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (d.lock_fd < 0) {
-        fprintf(stderr, "chatd: cannot open lock %s: %s\n", d.lock_path,
-                strerror(errno));
-        goto fail;
-    }
-    if (flock(d.lock_fd, LOCK_EX | LOCK_NB) != 0) {
-        if (errno == EWOULDBLOCK || errno == EAGAIN)
+    char lerr[256] = "";
+    d.lock = kl_file_lock(d.lock_path, 1, 1, lerr, sizeof lerr);
+    if (!d.lock) {
+        if (strstr(lerr, "locked"))
             fprintf(stderr, "chatd: another instance is already running on %s\n",
                     d.sock_path);
         else
             fprintf(stderr, "chatd: cannot lock %s: %s\n", d.lock_path,
-                    strerror(errno));
-        close(d.lock_fd);
-        d.lock_fd = -1;
+                    lerr[0] ? lerr : "lock failed");
         goto fail;
     }
-    if (ftruncate(d.lock_fd, 0) == 0) {
-        char pidbuf[32];
-        int pn = snprintf(pidbuf, sizeof pidbuf, "%ld\n", (long)getpid());
-        if (pn > 0) {
-            ssize_t w = write(d.lock_fd, pidbuf, (size_t)pn);
-            (void)w;
+#if !defined(_WIN32)
+    {
+        int lfd = kl_file_lock_fd(d.lock);
+        if (lfd >= 0 && ftruncate(lfd, 0) == 0) {
+            char pidbuf[32];
+            int pn = snprintf(pidbuf, sizeof pidbuf, "%ld\n", (long)getpid());
+            if (pn > 0) {
+                ssize_t w = write(lfd, pidbuf, (size_t)pn);
+                (void)w;
+            }
         }
     }
+#endif
 
     if (open_journal(&d, journal_arg) != 0) {
         fprintf(stderr, "chatd: cannot open journal %s\n", d.journal);
