@@ -6,6 +6,7 @@
 // wrapper that no longer passes the registered defaults through.
 #include "pipelines.h"
 #include "kl_platform.h"
+#include "test_util.h"
 
 #include "families.h"
 #include "model_dir.h"
@@ -110,8 +111,8 @@ int main(void) {
 
     // Installed discovery runs through the record: a manifest-declared
     // directory outside historical names is found, a broken one is skipped.
-    char home[] = "/tmp/kepler-pipelines-home-XXXXXX";
-    if (!mkdtemp(home)) { printf("FAIL temp home\n"); return 1; }
+    char *home = test_mkdtemp("kepler-pipelines-home");
+    if (!home) { printf("FAIL temp home\n"); return 1; }
     char *old_home = getenv("HOME");
     char *saved = old_home ? strdup(old_home) : NULL;
     kl_env_set("HOME", home);

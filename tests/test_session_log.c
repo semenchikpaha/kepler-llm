@@ -7,6 +7,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "session_log.h"
+#include "test_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,8 +44,8 @@ static int visit(void *ctx, const char *role, const char *text) {
 }
 
 int main(void) {
-    char td[] = "/tmp/kllm-slog-XXXXXX";
-    if (!mkdtemp(td)) { perror("mkdtemp"); return 1; }
+    char *td = test_mkdtemp("kllm-slog");
+    if (!td) { perror("temp dir"); return 1; }
 
     char dir[512];
     snprintf(dir, sizeof dir, "%s/nested/a/sessions", td);

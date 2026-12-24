@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "../tools/memory_cli.h"
 #include "kl_platform.h"
+#include "test_util.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
 
@@ -137,9 +138,8 @@ static int put_bytes(const char *path, const void *data, size_t len) {
 }
 
 static void remove_tree(const char *path) {
-    struct stat st;
-    if (lstat(path, &st) != 0) return;
-    if (S_ISDIR(st.st_mode)) {
+    if (!kl_file_exists_nofollow(path)) return;
+    if (kl_file_directory_nofollow(path)) {
         DIR *d = opendir(path);
         struct dirent *de;
         while (d && (de = readdir(d))) {
@@ -162,9 +162,8 @@ static void remove_tree(const char *path) {
             &(out), &(err), &(rc))
 
 int main(void) {
-    char tmpl[] = "/tmp/kepler-memory-cli-XXXXXX";
-    char *dir = mkdtemp(tmpl);
-    if (!dir) { perror("mkdtemp"); return 1; }
+    char *dir = test_mkdtemp("kepler-memory-cli");
+    if (!dir) { perror("temp dir"); return 1; }
     char memdir[PATH_MAX], memfile[PATH_MAX], fpath[PATH_MAX];
     snprintf(memdir, sizeof memdir, "%s/store", dir);
     snprintf(memfile, sizeof memfile, "%s/memory.jsonl", memdir);

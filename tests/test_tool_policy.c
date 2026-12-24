@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "tool_policy.h"
 #include "kl_platform.h"
+#include "test_util.h"
 #include "agent_tools.h"
 #include "chat_config.h"
 #include <limits.h>
@@ -92,8 +93,8 @@ int main(void) {
           "spec: rule beyond the limit is rejected");
 
     // -- tilde and desktop expansion ----------------------------------------
-    char home[] = "/tmp/kllm-policy-home-XXXXXX";
-    if (!mkdtemp(home)) { perror("mkdtemp"); return 1; }
+    char *home = test_mkdtemp("kllm-policy-home");
+    if (!home) { perror("temp dir"); return 1; }
     char desk[PATH_MAX], dpath[PATH_MAX];
     snprintf(desk, sizeof desk, "%s/Desktop", home);
     kl_dir_create_p(desk, 0755, NULL, 0);

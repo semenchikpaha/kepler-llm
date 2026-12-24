@@ -8,6 +8,7 @@
 #include "chat_internal.h"
 #include <limits.h>
 #include "kl_platform.h"
+#include "test_util.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -229,11 +230,8 @@ static char *read_all(const char *path, size_t *out_n) {
 }
 
 int main(void) {
-    const char *tmp = getenv("TMPDIR");
-    if (!tmp || !*tmp) tmp = "/tmp";
-    char root[PATH_MAX];
-    snprintf(root, sizeof root, "%s/kchatasync-XXXXXX", tmp);
-    if (!mkdtemp(root)) { perror("mkdtemp"); return 1; }
+    char *root = test_mkdtemp("kchatasync");
+    if (!root) { perror("temp dir"); return 1; }
     char journal[PATH_MAX + 32];
     snprintf(journal, sizeof journal, "%s/chat-test.jsonl", root);
     snprintf(g_queue_path, sizeof g_queue_path, "%s", journal);

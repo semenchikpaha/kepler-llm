@@ -1,6 +1,7 @@
 // test_chat_config — layered chat settings, no model and no terminal needed.
 #include "chat_config.h"
 #include "kl_platform.h"
+#include "test_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,8 +45,8 @@ static char *slurp(const char *path) {
 }
 
 int main(void) {
-    char dir[] = "/tmp/kepler-chatcfg-XXXXXX";
-    if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
+    char *dir = test_mkdtemp("kepler-chatcfg");
+    if (!dir) { perror("temp dir"); return 1; }
 
     char cfgdir[512], user[512], sys[512], tmp[560];
     snprintf(cfgdir, sizeof cfgdir, "%s/xdg", dir);
@@ -300,10 +301,17 @@ int main(void) {
           "load: '=' separator, comments and padding");
 
     // Print lists every value in key/value form.
-    char buf[2048];
-    FILE *mf = fmemopen(buf, sizeof buf, "w");
-    chatc_print(mf, &d);
-    fclose(mf);
+    char buf[2048] = "";
+    FILE *mf = tmpfile();
+    check(mf != NULL, "print: temp stream");
+    if (mf) {
+        chatc_print(mf, &d);
+        fflush(mf);
+        rewind(mf);
+        size_t n = fread(buf, 1, sizeof buf - 1, mf);
+        buf[n] = 0;
+        fclose(mf);
+    }
     check(strstr(buf, "mode plan") && strstr(buf, "mouse off") &&
           strstr(buf, "temp 0.2") && strstr(buf, "lang ru") &&
           strstr(buf, "compact off") && strstr(buf, "compact_pct 75") &&

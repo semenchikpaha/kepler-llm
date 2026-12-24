@@ -6,6 +6,7 @@
 // to a llama.cpp reference dump additionally checks numerical parity.
 #include "audio.h"
 #include "kl_platform.h"
+#include "test_util.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -76,8 +77,8 @@ static int write_wav(const char *path, int rate, int channels, int bits,
 }
 
 static void wav_checks(void) {
-    char root[] = "/tmp/kepler-audio-wav-XXXXXX";
-    if (!mkdtemp(root)) { check(0, "temp WAV dir"); return; }
+    char *root = test_mkdtemp("kepler-audio-wav");
+    if (!root) { check(0, "temp WAV dir"); return; }
     char p[512];
     snprintf(p, sizeof p, "%s/mono.wav", root);
     int16_t mono[4] = { 0, 16384, -16384, 32767 };
@@ -126,8 +127,8 @@ static void wav_checks(void) {
 }
 
 static void manifest_checks(void) {
-    char root[] = "/tmp/kepler-audio-manifest-XXXXXX";
-    if (!mkdtemp(root)) { check(0, "temp manifest dir"); return; }
+    char *root = test_mkdtemp("kepler-audio-manifest");
+    if (!root) { check(0, "temp manifest dir"); return; }
 
     char p[512];
     snprintf(p, sizeof p, "%s/kepler.json", root);
@@ -163,8 +164,8 @@ static void manifest_checks(void) {
     check(audio_last_error() && strstr(audio_last_error(), "expected 'audio'"),
           "sibling kind error names the expected kind");
 
-    char home[] = "/tmp/kepler-audio-home-XXXXXX";
-    if (mkdtemp(home)) {
+    char *home = test_mkdtemp("kepler-audio-home");
+    if (home) {
         char *old_home = getenv("HOME");
         char *saved = old_home ? strdup(old_home) : NULL;
         kl_env_set("HOME", home);
@@ -361,8 +362,8 @@ static void gemma4_checks(const char *mmproj) {
     audio_free(a);
 
     // The same file reached through a model directory and kepler.json.
-    char root[] = "/tmp/kepler-audio-dir-XXXXXX";
-    if (mkdtemp(root)) {
+    char *root = test_mkdtemp("kepler-audio-dir");
+    if (root) {
         char j[1200], text[1400];
         snprintf(j, sizeof j, "%s/kepler.json", root);
         snprintf(text, sizeof text,

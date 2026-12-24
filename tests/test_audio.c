@@ -1,6 +1,7 @@
 // test_audio — VAD bounds and WAV round-trip without a microphone.
 #include "audio_capture.h"
 #include "kl_platform.h"
+#include "test_util.h"
 #include "audio_output.h"
 
 #include <math.h>
@@ -138,10 +139,9 @@ int main(void) {
     check(vad_block(&v, pcm, 320, &rms) == 0, "vad block: silence is quiet");
     check(vad_block(&v, loud, 320, &rms) == 1, "vad block: tone is speech");
 
-    char path[] = "/tmp/test_audio_XXXXXX.wav";
-    int fd = mkstemps(path, 4);
-    check(fd >= 0, "wav: temp file");
-    if (fd >= 0) close(fd);
+    char path[1024], terr[128] = "";
+    check(kl_temp_file_create("test_audio", ".wav", path, sizeof path,
+                              terr, sizeof terr) == 0, "wav: temp file");
     check(audio_write_wav(path, pcm + tone_start, tone_n, rate) == 0, "wav: write");
     FILE *f = fopen(path, "rb");
     check(f != NULL, "wav: reopen");
@@ -207,8 +207,7 @@ int main(void) {
     // pw-play must be told the pipe is raw PCM. Without --raw it hands stdin
     // to libsndfile, refuses a bare sample stream and exits, so replies are
     // synthesized but never heard. Check the argv the engine passes.
-    char pdir[] = "/tmp/test_audio_pw_XXXXXX";
-    char *pd = mkdtemp(pdir);
+    char *pd = test_mkdtemp("test_audio_pw");
     check(pd != NULL, "play: fake pw-play dir");
     if (pd) {
         char pargs[512];
@@ -239,8 +238,7 @@ int main(void) {
 
     // Capture source selection: KEPLER_AUDIO_SRC is an arecord -D device or
     // a parec --device source; a named source prefers parec when both exist.
-    char bindir[] = "/tmp/test_audio_bin_XXXXXX";
-    char *bd = mkdtemp(bindir);
+    char *bd = test_mkdtemp("test_audio_bin");
     check(bd != NULL, "capture: fake bin dir");
     if (bd) {
         char aargs[512], pargs[512];
@@ -334,8 +332,7 @@ int main(void) {
     // Push-to-talk: a silence pause must not end the turn; stop_poll does.
     // The fake backend emits 0.6 s of silence, then a tone: hold mode keeps
     // recording past the silence and trims it from the returned clip.
-    char pttdir[] = "/tmp/test_audio_ptt_XXXXXX";
-    char *ptd = mkdtemp(pttdir);
+    char *ptd = test_mkdtemp("test_audio_ptt");
     check(ptd != NULL, "ptt: fake bin dir");
     if (ptd) {
         char spath[512];
@@ -397,8 +394,7 @@ int main(void) {
 
     // audio_capture_read: the timeout is a total deadline, not per read, and
     // bytes already in the pipe are drained even when the backend closes.
-    char pdir2[] = "/tmp/test_audio_poll_XXXXXX";
-    char *pd2 = mkdtemp(pdir2);
+    char *pd2 = test_mkdtemp("test_audio_poll");
     check(pd2 != NULL, "poll: fake bin dir");
     if (pd2) {
         char spath[512];
@@ -460,8 +456,7 @@ int main(void) {
     // Streaming capture probe: an early endpoint can stop before the energy
     // hang, and the probe receives classified blocks with the speech flag and
     // trailing silence while the clip is trimmed exactly like the old path.
-    char prdir[] = "/tmp/test_audio_probe_XXXXXX";
-    char *prd = mkdtemp(prdir);
+    char *prd = test_mkdtemp("test_audio_probe");
     check(prd != NULL, "probe: fake bin dir");
     if (prd) {
         char abin[512], rawpath[512], acmd[512];
@@ -569,8 +564,7 @@ int main(void) {
     // Startup DC thump: an HDA/PipeWire input can wake with a decaying
     // full-scale offset. The capture path must not arm the VAD on that thump
     // and must still keep a real tone that follows the settling window.
-    char wdir[] = "/tmp/test_audio_warm_XXXXXX";
-    char *wd = mkdtemp(wdir);
+    char *wd = test_mkdtemp("test_audio_warm");
     check(wd != NULL, "warmup: fake bin dir");
     if (wd) {
         char abin[512], rawpath[512];

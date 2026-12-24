@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <limits.h>
 #include "kl_platform.h"
+#include "test_util.h"
 
 static int fails;
 static void ok(int cond, const char *what) {
@@ -25,7 +26,7 @@ static char *run_capture(const char *cmd, int *rc, const char *redir) {
     char full[5000];
     snprintf(full, sizeof full, "%s >%s %s", cmd, tmp, redir);
     int r = system(full);
-    *rc = WIFEXITED(r) ? WEXITSTATUS(r) : -1;
+    *rc = test_wait_exit(r);
     FILE *f = fopen(tmp, "r");
     char *buf = NULL;
     if (f) {
@@ -113,8 +114,8 @@ int main(void) {
     // `/models` and the non-TTY `/model` list do not need a real model: a tiny
     // fake gateway supplies /v1/models, and the REPL only prints the list.
     {
-        char dir[] = "/tmp/kllm-models-XXXXXX";
-        if (mkdtemp(dir)) {
+        char *dir = test_mkdtemp("kllm-models");
+        if (dir) {
             char script[512], portfile[512], pidfile[512], conf[512], ofmdir[512], pycmd[4096];
             snprintf(script, sizeof script, "%s/gw.py", dir);
             snprintf(portfile, sizeof portfile, "%s/port", dir);

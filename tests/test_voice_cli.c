@@ -12,6 +12,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include "kl_platform.h"
+#include "test_util.h"
 
 static int fails;
 static void ok(int cond, const char *what) {
@@ -47,7 +48,7 @@ static char *run(const char *fmt, ...) {
         len += n;
     }
     int st = pclose(p);
-    int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    int rc = test_wait_exit(st);
     if (!buf) { buf = malloc(1); if (!buf) return NULL; }
     buf[len] = 0;
     // Prefix the exit code as "N:" so callers can check both output and code.
@@ -109,8 +110,8 @@ static void rm_tree(const char *path) {
 int main(void) {
     const char *bin = getenv("KLLM_KEPLER_BIN");
     if (!bin) bin = "./tools/kepler";
-    char root[] = "/tmp/kvoice-XXXXXX";
-    if (!mkdtemp(root)) { fprintf(stderr, "test_voice_cli: mkdtemp failed\n"); return 1; }
+    char *root = test_mkdtemp("kvoice");
+    if (!root) { fprintf(stderr, "test_voice_cli: temp dir failed\n"); return 1; }
     char empty_home[PATH_MAX], fix_home[PATH_MAX], pull_home[PATH_MAX];
     char mirror[PATH_MAX], badmirror[PATH_MAX];
     snprintf(empty_home, sizeof empty_home, "%s/empty", root);

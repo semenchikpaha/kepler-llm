@@ -26,8 +26,17 @@ static int count_of(const char *hay, const char *needle) {
     return n;
 }
 
+static FILE *open_str(const char *s) {
+    FILE *f = tmpfile();
+    if (!f) return NULL;
+    size_t n = strlen(s);
+    if (fwrite(s, 1, n, f) != n) { fclose(f); return NULL; }
+    rewind(f);
+    return f;
+}
+
 static char *read_input(const char *s) {
-    FILE *f = fmemopen((void *)s, strlen(s), "r");
+    FILE *f = open_str(s);
     if (!f) return NULL;
     char *r = chat_read_message(f);
     fclose(f);
@@ -68,7 +77,7 @@ static void test_read_message(void) {
     free(m);
 
     const char *two_msgs = "\x1b[200~a\nb\x1b[201~\nnext\n";
-    FILE *f = fmemopen((void *)two_msgs, strlen(two_msgs), "r");
+    FILE *f = open_str(two_msgs);
     char *first = f ? chat_read_message(f) : NULL;
     char *second = f ? chat_read_message(f) : NULL;
     if (f) fclose(f);

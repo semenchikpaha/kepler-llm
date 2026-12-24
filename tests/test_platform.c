@@ -562,7 +562,7 @@ int main(void) {
         lf = fopen(f1, "wb"); if (lf) fclose(lf);
         lf = fopen(f2, "wb"); if (lf) fclose(lf);
         lf = fopen(f3, "wb"); if (lf) fclose(lf);
-        symlink(f2, lnk);
+        kl_file_symlink(f2, lnk);
         KlDirList dl;
         char derr2[256] = "";
         int lrc = kl_dir_list(base, ".json", 1, &dl, derr2, sizeof derr2);

@@ -2,6 +2,7 @@
 // No model and no GPU: the descriptors are plain files.
 #include "slots.h"
 #include "kl_platform.h"
+#include "test_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,11 +31,7 @@ static Slot *find(Slot *v, int n, const char *modality) {
 }
 
 int main(void) {
-    char tmpl[256];
-    const char *base = getenv("TMPDIR");
-    snprintf(tmpl, sizeof tmpl, "%s/test_slots.XXXXXX",
-             base && *base ? base : "/tmp");
-    char *dir = mkdtemp(tmpl);
+    char *dir = test_mkdtemp("test_slots");
     check(dir != NULL, "temp dir");
     if (!dir) return 1;
 

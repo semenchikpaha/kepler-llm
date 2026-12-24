@@ -4,6 +4,7 @@
 
 #include "agent_tools.h"
 #include "kl_platform.h"
+#include "test_util.h"
 #include "session_log.h"
 #include "session_search.h"
 
@@ -456,8 +457,8 @@ static void test_scan_api(const char *pa) {
 }
 
 int main(void) {
-    char td[] = "/tmp/kllm-ssearch-XXXXXX";
-    if (!mkdtemp(td)) { perror("mkdtemp"); return 1; }
+    char *td = test_mkdtemp("kllm-ssearch");
+    if (!td) { perror("temp dir"); return 1; }
     char pa[512], pb[512], pc[512];
     write_fixtures(td, pa, pb, pc, sizeof pa);
     test_search(td, pa, pb, pc);

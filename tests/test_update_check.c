@@ -1,6 +1,7 @@
 // test_update_check — version parsing/comparison and release parsing, no network.
 #include "update_check.h"
 #include "kl_platform.h"
+#include "test_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,8 +74,8 @@ int main(void) {
     check(!cb.called, "start: disabled check never notifies");
 
     // Async path with a stub curl on PATH; no real network is touched.
-    char dir[] = "/tmp/kepler-update-test-XXXXXX";
-    if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
+    char *dir = test_mkdtemp("kepler-update-test");
+    if (!dir) { perror("temp dir"); return 1; }
     char bin[512], curl[560];
     snprintf(bin, sizeof bin, "%s/bin", dir);
     kl_dir_create_p(bin, 0755, NULL, 0);

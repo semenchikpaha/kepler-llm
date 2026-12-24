@@ -7,6 +7,7 @@
 // a file in the cwd, a manifest override).
 #include "model_dir.h"
 #include "kl_platform.h"
+#include "test_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,8 +47,8 @@ static void touch_model(const char *dir, const char *name) {
 }
 
 int main(void) {
-    char root[] = "/tmp/kepler-model-dir-XXXXXX";
-    if (!mkdtemp(root)) { printf("FAIL temp dir\n"); return 1; }
+    char *root = test_mkdtemp("kepler-model-dir");
+    if (!root) { printf("FAIL temp dir\n"); return 1; }
 
     char p[1024], out[1024], out2[1024];
     snprintf(p, sizeof p, "%s/m.onnx", root);
@@ -122,8 +123,8 @@ int main(void) {
     // Installed-model discovery: historical names keep precedence, legacy
     // directories work without a manifest, and other subdirectories are
     // selected only by a matching kepler.json with an existing graph.
-    char home[] = "/tmp/kepler-model-home-XXXXXX";
-    if (!mkdtemp(home)) { printf("FAIL temp home\n"); return 1; }
+    char *home = test_mkdtemp("kepler-model-home");
+    if (!home) { printf("FAIL temp home\n"); return 1; }
     char *old_home = getenv("HOME");
     char *saved_home = old_home ? strdup(old_home) : NULL;
     kl_env_set("HOME", home);

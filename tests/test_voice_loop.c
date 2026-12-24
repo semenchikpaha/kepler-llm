@@ -8,6 +8,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "chat_internal.h"
 #include "kl_platform.h"
+#include "test_util.h"
 #include "audio_capture.h"
 #include <limits.h>
 #include <stdio.h>
@@ -117,8 +118,8 @@ static void put_text(const char *path, const char *text) {
 }
 
 int main(void) {
-    char dir[] = "/tmp/kepler-voice-XXXXXX";
-    if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
+    char *dir = test_mkdtemp("kepler-voice");
+    if (!dir) { perror("temp dir"); return 1; }
     char bin[PATH_MAX], pcm[PATH_MAX], queue[PATH_MAX], asr[PATH_MAX], empty[PATH_MAX];
     snprintf(bin, sizeof bin, "%s/bin", dir);
     snprintf(empty, sizeof empty, "%s/empty", dir);

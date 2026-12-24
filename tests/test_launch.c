@@ -3,6 +3,7 @@
 // when no CUDA device is available.
 #include "gpu.h"
 #include "kl_platform.h"
+#include "test_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,8 +34,7 @@ static void make_strict(char *buf, size_t cap, const GpuCacheIdentity *id,
 }
 
 int main(void) {
-    char tmpl[] = "/tmp/test_launch_XXXXXX";
-    char *dir = mkdtemp(tmpl);
+    char *dir = test_mkdtemp("test_launch");
     check(dir != NULL, "temp dir");
     if (!dir) return 1;
 
@@ -308,7 +308,7 @@ int main(void) {
         "{\"schema\": 1, \"id\": \"symlink-card\","
         " \"aliases\": [\"NVIDIA GeForce Symlink Card\"], \"rows\": []}");
     snprintf(pfile2, sizeof pfile2, "%s/link.json", pbad);
-    if (symlink(pfile, pfile2) == 0) {
+    if (kl_file_symlink(pfile, pfile2) == 0) {
         check(gpu_profile_for_device("NVIDIA GeForce Symlink Card", 30, 2) == NULL,
               "overlay: symlinked profile file ignored");
         remove(pfile2);

@@ -6,6 +6,7 @@
 // kind or a missing graph must fail before any model bytes are touched.
 #include "pipeline.h"
 #include "kl_platform.h"
+#include "test_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,8 +33,8 @@ static int contains(const char *s, const char *sub) {
 }
 
 int main(void) {
-    char td[] = "/tmp/test_pipeline_XXXXXX";
-    if (!mkdtemp(td)) { printf("FAIL mkdtemp\n"); return 1; }
+    char *td = test_mkdtemp("test_pipeline");
+    if (!td) { printf("FAIL temp dir\n"); return 1; }
     char dir[512], q[512], want[512], err[256];
     OnnxPipeline pl;
 

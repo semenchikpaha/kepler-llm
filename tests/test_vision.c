@@ -10,6 +10,7 @@
 // different images (a constant encoder would otherwise look healthy).
 #include "vision.h"
 #include "kl_platform.h"
+#include "test_util.h"
 #include "vision_find.h"
 #include "onnx_gpu.h"
 
@@ -101,8 +102,8 @@ static void mkdirs(const char *path) {
 // the graph is touched, and a directory without a manifest must name the file
 // it looked for instead of silently picking something.
 static void manifest_checks(void) {
-    char root[] = "/tmp/kepler-vision-manifest-XXXXXX";
-    if (!mkdtemp(root)) { check(0, "temp manifest dir"); return; }
+    char *root = test_mkdtemp("kepler-vision-manifest");
+    if (!root) { check(0, "temp manifest dir"); return; }
 
     char p[512];
     snprintf(p, sizeof p, "%s/kepler.json", root);
@@ -142,8 +143,8 @@ static void manifest_checks(void) {
 
     // Default discovery: env wins, then an installed directory whose
     // kepler.json names an existing mmproj, found without opening GGUF.
-    char home[] = "/tmp/kepler-vision-home-XXXXXX";
-    if (mkdtemp(home)) {
+    char *home = test_mkdtemp("kepler-vision-home");
+    if (home) {
         char *old_home = getenv("HOME");
         char *saved = old_home ? strdup(old_home) : NULL;
         kl_env_set("HOME", home);
@@ -191,8 +192,8 @@ static void find_checks(const char *mmproj, int dim) {
     check(vision_peek_dim("/nonexistent/mmproj.gguf", &pd, err, sizeof err) == -1 &&
           err[0], "peek: missing file fails with a reason");
 
-    char root[] = "/tmp/kepler-vision-find-XXXXXX";
-    if (!mkdtemp(root)) return;
+    char *root = test_mkdtemp("kepler-vision-find");
+    if (!root) return;
     char sub[512], mf[1100];
     snprintf(sub, sizeof sub, "%s/vl", root);
     mkdirs(sub);
@@ -347,8 +348,8 @@ static void gemma4_checks(const char *mmproj) {
     // widths match, and a Qwen model must not accept gemma4v.
     char abs[PATH_MAX];
     if (kl_path_real(mmproj, abs, sizeof abs) == 0) {
-        char root[] = "/tmp/kepler-vision-arch-XXXXXX";
-        if (mkdtemp(root)) {
+        char *root = test_mkdtemp("kepler-vision-arch");
+        if (root) {
             char sub[512], mf[1200], body[PATH_MAX + 160];
             snprintf(sub, sizeof sub, "%s/proj", root);
             mkdirs(sub);
@@ -374,15 +375,15 @@ static void gemma4_checks(const char *mmproj) {
 
             // A prefixed projector name in the model's own directory
             // ("gemma-4-E2B-it-mmproj-F16.gguf") is discovered too.
-            char linkp[700], ownroot[] = "/tmp/kepler-vision-own-XXXXXX";
-            char cmd[600];
-            if (mkdtemp(ownroot)) {
+            char linkp[700], cmd[600];
+            char *ownroot = test_mkdtemp("kepler-vision-own");
+            if (ownroot) {
                 char ownm[600];
                 snprintf(ownm, sizeof ownm, "%s/gemma4.gguf", ownroot);
                 write_peek_model(ownm, "gemma4", 1536);
                 snprintf(linkp, sizeof linkp,
                          "%s/gemma-4-E2B-it-mmproj-F16.gguf", ownroot);
-                if (symlink(abs, linkp) == 0) {
+                if (kl_file_symlink(abs, linkp) == 0) {
                     out[0] = 0; why[0] = 0;
                     check(vision_find_for_model(ownm, 1536, NULL, out,
                                                 sizeof out, why, sizeof why) == 0 &&
@@ -459,8 +460,8 @@ int main(void) {
 
     // The same file reached through a model directory and kepler.json.
     {
-        char root[] = "/tmp/kepler-vision-dir-XXXXXX";
-        if (mkdtemp(root)) {
+        char *root = test_mkdtemp("kepler-vision-dir");
+        if (root) {
             char j[1200];
             snprintf(j, sizeof j, "%s/kepler.json", root);
             char text[1400];
