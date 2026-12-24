@@ -97,6 +97,9 @@ int main(void) {
     snprintf(desk, sizeof desk, "%s/Desktop", home);
     kl_dir_create_p(desk, 0755, NULL, 0);
     kl_env_set("HOME", home);
+#if defined(_WIN32)
+    kl_env_set("USERPROFILE", home);
+#endif
     kl_env_set("XDG_CONFIG_HOME", NULL);
 
     ToolPolicy hp;

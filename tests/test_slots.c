@@ -146,6 +146,11 @@ int main(void) {
     kl_env_set("XDG_RUNTIME_DIR", NULL);
     kl_env_set("XDG_CACHE_HOME", NULL);
     kl_env_set("HOME", NULL);
+#if defined(_WIN32)
+    kl_env_set("USERPROFILE", NULL);
+    kl_env_set("HOMEDRIVE", NULL);
+    kl_env_set("HOMEPATH", NULL);
+#endif
     check(slot_dir(sd, sizeof sd) == 0 && strstr(sd, "kepler-") != NULL &&
           strstr(sd, "/slots") != NULL,
           "slot dir: last-resort temp path without HOME");
