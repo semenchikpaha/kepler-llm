@@ -3463,9 +3463,9 @@ static int g_term_saved_valid;
 int kl_term_is_tty(int which) {
     int fd = which == KL_STDIO_IN ? 0 : (which == KL_STDIO_ERR ? 2 : 1);
 #if defined(_WIN32)
-    return _isatty(fd);
+    return _isatty(fd) ? 1 : 0;
 #else
-    return isatty(fd == 0 ? STDIN_FILENO : (fd == 2 ? STDERR_FILENO : STDOUT_FILENO));
+    return isatty(fd == 0 ? STDIN_FILENO : (fd == 2 ? STDERR_FILENO : STDOUT_FILENO)) ? 1 : 0;
 #endif
 }
 
