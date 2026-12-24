@@ -120,6 +120,18 @@ int main(void) {
                   kl_file_exists_nofollow(fpath) == 0 &&
                   kl_file_regular_nofollow(fpath) == 0,
                   "file metadata probes reject missing paths");
+            char aerr[128] = "";
+            int arc = kl_write_file_atomic_bytes(fpath, "hello", 5, 0600,
+                                                 aerr, sizeof aerr);
+            unsigned long long asz = 0;
+            check(arc == 0 && aerr[0] == 0 &&
+                  kl_file_size(fpath, &asz) == 0 && asz == 5 &&
+                  kl_write_file_atomic_bytes(fpath, "hi", 2, 0600,
+                                             aerr, sizeof aerr) == 0 &&
+                  kl_file_size(fpath, &asz) == 0 && asz == 2 &&
+                  kl_write_file_atomic_bytes("", "x", 1, 0600, aerr,
+                                             sizeof aerr) == -1 && aerr[0],
+                  "atomic byte write creates and replaces files");
             char tpath[768] = "", terr[128] = "";
             int trc = kl_temp_file_create("kepler-test", ".tmp", tpath,
                                           sizeof tpath, terr, sizeof terr);

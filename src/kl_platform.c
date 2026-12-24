@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <process.h>
+#include <sys/stat.h>
 #else
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -765,6 +766,93 @@ int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
         return -1;
     }
 #endif
+    free(tmp);
+    return 0;
+}
+
+int kl_write_file_atomic_bytes(const char *path, const void *data, size_t len,
+                               int mode, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path || (len && !data) || len > (size_t)0x7fffffff) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid atomic-write argument");
+        return -1;
+    }
+    static unsigned counter;
+    size_t plen = strlen(path);
+    size_t tcap = plen + 64;
+    char *tmp = malloc(tcap);
+    if (!tmp) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    int fd = -1;
+    unsigned seq = 0;
+    for (int tries = 0; tries < 128 && fd < 0; tries++) {
+        seq = ++counter;
+        snprintf(tmp, tcap, "%s.tmp.%ld.%u", path, kl_process_id(), seq);
+#if defined(_WIN32)
+        fd = _open(tmp, _O_BINARY | _O_WRONLY | _O_CREAT | _O_EXCL,
+                   _S_IREAD | _S_IWRITE);
+#else
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, (mode_t)mode);
+#endif
+        if (fd < 0) {
+            if (errno != EEXIST) break;
+            continue;
+        }
+    }
+    if (fd < 0) {
+        if (err && cap) snprintf(err, cap, "open %s: %s", tmp, strerror(errno));
+        free(tmp);
+        return -1;
+    }
+    int bad = 0;
+    const char *p = data;
+    size_t off = 0;
+    while (off < len) {
+#if defined(_WIN32)
+        int w = _write(fd, p + off, (unsigned int)(len - off));
+#else
+        ssize_t w = write(fd, p + off, len - off);
+#endif
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            bad = 1;
+            break;
+        }
+        if (w == 0) {
+            bad = 1;
+            errno = EIO;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (!bad) {
+#if defined(_WIN32)
+        if (_commit(fd) != 0) bad = 1;
+#else
+        if (fsync(fd) != 0) bad = 1;
+#endif
+    }
+    int close_rc;
+#if defined(_WIN32)
+    close_rc = _close(fd);
+#else
+    close_rc = close(fd);
+#endif
+    if (close_rc != 0 && !bad) bad = 1;
+    if (bad) {
+        if (err && cap) snprintf(err, cap, "write %s: %s", tmp, strerror(errno));
+        kl_file_remove(tmp, NULL, 0);
+        free(tmp);
+        return -1;
+    }
+    if (kl_file_rename(tmp, path) != 0) {
+        if (err && cap) snprintf(err, cap, "replace %s: %s", path, strerror(errno));
+        kl_file_remove(tmp, NULL, 0);
+        free(tmp);
+        return -1;
+    }
     free(tmp);
     return 0;
 }
