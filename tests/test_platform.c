@@ -261,6 +261,16 @@ int main(void) {
     check(kl_platform_tmp_dir(NULL, 0) == -1 && kl_platform_self_exe(NULL, 0) == -1,
           "bad temp/exe arguments are rejected");
 
+    // Path canonicalization seam.
+    {
+        char rp[1024] = "";
+        check(kl_path_real("/tmp", rp, sizeof rp) == 0 && rp[0] == '/' &&
+              kl_path_real("/definitely/no/such/path", rp, sizeof rp) == -1 &&
+              kl_path_real("/tmp", NULL, 0) == -1 &&
+              kl_path_real("", rp, sizeof rp) == -1,
+              "path real resolves existing paths and rejects missing ones");
+    }
+
     // Terminal seam: non-TTY safety and argument validation.
     {
         int tty_in = kl_term_is_tty(KL_STDIO_IN);

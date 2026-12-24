@@ -40,6 +40,10 @@
 static long long platform_mono_ms(void);
 #endif
 
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
 const char *kl_platform_name(void) {
 #if defined(_WIN32)
     return "windows";
@@ -184,6 +188,42 @@ char kl_path_list_sep(void) {
     return ';';
 #else
     return ':';
+#endif
+}
+
+int kl_path_real(const char *path, char *out, size_t cap) {
+    if (!path || !*path || !out || cap < 2) return -1;
+#if defined(_WIN32)
+    char tmp[PATH_MAX];
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0600
+    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                           FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD n = GetFinalPathNameByHandleA(h, tmp, (DWORD)sizeof tmp,
+                                            FILE_NAME_NORMALIZED);
+        CloseHandle(h);
+        if (n > 0 && n < sizeof tmp) {
+            const char *p = tmp;
+            if (!strncmp(p, "\\\\?\\UNC\\", 8)) {
+                if (snprintf(out, cap, "\\\\%s", p + 8) >= (int)cap) return -1;
+                return 0;
+            }
+            if (!strncmp(p, "\\\\?\\", 4)) p += 4;
+            if (snprintf(out, cap, "%s", p) >= (int)cap) return -1;
+            return 0;
+        }
+    }
+#endif
+    DWORD n = GetFullPathNameA(path, (DWORD)cap, out, NULL);
+    return n > 0 && n < (DWORD)cap ? 0 : -1;
+#else
+    char tmp[PATH_MAX];
+    if (!realpath(path, tmp)) return -1;
+    size_t n = strlen(tmp);
+    if (n + 1 > cap) return -1;
+    memcpy(out, tmp, n + 1);
+    return 0;
 #endif
 }
 

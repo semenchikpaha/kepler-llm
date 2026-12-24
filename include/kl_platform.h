@@ -23,6 +23,9 @@ char kl_path_list_sep(void);
 // 1 for an absolute path on this platform ("/" on POSIX; "/x", "\\x" or
 // "C:\x"/"C:/x" on Windows).
 int kl_path_is_abs(const char *p);
+// Canonicalize an existing path (absolute, symlinks resolved where the
+// platform supports it) into out. Returns 0 or -1.
+int kl_path_real(const char *path, char *out, size_t cap);
 
 typedef enum {
     KLLM_APPDIR_DATA = 0,   // user data: ~/.local/share/kepler, %LOCALAPPDATA%\kepler
