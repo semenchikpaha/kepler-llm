@@ -347,11 +347,10 @@ static void cli_json_esc(char *dst, size_t cap, const char *src) {
     dst[n] = 0;
 }
 
-static int cli_send_all(int fd, const char *p, size_t n) {
+static int cli_send_all(KlSocket fd, const char *p, size_t n) {
     while (n) {
-        ssize_t w = write(fd, p, n);
-        if (w < 0) { if (errno == EINTR) continue; return -1; }
-        if (!w) return -1;
+        long w = kl_socket_write(fd, p, n, NULL, 0);
+        if (w <= 0) return -1;
         p += w; n -= (size_t)w;
     }
     return 0;
@@ -362,17 +361,12 @@ static int cli_send_all(int fd, const char *p, size_t n) {
 static int engine_http(int port, const char *method, const char *path,
                        const char *body, char *resp, size_t cap, int timeout_s) {
     if (cap) resp[0] = 0;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    struct timeval tv = { timeout_s, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons((unsigned short)port);
-    if (connect(fd, (struct sockaddr *)&a, sizeof a)) { close(fd); return -1; }
+    KlSocket fd = KL_SOCKET_INVALID;
+    char serr[160] = "";
+    int tms = timeout_s > 0 ? timeout_s * 1000 : 0;
+    if (kl_socket_tcp_connect(&fd, "127.0.0.1", port, tms, serr, sizeof serr) != 0)
+        return -1;
+    if (tms > 0) kl_socket_set_timeout(fd, tms, NULL, 0);
 
     size_t blen = body ? strlen(body) : 0;
     char head[1024];
@@ -380,19 +374,18 @@ static int engine_http(int port, const char *method, const char *path,
         "%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
         "Content-Length: %zu\r\nConnection: close\r\n\r\n", method, path, blen);
     if (cli_send_all(fd, head, (size_t)n) || (blen && cli_send_all(fd, body, blen))) {
-        close(fd);
+        kl_socket_close(fd);
         return -1;
     }
     char raw[32768];
     size_t rn = 0;
     for (;;) {
         if (rn + 1 >= sizeof raw) break;
-        ssize_t r = read(fd, raw + rn, sizeof raw - rn - 1);
-        if (r < 0) { if (errno == EINTR) continue; break; }
-        if (!r) break;
+        long r = kl_socket_read(fd, raw + rn, sizeof raw - rn - 1, NULL, 0);
+        if (r <= 0) break;
         rn += (size_t)r;
     }
-    close(fd);
+    kl_socket_close(fd);
     raw[rn] = 0;
     if (!rn) return -1;
     int code = -1;
