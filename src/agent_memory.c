@@ -15,9 +15,7 @@
 #include "memory_backend.h"
 
 #include <ctype.h>
-#include <dlfcn.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
@@ -25,10 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 #include <time.h>
-#include <unistd.h>
 
 #define MEM_MAX_KEY      64
 #define MEM_MAX_SCOPE    64
@@ -462,64 +457,41 @@ static int jsonl_load_data(char **out, size_t *out_len, char **err) {
     char *path = kl_asprintf("%s/memory.jsonl", dir);
     free(dir);
     if (!path) return mem_err(err, "ERROR: out of memory.");
-
-    struct stat lst;
-    if (lstat(path, &lst) != 0) {
-        if (errno == ENOENT) { free(path); return 0; }
-        int e = errno;
-        free(path);
-        return mem_err(err, "ERROR: cannot stat memory file: %s.", strerror(e));
-    }
-    if (!S_ISREG(lst.st_mode)) {
+    KlFileInfo fi;
+    if (kl_file_info(path, &fi) != 0) {
+        if (!kl_file_exists_nofollow(path) && !kl_file_exists(path)) {
+            free(path);
+            return 0;
+        }
         free(path);
         return mem_err(err, "ERROR: memory file is not a regular file.");
     }
-    if (lst.st_size < 0 || lst.st_size > MEM_MAX_FILE) {
+    if (!fi.regular_nofollow) {
+        free(path);
+        return mem_err(err, "ERROR: memory file is not a regular file.");
+    }
+    if (fi.size > MEM_MAX_FILE) {
         free(path);
         return mem_err(err, "ERROR: memory file is too large (limit %d MiB).",
                        MEM_MAX_FILE / (1024 * 1024));
     }
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) {
-        int e = errno;
-        free(path);
-        return mem_err(err, "ERROR: cannot open memory file: %s.", strerror(e));
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        st.st_size > MEM_MAX_FILE) {
-        close(fd);
-        free(path);
-        return mem_err(err, "ERROR: memory file is invalid or too large.");
-    }
-    size_t size = (size_t)st.st_size;
-    char *buf = malloc(size + 1);
-    if (!buf) {
-        close(fd);
-        free(path);
-        return mem_err(err, "ERROR: out of memory.");
-    }
-    size_t got = 0;
-    int rerr = 0;
-    while (got < size) {
-        ssize_t r = read(fd, buf + got, size - got);
-        if (r > 0) got += (size_t)r;
-        else if (r < 0 && errno == EINTR) continue;
-        else {
-            if (r < 0) rerr = errno;
-            break;
-        }
-    }
-    close(fd);
-    if (got != size) {
-        free(buf);
-        free(path);
-        return mem_err(err, "ERROR: cannot read memory file: %s.",
-                       strerror(rerr ? rerr : EIO));
-    }
+    char rerr[256] = "";
+    size_t size = 0;
+    int rc = kl_file_read_all(path, MEM_MAX_FILE, 1, out, &size,
+                              rerr, sizeof rerr);
     free(path);
-    buf[size] = 0;
-    *out = buf;
+    if (rc == -2) return 0;
+    if (rc != 0) {
+        if (strstr(rerr, "not a regular file"))
+            return mem_err(err, "ERROR: memory file is not a regular file.");
+        if (strstr(rerr, "too large"))
+            return mem_err(err, "ERROR: memory file is too large (limit %d MiB).",
+                           MEM_MAX_FILE / (1024 * 1024));
+        if (strstr(rerr, "out of memory"))
+            return mem_err(err, "ERROR: out of memory.");
+        return mem_err(err, "ERROR: cannot read memory file: %s.",
+                       rerr[0] ? rerr : "I/O error");
+    }
     *out_len = size;
     return 0;
 }
@@ -643,36 +615,18 @@ static int jsonl_save_data(const char *data, size_t len, char **err) {
                        strerror(e));
     }
     char *path = kl_asprintf("%s/memory.jsonl", dir);
-    char *tmpl = kl_asprintf("%s/.memory-XXXXXX", dir);
     free(dir);
-    if (!path || !tmpl) {
-        free(path); free(tmpl);
-        return mem_err(err, "ERROR: out of memory.");
-    }
-    int fd = mkstemp(tmpl);
-    if (fd < 0) {
-        int e = errno;
-        free(path); free(tmpl);
-        return mem_err(err, "ERROR: cannot create temporary memory file: %s.",
-                       strerror(e));
-    }
-    int bad = 0;
-    if (fchmod(fd, 0600) != 0) bad = 1;
-    if (!bad && len && kl_write_all(fd, data, len) != 0) bad = 1;
-    int werr = bad ? errno : 0;
-    if (close(fd) != 0) {
-        if (!bad) werr = errno;
-        bad = 1;
-    }
-    if (bad || rename(tmpl, path) != 0) {
-        if (!bad) werr = errno;
-        unlink(tmpl);
-        free(path); free(tmpl);
-        return mem_err(err, "ERROR: cannot write memory file: %s.",
-                       strerror(werr ? werr : EIO));
-    }
+    if (!path) return mem_err(err, "ERROR: out of memory.");
+    char werr[256] = "";
+    int rc = kl_write_file_atomic_bytes(path, data, len, 0600, werr,
+                                        sizeof werr);
     free(path);
-    free(tmpl);
+    if (rc != 0) {
+        if (strstr(werr, "out of memory"))
+            return mem_err(err, "ERROR: out of memory.");
+        return mem_err(err, "ERROR: cannot write memory file: %s.",
+                       werr[0] ? werr : "I/O error");
+    }
     return 0;
 }
 
@@ -1104,55 +1058,19 @@ static int vec_load(MemVecList *l, int *exists) {
     if (exists) *exists = 0;
     char *path = vec_path();
     if (!path) return -1;
-    struct stat lst;
-    if (lstat(path, &lst) != 0) {
-        int e = errno;
-        free(path);
-        return e == ENOENT ? 0 : -1;
-    }
-    if (!S_ISREG(lst.st_mode) || lst.st_size < 0 ||
-        lst.st_size > MEM_VEC_MAX_FILE) {
-        free(path);
-        return -1;
-    }
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) {
-        free(path);
-        return -1;
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        st.st_size > MEM_VEC_MAX_FILE) {
-        close(fd);
-        free(path);
-        return -1;
-    }
-    size_t size = (size_t)st.st_size;
-    char *buf = malloc(size + 1);
-    if (!buf) {
-        close(fd);
-        free(path);
-        return -1;
-    }
-    size_t got = 0;
-    while (got < size) {
-        ssize_t r = read(fd, buf + got, size - got);
-        if (r > 0) got += (size_t)r;
-        else if (r < 0 && errno == EINTR) continue;
-        else break;
-    }
-    close(fd);
-    if (got != size) {
-        free(buf);
-        free(path);
-        return -1;
-    }
-    buf[size] = 0;
+    char *buf = NULL;
+    size_t size = 0;
+    char rerr[256] = "";
+    int rc = kl_file_read_all(path, MEM_VEC_MAX_FILE, 1, &buf, &size,
+                              rerr, sizeof rerr);
+    free(path);
+    if (rc == -2) return 0;
+    if (rc != 0) return -1;
     if (memchr(buf, 0, size)) {
         free(buf);
-        free(path);
         return -1;
     }
+
     if (exists) *exists = 1;
     size_t pos = 0;
     while (pos < size) {
@@ -1192,7 +1110,6 @@ static int vec_load(MemVecList *l, int *exists) {
         free(b64);
     }
     free(buf);
-    free(path);
     return 0;
 }
 
@@ -1200,8 +1117,8 @@ static int vec_write(const MemVecList *l) {
     char *path = vec_path();
     if (!path) return -1;
     if (l->n == 0) {
-        int rc = 0;
-        if (unlink(path) != 0 && errno != ENOENT) rc = -1;
+        char rerr[256] = "";
+        int rc = kl_file_remove(path, rerr, sizeof rerr) == 0 ? 0 : -1;
         free(path);
         return rc;
     }
@@ -1225,26 +1142,14 @@ static int vec_write(const MemVecList *l) {
         free(dir);
         goto oom;
     }
-    char *tmpl = kl_asprintf("%s/.vectors-XXXXXX", dir);
     free(dir);
-    if (!tmpl) goto oom;
-    int fd = mkstemp(tmpl);
-    if (fd < 0) {
-        free(tmpl);
-        goto oom;
-    }
-    int bad = 0;
-    if (fchmod(fd, 0600) != 0) bad = 1;
-    if (!bad && b.n && kl_write_all(fd, b.p, b.n) != 0) bad = 1;
-    if (close(fd) != 0) bad = 1;
-    if (bad || rename(tmpl, path) != 0) {
-        unlink(tmpl);
-        free(tmpl);
+    char werr[256] = "";
+    if (kl_write_file_atomic_bytes(path, b.p, b.n, 0600, werr,
+                                   sizeof werr) != 0) {
         free(path);
         kl_buf_free(&b);
         return -1;
     }
-    free(tmpl);
     free(path);
     kl_buf_free(&b);
     return 0;
@@ -1326,36 +1231,30 @@ static int embed_http_post(const char *url, const char *json, size_t json_len,
     *out = NULL;
     *outlen = 0;
     char *dir = mem_dir();
-    char *body_path = NULL, *hdr_path = NULL;
+    char body_path[PATH_MAX] = "", hdr_path[PATH_MAX] = "";
+    char terr[256] = "";
     char *bodyarg = NULL, *hdrarg = NULL;
     int rc = -1;
     if (!dir) return -1;
     if (mem_mkdir_p(dir) != 0) goto done;
-    body_path = kl_asprintf("%s/.embed-XXXXXX", dir);
-    if (!body_path) goto done;
-    int bfd = mkstemp(body_path);
-    if (bfd < 0) goto done;
-    int bad = fchmod(bfd, 0600) != 0;
-    if (!bad && json_len && kl_write_all(bfd, json, json_len) != 0) bad = 1;
-    if (close(bfd) != 0) bad = 1;
-    if (bad) goto done;
+    if (kl_temp_file_create("embed-body", ".json", body_path,
+                            sizeof body_path, terr, sizeof terr) != 0)
+        goto done;
+    if (kl_write_file_atomic_bytes(body_path, json, json_len, 0600,
+                                   terr, sizeof terr) != 0)
+        goto done;
     bodyarg = kl_asprintf("@%s", body_path);
     if (!bodyarg) goto done;
     if (api_key && *api_key) {
-        hdr_path = kl_asprintf("%s/.embedhdr-XXXXXX", dir);
-        if (!hdr_path) goto done;
-        int hfd = mkstemp(hdr_path);
-        if (hfd < 0) goto done;
-        char *hdr = kl_asprintf("Authorization: Bearer %s\n", api_key);
-        if (!hdr) {
-            close(hfd);
+        if (kl_temp_file_create("embed-hdr", ".txt", hdr_path,
+                                sizeof hdr_path, terr, sizeof terr) != 0)
             goto done;
-        }
-        bad = fchmod(hfd, 0600) != 0 ||
-              kl_write_all(hfd, hdr, strlen(hdr)) != 0;
+        char *hdr = kl_asprintf("Authorization: Bearer %s\n", api_key);
+        if (!hdr) goto done;
+        int hrc = kl_write_file_atomic_bytes(hdr_path, hdr, strlen(hdr), 0600,
+                                             terr, sizeof terr);
         free(hdr);
-        if (close(hfd) != 0) bad = 1;
-        if (bad) goto done;
+        if (hrc != 0) goto done;
         hdrarg = kl_asprintf("@%s", hdr_path);
         if (!hdrarg) goto done;
     }
@@ -1392,14 +1291,8 @@ static int embed_http_post(const char *url, const char *json, size_t json_len,
 done:
     if (bodyarg) free(bodyarg);
     if (hdrarg) free(hdrarg);
-    if (body_path) {
-        unlink(body_path);
-        free(body_path);
-    }
-    if (hdr_path) {
-        unlink(hdr_path);
-        free(hdr_path);
-    }
+    if (body_path[0]) kl_file_remove(body_path, NULL, 0);
+    if (hdr_path[0]) kl_file_remove(hdr_path, NULL, 0);
     free(dir);
     return rc;
 }
