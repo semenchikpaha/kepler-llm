@@ -16,9 +16,7 @@
 #include "kl_util.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -26,10 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 #include <time.h>
-#include <unistd.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -582,47 +577,18 @@ static int read_body_file(const char *path, char **body, size_t *blen,
                           char **err) {
     *body = NULL;
     *blen = 0;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        if (err) *err = kl_asprintf("ERROR: fetch_url cannot read response body: %s",
-                                    strerror(errno));
+    char rerr[256] = "";
+    if (kl_file_read_all(path, WEB_MAX_BODY, 0, body, blen, rerr,
+                         sizeof rerr) != 0) {
+        if (err) {
+            if (!strcmp(rerr, "file too large"))
+                *err = strdup("ERROR: fetch_url: page is larger than 2 MiB.");
+            else
+                *err = kl_asprintf("ERROR: fetch_url cannot read response body: %s",
+                                   rerr[0] ? rerr : "read failed");
+        }
         return -1;
     }
-    struct stat st;
-    if (fstat(fd, &st) != 0) {
-        if (err) *err = kl_asprintf("ERROR: fetch_url cannot stat response body: %s",
-                                    strerror(errno));
-        close(fd);
-        return -1;
-    }
-    if (st.st_size > WEB_MAX_BODY) {
-        if (err) *err = strdup("ERROR: fetch_url: page is larger than 2 MiB.");
-        close(fd);
-        return -1;
-    }
-    size_t size = st.st_size > 0 ? (size_t)st.st_size : 0;
-    char *buf = malloc(size + 1);
-    if (!buf) {
-        if (err) *err = strdup("ERROR: out of memory");
-        close(fd);
-        return -1;
-    }
-    size_t got = 0;
-    while (got < size) {
-        ssize_t r = read(fd, buf + got, size - got);
-        if (r > 0) got += (size_t)r;
-        else if (r < 0 && errno == EINTR) continue;
-        else break;
-    }
-    close(fd);
-    if (got != size) {
-        if (err) *err = strdup("ERROR: fetch_url: short read of response body.");
-        free(buf);
-        return -1;
-    }
-    buf[size] = 0;
-    *body = buf;
-    *blen = size;
     return 0;
 }
 
@@ -1326,18 +1292,18 @@ static void web_response_free(WebResponse *r) {
 static int fetch_response(const char *raw_url, WebResponse *r, char **errmsg) {
     memset(r, 0, sizeof *r);
     if (errmsg) *errmsg = NULL;
-    char tmpl[] = "/tmp/kepler-web-XXXXXX";
-    int fd = mkstemp(tmpl);
-    if (fd < 0) {
+    char tmpl[PATH_MAX] = "";
+    char terr[256] = "";
+    if (kl_temp_file_create("kepler-web", "", tmpl, sizeof tmpl,
+                            terr, sizeof terr) != 0) {
         if (errmsg) *errmsg = kl_asprintf("ERROR: fetch_url cannot create a temporary file: %s",
-                                          strerror(errno));
+                                          terr[0] ? terr : "create failed");
         return -1;
     }
-    close(fd);
 
     char *cur = strdup(raw_url);
     if (!cur) {
-        unlink(tmpl);
+        kl_file_remove(tmpl, NULL, 0);
         if (errmsg) *errmsg = strdup("ERROR: out of memory");
         return -1;
     }
@@ -1396,7 +1362,7 @@ static int fetch_response(const char *raw_url, WebResponse *r, char **errmsg) {
         rc = 0;
         break;
     }
-    unlink(tmpl);
+    kl_file_remove(tmpl, NULL, 0);
     free(cur);
     if (rc == 0 && errmsg) *errmsg = NULL;
     return rc;
@@ -2395,30 +2361,13 @@ static int cache_field(const char *line, size_t len, const char *prefix,
 // canonical public http/https URLs only.
 static int web_cache_read(const char *path, WebCacheEntry *e) {
     memset(e, 0, sizeof *e);
-    struct stat lst;
-    if (lstat(path, &lst) != 0 || !S_ISREG(lst.st_mode) ||
-        lst.st_size < 0 || lst.st_size > WEB_CACHE_MAX_FILE)
+    char *buf = NULL;
+    size_t size = 0;
+    char rerr[256] = "";
+    if (kl_file_read_all(path, WEB_CACHE_MAX_FILE, 1, &buf, &size,
+                         rerr, sizeof rerr) != 0)
         return -1;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) return -1;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size < 0 || st.st_size > WEB_CACHE_MAX_FILE) {
-        close(fd);
-        return -1;
-    }
-    size_t size = (size_t)st.st_size;
-    char *buf = malloc(size + 1);
-    if (!buf) { close(fd); return -1; }
-    size_t got = 0;
-    while (got < size) {
-        ssize_t r = read(fd, buf + got, size - got);
-        if (r > 0) got += (size_t)r;
-        else if (r < 0 && errno == EINTR) continue;
-        else break;
-    }
-    close(fd);
-    if (got != size || memchr(buf, 0, size)) { free(buf); return -1; }
+    if (memchr(buf, 0, size)) { free(buf); return -1; }
     buf[size] = 0;
 
     char *p = buf;
@@ -2490,9 +2439,9 @@ fail:
 
 typedef struct {
     char name[256];
-    time_t sec;
-    long nsec;
-    off_t size;
+    long long sec;
+    long long nsec;
+    unsigned long long size;
 } CacheFile;
 
 static int cache_file_cmp(const void *a, const void *b) {
@@ -2503,22 +2452,21 @@ static int cache_file_cmp(const void *a, const void *b) {
 }
 
 static void web_cache_prune(const char *dir) {
-    DIR *d = opendir(dir);
-    if (!d) return;
+    KlDirList list;
+    if (kl_dir_list(dir, ".page", 0, &list, NULL, 0) != 0) return;
     CacheFile *files = NULL;
     int n = 0, cap = 0;
     long long total = 0;
-    struct dirent *de;
-    while ((de = readdir(d))) {
-        size_t nl = strlen(de->d_name);
-        if (nl <= 5 || strcmp(de->d_name + nl - 5, ".page") != 0) continue;
+    for (size_t li = 0; li < list.count; li++) {
+        const char *name = list.names[li];
+        if (strlen(name) <= 5) continue;
         if (n >= 4096) break;
         char path[PATH_MAX];
-        if (snprintf(path, sizeof path, "%s/%s", dir, de->d_name) >=
+        if (snprintf(path, sizeof path, "%s/%s", dir, name) >=
             (int)sizeof path)
             continue;
-        struct stat st;
-        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        KlFileInfo fi;
+        if (kl_file_info(path, &fi) != 0 || !fi.regular_nofollow) continue;
         if (n == cap) {
             int nc = cap ? cap * 2 : 64;
             CacheFile *nf = realloc(files, (size_t)nc * sizeof *nf);
@@ -2527,13 +2475,13 @@ static void web_cache_prune(const char *dir) {
             cap = nc;
         }
         CacheFile *cf = &files[n++];
-        snprintf(cf->name, sizeof cf->name, "%s", de->d_name);
-        cf->sec = st.st_mtim.tv_sec;
-        cf->nsec = st.st_mtim.tv_nsec;
-        cf->size = st.st_size;
-        total += (long long)st.st_size;
+        snprintf(cf->name, sizeof cf->name, "%s", name);
+        cf->sec = fi.mtime_sec;
+        cf->nsec = fi.mtime_nsec;
+        cf->size = fi.size;
+        total += (long long)fi.size;
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     if (n > WEB_CACHE_MAX_ENTRIES || total > WEB_CACHE_MAX_BYTES) {
         qsort(files, (size_t)n, sizeof *files, cache_file_cmp);
         int extra = n > WEB_CACHE_MAX_ENTRIES ? n - WEB_CACHE_MAX_ENTRIES : 0;
@@ -2542,10 +2490,10 @@ static void web_cache_prune(const char *dir) {
             if (snprintf(path, sizeof path, "%s/%s", dir, files[i].name) >=
                 (int)sizeof path)
                 continue;
-            struct stat st;
-            if (lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
-                unlink(path) == 0)
-                total -= (long long)st.st_size;
+            KlFileInfo fi;
+            if (kl_file_info(path, &fi) == 0 && fi.regular_nofollow &&
+                kl_file_remove(path, NULL, 0) == 0)
+                total -= (long long)fi.size;
         }
     }
     free(files);
@@ -2583,27 +2531,11 @@ static void web_cache_store(const char *request, const char *url,
         return;
     }
     char *path = web_cache_path(dir, request);
-    char tmpl[PATH_MAX];
-    if (path && snprintf(tmpl, sizeof tmpl, "%s/.tmp-XXXXXX", dir) <
-                    (int)sizeof tmpl) {
-        int fd = mkstemp(tmpl);
-        if (fd >= 0) {
-            fchmod(fd, 0600);
-            size_t off = 0;
-            int wr_ok = 1;
-            while (off < b.n) {
-                ssize_t w = write(fd, b.p + off, b.n - off);
-                if (w > 0) off += (size_t)w;
-                else if (w < 0 && errno == EINTR) continue;
-                else { wr_ok = 0; break; }
-            }
-            if (close(fd) != 0) wr_ok = 0;
-            if (wr_ok && rename(tmpl, path) == 0) {
-                web_cache_prune(dir);
-            } else {
-                unlink(tmpl);
-            }
-        }
+    if (path) {
+        char werr[256] = "";
+        if (kl_write_file_atomic_bytes(path, b.p, b.n, 0600,
+                                       werr, sizeof werr) == 0)
+            web_cache_prune(dir);
     }
     free(path);
     wb_free(&b);
@@ -2793,31 +2725,33 @@ static int web_cache_search(const char *query, int limit, char **out) {
                       "(set HOME or XDG_CACHE_HOME).");
         return -1;
     }
-    DIR *d = opendir(dir);
-    if (!d) {
-        int e = errno;
+    KlDirList list;
+    char derr[256] = "";
+    if (kl_dir_list(dir, ".page", 0, &list, derr, sizeof derr) != 0) {
+        int missing = !kl_file_exists(dir);
+        if (!missing) {
+            free(dir);
+            cache_needles_free(needles, ntok);
+            *out = kl_asprintf("ERROR: web_search: cannot read cache directory: %s",
+                               derr[0] ? derr : "read failed");
+            return -1;
+        }
         free(dir);
         cache_needles_free(needles, ntok);
         WebResults empty = {0};
-        if (e == ENOENT) {
-            char *err = NULL;
-            int rc = render_search_results(query, &empty, 1, out, &err);
-            if (rc != 0) *out = err ? err : strdup("ERROR: out of memory");
-            return rc;
-        }
-        *out = kl_asprintf("ERROR: web_search: cannot read cache directory: %s",
-                           strerror(e));
-        return -1;
+        char *err = NULL;
+        int rc = render_search_results(query, &empty, 1, out, &err);
+        if (rc != 0) *out = err ? err : strdup("ERROR: out of memory");
+        return rc;
     }
 
     CacheHit *hits = NULL;
     int nh = 0, cap = 0, oom = 0;
-    struct dirent *de;
-    while ((de = readdir(d))) {
-        size_t nl = strlen(de->d_name);
-        if (nl <= 5 || strcmp(de->d_name + nl - 5, ".page") != 0) continue;
+    for (size_t li = 0; li < list.count; li++) {
+        const char *name = list.names[li];
+        if (strlen(name) <= 5) continue;
         char path[PATH_MAX];
-        if (snprintf(path, sizeof path, "%s/%s", dir, de->d_name) >=
+        if (snprintf(path, sizeof path, "%s/%s", dir, name) >=
             (int)sizeof path)
             continue;
         WebCacheEntry e;
@@ -2870,7 +2804,7 @@ static int web_cache_search(const char *query, int limit, char **out) {
         web_cache_entry_free(&e);
         if (oom) break;
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     free(dir);
     cache_needles_free(needles, ntok);
 
