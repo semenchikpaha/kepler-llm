@@ -16,7 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <unistd.h>
 
 #define H 8
 #define KVH 2
@@ -50,7 +49,7 @@ static void alloc_note(const char *what) {
 }
 static unsigned long long allocf(size_t n) {
     unsigned long long p = 0;
-    if (gpu_ops_alloc(n * 4, &p)) { alloc_note("allocf"); _exit(1); }
+    if (gpu_ops_alloc(n * 4, &p)) { alloc_note("allocf"); exit(1); }
     return p;
 }
 static void putf(unsigned long long p, const float *s, size_t n) { gpu_mem_h2d(p, s, n * 4); }
@@ -123,7 +122,7 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
     unsigned long long dkc = 0, dvc = 0, dks = 0, dvs = 0;
     if (kk == 0) {
         if (gpu_ops_alloc(row * 2, &dkc) || gpu_ops_alloc(row * 2, &dvc)) {
-            alloc_note("kv alloc"), _exit(1);
+            alloc_note("kv alloc"), exit(1);
         }
     } else {
         size_t vb = vv == 1 ? row : vv == 3 ? row * 3 / 4 : (row + 1) / 2;
@@ -133,7 +132,7 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
         if (gpu_ops_alloc(kb, &dkc) || gpu_ops_alloc(vb, &dvc) ||
             gpu_ops_alloc((size_t)SMAX * KVH * 4 * knb, &dks) ||
             gpu_ops_alloc((size_t)SMAX * KVH * 4 * vnb, &dvs)) {
-            alloc_note("kv alloc"), _exit(1);
+            alloc_note("kv alloc"), exit(1);
         }
     }
     for (int t = 0; t < T; t++) {
@@ -150,7 +149,7 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
                                       b->dqw, b->dkw, b->d_rope, b->dpos, HD, NROT,
                                       H, KVH, vv, kk, EPS);
         }
-        if (rc) { printf("prep: %s\n", gpu_last_error()); _exit(1); }
+        if (rc) { printf("prep: %s\n", gpu_last_error()); exit(1); }
     }
     int prev = T - 1;
     putf(b->dpos, (float *)&prev, 1);
@@ -166,7 +165,7 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
         int nch_arg = (smax_arg + ch - 1) / ch;
         if (gpu_ops_alloc((size_t)nch_arg * H * HD * 4, &dpart) ||
             gpu_ops_alloc((size_t)nch_arg * H * 2 * 4, &dml)) {
-            alloc_note("part alloc"), _exit(1);
+            alloc_note("part alloc"), exit(1);
         }
         rc = gpu_ops_attn_decode_split_q8(b->dq, dkc, dks, dvc, dvs, dpart, dml, b->dout,
                                           b->dpos, HD, KVH, H / KVH, H, smax_arg, vv, kk,
@@ -177,14 +176,14 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
         rc = gpu_ops_attn_decode_q8(b->dq, dkc, dks, dvc, dvs, b->dout, b->dsc,
                                     b->dpos, HD, KVH, H / KVH, H, SMAX, vv, kk,
                                     1.0f / sqrtf((float)HD), gate_type);
-    if (rc) { printf("decode rc: %s\n", gpu_last_error()); _exit(1); }
+    if (rc) { printf("decode rc: %s\n", gpu_last_error()); exit(1); }
     gpu_stream_sync();
     getf(b->dout, out, (size_t)H * HD);
     if (out_tile) {
         int trc = gpu_ops_attn_prefill_tile(b->dq, dkc, dks, dvc, dvs, b->dout,
                                             T - 1, 1, 0, 0,
                                             1.0f / sqrtf((float)HD), gate_type);
-        if (trc) { printf("tile rc: %s\n", gpu_last_error()); _exit(1); }
+        if (trc) { printf("tile rc: %s\n", gpu_last_error()); exit(1); }
         gpu_stream_sync();
         getf(b->dout, out_tile, (size_t)H * HD);
     }
