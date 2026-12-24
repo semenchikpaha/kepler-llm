@@ -910,6 +910,10 @@ int main(void) {
         rc = kl_socket_accept(ls, &as, serr, sizeof serr);
         check(rc == 0 && as != KL_SOCKET_INVALID,
               "local socket accept returns a connected endpoint");
+#if !defined(_WIN32)
+        check(as != KL_SOCKET_INVALID && (fcntl(as, F_GETFD, 0) & FD_CLOEXEC),
+              "accepted socket is close-on-exec");
+#endif
         KlSocketPoll pp[2] = {
             { .sock = as, .events = KL_SOCKET_POLL_READ },
             { .sock = cs, .events = KL_SOCKET_POLL_READ },
