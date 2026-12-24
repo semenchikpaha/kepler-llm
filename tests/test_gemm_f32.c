@@ -6,7 +6,7 @@
 #include "gemm_f32.h"
 
 #include <math.h>
-#include <pthread.h>
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -148,10 +148,11 @@ int main(void) {
             }
             return NULL;
         }
-        pthread_t th[2];
-        int made = pthread_create(&th[0], NULL, par_gemm, &jobs[0]) == 0 &&
-                   pthread_create(&th[1], NULL, par_gemm, &jobs[1]) == 0;
-        if (made) { pthread_join(th[0], NULL); pthread_join(th[1], NULL); }
+        KlThread *th0 = kl_thread_start(par_gemm, &jobs[0], NULL, 0);
+        KlThread *th1 = kl_thread_start(par_gemm, &jobs[1], NULL, 0);
+        int made = th0 != NULL && th1 != NULL;
+        if (th0) { kl_thread_join(th0, NULL, 0); kl_thread_free(th0); }
+        if (th1) { kl_thread_join(th1, NULL, 0); kl_thread_free(th1); }
         check(made && jobs[0].ok && jobs[1].ok,
               "concurrent gemm calls stay isolated");
     }

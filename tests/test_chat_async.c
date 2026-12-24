@@ -7,7 +7,7 @@
 #define _GNU_SOURCE
 #include "chat_internal.h"
 #include <limits.h>
-#include <pthread.h>
+#include "kl_platform.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,9 +56,7 @@
 #define resume_initial_session test_async_resume_initial
 
 static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+    return (double)kl_platform_mono_ms();
 }
 
 static ChatUI *g_cui;
@@ -66,8 +64,15 @@ static int g_ui_failed;
 static volatile sig_atomic_t g_intr;
 static double g_esc_armed_ms;
 
-static pthread_mutex_t g_tm = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_tcv = PTHREAD_COND_INITIALIZER;
+static KlMutex *g_tm;
+static KlCond *g_tcv;
+static int g_sync_once;
+static void test_sync_init(void) {
+    g_tm = kl_mutex_new();
+    g_tcv = kl_cond_new();
+}
+static KlMutex *tm(void) { kl_once(&g_sync_once, test_sync_init); return g_tm; }
+static KlCond *tcv(void) { kl_once(&g_sync_once, test_sync_init); return g_tcv; }
 static int g_in_turn, g_release, g_turn_calls, g_cancel_saw_intr;
 static char g_turn_line[1024];
 
@@ -128,26 +133,21 @@ void cui_set_context_used(ChatUI *u, int n) { (void)u; (void)n; }
 
 void run_turn(Chat *c, const char *line) {
     (void)c;
-    pthread_mutex_lock(&g_tm);
+    kl_mutex_lock(tm());
     g_turn_calls++;
     snprintf(g_turn_line, sizeof g_turn_line, "%s", line ? line : "");
     g_in_turn = 1;
     g_cancel_saw_intr = 0;
-    pthread_cond_broadcast(&g_tcv);
+    kl_cond_broadcast(tcv());
     // Timed wait: chat_async_stop() sets g_intr but cannot signal this
     // test's private condition variable.
-    while (!g_release && !g_intr) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 20 * 1000000L;
-        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-        pthread_cond_timedwait(&g_tcv, &g_tm, &ts);
-    }
+    while (!g_release && !g_intr)
+        kl_cond_wait_until(tcv(), tm(), kl_platform_mono_ms() + 20);
     if (g_intr) g_cancel_saw_intr = 1;
     g_in_turn = 0;
     g_release = 0;
-    pthread_cond_broadcast(&g_tcv);
-    pthread_mutex_unlock(&g_tm);
+    kl_cond_broadcast(tcv());
+    kl_mutex_unlock(tm());
 }
 
 int chat_open_model(Chat *c, const char *model, int ctx, char *err, size_t errcap) {
@@ -195,29 +195,25 @@ static void check(int cond, const char *what) {
 }
 
 static int wait_turn(int want_calls, int ms) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += ms / 1000;
-    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
-    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    pthread_mutex_lock(&g_tm);
+    long long deadline = kl_platform_mono_ms() + ms;
+    kl_mutex_lock(tm());
     while (!(g_in_turn && g_turn_calls >= want_calls)) {
-        if (pthread_cond_timedwait(&g_tcv, &g_tm, &ts) != 0) break;
+        if (!kl_cond_wait_until(tcv(), tm(), deadline)) break;
     }
     int ok = g_in_turn && g_turn_calls >= want_calls;
-    pthread_mutex_unlock(&g_tm);
+    kl_mutex_unlock(tm());
     return ok;
 }
 
 static void release_turn(void) {
-    pthread_mutex_lock(&g_tm);
+    kl_mutex_lock(tm());
     g_release = 1;
-    pthread_cond_broadcast(&g_tcv);
-    pthread_mutex_unlock(&g_tm);
+    kl_cond_broadcast(tcv());
+    kl_mutex_unlock(tm());
 }
 
 static void wait_idle(Chat *c, int ms) {
-    for (int i = 0; i < ms / 10 && chat_async_busy(c); i++) usleep(10000);
+    for (int i = 0; i < ms / 10 && chat_async_busy(c); i++) kl_sleep_ms(10);
 }
 
 static char *read_all(const char *path, size_t *out_n) {
@@ -291,9 +287,9 @@ int main(void) {
     check(wait_turn(4, 2000), "next turn starts");
     chat_async_cancel(&c);
     check(g_intr == 1, "cancel sets the interrupt flag during a turn");
-    pthread_mutex_lock(&g_tm);
-    pthread_cond_broadcast(&g_tcv);
-    pthread_mutex_unlock(&g_tm);
+    kl_mutex_lock(tm());
+    kl_cond_broadcast(tcv());
+    kl_mutex_unlock(tm());
     wait_idle(&c, 2000);
     check(g_cancel_saw_intr == 1, "the running turn sees the interrupt");
     g_intr = 0;

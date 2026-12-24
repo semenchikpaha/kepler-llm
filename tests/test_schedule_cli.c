@@ -15,7 +15,6 @@
 #include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -201,7 +200,7 @@ static int fake_announce(const char *title, const char *message, char *err,
 static int cancel_true(void *ctx) { (void)ctx; return 1; }
 
 typedef struct {
-    pthread_mutex_t mu;
+    KlMutex *mu;
     int calls;
     int block;
     int started;
@@ -216,7 +215,7 @@ static int fake_queue_speak(const char *title, const char *message,
                             char *err, size_t errcap,
                             int (*cancel)(void *), void *cancel_ctx) {
     FakeQueueSpeak *f = g_fake_queue_ctx;
-    pthread_mutex_lock(&f->mu);
+    kl_mutex_lock(f->mu);
     int slot = f->calls < 4 ? f->calls : 3;
     snprintf(f->titles[slot], sizeof f->titles[slot], "%s",
              title ? title : "");
@@ -225,18 +224,17 @@ static int fake_queue_speak(const char *title, const char *message,
     f->calls++;
     f->started = 1;
     int block = f->block;
-    pthread_mutex_unlock(&f->mu);
+    kl_mutex_unlock(f->mu);
     if (block) {
         for (;;) {
             if (cancel && cancel(cancel_ctx)) {
-                pthread_mutex_lock(&f->mu);
+                kl_mutex_lock(f->mu);
                 f->cancelled = 1;
-                pthread_mutex_unlock(&f->mu);
+                kl_mutex_unlock(f->mu);
                 if (err && errcap) snprintf(err, errcap, "stopped");
                 return 3;
             }
-            struct timespec ts = { 0, 5 * 1000 * 1000L };
-            nanosleep(&ts, NULL);
+            kl_sleep_ms(5);
         }
     }
     return 0;
@@ -3003,7 +3001,7 @@ int main(void) {
     {   // background speech queue: ordering, bounded capacity, cancellation
         FakeQueueSpeak fq;
         memset(&fq, 0, sizeof fq);
-        pthread_mutex_init(&fq.mu, NULL);
+        fq.mu = kl_mutex_new();
         g_fake_queue_ctx = &fq;
         SchedSpeakQueue *q = schedule_speak_queue_new_ex(4, fake_queue_speak);
         ok(q != NULL, "speak-queue: create with test callback");
@@ -3014,9 +3012,9 @@ int main(void) {
                "speak-queue: push three reminders");
             int done = 0;
             for (int i = 0; i < 400; i++) {
-                pthread_mutex_lock(&fq.mu);
+                kl_mutex_lock(fq.mu);
                 int calls = fq.calls;
-                pthread_mutex_unlock(&fq.mu);
+                kl_mutex_unlock(fq.mu);
                 if (calls == 3 && schedule_speak_queue_pending(q) == 0) {
                     done = 1;
                     break;
@@ -3027,11 +3025,12 @@ int main(void) {
                !strcmp(fq.titles[1], "Two") && !strcmp(fq.titles[2], "Three"),
                "speak-queue: worker plays reminders in FIFO order");
             schedule_speak_queue_free(q);
+            kl_mutex_free(fq.mu);
         }
 
         FakeQueueSpeak block;
         memset(&block, 0, sizeof block);
-        pthread_mutex_init(&block.mu, NULL);
+        block.mu = kl_mutex_new();
         block.block = 1;
         g_fake_queue_ctx = &block;
         SchedSpeakQueue *bq = schedule_speak_queue_new_ex(1, fake_queue_speak);
@@ -3041,9 +3040,9 @@ int main(void) {
                "speak-queue: first reminder starts immediately");
             int started = 0;
             for (int i = 0; i < 400; i++) {
-                pthread_mutex_lock(&block.mu);
+                kl_mutex_lock(block.mu);
                 started = block.started;
-                pthread_mutex_unlock(&block.mu);
+                kl_mutex_unlock(block.mu);
                 if (started) break;
                 sleep_ms(5);
             }
@@ -3051,12 +3050,11 @@ int main(void) {
                "speak-queue: in-flight reminder occupies one slot");
             ok(schedule_speak_queue_push(bq, "Extra", "dropped") == -1,
                "speak-queue: full queue rejects new reminders");
-            struct timespec t0, t1;
-            clock_gettime(CLOCK_MONOTONIC, &t0);
+            long long t0 = kl_platform_mono_ms();
             schedule_speak_queue_free(bq);
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            double sec = (double)(t1.tv_sec - t0.tv_sec) +
-                         (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+            long long t1 = kl_platform_mono_ms();
+            double sec = (double)(t1 - t0) / 1000.0;
+            kl_mutex_free(block.mu);
             ok(block.cancelled && sec < 2.0,
                "speak-queue: free cancels an in-flight announcement promptly");
         }

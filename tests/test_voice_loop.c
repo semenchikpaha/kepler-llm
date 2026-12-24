@@ -9,7 +9,6 @@
 #include "chat_internal.h"
 #include "audio_capture.h"
 #include <limits.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,17 +30,23 @@ void run_turn(Chat *c, const char *line) {
         g_intr = 1;   // simulate Ctrl+C after this turn
 }
 
-static pthread_mutex_t g_hint_m = PTHREAD_MUTEX_INITIALIZER;
+static KlMutex *g_hint_m;
+static int g_hint_once;
+static void hint_sync_init(void) { g_hint_m = kl_mutex_new(); }
+static KlMutex *hint_m(void) {
+    kl_once(&g_hint_once, hint_sync_init);
+    return g_hint_m;
+}
 static char g_last_hint[160];
 void ui_voice_hint(const char *text) {
-    pthread_mutex_lock(&g_hint_m);
+    kl_mutex_lock(hint_m());
     snprintf(g_last_hint, sizeof g_last_hint, "%s", text ? text : "");
-    pthread_mutex_unlock(&g_hint_m);
+    kl_mutex_unlock(hint_m());
 }
 static int hint_contains(const char *needle) {
-    pthread_mutex_lock(&g_hint_m);
+    kl_mutex_lock(hint_m());
     int ok = strstr(g_last_hint, needle) != NULL;
-    pthread_mutex_unlock(&g_hint_m);
+    kl_mutex_unlock(hint_m());
     return ok;
 }
 static void sleep_ms(int ms) {

@@ -4,11 +4,10 @@
 // which session gets the single device next.
 #include "kl_queue.h"
 
-#include <pthread.h>
+#include "kl_platform.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <time.h>
-#include <unistd.h>
 
 static int fails;
 static void ok(int cond, const char *what) {
@@ -45,7 +44,7 @@ static void *worker(void *arg) {
     while (a > prev && !atomic_compare_exchange_weak(&g_max_active, &prev, a)) {}
     int i = atomic_fetch_add(&g_order_n, 1);
     if (i < (int)(sizeof g_order / sizeof g_order[0])) g_order[i] = w->id;
-    if (w->hold_ms > 0) usleep((useconds_t)w->hold_ms * 1000);
+    if (w->hold_ms > 0) kl_sleep_ms(w->hold_ms);
     atomic_fetch_sub(&g_active, 1);
     kl_queue_release(w->q);
     return NULL;
@@ -56,7 +55,7 @@ static void *worker(void *arg) {
 static int wait_waiters(KlQueue *q, int n) {
     for (int i = 0; i < 500; i++) {
         if (kl_queue_waiters(q) == n) return 1;
-        usleep(2000);
+        kl_sleep_ms(2);
     }
     return 0;
 }
@@ -90,17 +89,19 @@ int main(void) {
     atomic_store(&g_max_active, 0);
     atomic_store(&g_order_n, 0);
     ok(kl_queue_acquire(q, &node, 0, NULL) == KLQ_OK, "FIFO: main holds the slot");
-    pthread_t th[4];
+    KlThread *th[4];
     Worker w[4];
     int parked = 1;
     for (int i = 0; i < 4; i++) {
         w[i] = (Worker){ q, {0}, i, -1, 20, 0, NULL };
-        pthread_create(&th[i], NULL, worker, &w[i]);
+        th[i] = kl_thread_start(worker, &w[i], NULL, 0);
+        if (!th[i]) parked = 0;
         parked &= wait_waiters(q, i + 1);
     }
     ok(parked, "FIFO: all four workers are queued");
     kl_queue_release(q);
-    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    for (int i = 0; i < 4; i++)
+        if (th[i]) { kl_thread_join(th[i], NULL, 0); kl_thread_free(th[i]); }
     ok(atomic_load(&g_order_n) == 4 && g_order[0] == 0 && g_order[1] == 1 &&
        g_order[2] == 2 && g_order[3] == 3, "FIFO: acquisition order is arrival order");
     ok(atomic_load(&g_max_active) == 1, "FIFO: at most one holder at a time");
@@ -109,10 +110,9 @@ int main(void) {
     // Timeout while another caller holds the slot.
     Worker t = { q, {0}, 9, -1, 0, mono_ms() + 80, NULL };
     ok(kl_queue_acquire(q, &node, 0, NULL) == KLQ_OK, "timeout: main holds the slot");
-    pthread_t tt;
-    pthread_create(&tt, NULL, worker, &t);
+    KlThread *tt = kl_thread_start(worker, &t, NULL, 0);
     ok(wait_waiters(q, 1), "timeout: worker is queued");
-    pthread_join(tt, NULL);
+    if (tt) { kl_thread_join(tt, NULL, 0); kl_thread_free(tt); }
     ok(t.rc == KLQ_TIMEOUT, "timeout: waiting generate gets TIMEOUT");
     ok(kl_queue_waiters(q) == 0, "timeout: waiter is unlinked");
     kl_queue_release(q);
@@ -121,12 +121,11 @@ int main(void) {
     atomic_int wcancel = 0;
     Worker c = { q, {0}, 8, -1, 0, 0, &wcancel };
     ok(kl_queue_acquire(q, &node, 0, NULL) == KLQ_OK, "cancel: main holds the slot");
-    pthread_t tc;
-    pthread_create(&tc, NULL, worker, &c);
+    KlThread *tc = kl_thread_start(worker, &c, NULL, 0);
     ok(wait_waiters(q, 1), "cancel: worker is queued");
     atomic_store(&wcancel, 1);
     kl_queue_wake(q);
-    pthread_join(tc, NULL);
+    if (tc) { kl_thread_join(tc, NULL, 0); kl_thread_free(tc); }
     ok(c.rc == KLQ_CANCELED, "cancel: queued generate gets CANCELED");
     ok(kl_queue_waiters(q) == 0, "cancel: waiter is unlinked");
     kl_queue_release(q);

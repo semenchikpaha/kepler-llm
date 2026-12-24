@@ -3,11 +3,10 @@
 // CPU-only and model-free: the gate only tracks foreground requests and time.
 #include "idle_gate.h"
 
-#include <pthread.h>
+#include "kl_platform.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <time.h>
-#include <unistd.h>
 
 static int fails;
 static void ok(int cond, const char *what) {
@@ -56,9 +55,8 @@ int main(void) {
 
     // Blocking wait opens only after the quiet period elapses.
     Waiter w = { g, -1, -1, -1 };
-    pthread_t th;
-    pthread_create(&th, NULL, waiter, &w);
-    pthread_join(th, NULL);
+    KlThread *th = kl_thread_start(waiter, &w, NULL, 0);
+    if (th) { kl_thread_join(th, NULL, 0); kl_thread_free(th); }
     ok(w.rc == 1, "blocking wait returns 1 when the gate opens");
     ok(w.elapsed_ms >= 60, "blocking wait slept through the quiet period");
     ok(idle_gate_open(g) == 1, "gate is open after waiting");
@@ -89,20 +87,20 @@ int main(void) {
     // open until it finishes plus the quiet period again.
     Waiter w2 = { g, -1, -1, -1 };
     idle_gate_foreground_begin(g);
-    pthread_create(&th, NULL, waiter, &w2);
-    usleep(40 * 1000);
+    th = kl_thread_start(waiter, &w2, NULL, 0);
+    kl_sleep_ms(40);
     ok(w2.rc == -1, "blocking wait stays parked while foreground is active");
     idle_gate_foreground_end(g);
-    pthread_join(th, NULL);
+    if (th) { kl_thread_join(th, NULL, 0); kl_thread_free(th); }
     ok(w2.rc == 1 && w2.elapsed_ms >= 100, "wait resumes and honors the quiet period");
 
     // Stop wakes an indefinite waiter and closes the gate permanently.
     idle_gate_foreground_begin(g);
     Waiter w3 = { g, -1, -1, -1 };
-    pthread_create(&th, NULL, waiter, &w3);
-    usleep(30 * 1000);
+    th = kl_thread_start(waiter, &w3, NULL, 0);
+    kl_sleep_ms(30);
     idle_gate_stop(g);
-    pthread_join(th, NULL);
+    if (th) { kl_thread_join(th, NULL, 0); kl_thread_free(th); }
     ok(w3.rc == 0 && w3.elapsed_ms < 400, "stop wakes an indefinite waiter");
     ok(idle_gate_stopped(g) == 1, "stopped state is visible");
     idle_gate_foreground_end(g);

@@ -9,8 +9,8 @@
 #include "engine_server.h"
 #include "gpu.h"
 #include "gpu_pool.h"
+#include "kl_platform.h"
 
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,8 +25,43 @@ static void check(int ok, const char *what) {
 }
 
 typedef struct {
+    KlMutex *mu;
+    KlCond *cv;
+    int count;
+    int waiting;
+    int target;
+} TestBarrier;
+
+static void barrier_init(TestBarrier *b, int n) {
+    b->mu = kl_mutex_new();
+    b->cv = kl_cond_new();
+    b->count = 0;
+    b->waiting = 0;
+    b->target = n;
+}
+
+static void barrier_wait(TestBarrier *b) {
+    kl_mutex_lock(b->mu);
+    b->waiting++;
+    if (b->waiting >= b->target) {
+        b->waiting = 0;
+        b->count++;
+        kl_cond_broadcast(b->cv);
+    } else {
+        int gen = b->count;
+        while (b->count == gen) kl_cond_wait(b->cv, b->mu);
+    }
+    kl_mutex_unlock(b->mu);
+}
+
+static void barrier_destroy(TestBarrier *b) {
+    kl_cond_free(b->cv);
+    kl_mutex_free(b->mu);
+}
+
+typedef struct {
     const char        *path;
-    pthread_barrier_t *barrier;
+    TestBarrier       *barrier;
     int                ok;
     int                ntok;
     int                tok[8];
@@ -45,7 +80,7 @@ static void *client_main(void *arg) {
     Worker *w = arg;
     EngineClient *c = engine_client_connect(w->path, 5000, w->err, sizeof w->err);
     if (!c) return NULL;
-    pthread_barrier_wait(w->barrier);
+    barrier_wait(w->barrier);
 
     int *ids = NULL, nids = 0;
     if (engine_client_encode(c, "The capital of France is", &ids, &nids,
@@ -140,20 +175,22 @@ int main(int argc, char **argv) {
               "no GPU placement on a host without CUDA devices");
     }
 
-    pthread_barrier_t bar;
-    pthread_barrier_init(&bar, NULL, 2);
+    TestBarrier bar;
+    barrier_init(&bar, 2);
     Worker ws[2];
     memset(ws, 0, sizeof ws);
-    pthread_t th[2];
+    KlThread *th[2] = { NULL, NULL };
     int made = 0;
     for (int i = 0; i < 2; i++) {
         ws[i].path = path;
         ws[i].barrier = &bar;
-        if (pthread_create(&th[i], NULL, client_main, &ws[i]) == 0) made++;
+        th[i] = kl_thread_start(client_main, &ws[i], NULL, 0);
+        if (th[i]) made++;
         else check(0, "start client thread");
     }
-    for (int i = 0; i < made; i++) pthread_join(th[i], NULL);
-    pthread_barrier_destroy(&bar);
+    for (int i = 0; i < 2; i++)
+        if (th[i]) { kl_thread_join(th[i], NULL, 0); kl_thread_free(th[i]); }
+    barrier_destroy(&bar);
 
     check(ws[0].ok && ws[1].ok, "two concurrent clients complete on the server");
     check(ws[0].ntok == 4 && ws[1].ntok == 4 &&
@@ -218,8 +255,7 @@ int main(int argc, char **argv) {
     // Wait for the server to observe the disconnect and free the session.
     int waited = 0;
     while (engine_server_active_sessions(srv) > 0 && waited < 200) {
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
+        kl_sleep_ms(10);
         waited++;
     }
     check(engine_server_active_sessions(srv) == 0,
@@ -348,8 +384,7 @@ int main(int argc, char **argv) {
             }
             int waited = 0;
             while (engine_server_active_sessions(gs) > 0 && waited < 200) {
-                struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
-                nanosleep(&ts, NULL);
+                kl_sleep_ms(10);
                 waited++;
             }
             check(engine_server_stop(gs) == 0, "group server stops cleanly");

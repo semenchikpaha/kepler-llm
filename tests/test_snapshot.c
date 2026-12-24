@@ -8,7 +8,7 @@
 //   test_snapshot [model.gguf] [H ...]
 #include "runtime.h"
 #include "chat.h"
-#include <pthread.h>
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -215,11 +215,12 @@ int main(int argc, char **argv) {
         // server's worker thread after a restart, snapshot loaded from disk).
         if (disk_ok) {
             FreshRestore fa = { rt, snap, -1 };
-            pthread_t fth;
-            if (pthread_create(&fth, NULL, restore_fresh_thread, &fa) != 0) {
+            KlThread *fth = kl_thread_start(restore_fresh_thread, &fa, NULL, 0);
+            if (!fth) {
                 disk_ok = 0;
             } else {
-                pthread_join(fth, NULL);
+                kl_thread_join(fth, NULL, 0);
+                kl_thread_free(fth);
                 if (fa.rc != 0 || rt_pos(rt) != h) disk_ok = 0;
             }
             rt_reset(rt);

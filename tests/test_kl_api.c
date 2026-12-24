@@ -7,12 +7,11 @@
 //   test_kl_api [model.gguf]
 #include "kepler.h"
 #include "gpu.h"
-#include <pthread.h>
+#include "kl_platform.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static int on_token(void *ud, int id, const char *piece, int stop) {
     int *n = ud;
@@ -60,7 +59,7 @@ static void *gen_thread(void *arg) {
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1]
                                 : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
-    if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (!kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     kl_error err;
     // A failed load must explain itself in err.msg, not only on stderr.
@@ -237,9 +236,8 @@ int main(int argc, char **argv) {
     kl_session_reset(b);
     _Atomic int started = 0;
     GenJob longjob = { b, ids, n, &sp, 12, 0, &started, KL_EIO };
-    pthread_t lt;
-    pthread_create(&lt, NULL, gen_thread, &longjob);
-    for (int i = 0; i < 5000 && !atomic_load(&started); i++) usleep(1000);
+    KlThread *lt = kl_thread_start(gen_thread, &longjob, NULL, 0);
+    for (int i = 0; i < 5000 && !atomic_load(&started); i++) kl_sleep_ms(1);
     if (!atomic_load(&started)) {
         printf("  FAIL long generate never produced a token\n"); fails++;
     }
@@ -254,7 +252,7 @@ int main(int argc, char **argv) {
         printf("  FAIL timed-out waiter moved its session (pos %d -> %d)\n",
                apos, kl_session_pos(a)); fails++;
     }
-    pthread_join(lt, NULL);
+    if (lt) { kl_thread_join(lt, NULL, 0); kl_thread_free(lt); }
     if (longjob.rc != KL_OK || longjob.seen != 12) {
         printf("  FAIL long generate rc=%d tokens=%d\n",
                (int)longjob.rc, longjob.seen); fails++;
@@ -265,11 +263,10 @@ int main(int argc, char **argv) {
     kl_session_reset(b);
     GenJob ja = { a, ids, n, &sp, 4, 0, NULL, KL_EIO };
     GenJob jb = { b, ids, n, &sp, 4, 0, NULL, KL_EIO };
-    pthread_t ta, tb;
-    pthread_create(&ta, NULL, gen_thread, &ja);
-    pthread_create(&tb, NULL, gen_thread, &jb);
-    pthread_join(ta, NULL);
-    pthread_join(tb, NULL);
+    KlThread *ta = kl_thread_start(gen_thread, &ja, NULL, 0);
+    KlThread *tb = kl_thread_start(gen_thread, &jb, NULL, 0);
+    if (ta) { kl_thread_join(ta, NULL, 0); kl_thread_free(ta); }
+    if (tb) { kl_thread_join(tb, NULL, 0); kl_thread_free(tb); }
     if (ja.rc != KL_OK || jb.rc != KL_OK || ja.seen != 4 || jb.seen != 4) {
         printf("  FAIL concurrent rc=%d/%d tokens=%d/%d\n",
                (int)ja.rc, (int)jb.rc, ja.seen, jb.seen); fails++;
