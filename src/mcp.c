@@ -497,7 +497,7 @@ static int dirname_parents(char *path) {
     for (char *p = path + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
-        mkdir(path, 0755);
+        kl_dir_create_p(path, 0755, NULL, 0);
         *p = '/';
     }
     return 0;
