@@ -175,6 +175,17 @@ static void plan_policy_case(void) {
 }
 
 int main(void) {
+    // Without KLLM_MEMINFO the host reading comes from the platform seam.
+    unsetenv("KLLM_MEMINFO");
+    unsetenv("KLLM_HOST_BUDGET_MB");
+    unsetenv("KLLM_HOST_RESERVE_MB");
+    {
+        HostBudget sysb;
+        int sysrc = host_budget_from_system(&sysb);
+        check(sysrc == 0 ? (sysb.total_mb > 0 && sysb.reserve_mb == 128)
+                         : sysrc == -1,
+              "host memory reading via platform seam");
+    }
     long long total = -1, avail = -1;
     const char *sample =
         "MemTotal:        8008696 kB\n"

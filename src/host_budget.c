@@ -1,5 +1,7 @@
-// host_budget.c — see host_budget.h. Pure policy plus one /proc/meminfo read.
+// host_budget.c — see host_budget.h. Pure policy plus one host-memory read
+// through the platform seam (or an explicit KLLM_MEMINFO fixture).
 #include "host_budget.h"
+#include "kl_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,16 +46,26 @@ int host_budget_parse_meminfo(const char *text, long long *total_mb,
 int host_budget_from_system(HostBudget *b) {
     if (!b) return -1;
     host_budget_init(b, 0, -1, HB_DEFAULT_RESERVE_MB);
-    const char *path = getenv("KLLM_MEMINFO");
-    if (!path || !*path) path = "/proc/meminfo";
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
-    char buf[4096];
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = 0;
     long long total = -1, avail = -1;
-    if (host_budget_parse_meminfo(buf, &total, &avail)) return -1;
+    const char *path = getenv("KLLM_MEMINFO");
+    if (path && *path) {
+        char *buf = NULL, rerr[128] = "";
+        size_t len = 0;
+        if (kl_file_read_all(path, 1024 * 1024, 0, &buf, &len, rerr,
+                             sizeof rerr) != 0)
+            return -1;
+        int prc = host_budget_parse_meminfo(buf, &total, &avail);
+        free(buf);
+        if (prc) return -1;
+    } else {
+        KlPlatformMemory m;
+        if (kl_platform_memory(&m) != 0 || !m.total_bytes) return -1;
+        total = (long long)(m.total_bytes / (1024ULL * 1024ULL));
+        avail = m.available_bytes == (unsigned long long)-1
+                    ? -1
+                    : (long long)(m.available_bytes / (1024ULL * 1024ULL));
+        if (avail < 0) return -1;
+    }
     long long reserve = HB_DEFAULT_RESERVE_MB;
     const char *rv = getenv("KLLM_HOST_RESERVE_MB");
     if (rv && *rv) reserve = strtoll(rv, NULL, 10);
