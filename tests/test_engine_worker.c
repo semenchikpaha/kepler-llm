@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (fork/exec/shell/sockets); the
+// Windows port tracks this test under docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_engine_worker: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_engine_worker — run a real model through the framed worker protocol.
 //
 // The worker runs in a forked process (the unit of isolation we are building):
@@ -255,3 +264,4 @@ int main(int argc, char **argv) {
     printf(fails ? "test_engine_worker: %d FAILED\n" : "test_engine_worker: all checks passed\n", fails);
     return fails ? 1 : 0;
 }
+#endif

@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (fork/exec/shell/sockets); the
+// Windows port tracks this test under docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_agent_tools: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_agent_tools — argument parsing and the local tools, no model needed.
 #include "agent_tools.h"
 #include "../src/agent_tools_internal.h"
@@ -5128,3 +5137,4 @@ int main(void) {
     printf("\nagent tools: %s (%d failures)\n", failures ? "FAILED" : "all checks passed", failures);
     return failures ? 1 : 0;
 }
+#endif

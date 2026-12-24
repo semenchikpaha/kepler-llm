@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (fork/exec/shell/sockets); the
+// Windows port tracks this test under docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_snapshot_api: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_snapshot_api — fast checks for the HTTP snapshot API contract:
 // path validation and the remote client's request/response wire format
 // against a tiny mock HTTP server (no model weights needed).
@@ -239,3 +248,4 @@ int main(void) {
     printf("\ntest_snapshot_api: passed (%d failures)\n", fails);
     return fails ? 1 : 0;
 }
+#endif

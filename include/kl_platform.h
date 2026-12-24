@@ -228,6 +228,10 @@ int  kl_file_rename(const char *from, const char *to);
 // Create a hard link at `newpath` pointing at the existing file `existing`.
 // Returns 0 on success or -1 when the filesystem/API cannot link them.
 int  kl_file_hardlink(const char *existing, const char *newpath);
+// Create a symbolic link at `linkpath` pointing at `target` (stored verbatim,
+// as POSIX symlink does). Returns 0 on success or -1 when unsupported/denied;
+// on Windows this needs Developer Mode or the symlink privilege.
+int  kl_file_symlink(const char *target, const char *linkpath);
 // Open a file for binary append. With `create` nonzero a missing file is
 // created using the POSIX `mode` bits (ignored on Windows); otherwise the
 // file must already exist. Returns a FILE* or NULL with a reason in err.

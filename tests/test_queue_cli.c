@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (fork/exec/shell/sockets); the
+// Windows port tracks this test under docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_queue_cli: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_queue_cli.c — persistent task queue: store, retries, timeout, recovery, CLI.
 #define _POSIX_C_SOURCE 200809L
 #include "../tools/queue_cli.h"
@@ -1957,3 +1966,4 @@ int main(void) {
     printf("test_queue_cli: %s\n", fails ? "FAILED" : "all checks passed");
     return fails ? 1 : 0;
 }
+#endif

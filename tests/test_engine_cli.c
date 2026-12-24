@@ -1,8 +1,18 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (fork/exec/shell/sockets); the
+// Windows port tracks this test under docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_engine_cli: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_engine_cli — `kepler use/list/unload` and `kepler serve` management
 // against the built CLI and resident engine. Uses an empty temp model dir and
 // fake *.gguf files: only listing, default selection and the control API are
 // exercised, no weights are loaded.
 #define _POSIX_C_SOURCE 200809L
+#include "kl_platform.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -437,7 +447,7 @@ int main(void) {
         else snprintf(psrc, sizeof psrc, "./build/tests/fake_serve");
         fakebin = psrc;
     }
-    if (realpath(fakebin, pabs)) fakebin = pabs;
+    if (kl_path_real(fakebin, pabs, sizeof pabs) == 0) fakebin = pabs;
     int copied = copy_exec(bin, pbin) == 0 && copy_exec(engsrc, plink) == 0;
     if (copied) { unlink(pserve); copied = symlink(fakebin, pserve) == 0; }
     ok(copied, "stage kepler/engine copies and a fake serve sibling");
@@ -607,3 +617,4 @@ int main(void) {
     printf("\ntest_engine_cli: passed (%d failures)\n", fails);
     return fails ? 1 : 0;
 }
+#endif

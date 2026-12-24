@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (fork/exec/shell/sockets); the
+// Windows port tracks this test under docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_chatd: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_chatd.c — persistent chatd service: protocol/client helpers, CLI
 // validation, lifecycle (start/status/ask/stop/restart/resume), serialized
 // turns with responsive ping/status/stop while a turn runs, graceful shutdown,
@@ -6,6 +15,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 #include "chatd_proto.h"
+#include "kl_platform.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -550,8 +560,8 @@ int main(void) {
     const char *kepler = getenv("KLLM_KEPLER_BIN");
     if (!kepler) kepler = "./tools/kepler";
     static char chat_abs[PATH_MAX], kepler_abs[PATH_MAX];
-    if (realpath(chat, chat_abs)) chat = chat_abs;
-    if (realpath(kepler, kepler_abs)) kepler = kepler_abs;
+    if (kl_path_real(chat, chat_abs, sizeof chat_abs) == 0) chat = chat_abs;
+    if (kl_path_real(kepler, kepler_abs, sizeof kepler_abs) == 0) kepler = kepler_abs;
 
     test_protocol_helpers();
 
@@ -1017,3 +1027,4 @@ int main(void) {
     printf("test_chatd: %d failure%s\n", fails, fails == 1 ? "" : "s");
     return fails ? 1 : 0;
 }
+#endif

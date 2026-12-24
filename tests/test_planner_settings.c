@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (fork/exec/shell/sockets); the
+// Windows port tracks this test under docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_planner_settings: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_planner_settings.c — browser settings form on `kepler planner --serve`.
 //
 // Drives planner_serve_conn over a socketpair with isolated config dirs:
@@ -344,3 +353,4 @@ int main(void) {
            fails ? "FAILED" : "all checks passed", fails);
     return fails ? 1 : 0;
 }
+#endif

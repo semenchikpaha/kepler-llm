@@ -346,7 +346,7 @@ static void gemma4_checks(const char *mmproj) {
     // width: a Gemma 4 model must skip a qwen3vl_merger projector even when
     // widths match, and a Qwen model must not accept gemma4v.
     char abs[PATH_MAX];
-    if (realpath(mmproj, abs)) {
+    if (kl_path_real(mmproj, abs, sizeof abs) == 0) {
         char root[] = "/tmp/kepler-vision-arch-XXXXXX";
         if (mkdtemp(root)) {
             char sub[512], mf[1200], body[PATH_MAX + 160];

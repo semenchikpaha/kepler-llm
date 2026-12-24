@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (fork/exec/shell/sockets); the
+// Windows port tracks this test under docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_session_tabs: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_session_tabs — persisted tab set, per-session queue, parked approval
 // files, the TUI tab bar and the background worker launcher.
 //
@@ -262,3 +271,4 @@ int main(void) {
     printf("\ntest_session_tabs: passed (%d failures)\n", fails);
     return fails ? 1 : 0;
 }
+#endif

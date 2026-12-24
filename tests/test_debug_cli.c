@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (fork/exec/shell/sockets); the
+// Windows port tracks this test under docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_debug_cli: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_debug_cli — `kepler models` and `kepler debug paths|config|agents`
 // against the built manager binary. No model is loaded; only headers are read.
 #define _POSIX_C_SOURCE 200809L
@@ -263,3 +272,4 @@ int main(void) {
     printf("\ntest_debug_cli: passed (%d failures)\n", fails);
     return fails ? 1 : 0;
 }
+#endif

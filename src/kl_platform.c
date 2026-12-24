@@ -1971,6 +1971,21 @@ int kl_file_mtime(const char *path, long long *out) {
 #endif
 }
 
+int kl_file_symlink(const char *target, const char *linkpath) {
+    if (!target || !*target || !linkpath || !*linkpath) return -1;
+#if defined(_WIN32)
+    DWORD flags = 0;
+    DWORD attr = GetFileAttributesA(target);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
+        flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+    // Flag 0x2 = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE (Win10+).
+    if (CreateSymbolicLinkA(linkpath, target, flags | 0x2u)) return 0;
+    return CreateSymbolicLinkA(linkpath, target, flags) ? 0 : -1;
+#else
+    return symlink(target, linkpath) == 0 ? 0 : -1;
+#endif
+}
+
 int kl_file_set_mtime(const char *path, long long mtime_sec) {
     if (!path || !*path) return -1;
 #if defined(_WIN32)

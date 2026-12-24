@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (fork/exec/shell/sockets); the
+// Windows port tracks this test under docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_engine_client: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_engine_client — synchronous client against a worker over a socketpair.
 //
 // Covers the request/reply wrapper, server error passthrough, the snapshot
@@ -312,3 +321,4 @@ int main(int argc, char **argv) {
                  : "test_engine_client: all checks passed\n", fails);
     return fails ? 1 : 0;
 }
+#endif

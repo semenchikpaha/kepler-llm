@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (fork/exec/shell/sockets); the
+// Windows port tracks this test under docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_mcp: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_mcp — the MCP client against a fake server (stdio and HTTP).
 #include "mcp.h"
 #include <signal.h>
@@ -327,3 +336,4 @@ int main(int argc, char **argv) {
            failures);
     return failures ? 1 : 0;
 }
+#endif

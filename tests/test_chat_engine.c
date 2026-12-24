@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (fork/exec/shell/sockets); the
+// Windows port tracks this test under docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_chat_engine: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_chat_engine — fast checks for chat's local-engine discovery and load
 // request against a tiny mock HTTP server (no model weights needed).
 #define _POSIX_C_SOURCE 200809L
@@ -284,3 +293,4 @@ int main(void) {
     printf("\ntest_chat_engine: passed (%d failures)\n", fails);
     return fails ? 1 : 0;
 }
+#endif
