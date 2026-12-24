@@ -18,8 +18,6 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
-#include <dirent.h>
-#include <sys/stat.h>
 
 #ifndef KEPLER_VERSION
 #define KEPLER_VERSION "0.5.0"
@@ -115,34 +113,24 @@ static void prefix_cache_init(void) {
                      h && *h ? h : ".");
         }
     }
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof tmp, "%s", g_pfx_dir);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        mkdir(tmp, 0700);
-        *p = '/';
-    }
-    mkdir(tmp, 0700);
+    kl_dir_create_p(g_pfx_dir, 0700, NULL, 0);
 }
 
 // Keep the directory bounded: one file per distinct system/tool block, oldest
 // removed first once there are more than `keep`.
 static void prefix_prune(const char *dir, int keep) {
-    DIR *d = opendir(dir);
-    if (!d) return;
-    struct ent { char path[PATH_MAX]; time_t t; };
+    KlDirList list;
+    if (kl_dir_list(dir, ".kv", 1, &list, NULL, 0) != 0) return;
+    struct ent { char path[PATH_MAX]; long long t; };
     struct ent *v = NULL;
     int n = 0, cap = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (strncmp(e->d_name, "pfx-", 4) != 0) continue;
-        size_t l = strlen(e->d_name);
-        if (l < 3 || strcmp(e->d_name + l - 3, ".kv") != 0) continue;
+    for (size_t i = 0; i < list.count; i++) {
+        const char *name = list.names[i];
+        if (strncmp(name, "pfx-", 4) != 0) continue;
         char p[PATH_MAX];
-        struct stat st;
-        if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p) continue;
-        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (snprintf(p, sizeof p, "%s/%s", dir, name) >= (int)sizeof p) continue;
+        long long mt = 0;
+        if (kl_file_mtime(p, &mt) != 0) continue;
         if (n == cap) {
             int nc = cap ? cap * 2 : 16;
             struct ent *np = realloc(v, sizeof *v * (size_t)nc);
@@ -151,14 +139,14 @@ static void prefix_prune(const char *dir, int keep) {
             cap = nc;
         }
         snprintf(v[n].path, sizeof v[n].path, "%s", p);
-        v[n].t = st.st_mtime;
+        v[n].t = mt;
         n++;
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     while (n > keep) {
         int o = 0;
         for (int i = 1; i < n; i++) if (v[i].t < v[o].t) o = i;
-        remove(v[o].path);
+        kl_file_remove(v[o].path, NULL, 0);
         v[o] = v[--n];
     }
     free(v);
@@ -709,8 +697,7 @@ static int generation_prepare(KlSocket fd, Runtime *rt, const char *text, int **
                 snprintf(ppath, sizeof ppath, "%s/pfx-%016llx.kv", pdir,
                          (unsigned long long)h);
                 if (plen > cached) {
-                    struct stat st;
-                    if (stat(ppath, &st) == 0 && S_ISREG(st.st_mode)) {
+                    if (kl_file_regular(ppath)) {
                         RtSnap *ps = rt_snapshot_load(rt, ppath);
                         if (ps) {
                             int ml = rt_snapshot_match(ps, ids, n);
@@ -720,7 +707,7 @@ static int generation_prepare(KlSocket fd, Runtime *rt, const char *text, int **
                         } else {
                             // Torn or from another build: drop it so this
                             // request can rebuild a good one.
-                            remove(ppath);
+                            kl_file_remove(ppath, NULL, 0);
                         }
                     }
                 }
@@ -748,8 +735,7 @@ static int generation_prepare(KlSocket fd, Runtime *rt, const char *text, int **
     // Only at exactly that boundary: a longer snapshot would not match another
     // conversation that shares the same system/tools.
     if (plen > cached && plen < snap_at && ppath[0]) {
-        struct stat st;
-        if (stat(ppath, &st) != 0) {
+        if (!kl_file_exists(ppath)) {
             int pr = prefill_checked(rt, ids + cached, plen - cached, fd);
             if (pr) { free(ids); return pr > 0 ? 1 : -1; }
             RtSnap *ps = rt_snapshot(rt);
@@ -1687,8 +1673,7 @@ int handle_snapshot_save(KlSocket fd, const char *body, size_t blen) {
         free(path);
         return reply_error(fd, 403, "Forbidden", "snapshot path is outside the sessions directory");
     }
-    struct stat st;
-    if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode)) {
+    if (kl_file_exists_nofollow(path) && !kl_file_regular_nofollow(path)) {
         free(path);
         return reply_error(fd, 403, "Forbidden", "snapshot path is not a regular file");
     }
@@ -1705,7 +1690,7 @@ int handle_snapshot_save(KlSocket fd, const char *body, size_t blen) {
         return reply_error(fd, 500, "Internal Server Error", "cannot write snapshot");
     }
     unsigned long long bytes = 0;
-    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) bytes = (unsigned long long)st.st_size;
+    if (kl_file_regular(path)) kl_file_size(path, &bytes);
     free(path);
     char resp[192];
     snprintf(resp, sizeof resp,
@@ -1750,8 +1735,7 @@ int handle_snapshot_load(KlSocket fd, const char *body, size_t blen) {
         }
         ids[nids++] = (int)v;
     }
-    struct stat st;
-    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (!kl_file_regular_nofollow(path)) {
         free(ids); free(path);
         return reply_error(fd, 404, "Not Found", "snapshot file is missing");
     }
