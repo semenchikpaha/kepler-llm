@@ -1,26 +1,17 @@
 // agent_sysinfo.c — read-only native system facts for the local agent.
 //
-// Everything here comes from uname(2), /proc, statvfs(3) and sysfs; no
-// external helpers are involved. Values are best-effort: a section that is
+// Everything comes through the platform seam plus read-only /proc and sysfs
+// facts where the host exposes them; no external helpers are involved. Values are best-effort: a section that is
 // unavailable on this host is omitted instead of guessed.
 #include "agent_tools_internal.h"
+#include "kl_platform.h"
 #include "kl_util.h"
 
-#include <dirent.h>
-#include <errno.h>
-#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/statvfs.h>
-#include <sys/utsname.h>
 #include <time.h>
-#include <unistd.h>
-
-#ifndef PATH_MAX
-#define PATH_MAX 4096
-#endif
 
 typedef struct {
     char *p;
@@ -74,11 +65,17 @@ static void trim_head(char **s) {
 static int read_first_line(const char *path, char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     out[0] = 0;
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
-    int ok = fgets(out, (int)cap, f) != NULL;
-    fclose(f);
-    if (!ok) return -1;
+    char *buf = NULL, rerr[128] = "";
+    size_t len = 0;
+    if (kl_file_read_all(path, 1024 * 1024, 0, &buf, &len, rerr,
+                         sizeof rerr) != 0)
+        return -1;
+    char *nl = memchr(buf, '\n', len);
+    size_t n = nl ? (size_t)(nl - buf) : len;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, buf, n);
+    out[n] = 0;
+    free(buf);
     trim_tail(out);
     return 0;
 }
@@ -112,10 +109,19 @@ static int read_load(double *a, double *b, double *c) {
 
 static int read_cpu_model(char *out, size_t cap) {
     out[0] = 0;
-    FILE *f = fopen("/proc/cpuinfo", "r");
-    if (!f) return -1;
-    char line[512];
-    while (fgets(line, sizeof line, f)) {
+    char *buf = NULL, rerr[128] = "";
+    size_t len = 0;
+    if (kl_file_read_all("/proc/cpuinfo", 8 * 1024 * 1024, 0, &buf, &len,
+                         rerr, sizeof rerr) != 0)
+        return -1;
+    char *p = buf, *end = buf + len;
+    while (p < end) {
+        char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        char line[512];
+        size_t copy = ll < sizeof line - 1 ? ll : sizeof line - 1;
+        memcpy(line, p, copy);
+        line[copy] = 0;
         const char *keys[] = { "model name", "Processor", "Hardware" };
         for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
             size_t kl = strlen(keys[i]);
@@ -127,59 +133,45 @@ static int read_cpu_model(char *out, size_t cap) {
                     trim_tail(v);
                     if (*v) {
                         snprintf(out, cap, "%s", v);
-                        fclose(f);
+                        free(buf);
                         return 0;
                     }
                 }
             }
         }
+        if (!nl) break;
+        p = nl + 1;
     }
-    fclose(f);
+    free(buf);
     return -1;
 }
 
 static void add_memory(SBuf *b) {
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (!f) return;
-    unsigned long long mem_total = 0, mem_avail = 0, mem_free = 0;
-    unsigned long long swap_total = 0, swap_free = 0;
-    char line[256];
-    while (fgets(line, sizeof line, f)) {
-        char key[64];
-        unsigned long long val = 0;
-        char unit[16] = "";
-        if (sscanf(line, "%63[^:]: %llu %15s", key, &val, unit) < 2) continue;
-        if (!strcmp(key, "MemTotal")) mem_total = val;
-        else if (!strcmp(key, "MemAvailable")) mem_avail = val;
-        else if (!strcmp(key, "MemFree")) mem_free = val;
-        else if (!strcmp(key, "SwapTotal")) swap_total = val;
-        else if (!strcmp(key, "SwapFree")) swap_free = val;
-    }
-    fclose(f);
-    if (!mem_total) return;
-    if (!mem_avail) mem_avail = mem_free;
+    KlPlatformMemory m;
+    if (kl_platform_memory(&m) != 0 || !m.total_bytes) return;
+    unsigned long long mem_total = m.total_bytes;
+    unsigned long long mem_avail = m.available_bytes;
     char total[32], used[32], avail[32];
-    fmt_size(mem_total * 1024ULL, total, sizeof total);
-    fmt_size((mem_total > mem_avail ? mem_total - mem_avail : 0) * 1024ULL,
+    fmt_size(mem_total, total, sizeof total);
+    fmt_size(mem_total > mem_avail ? mem_total - mem_avail : 0,
              used, sizeof used);
-    fmt_size(mem_avail * 1024ULL, avail, sizeof avail);
+    fmt_size(mem_avail, avail, sizeof avail);
     sb_line(b, "memory: %s total, %s used, %s available\n", total, used, avail);
-    if (swap_total) {
+    if (m.swap_total_bytes) {
         char st[32], su[32];
-        fmt_size(swap_total * 1024ULL, st, sizeof st);
-        fmt_size((swap_total > swap_free ? swap_total - swap_free : 0) * 1024ULL,
+        fmt_size(m.swap_total_bytes, st, sizeof st);
+        fmt_size(m.swap_total_bytes > m.swap_free_bytes
+                     ? m.swap_total_bytes - m.swap_free_bytes : 0,
                  su, sizeof su);
         sb_line(b, "swap: %s total, %s used\n", st, su);
     }
 }
 
 static void add_disk(SBuf *b) {
-    const char *home = getenv("HOME");
-    const char *path = (home && *home) ? home : ".";
-    struct statvfs vfs;
-    if (statvfs(path, &vfs) != 0) return;
-    unsigned long long total = (unsigned long long)vfs.f_frsize * vfs.f_blocks;
-    unsigned long long freeb = (unsigned long long)vfs.f_frsize * vfs.f_bavail;
+    char home[4096];
+    const char *path = kl_platform_home_dir(home, sizeof home) == 0 ? home : ".";
+    unsigned long long total = 0, freeb = 0;
+    if (kl_platform_disk(path, &total, &freeb) != 0) return;
     char t[32], f[32];
     fmt_size(total, t, sizeof t);
     fmt_size(freeb, f, sizeof f);
@@ -187,45 +179,26 @@ static void add_disk(SBuf *b) {
 }
 
 static void add_battery(SBuf *b) {
-    DIR *d = opendir("/sys/class/power_supply");
-    if (!d) return;
-    struct dirent *de;
-    while ((de = readdir(d))) {
-        if (de->d_name[0] == '.') continue;
-        char path[PATH_MAX], type[32];
-        snprintf(path, sizeof path, "/sys/class/power_supply/%s/type", de->d_name);
-        if (read_first_line(path, type, sizeof type) != 0 ||
-            strcmp(type, "Battery") != 0)
-            continue;
-        char capbuf[64], status[64] = "";
-        snprintf(path, sizeof path, "/sys/class/power_supply/%s/capacity",
-                 de->d_name);
-        if (read_first_line(path, capbuf, sizeof capbuf) != 0) continue;
-        char *end = NULL;
-        long pct = strtol(capbuf, &end, 10);
-        if (end == capbuf || pct < 0 || pct > 100) continue;
-        snprintf(path, sizeof path, "/sys/class/power_supply/%s/status",
-                 de->d_name);
-        if (read_first_line(path, status, sizeof status) != 0) status[0] = 0;
-        sb_line(b, "battery: %ld%% (%s)\n", pct,
-                status[0] ? status : "unknown");
-        break;
-    }
-    closedir(d);
+    int pct = -1;
+    char status[64] = "";
+    if (kl_platform_battery(&pct, status, sizeof status) != 0) return;
+    sb_line(b, "battery: %d%% (%s)\n", pct,
+            status[0] ? status : "unknown");
 }
 
 int agent_system_info(char **out) {
     if (out) *out = NULL;
     if (!out) return -1;
-    struct utsname u;
-    if (uname(&u) != 0) {
-        *out = kl_asprintf("ERROR: uname failed: %s", strerror(errno));
+    KlPlatformSystem ps;
+    char serr[128] = "";
+    if (kl_platform_system(&ps, serr, sizeof serr) != 0) {
+        *out = kl_asprintf("ERROR: %s", serr[0] ? serr : "system info failed");
         return -1;
     }
     SBuf b = {0};
-    sb_line(&b, "host: %s\n", u.nodename);
-    sb_line(&b, "os: %s %s\n", u.sysname, u.machine);
-    sb_line(&b, "kernel: %s\n", u.release);
+    sb_line(&b, "host: %s\n", ps.host);
+    sb_line(&b, "os: %s %s\n", ps.os, ps.machine);
+    sb_line(&b, "kernel: %s\n", ps.kernel);
     long up = 0;
     if (read_uptime(&up) == 0) {
         long days = up / 86400, hours = (up % 86400) / 3600;
