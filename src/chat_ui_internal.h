@@ -4,7 +4,7 @@
 #define KLLM_CHAT_UI_INTERNAL_H
 
 #include "chat_ui.h"
-#include <pthread.h>
+#include "kl_platform.h"
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -55,8 +55,8 @@ struct ChatUI {
     int view_top;
 
     int quiet;               // batch edit in progress: do not paint
-    pthread_mutex_t mtx;
-    pthread_t thr;
+    KlMutex *mtx;
+    KlThread *thr;
     int thr_on;
     volatile int busy;
     int suspended;           // settings panel owns the screen

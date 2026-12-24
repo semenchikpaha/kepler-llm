@@ -1316,8 +1316,8 @@ void cui_render_locked(ChatUI *u) {
 
 void cui_render(ChatUI *u) {
     if (!u || !u->on) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 

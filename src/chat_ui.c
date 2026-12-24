@@ -99,9 +99,9 @@ static int block_new(ChatUI *u, CuiStyle st) {
 static void *spinner_fn(void *arg) {
     ChatUI *u = arg;
     for (;;) {
-        pthread_mutex_lock(&u->mtx);
+        kl_mutex_lock(u->mtx);
         int busy = u->busy;
-        pthread_mutex_unlock(&u->mtx);
+        kl_mutex_unlock(u->mtx);
         if (!busy) break;
         kl_sleep_ms(80);
         cui_render(u);
@@ -121,7 +121,8 @@ static int spinner_draws(const ChatUI *u) {
 ChatUI *cui_new(void) {
     ChatUI *u = calloc(1, sizeof *u);
     if (!u) return NULL;
-    pthread_mutex_init(&u->mtx, NULL);
+    u->mtx = kl_mutex_new();
+    if (!u->mtx) { free(u); return NULL; }
     u->cur = -1;
     snprintf(u->mode, sizeof u->mode, "chat");
     return u;
@@ -139,7 +140,7 @@ void cui_free(ChatUI *u) {
     free(u->pcmd);
     free(u->row_blk);
     free(u->panel_map);
-    pthread_mutex_destroy(&u->mtx);
+    kl_mutex_free(u->mtx);
     free(u);
 }
 
@@ -149,10 +150,10 @@ void cui_usage(ChatUI *u, int *blocks, size_t *bytes) {
         if (bytes) *bytes = 0;
         return;
     }
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (blocks) *blocks = u->nblk;
     if (bytes) *bytes = transcript_bytes(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 int cui_start(ChatUI *u, const char *version, const char *model,
@@ -185,10 +186,11 @@ int cui_start(ChatUI *u, const char *version, const char *model,
 
 void cui_stop(ChatUI *u) {
     if (!u || !u->on) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     u->busy = 0;
-    pthread_mutex_unlock(&u->mtx);
-    if (u->thr_on) { pthread_join(u->thr, NULL); u->thr_on = 0; }
+    kl_mutex_unlock(u->mtx);
+    if (u->thr) { kl_thread_join(u->thr, NULL, 0); kl_thread_free(u->thr); u->thr = NULL; }
+    u->thr_on = 0;
     static const char leave[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
     kl_stdout_write(leave, sizeof leave - 1);
     u->on = 0;
@@ -198,34 +200,34 @@ int cui_on(const ChatUI *u) { return u && u->on; }
 
 void cui_set_lang(ChatUI *u, const char *lang) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     u->lang_ru = lang && (!strcmp(lang, "ru") || !strcmp(lang, "russian"));
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
     cui_render(u);
 }
 void cui_set_meta(ChatUI *u, const char *model, const char *backend,
                   const char *mode, int ctx) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (model) snprintf(u->model, sizeof u->model, "%s", model);
     if (backend) snprintf(u->backend, sizeof u->backend, "%s", backend);
     if (mode) snprintf(u->mode, sizeof u->mode, "%s", mode);
     u->ctx = ctx;
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_set_mode(ChatUI *u, const char *mode) {
     if (!u || !mode) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     snprintf(u->mode, sizeof u->mode, "%s", mode);
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_set_input(ChatUI *u, const char *buf, size_t len, size_t pos) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (len + 1 > u->incap) {
         size_t cap = u->incap ? u->incap : 128;
         while (cap < len + 1) cap *= 2;
@@ -239,21 +241,21 @@ void cui_set_input(ChatUI *u, const char *buf, size_t len, size_t pos) {
         u->inpos = pos > len ? len : pos;
     }
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_set_hint(ChatUI *u, const char *hint) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     snprintf(u->hint, sizeof u->hint, "%s", hint ? hint : "");
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_set_busy(ChatUI *u, int busy) {
     if (!u) return;
     int join = 0;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (busy) {
         if (!u->busy) {
             u->busy = 1;
@@ -262,97 +264,103 @@ void cui_set_busy(ChatUI *u, int busy) {
             u->tps = 0;
         }
         if (!u->thr_on) {
-            if (pthread_create(&u->thr, NULL, spinner_fn, u) == 0) u->thr_on = 1;
+            u->thr = kl_thread_start(spinner_fn, u, NULL, 0);
+            if (u->thr) u->thr_on = 1;
         }
     } else if (u->busy) {
         u->busy = 0;
         join = u->thr_on;
     }
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
-    if (join) { pthread_join(u->thr, NULL); u->thr_on = 0; }
+    kl_mutex_unlock(u->mtx);
+    if (join && u->thr) {
+        kl_thread_join(u->thr, NULL, 0);
+        kl_thread_free(u->thr);
+        u->thr = NULL;
+        u->thr_on = 0;
+    }
 }
 
 void cui_set_busy_text(ChatUI *u, const char *text) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     snprintf(u->busy_text, sizeof u->busy_text, "%s", text ? text : "");
     if (!spinner_draws(u)) cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_suspend(ChatUI *u, int on) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (u->suspended != on) {
         u->suspended = on;
         if (!on) cui_render_locked(u);
     }
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_set_progress(ChatUI *u, long gen, double tps) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     u->gen = gen;
     u->tps = tps;
     // During generation the spinner redraws on a timer; re-wrapping the whole
     // transcript per token would make a long session progressively slower.
     if (!spinner_draws(u)) cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_set_ask(ChatUI *u, const char *question) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     snprintf(u->ask, sizeof u->ask, "%s", question ? question : "");
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_set_update(ChatUI *u, const char *version) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     snprintf(u->update, sizeof u->update, "%s", version ? version : "");
     if (!u->update[0]) u->upd_x0 = u->upd_x1 = 0;
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_set_title(ChatUI *u, const char *title) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     snprintf(u->title, sizeof u->title, "%s", title ? title : "");
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_set_tabs(ChatUI *u, const char *tabs) {
     if (!u) return;
     const char *t = tabs ? tabs : "";
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (strcmp(u->tabs, t) != 0) {
         snprintf(u->tabs, sizeof u->tabs, "%s", t);
         cui_render_locked(u);
     }
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_set_context_used(ChatUI *u, int used) {
     if (!u) return;
     if (used < 0) used = 0;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     int changed = u->ctx_used != used;
     u->ctx_used = used;
     if (changed && !u->busy) cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_set_mcp(ChatUI *u, const CuiMcp *servers, int n) {
     if (!u) return;
     if (n < 0) n = 0;
     if (n > CUI_MAX_MCP) n = CUI_MAX_MCP;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     for (int i = 0; i < CUI_MAX_MCP; i++) {
         free((void *)u->mcp[i].name);
         u->mcp[i].name = NULL;
@@ -364,7 +372,7 @@ void cui_set_mcp(ChatUI *u, const CuiMcp *servers, int n) {
         u->mcp[i].ok = servers[i].ok;
     }
     if (!u->busy) cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_set_palette(ChatUI *u, const CuiCmd *cmds, int n, int sel) {
@@ -373,7 +381,7 @@ void cui_set_palette(ChatUI *u, const CuiCmd *cmds, int n, int sel) {
 
 void cui_set_menu(ChatUI *u, const char *title, const CuiCmd *cmds, int n, int sel) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (n > u->pcapcmd) {
         int cap = u->pcapcmd ? u->pcapcmd : 32;
         while (cap < n) cap *= 2;
@@ -387,22 +395,22 @@ void cui_set_menu(ChatUI *u, const char *title, const CuiCmd *cmds, int n, int s
     u->pal_open = 1;
     u->pal_sel = sel < 0 ? 0 : (sel >= n ? (n ? n - 1 : 0) : sel);
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_clear_palette(ChatUI *u) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     u->pal_open = 0;
     u->npcmd = 0;
     u->pal_sel = 0;
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_clear(ChatUI *u) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     for (int i = 0; i < u->nblk; i++) { free(u->blk[i].s); free(u->blk[i].head); }
     u->nblk = 0;
     u->cur = -1;
@@ -411,7 +419,7 @@ void cui_clear(ChatUI *u) {
     u->sel_active = 0;
     u->title[0] = 0;
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_note(ChatUI *u, CuiStyle st, const char *fmt, ...) {
@@ -425,7 +433,7 @@ void cui_note(ChatUI *u, CuiStyle st, const char *fmt, ...) {
     if (buf) vsnprintf(buf, (size_t)n + 1, fmt, ap2);
     va_end(ap2);
 
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     int i = block_new(u, st);
     if (i >= 0) {
         block_add(&u->blk[i], buf ? buf : "", buf ? (size_t)n : 0);
@@ -449,13 +457,13 @@ void cui_note(ChatUI *u, CuiStyle st, const char *fmt, ...) {
         }
     }
     if (!spinner_draws(u)) cui_render_locked(u);      // the spinner redraws during generation
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
     free(buf);
 }
 
 void cui_append(ChatUI *u, CuiStyle st, const char *s, size_t n) {
     if (!u || !s || !n) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     int i = u->cur;
     if (i < 0 || i >= u->nblk || u->blk[i].st != st) {
         i = block_new(u, st);
@@ -463,42 +471,42 @@ void cui_append(ChatUI *u, CuiStyle st, const char *s, size_t n) {
     }
     if (i >= 0) block_add(&u->blk[i], s, n);
     if (!spinner_draws(u)) cui_render_locked(u);      // one redraw per spinner tick, not per token
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_break(ChatUI *u) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     u->cur = -1;
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_scroll(ChatUI *u, int lines) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     u->sel_active = 0;
     u->scroll += lines;
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_page(ChatUI *u, int dir) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     u->sel_active = 0;
     int page = u->view_h > 2 ? u->view_h - 2 : 1;
     u->scroll += dir < 0 ? page : -page;
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_jump_latest(ChatUI *u) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     u->sel_active = 0;
     u->scroll = 0;
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_command_card(ChatUI *u, const char *command, const char *output, int ok) {
@@ -508,7 +516,7 @@ void cui_command_card(ChatUI *u, const char *command, const char *output, int ok
         for (char *p = head; *p; p++)
             if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
     }
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     int i = block_new(u, CUI_CARD);
     if (i >= 0) {
         Block *b = &u->blk[i];
@@ -521,25 +529,25 @@ void cui_command_card(ChatUI *u, const char *command, const char *output, int ok
         u->cur = -1;
     }
     if (!spinner_draws(u)) cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
     free(head);
 }
 
 void cui_toggle_card(ChatUI *u, int blk) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (blk >= 0 && blk < u->nblk && u->blk[blk].card) {
         u->blk[blk].expanded = !u->blk[blk].expanded;
         cui_render_locked(u);
     }
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 int cui_shell_begin(ChatUI *u, const char *command) {
     if (!u || !command) return 0;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (u->nshell >= (int)(sizeof u->shell / sizeof u->shell[0])) {
-        pthread_mutex_unlock(&u->mtx);
+        kl_mutex_unlock(u->mtx);
         return 0;
     }
     int id = ++u->shell_next_id;
@@ -548,7 +556,7 @@ int cui_shell_begin(ChatUI *u, const char *command) {
     u->shell[i].id = id;
     u->shell[i].cmd = strdup(command);
     if (!u->shell[i].cmd) {
-        pthread_mutex_unlock(&u->mtx);
+        kl_mutex_unlock(u->mtx);
         return 0;
     }
     for (char *p = u->shell[i].cmd; *p; p++)
@@ -556,13 +564,13 @@ int cui_shell_begin(ChatUI *u, const char *command) {
     u->shell[i].t0 = kllm_now_ms();
     u->nshell++;
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
     return id;
 }
 
 void cui_shell_end(ChatUI *u, int id) {
     if (!u || id <= 0) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     for (int i = 0; i < u->nshell; i++) {
         if (u->shell[i].id != id) continue;
         free(u->shell[i].cmd);
@@ -573,14 +581,14 @@ void cui_shell_end(ChatUI *u, int id) {
         break;
     }
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 int cui_shell_count(ChatUI *u) {
     if (!u) return 0;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     int n = u->nshell;
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
     return n;
 }
 
@@ -603,24 +611,24 @@ static int sel_clamp_col(const ChatUI *u, int x) {
 
 void cui_select_begin(ChatUI *u, int x, int y) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     int row;
     if (!sel_clamp_row(u, y, &row)) {
-        pthread_mutex_unlock(&u->mtx);
+        kl_mutex_unlock(u->mtx);
         return;
     }
     u->sel_active = 1;
     u->sel_r0 = u->sel_r1 = row;
     u->sel_c0 = u->sel_c1 = sel_clamp_col(u, x);
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_select_update(ChatUI *u, int x, int y) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (!u->sel_active) {
-        pthread_mutex_unlock(&u->mtx);
+        kl_mutex_unlock(u->mtx);
         return;
     }
     int row;
@@ -629,7 +637,7 @@ void cui_select_update(ChatUI *u, int x, int y) {
         u->sel_c1 = sel_clamp_col(u, x);
         cui_render_locked(u);
     }
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_select_end(ChatUI *u, int x, int y) {
@@ -638,20 +646,20 @@ void cui_select_end(ChatUI *u, int x, int y) {
 
 void cui_select_clear(ChatUI *u) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (u->sel_active) {
         u->sel_active = 0;
         cui_render_locked(u);
     }
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 char *cui_selection_text(ChatUI *u, size_t *len) {
     if (len) *len = 0;
     if (!u) return NULL;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (!u->sel_active || u->vis_n <= 0 || !u->vis_text) {
-        pthread_mutex_unlock(&u->mtx);
+        kl_mutex_unlock(u->mtx);
         return NULL;
     }
     int r0 = u->sel_r0, r1 = u->sel_r1, a = u->sel_c0, b = u->sel_c1;
@@ -664,7 +672,7 @@ char *cui_selection_text(ChatUI *u, size_t *len) {
     size_t cap = 256, n = 0;
     char *out = malloc(cap);
     if (!out) {
-        pthread_mutex_unlock(&u->mtx);
+        kl_mutex_unlock(u->mtx);
         return NULL;
     }
     out[0] = 0;
@@ -679,14 +687,14 @@ char *cui_selection_text(ChatUI *u, size_t *len) {
         if (n + seg + 2 > cap) {
             while (n + seg + 2 > cap) cap *= 2;
             char *p = realloc(out, cap);
-            if (!p) { free(out); pthread_mutex_unlock(&u->mtx); return NULL; }
+            if (!p) { free(out); kl_mutex_unlock(u->mtx); return NULL; }
             out = p;
         }
         if (r > r0) out[n++] = '\n';
         if (seg) { memcpy(out + n, s + i0, seg); n += seg; }
     }
     out[n] = 0;
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
     if (len) *len = n;
     return out;
 }
@@ -695,29 +703,29 @@ int cui_panel_on(const ChatUI *u) { return u && u->panel_open; }
 
 void cui_panel_toggle(ChatUI *u, int open) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     u->panel_open = open < 0 ? !u->panel_open : (open != 0);
     if (u->panel_open) u->panel_sel = -1;
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_panel_tab(ChatUI *u, int tab) {
     if (!u) return;
     if (tab < 0) tab = 0;
     if (tab > 2) tab = 2;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     u->panel_tab = tab;
     u->panel_sel = -1;
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 int cui_panel_key(ChatUI *u, int key) {
     if (!u) return 0;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     if (!u->panel_open) {
-        pthread_mutex_unlock(&u->mtx);
+        kl_mutex_unlock(u->mtx);
         return 0;
     }
     int redraw = 1;
@@ -757,39 +765,39 @@ int cui_panel_key(ChatUI *u, int key) {
         break;
     }
     if (redraw) cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
     return 1;
 }
 
 int cui_at_top(ChatUI *u) {
     if (!u) return 0;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     int top = u->max_scroll <= 0 || u->scroll >= u->max_scroll;
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
     return top;
 }
 
 int cui_at_bottom(ChatUI *u) {
     if (!u) return 0;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     int bottom = u->scroll <= 0;
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
     return bottom;
 }
 
 void cui_batch_begin(ChatUI *u) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     u->quiet = 1;
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_batch_end(ChatUI *u) {
     if (!u) return;
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     u->quiet = 0;
     cui_render_locked(u);
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 }
 
 void cui_redraw(ChatUI *u) { cui_render(u); }
@@ -805,7 +813,7 @@ CuiHit cui_hit(ChatUI *u, int x, int y, int button, int release, int *item) {
     }
     if (release || (button & 3) != 0) return CUI_HIT_NONE;
 
-    pthread_mutex_lock(&u->mtx);
+    kl_mutex_lock(u->mtx);
     int w = u->w, h = u->h;
     int pal_open = u->pal_open, pal_top = u->pal_top, pal_vis = u->pal_vis;
     int pal_off = u->pal_off, np = u->npcmd;
@@ -833,7 +841,7 @@ CuiHit cui_hit(ChatUI *u, int x, int y, int button, int release, int *item) {
         row_blk = u->row_blk[y - 1];
     int card_block = 0;
     if (row_blk >= 0 && row_blk < u->nblk) card_block = u->blk[row_blk].card;
-    pthread_mutex_unlock(&u->mtx);
+    kl_mutex_unlock(u->mtx);
 
     (void)w;
     if (y == h && x >= set0 && x <= set1) return CUI_HIT_SETTINGS;
