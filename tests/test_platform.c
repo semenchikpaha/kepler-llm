@@ -1364,6 +1364,33 @@ int main(void) {
           "atomic write rejects bad arguments");
     unlink(apath);
 
+    // Time seam: known epoch round-trips through UTC and local conversions.
+    struct tm tmv;
+    memset(&tmv, 0, sizeof tmv);
+    check(kl_time_utc((time_t)0, &tmv) == 0 &&
+          tmv.tm_year == 70 && tmv.tm_mon == 0 && tmv.tm_mday == 1 &&
+          tmv.tm_hour == 0 && tmv.tm_min == 0 && tmv.tm_sec == 0,
+          "UTC time conversion reports the Unix epoch");
+    struct tm rt = { 0 };
+    rt.tm_year = 100; rt.tm_mon = 1; rt.tm_mday = 29; rt.tm_hour = 12;
+    rt.tm_min = 34; rt.tm_sec = 56;
+    time_t epoch = kl_time_utc_to_epoch(&rt);
+    struct tm back;
+    memset(&back, 0, sizeof back);
+    check(epoch != (time_t)-1 && kl_time_utc(epoch, &back) == 0 &&
+          back.tm_year == 100 && back.tm_mon == 1 && back.tm_mday == 29 &&
+          back.tm_hour == 12 && back.tm_min == 34 && back.tm_sec == 56,
+          "UTC epoch conversion round-trips");
+    struct tm local;
+    check(kl_time_local(epoch, &local) == 0 &&
+          kl_time_local_to_epoch(&local) == epoch,
+          "local time conversion round-trips");
+    check(kl_time_local(epoch, NULL) == -1 &&
+          kl_time_utc(epoch, NULL) == -1 &&
+          kl_time_local_to_epoch(NULL) == (time_t)-1 &&
+          kl_time_utc_to_epoch(NULL) == (time_t)-1,
+          "time seam rejects NULL arguments");
+
     if (old_xdg[0]) setenv("XDG_DATA_HOME", old_xdg, 1);
     if (old_home[0]) setenv("HOME", old_home, 1);
 

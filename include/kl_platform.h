@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 
 // "windows", "linux", "macos" or "unknown".
 const char *kl_platform_name(void);
@@ -47,6 +48,15 @@ int kl_platform_tmp_dir(char *out, size_t cap);
 
 // Process id of the current process (for scratch/lock names and diagnostics).
 long kl_process_id(void);
+
+// Thread-safe civil-time conversion. kl_time_local / kl_time_utc mirror
+// localtime_r / gmtime_r and return 0 on success, -1 on failure.
+// kl_time_local_to_epoch / kl_time_utc_to_epoch mirror mktime / timegm
+// (using _mkgmtime on Windows) and return (time_t)-1 on failure.
+int    kl_time_local(time_t t, struct tm *out);
+int    kl_time_utc(time_t t, struct tm *out);
+time_t kl_time_local_to_epoch(struct tm *tm);
+time_t kl_time_utc_to_epoch(struct tm *tm);
 // Fill `out` with `n` cryptographically strong random bytes (nonces/keys for
 // WebSocket handshakes, temporary names). Returns 0 on success or -1 when the
 // OS random source is unavailable; `out == NULL` with `n > 0` is rejected.

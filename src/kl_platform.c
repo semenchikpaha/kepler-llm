@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -62,6 +63,38 @@ long kl_process_id(void) {
     return (long)GetCurrentProcessId();
 #else
     return (long)getpid();
+#endif
+}
+
+int kl_time_local(time_t t, struct tm *out) {
+    if (!out) return -1;
+#if defined(_WIN32)
+    return localtime_s(out, &t) == 0 ? 0 : -1;
+#else
+    return localtime_r(&t, out) ? 0 : -1;
+#endif
+}
+
+int kl_time_utc(time_t t, struct tm *out) {
+    if (!out) return -1;
+#if defined(_WIN32)
+    return gmtime_s(out, &t) == 0 ? 0 : -1;
+#else
+    return gmtime_r(&t, out) ? 0 : -1;
+#endif
+}
+
+time_t kl_time_local_to_epoch(struct tm *tm) {
+    if (!tm) return (time_t)-1;
+    return mktime(tm);
+}
+
+time_t kl_time_utc_to_epoch(struct tm *tm) {
+    if (!tm) return (time_t)-1;
+#if defined(_WIN32)
+    return _mkgmtime(tm);
+#else
+    return timegm(tm);
 #endif
 }
 
