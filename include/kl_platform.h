@@ -44,6 +44,9 @@ int kl_platform_tmp_dir(char *out, size_t cap);
 
 // Process id of the current process (for scratch/lock names and diagnostics).
 long kl_process_id(void);
+// Sleep the calling thread for at least `ms` milliseconds (negative/zero is a
+// no-op). Used by cold process supervision; hot GPU loops never call this.
+void kl_sleep_ms(int ms);
 // Non-destructive liveness probe for a process id (1 = alive, 0 = gone).
 int  kl_process_exists(long pid);
 // Ask a process to stop: `hard` 0 requests a graceful termination (SIGTERM on

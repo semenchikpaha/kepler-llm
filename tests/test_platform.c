@@ -51,6 +51,9 @@ int main(void) {
           "process liveness probe sees the current process");
     check(kl_process_exists(0) == 0 && kl_process_exists(-1) == 0,
           "process liveness probe rejects non-positive ids");
+    kl_sleep_ms(0);
+    kl_sleep_ms(-5);
+    check(1, "sleep seam accepts zero and negative durations");
 #if defined(_WIN32)
     check(kl_path_list_sep() == ';', "Windows uses ';' in path lists");
     check(kl_path_is_abs("C:\\kepler") && kl_path_is_abs("/x") &&

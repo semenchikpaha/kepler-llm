@@ -56,6 +56,16 @@ long kl_process_id(void) {
 #endif
 }
 
+void kl_sleep_ms(int ms) {
+    if (ms <= 0) return;
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+#endif
+}
+
 int kl_process_exists(long pid) {
     if (pid <= 0) return 0;
 #if defined(_WIN32)
