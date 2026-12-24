@@ -233,6 +233,15 @@ int main(void) {
           "process liveness probe sees the current process");
     check(kl_process_exists(0) == 0 && kl_process_exists(-1) == 0,
           "process liveness probe rejects non-positive ids");
+    check(kl_process_start_id(kl_process_id()) > 0,
+          "process start id is positive for the current process");
+    check(kl_process_start_id(0) == 0 && kl_process_start_id(-1) == 0,
+          "process start id rejects non-positive ids");
+    long long rssmb = kl_process_rss_mb(kl_process_id());
+    check(rssmb > 0 && rssmb < 1024 * 1024,
+          "process RSS probe reads the current process");
+    check(kl_process_rss_mb(0) == 0 && kl_process_rss_mb(-1) == 0,
+          "process RSS probe rejects non-positive ids");
     kl_sleep_ms(0);
     kl_sleep_ms(-5);
     check(1, "sleep seam accepts zero and negative durations");
