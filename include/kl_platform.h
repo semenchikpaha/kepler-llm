@@ -272,6 +272,8 @@ typedef int KlSocket;
 
 int  kl_socket_tcp_connect(KlSocket *out, const char *host, int port,
                            int timeout_ms, char *err, size_t cap);
+// Create two connected local stream endpoints (in-process wake/control pair).
+int  kl_socket_pair_local(KlSocket out[2], char *err, size_t cap);
 // Send one best-effort local datagram to a Unix-domain socket path, with
 // "@abstract" names supported on POSIX (used for sd_notify-style state
 // messages). Windows has no AF_UNIX datagram path here, so it reports an

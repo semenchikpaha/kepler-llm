@@ -909,6 +909,25 @@ int main(void) {
               "socket poll rejects missing items");
         kl_socket_close(KL_SOCKET_INVALID);
 
+        KlSocket sp[2] = { KL_SOCKET_INVALID, KL_SOCKET_INVALID };
+        serr[0] = 0;
+        check(kl_socket_pair_local(sp, serr, sizeof serr) == 0 &&
+              sp[0] != KL_SOCKET_INVALID && sp[1] != KL_SOCKET_INVALID,
+              "local socket pair creates connected endpoints");
+        if (sp[0] != KL_SOCKET_INVALID && sp[1] != KL_SOCKET_INVALID) {
+            check(kl_socket_write(sp[0], "wake", 4, serr, sizeof serr) == 4,
+                  "local socket pair write succeeds");
+            char wbuf[8] = "";
+            check(kl_socket_read(sp[1], wbuf, sizeof wbuf, serr, sizeof serr) == 4 &&
+                  !memcmp(wbuf, "wake", 4),
+                  "local socket pair read receives the wake byte");
+            kl_socket_close(sp[0]);
+            kl_socket_close(sp[1]);
+        }
+        serr[0] = 0;
+        check(kl_socket_pair_local(NULL, serr, sizeof serr) == -1 && serr[0],
+              "local socket pair rejects a missing output");
+
         // Local datagram send seam: deliver one state line to a bound socket.
         char dpath[220];
         snprintf(dpath, sizeof dpath, "/tmp/kepler-dgram-test-%ld.sock",

@@ -16,8 +16,6 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -25,45 +23,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 // ---- systemd notify helpers (same wire protocol as schedule_cli.c) --------
 
-static int chatd_sd_notify(const char *state) {
+static int chatd_sd_notify(const char *state, char *err, size_t cap) {
     const char *sock = getenv("NOTIFY_SOCKET");
     if (!sock || !*sock) return 0;
-    struct sockaddr_un sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sun_family = AF_UNIX;
-    size_t len = strlen(sock);
-    socklen_t alen;
-    if (sock[0] == '@') {
-        if (len > sizeof sa.sun_path) { errno = EINVAL; return -1; }
-        sa.sun_path[0] = '\0';
-        memcpy(sa.sun_path + 1, sock + 1, len - 1);
-        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len);
-    } else {
-        if (len >= sizeof sa.sun_path) { errno = EINVAL; return -1; }
-        memcpy(sa.sun_path, sock, len + 1);
-        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
-    }
-    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    ssize_t n;
-    do {
-        n = sendto(fd, state, strlen(state), MSG_NOSIGNAL,
-                   (struct sockaddr *)&sa, alen);
-    } while (n < 0 && errno == EINTR);
-    int e = errno;
-    close(fd);
-    errno = e;
-    return n < 0 ? -1 : 0;
+    return kl_socket_local_dgram_send(sock, state, strlen(state), err, cap);
 }
 
 static long long chatd_watchdog_half_ms(void) {
@@ -115,9 +85,9 @@ typedef struct Daemon {
     char sock_path[PATH_MAX];
     char lock_path[PATH_MAX];
     char journal[PATH_MAX];
-    int listen_fd;
+    KlSocket listen_fd;
     void *lock;
-    int wake_pipe[2];
+    KlSocket wake[2];
     time_t started;
 
     // serialized ask queue
@@ -150,16 +120,15 @@ typedef struct Daemon {
 } Daemon;
 
 static volatile sig_atomic_t g_chatd_stop;
-static int g_chatd_wake_wr = -1;
+static KlSocket g_chatd_wake_wr = KL_SOCKET_INVALID;
 
 static void chatd_request_shutdown(void) {
     g_chatd_stop = 1;
     g_intr = 1;
-    int fd = g_chatd_wake_wr;
-    if (fd >= 0) {
+    KlSocket fd = g_chatd_wake_wr;
+    if (fd != KL_SOCKET_INVALID) {
         char b = 1;
-        ssize_t w = write(fd, &b, 1);
-        (void)w;
+        kl_socket_write(fd, &b, 1, NULL, 0);
     }
 }
 
@@ -893,12 +862,12 @@ static char *handle_request(Daemon *d, const char *line) {
 
 // ---- connection threads ---------------------------------------------------
 
-typedef struct { Daemon *d; int fd; } ConnArg;
+typedef struct { Daemon *d; KlSocket fd; } ConnArg;
 
 static void *conn_thread_fn(void *arg) {
     ConnArg *ca = arg;
     Daemon *d = ca->d;
-    int fd = ca->fd;
+    KlSocket fd = ca->fd;
     free(ca);
     ChatdLineReader r;
     chatd_reader_init(&r);
@@ -920,7 +889,7 @@ static void *conn_thread_fn(void *arg) {
                         memcpy(out, msg, n);
                         out[n] = '\n';
                         out[n + 1] = 0;
-                        chatd_send_all(fd, out, n + 1);
+                        chatd_send_all(fd, out, n + 1, NULL, 0);
                         free(out);
                     }
                     free(msg);
@@ -942,7 +911,7 @@ static void *conn_thread_fn(void *arg) {
                 memcpy(out, reply, n);
                 out[n] = '\n';
                 out[n + 1] = 0;
-                chatd_send_all(fd, out, n + 1);
+                chatd_send_all(fd, out, n + 1, NULL, 0);
                 free(out);
             }
             free(reply);
@@ -950,7 +919,7 @@ static void *conn_thread_fn(void *arg) {
         if (g_chatd_stop) break;
     }
     chatd_reader_free(&r);
-    close(fd);
+    kl_socket_close(fd);
     pthread_mutex_lock(&d->state_mu);
     d->active_conns--;
     pthread_cond_broadcast(&d->state_cv);
@@ -979,7 +948,7 @@ static void *notify_thread_fn(void *arg) {
         int stop = g_chatd_stop;
         pthread_mutex_unlock(&d->notify_mu);
         if (stop) break;
-        chatd_sd_notify("WATCHDOG=1");
+        chatd_sd_notify("WATCHDOG=1", NULL, 0);
     }
     return NULL;
 }
@@ -1027,9 +996,9 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     g_headless = 1;             // notes/journal messages belong on stderr/log
     memset(&d, 0, sizeof d);
     d.c = c;
-    d.listen_fd = -1;
+    d.listen_fd = KL_SOCKET_INVALID;
     d.lock = NULL;
-    d.wake_pipe[0] = d.wake_pipe[1] = -1;
+    d.wake[0] = d.wake[1] = KL_SOCKET_INVALID;
     if (chatd_default_socket(socket_override, d.sock_path, sizeof d.sock_path) != 0) {
         fprintf(stderr, "chatd: bad socket path\n");
         return 1;
@@ -1083,46 +1052,19 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
         goto fail;
     }
 
-    if (unlink(d.sock_path) != 0 && errno != ENOENT) {
-        fprintf(stderr, "chatd: cannot remove stale socket %s: %s\n",
-                d.sock_path, strerror(errno));
+    char serr[256] = "";
+    if (kl_socket_local_listen(&d.listen_fd, d.sock_path, 16, serr,
+                               sizeof serr) != 0) {
+        fprintf(stderr, "chatd: %s\n", serr[0] ? serr : "cannot listen");
         goto fail;
     }
-    d.listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (d.listen_fd < 0) {
-        fprintf(stderr, "chatd: socket: %s\n", strerror(errno));
+    serr[0] = 0;
+    if (kl_socket_pair_local(d.wake, serr, sizeof serr) != 0) {
+        fprintf(stderr, "chatd: wake pair: %s\n",
+                serr[0] ? serr : "cannot create");
         goto fail;
     }
-    {
-        struct sockaddr_un sa;
-        memset(&sa, 0, sizeof sa);
-        sa.sun_family = AF_UNIX;
-        if (strlen(d.sock_path) >= sizeof sa.sun_path) {
-            fprintf(stderr, "chatd: socket path too long\n");
-            goto fail;
-        }
-        snprintf(sa.sun_path, sizeof sa.sun_path, "%s", d.sock_path);
-        if (bind(d.listen_fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
-            fprintf(stderr, "chatd: bind %s: %s\n", d.sock_path, strerror(errno));
-            goto fail;
-        }
-        chmod(d.sock_path, 0600);
-        if (listen(d.listen_fd, 16) != 0) {
-            fprintf(stderr, "chatd: listen: %s\n", strerror(errno));
-            goto fail;
-        }
-        int fl = fcntl(d.listen_fd, F_GETFL, 0);
-        if (fl >= 0) fcntl(d.listen_fd, F_SETFL, fl | O_NONBLOCK);
-    }
-    if (pipe(d.wake_pipe) != 0) {
-        fprintf(stderr, "chatd: pipe: %s\n", strerror(errno));
-        goto fail;
-    }
-    for (int i = 0; i < 2; i++) {
-        int fl = fcntl(d.wake_pipe[i], F_GETFL, 0);
-        if (fl >= 0) fcntl(d.wake_pipe[i], F_SETFL, fl | O_NONBLOCK);
-    }
-    g_chatd_wake_wr = d.wake_pipe[1];
+    g_chatd_wake_wr = d.wake[1];
     g_chatd_stop = 0;
     g_chatd = &d;
     g_intr = 0;
@@ -1149,9 +1091,12 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     printf("chatd: listening on %s (pid %ld, journal %s)\n", d.sock_path,
            (long)getpid(), d.journal);
     fflush(stdout);
-    if (chatd_sd_notify("READY=1") != 0 && getenv("NOTIFY_SOCKET"))
-        fprintf(stderr, "chatd: cannot send READY=1 to NOTIFY_SOCKET: %s\n",
-                strerror(errno));
+    if (getenv("NOTIFY_SOCKET")) {
+        char nerr[256] = "";
+        if (chatd_sd_notify("READY=1", nerr, sizeof nerr) != 0)
+            fprintf(stderr, "chatd: cannot send READY=1 to NOTIFY_SOCKET: %s\n",
+                    nerr[0] ? nerr : "send failed");
+    }
     d.hb_ms = chatd_watchdog_half_ms();
     if (d.hb_ms > 0 && getenv("NOTIFY_SOCKET")) {
         if (pthread_create(&d.notify_thr, NULL, notify_thread_fn, &d) == 0)
@@ -1159,59 +1104,63 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     }
 
     while (!g_chatd_stop) {
-        struct pollfd pfds[2] = {
-            { d.listen_fd, POLLIN, 0 },
-            { d.wake_pipe[0], POLLIN, 0 },
+        KlSocketPoll pfds[2] = {
+            { d.listen_fd, KL_SOCKET_POLL_READ, 0 },
+            { d.wake[0], KL_SOCKET_POLL_READ, 0 },
         };
-        int pr = poll(pfds, 2, 1000);
+        char perr[160] = "";
+        int pr = kl_socket_poll(pfds, 2, 1000, perr, sizeof perr);
         if (pr < 0) {
-            if (errno == EINTR) continue;
-            fprintf(stderr, "chatd: poll: %s\n", strerror(errno));
+            fprintf(stderr, "chatd: %s\n", perr[0] ? perr : "poll failed");
             break;
         }
-        if (pfds[1].revents & POLLIN) {
+        if (pr == 0) continue;
+        if (pfds[1].revents & (KL_SOCKET_POLL_READ | KL_SOCKET_POLL_HUP)) {
             char tmp[64];
-            while (read(d.wake_pipe[0], tmp, sizeof tmp) > 0) {}
-        }
-        if (pfds[0].revents & POLLIN) {
             for (;;) {
-                int cfd = accept(d.listen_fd, NULL, NULL);
-                if (cfd < 0) {
-                    if (errno == EINTR) continue;
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    break;
-                }
-                int fl = fcntl(cfd, F_GETFL, 0);
-                if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
-                ConnArg *ca = malloc(sizeof *ca);
-                pthread_t th;
-                if (!ca) { close(cfd); continue; }
-                ca->d = &d;
-                ca->fd = cfd;
+                KlSocketPoll wp = { d.wake[0], KL_SOCKET_POLL_READ, 0 };
+                if (kl_socket_poll(&wp, 1, 0, NULL, 0) <= 0) break;
+                long n = kl_socket_read(d.wake[0], tmp, sizeof tmp, NULL, 0);
+                if (n <= 0) break;
+            }
+        }
+        if (pfds[0].revents & KL_SOCKET_POLL_READ) {
+            KlSocket cfd = KL_SOCKET_INVALID;
+            char aerr[160] = "";
+            if (kl_socket_accept(d.listen_fd, &cfd, aerr, sizeof aerr) != 0) {
+                fprintf(stderr, "chatd: %s\n",
+                        aerr[0] ? aerr : "accept failed");
+                kl_sleep_ms(10);
+                continue;
+            }
+            ConnArg *ca = malloc(sizeof *ca);
+            pthread_t th;
+            if (!ca) { kl_socket_close(cfd); continue; }
+            ca->d = &d;
+            ca->fd = cfd;
+            pthread_mutex_lock(&d.state_mu);
+            d.active_conns++;
+            pthread_mutex_unlock(&d.state_mu);
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            int rc = pthread_create(&th, &attr, conn_thread_fn, ca);
+            pthread_attr_destroy(&attr);
+            if (rc != 0) {
+                free(ca);
+                kl_socket_close(cfd);
                 pthread_mutex_lock(&d.state_mu);
-                d.active_conns++;
+                d.active_conns--;
+                pthread_cond_broadcast(&d.state_cv);
                 pthread_mutex_unlock(&d.state_mu);
-                pthread_attr_t attr;
-                pthread_attr_init(&attr);
-                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-                int rc = pthread_create(&th, &attr, conn_thread_fn, ca);
-                pthread_attr_destroy(&attr);
-                if (rc != 0) {
-                    free(ca);
-                    close(cfd);
-                    pthread_mutex_lock(&d.state_mu);
-                    d.active_conns--;
-                    pthread_cond_broadcast(&d.state_cv);
-                    pthread_mutex_unlock(&d.state_mu);
-                }
             }
         }
     }
 
     // Shutdown: stop accepting, interrupt the running turn, fail queued jobs.
-    if (d.listen_fd >= 0) {
-        close(d.listen_fd);
-        d.listen_fd = -1;
+    if (d.listen_fd != KL_SOCKET_INVALID) {
+        kl_socket_close(d.listen_fd);
+        d.listen_fd = KL_SOCKET_INVALID;
     }
     g_chatd_stop = 1;
     g_intr = 1;
@@ -1241,11 +1190,11 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     }
     pthread_mutex_unlock(&d.state_mu);
 
-    chatd_sd_notify("STOPPING=1");
+    chatd_sd_notify("STOPPING=1", NULL, 0);
     chatd_cleanup(&d);
-    if (d.wake_pipe[0] >= 0) close(d.wake_pipe[0]);
-    if (d.wake_pipe[1] >= 0) close(d.wake_pipe[1]);
-    g_chatd_wake_wr = -1;
+    if (d.wake[0] != KL_SOCKET_INVALID) kl_socket_close(d.wake[0]);
+    if (d.wake[1] != KL_SOCKET_INVALID) kl_socket_close(d.wake[1]);
+    g_chatd_wake_wr = KL_SOCKET_INVALID;
     g_chatd = NULL;
     pthread_mutex_destroy(&d.q_mu);
     pthread_cond_destroy(&d.q_cv);
@@ -1258,10 +1207,10 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     return 0;
 
 fail:
-    if (d.listen_fd >= 0) close(d.listen_fd);
-    if (d.wake_pipe[0] >= 0) close(d.wake_pipe[0]);
-    if (d.wake_pipe[1] >= 0) close(d.wake_pipe[1]);
-    g_chatd_wake_wr = -1;
+    if (d.listen_fd != KL_SOCKET_INVALID) kl_socket_close(d.listen_fd);
+    if (d.wake[0] != KL_SOCKET_INVALID) kl_socket_close(d.wake[0]);
+    if (d.wake[1] != KL_SOCKET_INVALID) kl_socket_close(d.wake[1]);
+    g_chatd_wake_wr = KL_SOCKET_INVALID;
     g_chatd = NULL;
     if (d.voice_started) voice_disable(&d);
     chatd_cleanup(&d);

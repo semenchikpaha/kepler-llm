@@ -7,19 +7,18 @@
 #ifndef KLLM_CHATD_PROTO_H
 #define KLLM_CHATD_PROTO_H
 
+#include "kl_platform.h"
 #include "kl_util.h"
 #include "../src/kl_json.h"
 
 #include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/un.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #define CHATD_PROTO_VERSION 1
 #define CHATD_LINE_MAX (1024 * 1024)
@@ -40,11 +39,20 @@ static inline int chatd_default_socket(const char *explicit_path,
         n = snprintf(out, cap, "%s", p);
     } else {
         const char *rt = getenv("XDG_RUNTIME_DIR");
-        if (rt && *rt)
+        if (rt && *rt) {
             n = snprintf(out, cap, "%s/kepler/chatd.sock", rt);
-        else
+        } else {
+#if defined(_WIN32)
+            char td[512];
+            if (kl_platform_tmp_dir(td, sizeof td) == 0)
+                n = snprintf(out, cap, "%s\\kepler-chatd.sock", td);
+            else
+                n = snprintf(out, cap, "kepler-chatd.sock");
+#else
             n = snprintf(out, cap, "/tmp/kepler-chatd-%lu.sock",
                          (unsigned long)getuid());
+#endif
+        }
     }
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
@@ -152,14 +160,17 @@ static inline double chatd_reply_double(const char *json, const char *key,
 
 // ---- socket I/O -----------------------------------------------------------
 
-static inline int chatd_send_all(int fd, const char *buf, size_t n) {
+static inline int chatd_send_all(KlSocket fd, const char *buf, size_t n,
+                                 char *err, size_t errcap) {
     while (n) {
-        ssize_t w = send(fd, buf, n, MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR) continue;
+        char werr[128] = "";
+        long w = kl_socket_write(fd, buf, n, werr, sizeof werr);
+        if (w <= 0) {
+            if (err && errcap)
+                snprintf(err, errcap, "%s",
+                         werr[0] ? werr : "socket write failed");
             return -1;
         }
-        if (w == 0) return -1;
         buf += w;
         n -= (size_t)w;
     }
@@ -186,7 +197,7 @@ static inline void chatd_reader_free(ChatdLineReader *r) {
 
 // 1 = line (malloc'd, no CR/LF), 0 = EOF, -1 = error, -2 = line too long,
 // -3 = timeout. `timeout_ms` < 0 waits forever.
-static inline int chatd_read_line(int fd, ChatdLineReader *r, char **out,
+static inline int chatd_read_line(KlSocket fd, ChatdLineReader *r, char **out,
                                   int timeout_ms, char *err, size_t errcap) {
     if (out) *out = NULL;
     for (;;) {
@@ -214,26 +225,22 @@ static inline int chatd_read_line(int fd, ChatdLineReader *r, char **out,
             if (err && errcap) snprintf(err, errcap, "line too long");
             return -2;
         }
-        struct pollfd pfd = { fd, POLLIN, 0 };
-        int pr = poll(&pfd, 1, timeout_ms);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            if (err && errcap)
-                snprintf(err, errcap, "poll: %s", strerror(errno));
-            return -1;
-        }
+        KlSocketPoll pfd = { fd, KL_SOCKET_POLL_READ, 0 };
+        int pr = kl_socket_poll(&pfd, 1, timeout_ms, err, errcap);
+        if (pr < 0) return -1;
         if (pr == 0) return -3;
-        if (pfd.revents & (POLLERR | POLLNVAL)) {
-            if (err && errcap) snprintf(err, errcap, "socket error");
+        if (pfd.revents & KL_SOCKET_POLL_ERR) {
+            if (err && errcap)
+                snprintf(err, errcap, "socket error");
             return -1;
         }
         char chunk[4096];
-        ssize_t got = recv(fd, chunk, sizeof chunk, 0);
+        char rerr[160] = "";
+        long got = kl_socket_read(fd, chunk, sizeof chunk, rerr, sizeof rerr);
         if (got < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-                continue;
             if (err && errcap)
-                snprintf(err, errcap, "recv: %s", strerror(errno));
+                snprintf(err, errcap, "%s",
+                         rerr[0] ? rerr : "socket read failed");
             return -1;
         }
         if (got == 0) {
@@ -262,55 +269,20 @@ static inline int chatd_read_line(int fd, ChatdLineReader *r, char **out,
     }
 }
 
-static inline int chatd_connect_unix(const char *socket_path, int timeout_ms,
-                                     char *err, size_t errcap) {
-    struct sockaddr_un sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sun_family = AF_UNIX;
-    if (!socket_path || !*socket_path ||
-        strlen(socket_path) >= sizeof sa.sun_path) {
+static inline KlSocket chatd_connect_unix(const char *socket_path,
+                                           int timeout_ms, char *err,
+                                           size_t errcap) {
+    if (err && errcap) err[0] = 0;
+    if (!socket_path || !*socket_path) {
         if (err && errcap)
-            snprintf(err, errcap, "socket path too long (max %zu)",
-                     sizeof sa.sun_path - 1);
-        return -1;
+            snprintf(err, errcap, "%s", "socket path is empty");
+        return KL_SOCKET_INVALID;
     }
-    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", socket_path);
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        if (err && errcap)
-            snprintf(err, errcap, "socket: %s", strerror(errno));
-        return -1;
-    }
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    int rc = connect(fd, (struct sockaddr *)&sa, sizeof sa);
-    if (rc != 0 && errno == EINPROGRESS) {
-        struct pollfd pfd = { fd, POLLOUT, 0 };
-        int pr = poll(&pfd, 1, timeout_ms < 0 ? -1 : timeout_ms);
-        if (pr > 0) {
-            int soerr = 0;
-            socklen_t sl = sizeof soerr;
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 &&
-                soerr == 0)
-                rc = 0;
-            else {
-                errno = soerr ? soerr : ECONNREFUSED;
-                rc = -1;
-            }
-        } else {
-            if (pr == 0) errno = ETIMEDOUT;
-            rc = -1;
-        }
-    }
-    if (rc != 0) {
-        if (err && errcap)
-            snprintf(err, errcap, "connect %s: %s", socket_path,
-                     strerror(errno));
-        close(fd);
-        return -1;
-    }
-    if (flags >= 0) fcntl(fd, F_SETFL, flags);
-    return fd;
+    (void)timeout_ms;   // response timeout; connecting locally is one attempt
+    KlSocket s = KL_SOCKET_INVALID;
+    if (kl_socket_local_connect(&s, socket_path, 0, err, errcap) != 0)
+        return KL_SOCKET_INVALID;
+    return s;
 }
 
 // One request -> one response line. `req_line` should include its newline or
@@ -321,15 +293,13 @@ static inline int chatd_client_call(const char *socket_path,
                                     char **reply, char *err, size_t errcap) {
     if (reply) *reply = NULL;
     if (err && errcap) err[0] = 0;
-    int fd = chatd_connect_unix(socket_path, timeout_ms, err, errcap);
-    if (fd < 0) return -1;
+    KlSocket fd = chatd_connect_unix(socket_path, timeout_ms, err, errcap);
+    if (fd == KL_SOCKET_INVALID) return -1;
     size_t rn = req_line ? strlen(req_line) : 0;
     int need_nl = rn == 0 || req_line[rn - 1] != '\n';
-    if (chatd_send_all(fd, req_line ? req_line : "", rn) != 0 ||
-        (need_nl && chatd_send_all(fd, "\n", 1) != 0)) {
-        if (err && errcap)
-            snprintf(err, errcap, "send: %s", strerror(errno));
-        close(fd);
+    if (chatd_send_all(fd, req_line ? req_line : "", rn, err, errcap) != 0 ||
+        (need_nl && chatd_send_all(fd, "\n", 1, err, errcap) != 0)) {
+        kl_socket_close(fd);
         return -1;
     }
     ChatdLineReader r;
@@ -337,7 +307,7 @@ static inline int chatd_client_call(const char *socket_path,
     char *line = NULL;
     int rr = chatd_read_line(fd, &r, &line, timeout_ms, err, errcap);
     chatd_reader_free(&r);
-    close(fd);
+    kl_socket_close(fd);
     if (rr == 1) {
         if (reply) *reply = line;
         else free(line);

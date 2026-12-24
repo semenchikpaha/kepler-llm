@@ -1134,6 +1134,27 @@ int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
     }
 }
 
+int kl_socket_pair_local(KlSocket out[2], char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket pair arguments");
+        return -1;
+    }
+    out[0] = out[1] = KL_SOCKET_INVALID;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        if (err && cap) snprintf(err, cap, "socketpair failed: %s",
+                                 strerror(errno));
+        return -1;
+    }
+    for (int i = 0; i < 2; i++) {
+        int fdfl = fcntl(sv[i], F_GETFD, 0);
+        if (fdfl >= 0) fcntl(sv[i], F_SETFD, fdfl | FD_CLOEXEC);
+        out[i] = (KlSocket)sv[i];
+    }
+    return 0;
+}
+
 int kl_socket_local_dgram_send(const char *path, const void *data, size_t n,
                                char *err, size_t cap) {
     if (err && cap) err[0] = 0;
@@ -2430,6 +2451,14 @@ static int platform_socket_pair(KlSocket out[2], char *err, size_t cap) {
     out[0] = c;
     out[1] = s;
     return 0;
+}
+
+int kl_socket_pair_local(KlSocket out[2], char *err, size_t cap) {
+    if (!out) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket pair arguments");
+        return -1;
+    }
+    return platform_socket_pair(out, err, cap);
 }
 
 KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
