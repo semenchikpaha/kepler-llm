@@ -9,6 +9,7 @@
 // office-suite dependency.
 // Everything is UTF-8; Cyrillic works everywhere without external tools.
 #include "agent_tools_internal.h"
+#include "kl_platform.h"
 #include "agent_docs_internal.h"
 #include "kl_json.h"
 #include "kl_util.h"
@@ -78,7 +79,7 @@ typedef struct {
 static void zip_dos_time(Zip *z) {
     time_t now = time(NULL);
     struct tm tmv;
-    if (!localtime_r(&now, &tmv)) { z->dos_time = 0; z->dos_date = 0x21; return; }
+    if (kl_time_local(now, &tmv)) { z->dos_time = 0; z->dos_date = 0x21; return; }
     int year = tmv.tm_year + 1900;
     if (year < 1980) year = 1980;
     if (year > 2107) year = 2107;
@@ -887,7 +888,7 @@ static int build_pptx(const char *title, const DocBlocks *bs, KlBuf *zipout,
     char stamp[40];
     time_t now = time(NULL);
     struct tm tmv;
-    if (gmtime_r(&now, &tmv) && strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%SZ", &tmv) == 0)
+    if (kl_time_utc(now, &tmv) == 0 && strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%SZ", &tmv) == 0)
         snprintf(stamp, sizeof stamp, "2026-01-01T00:00:00Z");
     else if (!*stamp)
         snprintf(stamp, sizeof stamp, "2026-01-01T00:00:00Z");

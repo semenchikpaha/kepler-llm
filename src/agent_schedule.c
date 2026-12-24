@@ -341,10 +341,10 @@ static int cron_tm_ok(const CronSpec *sp, const struct tm *tm) {
 
 static int cron_recalc(struct tm *tm, time_t *out) {
     tm->tm_isdst = -1;
-    time_t t = mktime(tm);
+    time_t t = kl_time_local_to_epoch(tm);
     if (t == (time_t)-1) return -1;
     struct tm c;
-    if (!localtime_r(&t, &c)) return -1;
+    if (kl_time_local(t, &c)) return -1;
     *tm = c;
     if (out) *out = t;
     return 0;
@@ -366,7 +366,7 @@ static long long cron_next_after(const char *expr, long long after) {
     long long next_min = (after / 60 + 1) * 60;
     time_t base = (time_t)next_min;
     struct tm tm;
-    if (!localtime_r(&base, &tm)) return 0;
+    if (kl_time_local(base, &tm)) return 0;
     tm.tm_sec = 0;
     if (cron_recalc(&tm, NULL) != 0) return 0;
     int start_year = tm.tm_year;
@@ -823,7 +823,7 @@ static int job_is_due_now(const SchedJob *j, long long now) {
 static void fmt_time(long long t, char *out, size_t cap) {
     time_t tt = (time_t)t;
     struct tm tm;
-    if (!gmtime_r(&tt, &tm) || !strftime(out, cap, "%Y-%m-%d %H:%M UTC", &tm))
+    if (kl_time_utc(tt, &tm) || !strftime(out, cap, "%Y-%m-%d %H:%M UTC", &tm))
         snprintf(out, cap, "?");
 }
 

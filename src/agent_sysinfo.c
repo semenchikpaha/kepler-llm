@@ -245,7 +245,7 @@ int agent_system_info(char **out) {
     time_t now = time(NULL);
     struct tm tmv;
     char when[64] = "";
-    if (localtime_r(&now, &tmv) && strftime(when, sizeof when,
+    if (kl_time_local(now, &tmv) == 0 && strftime(when, sizeof when,
                                             "%Y-%m-%d %H:%M:%S %Z", &tmv) > 0)
         sb_line(&b, "time: %s\n", when);
     if (!b.p) {

@@ -172,7 +172,7 @@ static int count_occ(const char *hay, const char *needle) {
 static void fmt_time(long long t, char *out, size_t cap) {
     time_t tt = (time_t)t;
     struct tm tm;
-    if (!gmtime_r(&tt, &tm)) {
+    if (kl_time_utc(tt, &tm)) {
         snprintf(out, cap, "?");
         return;
     }

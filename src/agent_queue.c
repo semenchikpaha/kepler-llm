@@ -127,7 +127,7 @@ static int has_control(const char *s) {
 static void fmt_time(long long t, char *out, size_t cap) {
     time_t tt = (time_t)t;
     struct tm tm;
-    if (!gmtime_r(&tt, &tm) || !strftime(out, cap, "%Y-%m-%d %H:%M UTC", &tm))
+    if (kl_time_utc(tt, &tm) || !strftime(out, cap, "%Y-%m-%d %H:%M UTC", &tm))
         snprintf(out, cap, "?");
 }
 

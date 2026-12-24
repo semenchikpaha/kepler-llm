@@ -2565,7 +2565,7 @@ static char *web_cache_note(long long fetched) {
     time_t t = (time_t)fetched;
     struct tm tmv;
     char buf[64] = "";
-    if (gmtime_r(&t, &tmv))
+    if (kl_time_utc(t, &tmv) == 0)
         strftime(buf, sizeof buf, "%Y-%m-%d %H:%M:%S UTC", &tmv);
     if (buf[0]) return kl_asprintf("hit (fetched %s)", buf);
     return kl_asprintf("hit (fetched epoch %lld)", fetched);

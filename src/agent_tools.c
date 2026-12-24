@@ -2030,7 +2030,7 @@ static void session_fmt_time(long long ts, char *out, size_t cap) {
     }
     time_t t = (time_t)ts;
     struct tm tm;
-    if (!gmtime_r(&t, &tm) ||
+    if (kl_time_utc(t, &tm) ||
         strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", &tm) == 0)
         snprintf(out, cap, "unknown");
 }

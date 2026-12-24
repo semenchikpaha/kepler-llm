@@ -6,6 +6,7 @@
 // No scripts, external styles or network requests are embedded, so the file
 // opens offline and is safe to inspect in a browser.
 #include "agent_tools_internal.h"
+#include "kl_platform.h"
 #include "kl_util.h"
 
 #include <stdarg.h>
@@ -49,7 +50,7 @@ static void fmt_local(long long ts, char *out, size_t cap, const char *fmt) {
     }
     time_t t = (time_t)ts;
     struct tm tm;
-    if (!localtime_r(&t, &tm) || !strftime(out, cap, fmt, &tm))
+    if (kl_time_local(t, &tm) || !strftime(out, cap, fmt, &tm))
         snprintf(out, cap, "?");
 }
 
@@ -73,7 +74,7 @@ static int first_weekday(int y, int m) {
     tm.tm_mday = 1;
     tm.tm_hour = 12;
     tm.tm_isdst = -1;
-    if (mktime(&tm) == (time_t)-1) return 0;
+    if (kl_time_local_to_epoch(&tm) == (time_t)-1) return 0;
     return (tm.tm_wday + 6) % 7;
 }
 
@@ -81,7 +82,7 @@ static int same_day(long long ts, int y, int m, int d) {
     if (ts <= 0) return 0;
     time_t t = (time_t)ts;
     struct tm tm;
-    if (!localtime_r(&t, &tm)) return 0;
+    if (kl_time_local(t, &tm)) return 0;
     return tm.tm_year == y - 1900 && tm.tm_mon == m - 1 && tm.tm_mday == d;
 }
 
@@ -420,7 +421,7 @@ char *agent_planner_render_html_ex(long long now, int year, int month,
                 k_months[pm - 1]);
         time_t tnow = (time_t)now;
         struct tm ctm;
-        if (localtime_r(&tnow, &ctm))
+        if (kl_time_local(tnow, &ctm) == 0)
             PUT("<a href=\"/?month=%04d-%02d\">Текущий месяц</a>",
                 ctm.tm_year + 1900, ctm.tm_mon + 1);
         if (ny <= 9999)
@@ -439,7 +440,7 @@ char *agent_planner_render_html_ex(long long now, int year, int month,
     {
         time_t t = (time_t)now;
         struct tm tm;
-        if (localtime_r(&t, &tm) && tm.tm_year == year - 1900 &&
+        if (kl_time_local(t, &tm) == 0 && tm.tm_year == year - 1900 &&
             tm.tm_mon == month - 1)
             today_d = tm.tm_mday;
     }
