@@ -15,18 +15,14 @@
 #include "kl_util.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #define SCHED_MAX_JOBS       AGENT_SCHEDULE_MAX_JOBS
 #define SCHED_MAX_TITLE      AGENT_SCHEDULE_MAX_TITLE
@@ -441,17 +437,14 @@ static int watch_is_valid_path(const char *p) {
 }
 
 static int watch_sig_of(const char *path, char *out, size_t cap) {
-    struct stat st;
-    if (stat(path, &st) != 0) {
+    KlFileInfo fi;
+    if (kl_file_info(path, &fi) != 0) {
         if (cap) snprintf(out, cap, "missing");
         return 0;
     }
-    int n = snprintf(out, cap, "%lld:%lld:%lld:%lld:%lld",
-                     (long long)st.st_mtim.tv_sec,
-                     (long long)st.st_mtim.tv_nsec,
-                     (long long)st.st_ctim.tv_sec,
-                     (long long)st.st_ctim.tv_nsec,
-                     (long long)st.st_size);
+    int n = snprintf(out, cap, "%lld:%lld:%lld:%lld:%llu",
+                     fi.mtime_sec, fi.mtime_nsec,
+                     fi.ctime_sec, fi.ctime_nsec, fi.size);
     if (cap && (n < 0 || (size_t)n >= cap)) return -1;
     return 0;
 }
@@ -664,24 +657,17 @@ static int event_pid_digits(const char *s) {
 }
 
 static int event_read_line(const char *path, char *out, size_t cap) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    char buf[128];
-    ssize_t n;
-    do n = read(fd, buf, sizeof buf - 1);
-    while (n < 0 && errno == EINTR);
-    int saved = errno;
-    close(fd);
-    if (n <= 0) {
-        errno = n == 0 ? EIO : saved;
+    char *buf = NULL;
+    size_t len = 0;
+    char rerr[128] = "";
+    if (kl_file_read_all(path, 127, 0, &buf, &len, rerr, sizeof rerr) != 0)
         return -1;
-    }
-    buf[n] = 0;
-    size_t len = (size_t)n;
+    if (memchr(buf, 0, len)) { free(buf); return -1; }
     while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
         buf[--len] = 0;
-    if (strlen(buf) >= cap) return -1;
+    if (strlen(buf) >= cap) { free(buf); return -1; }
     strcpy(out, buf);
+    free(buf);
     return 0;
 }
 
@@ -696,19 +682,27 @@ static int event_probe(const char *spec, char out[SCHED_EVENT_SIG_MAX],
         if (why && whycap) snprintf(why, whycap, "%s", msg ? msg : "bad event");
         return -1;
     }
+#if defined(_WIN32)
+    (void)kind; (void)arg; (void)out;
+    if (why && whycap)
+        snprintf(why, whycap, "system event sources are not supported on Windows");
+    return -1;
+#else
     if (kind == SCHED_EV_PROC) {
-        DIR *d = opendir("/proc");
-        if (!d) {
+        KlDirList list;
+        char derr[256] = "";
+        if (kl_dir_list("/proc", NULL, 0, &list, derr, sizeof derr) != 0) {
             if (why && whycap)
-                snprintf(why, whycap, "cannot read /proc: %s", strerror(errno));
+                snprintf(why, whycap, "cannot read /proc: %s",
+                         derr[0] ? derr : "I/O error");
             return -1;
         }
         int running = 0;
-        struct dirent *de;
-        while ((de = readdir(d))) {
-            if (!event_pid_digits(de->d_name)) continue;
+        for (size_t i = 0; i < list.count; i++) {
+            const char *name = list.names[i];
+            if (!event_pid_digits(name)) continue;
             char path[PATH_MAX], comm[128];
-            if (snprintf(path, sizeof path, "/proc/%s/comm", de->d_name) >=
+            if (snprintf(path, sizeof path, "/proc/%s/comm", name) >=
                 (int)sizeof path)
                 continue;
             if (event_read_line(path, comm, sizeof comm) != 0) continue;
@@ -717,7 +711,7 @@ static int event_probe(const char *spec, char out[SCHED_EVENT_SIG_MAX],
                 break;
             }
         }
-        closedir(d);
+        kl_dir_list_free(&list);
         snprintf(out, SCHED_EVENT_SIG_MAX, "%s",
                  running ? "running" : "stopped");
         return 0;
@@ -731,32 +725,33 @@ static int event_probe(const char *spec, char out[SCHED_EVENT_SIG_MAX],
             if (why && whycap) snprintf(why, whycap, "sysfs path is too long");
             return -1;
         }
-        DIR *d = opendir(base);
-        if (!d) {
+        KlDirList list;
+        char derr[256] = "";
+        if (kl_dir_list(base, NULL, 0, &list, derr, sizeof derr) != 0) {
             if (why && whycap)
                 snprintf(why, whycap, "no power-supply information in %s: %s",
-                         base, strerror(errno));
+                         base, derr[0] ? derr : "I/O error");
             return -1;
         }
         int found = 0, online = 0;
-        struct dirent *de;
-        while ((de = readdir(d))) {
-            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        for (size_t i = 0; i < list.count; i++) {
+            const char *name = list.names[i];
+            if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
             char path[PATH_MAX], type[32], state[32];
-            if (snprintf(path, sizeof path, "%s/%s/type", base, de->d_name) >=
+            if (snprintf(path, sizeof path, "%s/%s/type", base, name) >=
                 (int)sizeof path)
                 continue;
             if (event_read_line(path, type, sizeof type) != 0) continue;
             if (strcmp(type, "Mains") != 0 && strncmp(type, "USB", 3) != 0)
                 continue;
-            if (snprintf(path, sizeof path, "%s/%s/online", base, de->d_name) >=
+            if (snprintf(path, sizeof path, "%s/%s/online", base, name) >=
                 (int)sizeof path)
                 continue;
             if (event_read_line(path, state, sizeof state) != 0) continue;
             found = 1;
             if (!strcmp(state, "1")) online = 1;
         }
-        closedir(d);
+        kl_dir_list_free(&list);
         if (!found) {
             if (why && whycap)
                 snprintf(why, whycap,
@@ -775,8 +770,8 @@ static int event_probe(const char *spec, char out[SCHED_EVENT_SIG_MAX],
         }
         if (event_read_line(path, state, sizeof state) != 0) {
             if (why && whycap)
-                snprintf(why, whycap, "network interface %s is unavailable: %s",
-                         arg, strerror(errno));
+                snprintf(why, whycap, "network interface %s is unavailable",
+                         arg);
             return -1;
         }
         int up = !strcmp(state, "up");
@@ -793,6 +788,7 @@ static int event_probe(const char *spec, char out[SCHED_EVENT_SIG_MAX],
     }
     if (why && whycap) snprintf(why, whycap, "unsupported event source");
     return -1;
+#endif
 }
 
 static int job_is_event(const SchedJob *j) {
@@ -905,68 +901,45 @@ static int sched_read_file(const char *dir, const char *name, size_t max,
     *out_len = 0;
     char *path = kl_asprintf("%s/%s", dir, name);
     if (!path) return sched_err(err, "ERROR: out of memory.");
-    struct stat lst;
-    if (lstat(path, &lst) != 0) {
-        if (errno == ENOENT) { free(path); return 0; }
-        int e = errno;
-        free(path);
-        return sched_err(err, "ERROR: cannot stat %s: %s.", label,
-                         strerror(e));
-    }
-    if (!S_ISREG(lst.st_mode)) {
+    KlFileInfo fi;
+    if (kl_file_info(path, &fi) != 0) {
+        if (!kl_file_exists_nofollow(path) && !kl_file_exists(path)) {
+            free(path);
+            return 0;
+        }
         free(path);
         return sched_err(err, "ERROR: %s is not a regular file.", label);
     }
-    if (lst.st_size < 0 || (unsigned long long)lst.st_size > max) {
+    if (!fi.regular_nofollow) {
+        free(path);
+        return sched_err(err, "ERROR: %s is not a regular file.", label);
+    }
+    if (fi.size > max) {
         free(path);
         return sched_err(err, "ERROR: %s is too large (limit %zu MiB).",
                          label, max / (1024u * 1024u));
     }
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) {
-        int e = errno;
-        free(path);
-        return sched_err(err, "ERROR: cannot open %s: %s.", label,
-                         strerror(e));
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        (unsigned long long)st.st_size > max) {
-        close(fd);
-        free(path);
-        return sched_err(err, "ERROR: %s is invalid or too large.", label);
-    }
-    size_t size = (size_t)st.st_size;
-    char *buf = malloc(size + 1);
-    if (!buf) {
-        close(fd);
-        free(path);
-        return sched_err(err, "ERROR: out of memory.");
-    }
-    size_t got = 0;
-    int rerr = 0;
-    while (got < size) {
-        ssize_t r = read(fd, buf + got, size - got);
-        if (r > 0) got += (size_t)r;
-        else if (r < 0 && errno == EINTR) continue;
-        else {
-            if (r < 0) rerr = errno;
-            break;
-        }
-    }
-    close(fd);
+    char rerr[256] = "";
+    size_t size = 0;
+    int rc = kl_file_read_all(path, max, 1, out, &size, rerr, sizeof rerr);
     free(path);
-    if (got != size) {
-        free(buf);
+    if (rc == -2) return 0;
+    if (rc != 0) {
+        if (strstr(rerr, "not a regular file"))
+            return sched_err(err, "ERROR: %s is not a regular file.", label);
+        if (strstr(rerr, "too large"))
+            return sched_err(err, "ERROR: %s is too large (limit %zu MiB).",
+                             label, max / (1024u * 1024u));
+        if (strstr(rerr, "out of memory"))
+            return sched_err(err, "ERROR: out of memory.");
         return sched_err(err, "ERROR: cannot read %s: %s.", label,
-                         strerror(rerr ? rerr : EIO));
+                         rerr[0] ? rerr : "I/O error");
     }
-    buf[size] = 0;
-    if (memchr(buf, 0, size)) {
-        free(buf);
+    if (memchr(*out, 0, size)) {
+        free(*out);
+        *out = NULL;
         return sched_err(err, "ERROR: %s contains a NUL byte.", label);
     }
-    *out = buf;
     *out_len = size;
     return 0;
 }
@@ -974,46 +947,24 @@ static int sched_read_file(const char *dir, const char *name, size_t max,
 static int sched_write_file(const char *dir, const char *name,
                             const char *tmp_prefix, const char *label,
                             const char *data, size_t len, char **err) {
+    (void)tmp_prefix;
     if (sched_mkdir_p(dir) != 0) {
         int e = errno;
         return sched_err(err, "ERROR: cannot create schedule directory: %s.",
                          strerror(e));
     }
     char *path = kl_asprintf("%s/%s", dir, name);
-    char *tmpl = kl_asprintf("%s/.%s-XXXXXX", dir, tmp_prefix);
-    if (!path || !tmpl) {
-        free(path); free(tmpl);
-        return sched_err(err, "ERROR: out of memory.");
-    }
-    int fd = mkstemp(tmpl);
-    if (fd < 0) {
-        int e = errno;
-        free(path); free(tmpl);
-        return sched_err(err, "ERROR: cannot create temporary %s: %s.", label,
-                         strerror(e));
-    }
-    int bad = 0, werr = 0;
-    if (fchmod(fd, 0600) != 0) {
-        bad = 1;
-        werr = errno;
-    }
-    if (!bad && len && kl_write_all(fd, data, len) != 0) {
-        bad = 1;
-        werr = errno;
-    }
-    if (close(fd) != 0) {
-        if (!bad) werr = errno;
-        bad = 1;
-    }
-    if (bad || rename(tmpl, path) != 0) {
-        if (!bad) werr = errno;
-        unlink(tmpl);
-        free(path); free(tmpl);
-        return sched_err(err, "ERROR: cannot write %s: %s.", label,
-                         strerror(werr ? werr : EIO));
-    }
+    if (!path) return sched_err(err, "ERROR: out of memory.");
+    char werr[256] = "";
+    int rc = kl_write_file_atomic_bytes(path, data, len, 0600, werr,
+                                        sizeof werr);
     free(path);
-    free(tmpl);
+    if (rc != 0) {
+        if (strstr(werr, "out of memory"))
+            return sched_err(err, "ERROR: out of memory.");
+        return sched_err(err, "ERROR: cannot write %s: %s.", label,
+                         werr[0] ? werr : "I/O error");
+    }
     return 0;
 }
 
@@ -1934,8 +1885,8 @@ int agent_schedule_add_watch(const char *title_in, const char *message_in,
         free(title); free(message);
         return -1;
     }
-    struct stat st;
-    if (stat(path, &st) != 0) {
+    KlFileInfo fi;
+    if (kl_file_info(path, &fi) != 0) {
         int e = errno;
         sched_err(err, "ERROR: cannot watch %s: %s.", path, strerror(e));
         free(title); free(message); free(path);
