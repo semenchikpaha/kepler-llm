@@ -1426,6 +1426,8 @@ int kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap) {
     for (;;) {
         int fd = accept((int)listener, NULL, NULL);
         if (fd >= 0) {
+            int fdfl = fcntl(fd, F_GETFD, 0);
+            if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
             *out = (KlSocket)fd;
             return 0;
         }
