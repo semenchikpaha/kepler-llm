@@ -90,7 +90,16 @@ jobs:
           WINE=/usr/lib/wine/wine64
           xvfb-run -a sh -c '
             set -e
-            "$1" wineboot -u
-            "$1" build/mingw/tests/testsuite.exe --list >/dev/null
-            "$1" build/mingw/tests/testsuite.exe test_isa
-          ' sh "$WINE"
+            wine="$1"
+            shift
+            "$wine" wineboot -u
+            "$wine" build/mingw/tests/testsuite.exe --list >/dev/null
+            for t in "$@"; do
+              echo "== $t"
+              KLLM_TEST_FAST=1 "$wine" \
+                build/mingw/tests/testsuite.exe "$t"
+            done
+          ' sh "$WINE" \
+            test_isa test_platform test_jsongram test_jstr test_chat_config \
+            test_model_dir test_pipelines test_audio_gemma4 test_manifest \
+            test_families test_config
