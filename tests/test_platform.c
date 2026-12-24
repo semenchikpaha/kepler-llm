@@ -879,6 +879,12 @@ int main(void) {
         check(kl_socket_read(as, sbuf, sizeof sbuf, serr, sizeof serr) == 4 &&
               !memcmp(sbuf, "ping", 4),
               "socket read receives the payload");
+        KlSocketPoll wpp = { cs, KL_SOCKET_POLL_WRITE, 0 };
+        check(kl_socket_poll(&wpp, 1, 1000, serr, sizeof serr) >= 1 &&
+              (wpp.revents & KL_SOCKET_POLL_WRITE),
+              "socket poll reports a writable endpoint");
+        check(kl_socket_shutdown_write(cs) == 0,
+              "socket write half-close succeeds");
         check(kl_socket_shutdown(cs) == 0, "socket shutdown succeeds");
         check(kl_socket_read(as, sbuf, sizeof sbuf, serr, sizeof serr) == 0,
               "socket read reports clean EOF after peer shutdown");
@@ -902,7 +908,8 @@ int main(void) {
               serr[0] && kl_socket_write(KL_SOCKET_INVALID, "x", 1, serr,
                                          sizeof serr) == -1,
               "socket I/O rejects an invalid endpoint");
-        check(kl_socket_shutdown(KL_SOCKET_INVALID) == -1,
+        check(kl_socket_shutdown(KL_SOCKET_INVALID) == -1 &&
+              kl_socket_shutdown_write(KL_SOCKET_INVALID) == -1,
               "shutdown rejects an invalid endpoint");
         serr[0] = 0;
         check(kl_socket_poll(NULL, 1, 0, serr, sizeof serr) == -1 && serr[0],

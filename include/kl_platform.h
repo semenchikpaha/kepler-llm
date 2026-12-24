@@ -289,9 +289,10 @@ int  kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap);
 // receives `revents` using KL_SOCKET_POLL_*; timeout_ms < 0 waits forever, 0
 // polls immediately. Returns the number of ready items, 0 on timeout, or -1
 // with a concrete reason in err. EINTR is retried internally.
-#define KL_SOCKET_POLL_READ (1u << 0)
-#define KL_SOCKET_POLL_HUP  (1u << 1)
-#define KL_SOCKET_POLL_ERR  (1u << 2)
+#define KL_SOCKET_POLL_READ  (1u << 0)
+#define KL_SOCKET_POLL_HUP   (1u << 1)
+#define KL_SOCKET_POLL_ERR   (1u << 2)
+#define KL_SOCKET_POLL_WRITE (1u << 3)
 typedef struct {
     KlSocket sock;
     unsigned events;
@@ -304,6 +305,9 @@ long kl_socket_read(KlSocket s, void *buf, size_t n, char *err, size_t cap);
 long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
                      size_t cap);
 int  kl_socket_shutdown(KlSocket s);
+// Half-close the sending direction (POSIX SHUT_WR / Windows SD_SEND) while
+// keeping the receive side usable for a final response.
+int  kl_socket_shutdown_write(KlSocket s);
 // Bound blocking reads/writes on a stream endpoint; timeout_ms <= 0 clears
 // the bound (wait forever). Returns 0 or -1 with a concrete reason in err.
 int  kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap);

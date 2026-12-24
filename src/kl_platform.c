@@ -919,6 +919,7 @@ int kl_socket_poll(KlSocketPoll *items, int n, int timeout_ms,
         pf[i].fd = (SOCKET)items[i].sock;
         pf[i].events = 0;
         if (items[i].events & KL_SOCKET_POLL_READ) pf[i].events |= POLLRDNORM;
+        if (items[i].events & KL_SOCKET_POLL_WRITE) pf[i].events |= POLLWRNORM;
         items[i].revents = 0;
     }
     int rc;
@@ -934,6 +935,8 @@ int kl_socket_poll(KlSocketPoll *items, int n, int timeout_ms,
         for (int i = 0; i < n; i++) {
             if (pf[i].revents & (POLLRDNORM | POLLIN))
                 items[i].revents |= KL_SOCKET_POLL_READ;
+            if (pf[i].revents & (POLLWRNORM | POLLOUT))
+                items[i].revents |= KL_SOCKET_POLL_WRITE;
             if (pf[i].revents & POLLHUP)
                 items[i].revents |= KL_SOCKET_POLL_HUP;
             if (pf[i].revents & (POLLERR | POLLNVAL))
@@ -989,6 +992,11 @@ long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
 int kl_socket_shutdown(KlSocket s) {
     if (s == KL_SOCKET_INVALID) return -1;
     return shutdown((SOCKET)s, SD_BOTH) == 0 ? 0 : -1;
+}
+
+int kl_socket_shutdown_write(KlSocket s) {
+    if (s == KL_SOCKET_INVALID) return -1;
+    return shutdown((SOCKET)s, SD_SEND) == 0 ? 0 : -1;
 }
 
 int kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap) {
@@ -1273,6 +1281,7 @@ int kl_socket_poll(KlSocketPoll *items, int n, int timeout_ms,
         pf[i].fd = (int)items[i].sock;
         pf[i].events = 0;
         if (items[i].events & KL_SOCKET_POLL_READ) pf[i].events |= POLLIN;
+        if (items[i].events & KL_SOCKET_POLL_WRITE) pf[i].events |= POLLOUT;
         items[i].revents = 0;
     }
     int rc;
@@ -1288,6 +1297,8 @@ int kl_socket_poll(KlSocketPoll *items, int n, int timeout_ms,
         for (int i = 0; i < n; i++) {
             if (pf[i].revents & POLLIN)
                 items[i].revents |= KL_SOCKET_POLL_READ;
+            if (pf[i].revents & POLLOUT)
+                items[i].revents |= KL_SOCKET_POLL_WRITE;
             if (pf[i].revents & POLLHUP)
                 items[i].revents |= KL_SOCKET_POLL_HUP;
             if (pf[i].revents & (POLLERR | POLLNVAL))
@@ -1336,6 +1347,11 @@ long kl_socket_write(KlSocket s, const void *buf, size_t n, char *err,
 int kl_socket_shutdown(KlSocket s) {
     if (s == KL_SOCKET_INVALID) return -1;
     return shutdown((int)s, SHUT_RDWR) == 0 ? 0 : -1;
+}
+
+int kl_socket_shutdown_write(KlSocket s) {
+    if (s == KL_SOCKET_INVALID) return -1;
+    return shutdown((int)s, SHUT_WR) == 0 ? 0 : -1;
 }
 
 int kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap) {
