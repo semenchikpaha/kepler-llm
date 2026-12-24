@@ -6,23 +6,14 @@
 #include "audio_output.h"
 #include "kl_platform.h"
 
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <pthread.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
 
 struct AudioOutput {
-    pid_t pid;
-    int fd;
+    long pid;
+    KlPipe fd;
     int rate;
     int channels;
     long frames;
@@ -43,40 +34,73 @@ static int have_exe(const char *name) {
     return kl_path_find_exe(name, NULL, 0) == 0;
 }
 
-// Raw-PCM stdin for every backend, so the engine writes the same bytes
-// regardless of the desktop.
-static void exec_backend(int rate, int channels) {
+// Choose the backend argv without forking in the caller. Raw-PCM stdin is
+// used by every backend, so the engine writes the same bytes regardless of
+// the desktop.
+static void choose_backend(int rate, int channels, const char **av,
+                           char args[][48], int nargs) {
     char rs[32], cs[32];
     snprintf(rs, sizeof rs, "%d", rate);
     snprintf(cs, sizeof cs, "%d", channels);
     const char *cmd = getenv("AUDIO_OUT_CMD");
     if (cmd && *cmd) {
-        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
-        _exit(127);
+#if defined(_WIN32)
+        av[0] = "cmd.exe";
+        av[1] = "/c";
+        av[2] = cmd;
+        av[3] = NULL;
+#else
+        av[0] = "/bin/sh";
+        av[1] = "-c";
+        av[2] = cmd;
+        av[3] = NULL;
+#endif
+        return;
     }
     if (have_exe("pw-play")) {
-        char rr[40], cc[40];
-        snprintf(rr, sizeof rr, "--rate=%d", rate);
-        snprintf(cc, sizeof cc, "--channels=%d", channels);
         // --raw is not optional: pw-play delegates stdin to libsndfile and
         // refuses a bare PCM pipe with "Format not recognised". Without it
         // the child dies at once and the engine writes into a closed pipe,
         // so the answer is synthesized but never heard.
-        execlp("pw-play", "pw-play", "--raw", rr, cc, "--format=s16", "-",
-               (char *)NULL);
+        snprintf(args[0], 48, "--rate=%d", rate);
+        snprintf(args[1], 48, "--channels=%d", channels);
+        av[0] = "pw-play";
+        av[1] = "--raw";
+        av[2] = args[0];
+        av[3] = args[1];
+        av[4] = "--format=s16";
+        av[5] = "-";
+        av[6] = NULL;
+        return;
     }
     if (have_exe("pacat")) {
-        char rr[40], cc[40];
-        snprintf(rr, sizeof rr, "--rate=%s", rs);
-        snprintf(cc, sizeof cc, "--channels=%s", cs);
-        execlp("pacat", "pacat", "--format=s16le", rr, cc, "--raw",
-               (char *)NULL);
+        snprintf(args[0], 48, "--rate=%s", rs);
+        snprintf(args[1], 48, "--channels=%s", cs);
+        av[0] = "pacat";
+        av[1] = "--format=s16le";
+        av[2] = args[0];
+        av[3] = args[1];
+        av[4] = "--raw";
+        av[5] = NULL;
+        return;
     }
     if (have_exe("aplay")) {
-        execlp("aplay", "aplay", "-q", "-t", "raw", "-f", "S16_LE",
-               "-r", rs, "-c", cs, (char *)NULL);
+        av[0] = "aplay";
+        av[1] = "-q";
+        av[2] = "-t";
+        av[3] = "raw";
+        av[4] = "-f";
+        av[5] = "S16_LE";
+        av[6] = "-r";
+        av[7] = rs;
+        av[8] = "-c";
+        av[9] = cs;
+        av[10] = NULL;
+        return;
     }
-    _exit(127);
+    (void)args;
+    (void)nargs;
+    av[0] = NULL;
 }
 
 AudioOutput *audio_output_open(int rate, int channels) {
@@ -86,54 +110,44 @@ AudioOutput *audio_output_open(int rate, int channels) {
         set_err("unsupported channel count %d", channels);
         return NULL;
     }
-    int fds[2];
-    if (pipe(fds)) {
-        set_err("pipe: %s", strerror(errno));
+    char args[4][48];
+    const char *av[12];
+    choose_backend(rate, channels, av, args, 4);
+    if (!av[0]) {
+        set_err("no audio output backend (install pipewire-utils, pulseaudio-utils or alsa-utils)");
         return NULL;
     }
-    pid_t pid = fork();
-    if (pid < 0) {
-        set_err("fork: %s", strerror(errno));
-        close(fds[0]);
-        close(fds[1]);
+    KlPipeSpec spec = { 0 };
+    spec.argv = av;
+    spec.process_group = 1;
+    spec.pipe_stdin = 1;
+    spec.discard_stderr = 1;
+    KlPipeChild child;
+    char perr[128] = "";
+    if (kl_process_spawn_pipes(&spec, &child, perr, sizeof perr) != 0) {
+        set_err("%s", perr[0] ? perr : "could not start audio output backend");
         return NULL;
     }
-    if (pid == 0) {
-        setpgid(0, 0);
-        close(fds[1]);
-        dup2(fds[0], STDIN_FILENO);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) {
-            dup2(dn, STDERR_FILENO);
-            close(dn);
-        }
-        close(fds[0]);
-        exec_backend(rate, channels);
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    close(fds[0]);
     AudioOutput *out = calloc(1, sizeof *out);
     if (!out) {
-        close(fds[1]);
-        kill(-pid, SIGKILL);
-        waitpid(pid, NULL, 0);
+        kl_pipe_close(child.in);
+        kl_process_terminate_group(child.pid, 1);
+        kl_process_wait_pid(child.pid, NULL);
         set_err("out of memory");
         return NULL;
     }
-    out->pid = pid;
-    out->fd = fds[1];
+    out->pid = child.pid;
+    out->fd = child.in;
     out->rate = rate;
     out->channels = channels;
     // A missing backend (or a dead sound server) exits at once. Wait a few
     // milliseconds so open() reports it instead of the first write().
-    struct timespec ts = {0, 20 * 1000 * 1000};
-    nanosleep(&ts, NULL);
+    kl_sleep_ms(20);
     int st = 0;
-    if (waitpid(pid, &st, WNOHANG) == pid) {
+    if (kl_process_try_wait(out->pid, &st) == 1) {
         out->pid = 0;
-        if (close(out->fd)) { /* nothing to do */ }
-        out->fd = -1;
+        kl_pipe_close(out->fd);
+        out->fd = KL_PIPE_INVALID;
         set_err("no audio output backend (install pipewire-utils, pulseaudio-utils or alsa-utils)");
         free(out);
         return NULL;
@@ -142,39 +156,19 @@ AudioOutput *audio_output_open(int rate, int channels) {
     return out;
 }
 
-// SIGPIPE must not kill the engine when the backend goes away mid-stream.
-// Block it around the write and consume a pending one instead.
+// The platform pipe seam suppresses SIGPIPE / broken-pipe signals around the
+// write, so a backend that goes away mid-stream cannot kill the engine.
 static int write_all(AudioOutput *out, const void *buf, size_t n) {
-    sigset_t block, old;
-    sigemptyset(&block);
-    sigaddset(&block, SIGPIPE);
-    pthread_sigmask(SIG_BLOCK, &block, &old);
-    const char *p = buf;
-    int rc = 0;
-    while (n) {
-        ssize_t w = write(out->fd, p, n);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EPIPE) {
-                struct timespec zero = {0, 0};
-                while (sigtimedwait(&block, NULL, &zero) < 0 && errno == EINTR)
-                    ;
-                set_err("audio backend closed the stream");
-            } else {
-                set_err("audio write: %s", strerror(errno));
-            }
-            rc = -1;
-            break;
-        }
-        p += w;
-        n -= (size_t)w;
+    if (out->fd == KL_PIPE_INVALID) return -1;
+    if (kl_pipe_write(out->fd, buf, n) != (long)n) {
+        set_err("audio backend closed the stream");
+        return -1;
     }
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
-    return rc;
+    return 0;
 }
 
 int audio_output_write(AudioOutput *out, const short *pcm, int frames) {
-    if (!out || out->fd < 0 || !pcm || frames <= 0) return -1;
+    if (!out || out->fd == KL_PIPE_INVALID || !pcm || frames <= 0) return -1;
     size_t bytes = (size_t)frames * (size_t)out->channels * sizeof(short);
     if (write_all(out, pcm, bytes)) return -1;
     out->frames += frames;
@@ -187,9 +181,9 @@ long audio_output_written(const AudioOutput *out) {
 
 void audio_output_close(AudioOutput *out) {
     if (!out) return;
-    if (out->fd >= 0) {
-        close(out->fd);          // EOF lets the backend play its buffer
-        out->fd = -1;
+    if (out->fd != KL_PIPE_INVALID) {
+        kl_pipe_close(out->fd);          // EOF lets the backend play its buffer
+        out->fd = KL_PIPE_INVALID;
     }
     if (out->pid > 0) {
         // Give the backend time to drain; a low-latency stream exits at once,
@@ -197,26 +191,24 @@ void audio_output_close(AudioOutput *out) {
         int st = 0;
         int reaped = 0;
         for (int i = 0; i < 200; i++) {
-            if (waitpid(out->pid, &st, WNOHANG) == out->pid) {
+            if (kl_process_try_wait(out->pid, &st) == 1) {
                 reaped = 1;
                 break;
             }
-            struct timespec ts = {0, 10 * 1000 * 1000};
-            nanosleep(&ts, NULL);
+            kl_sleep_ms(10);
         }
         if (!reaped) {
-            kill(-out->pid, SIGTERM);
+            kl_process_terminate_group(out->pid, 0);
             for (int i = 0; i < 20; i++) {
-                if (waitpid(out->pid, &st, WNOHANG) == out->pid) {
+                if (kl_process_try_wait(out->pid, &st) == 1) {
                     reaped = 1;
                     break;
                 }
-                struct timespec ts = {0, 5 * 1000 * 1000};
-                nanosleep(&ts, NULL);
+                kl_sleep_ms(5);
             }
             if (!reaped) {
-                kill(-out->pid, SIGKILL);
-                waitpid(out->pid, &st, 0);
+                kl_process_terminate_group(out->pid, 1);
+                kl_process_wait_pid(out->pid, &st);
             }
         }
     }
