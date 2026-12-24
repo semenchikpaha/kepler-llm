@@ -1058,8 +1058,7 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     g_chatd = &d;
     g_intr = 0;
 
-    signal(SIGINT, chatd_signal);
-    signal(SIGTERM, chatd_signal);
+    (void)kl_signal_set_stop(chatd_signal);
     kl_signal_ignore_pipe();
 
     // Hands-free from config/--hands-free: keep the saved settings untouched

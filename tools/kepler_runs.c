@@ -199,9 +199,9 @@ int kepler_cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
     if (c->n_gpu_layers >= 0) {
         char gl[16];
         snprintf(gl, sizeof gl, "%d", c->n_gpu_layers);
-        setenv("KLLM_GPU_LAYERS", gl, 1);
+        kl_env_set("KLLM_GPU_LAYERS", gl);
     } else {
-        unsetenv("KLLM_GPU_LAYERS");
+        kl_env_set("KLLM_GPU_LAYERS", NULL);
     }
     const char *bin = chat ? "chat" : "serve";
     char binpath[4200];
@@ -211,7 +211,7 @@ int kepler_cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
         // Replace this process with the terminal chat. Anything we did not
         // consume (--mode, --allow-tools, --max-steps, -n, --greedy, ...)
         // goes straight to tools/chat.
-        if (why_cpu) setenv("KLLM_CPU", "1", 1);
+        if (why_cpu) kl_env_set("KLLM_CPU", "1");
         char *args[80];
         int na = 0;
         args[na++] = (char *)binpath;
@@ -267,8 +267,8 @@ int kepler_cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
     args[n++] = "--ctx"; args[n++] = ctx_s;
     if (place) { args[n++] = "--place"; args[n++] = (char *)place; }
     args[n] = NULL;
-    if (why_cpu) setenv("KLLM_CPU", "1", 1);
-    else unsetenv("KLLM_CPU");
+    if (why_cpu) kl_env_set("KLLM_CPU", "1");
+    else kl_env_set("KLLM_CPU", NULL);
 
     if (fg) {
         free(path);

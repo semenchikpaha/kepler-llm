@@ -1509,7 +1509,7 @@ static int parse_device_list(const char *text, int *out, int max) {
 int main(int argc, char **argv) {
     kc_defaults(&g_kc);
     for (int i = 1; i < argc; i++)
-        if (!strcmp(argv[i], "--config") && i + 1 < argc) setenv("KEPLER_CONFIG", argv[++i], 1);
+        if (!strcmp(argv[i], "--config") && i + 1 < argc) kl_env_set("KEPLER_CONFIG", argv[++i]);
     kc_load_default(&g_kc);
     kc_export_kv(&g_kc);
     snprintf(g_default_model, sizeof g_default_model, "%s", g_kc.model);
@@ -1596,8 +1596,7 @@ int main(int argc, char **argv) {
     kl_mkdir_p(g_runs);
 
     kl_signal_ignore_pipe();
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
+    (void)kl_signal_set_stop(handle_signal);
 
     g_srv = listen_on(g_host, g_kc.port);
     if (g_srv == KL_SOCKET_INVALID) {

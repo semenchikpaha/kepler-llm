@@ -289,7 +289,7 @@ int main(int argc, char **argv) {
     const char *place_arg = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--config") && i + 1 < argc) {
-            setenv("KEPLER_CONFIG", argv[++i], 1);
+            kl_env_set("KEPLER_CONFIG", argv[++i]);
         } else if (!strcmp(argv[i], "--place") && i + 1 < argc) {
             place_arg = argv[++i];
         }
@@ -301,7 +301,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "serve: %s\n", place_err);
         return 1;
     }
-    if (!getenv("KLLM_CPU") && kc_backend_cpu(&kc)) setenv("KLLM_CPU", "1", 1);
+    if (!getenv("KLLM_CPU") && kc_backend_cpu(&kc)) kl_env_set("KLLM_CPU", "1");
 
     const char *model = getenv("KLLM_MODEL");
     if (!model && kc.model[0]) model = kc.model;
@@ -324,19 +324,18 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--config") && i + 1 < argc) { i++; }
         else if (!strcmp(argv[i], "--place") && i + 1 < argc) { i++; }
         else if (!strcmp(argv[i], "--chat-mode") && i + 1 < argc) { serve_chat_set_mode_arg(argv[++i]); }
-        else if (!strcmp(argv[i], "--prefix-cache") && i + 1 < argc) { setenv("KLLM_PREFIX_DIR", argv[++i], 1); }
+        else if (!strcmp(argv[i], "--prefix-cache") && i + 1 < argc) { kl_env_set("KLLM_PREFIX_DIR", argv[++i]); }
         else if (!strcmp(argv[i], "--mmproj") && i + 1 < argc) { mmproj = argv[++i]; }
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); return 1; }
     }
 
     kl_signal_ignore_pipe();
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
+    (void)kl_signal_set_stop(handle_signal);
 
     if (kc.threads > 0 && !getenv("KLLM_THREADS")) {
         char tb[16];
         snprintf(tb, sizeof tb, "%d", kc.threads);
-        setenv("KLLM_THREADS", tb, 1);
+        kl_env_set("KLLM_THREADS", tb);
     }
     if (!model) {
         fprintf(stderr, "serve: no model selected\n"
@@ -364,10 +363,10 @@ int main(int argc, char **argv) {
         int va = -1;
         if (g_mmproj[0] && vision_peek_arch(g_mmproj, &va, NULL, 0) == 0 &&
             va == VISION_ARCH_GEMMA4V)
-            setenv("KLLM_CPU", "1", 1);
+            kl_env_set("KLLM_CPU", "1");
         // Keep room for the vision tower buffers beside a partial LLM offload.
         if (g_mmproj[0] && !getenv("KLLM_GPU_RESERVE_MB"))
-            setenv("KLLM_GPU_RESERVE_MB", "96", 1);
+            kl_env_set("KLLM_GPU_RESERVE_MB", "96");
     }
     pool_init();
     g_rt = rt_new(model, ctx);

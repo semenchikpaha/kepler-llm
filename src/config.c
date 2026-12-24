@@ -73,13 +73,13 @@ static void kv_norm(KeplerConfig *c) {
 void kc_export_kv(const KeplerConfig *c) {
     if (!getenv("KLLM_KV_K")) {
         char b[2] = { (char)('0' + kv_code(c->kv_k)), 0 };
-        setenv("KLLM_KV_K", b, 1);
+        kl_env_set("KLLM_KV_K", b);
     }
     int v = kv_code(c->kv_v);
     if (!strcmp(c->kv_k, "f16")) v = 0;
     if (!getenv("KLLM_KV_V")) {
         char b[2] = { (char)('0' + v), 0 };
-        setenv("KLLM_KV_V", b, 1);
+        kl_env_set("KLLM_KV_V", b);
     }
 }
 
@@ -201,11 +201,11 @@ int kc_place_apply(KeplerConfig *c, const char *place, char *out, size_t cap,
     int asr_gpu = !strcmp(res, "sequential");
     int tts_gpu = !strcmp(res, "voice_gpu") || !strcmp(res, "sequential");
     if (!getenv("KEPLER_ASR_GPU"))
-        setenv("KEPLER_ASR_GPU", asr_gpu ? "1" : "0", 1);
+        kl_env_set("KEPLER_ASR_GPU", asr_gpu ? "1" : "0");
     if (!getenv("KEPLER_TTS_GPU"))
-        setenv("KEPLER_TTS_GPU", tts_gpu ? "1" : "0", 1);
+        kl_env_set("KEPLER_TTS_GPU", tts_gpu ? "1" : "0");
     if (!strcmp(res, "llm_cpu") && !getenv("KLLM_CPU"))
-        setenv("KLLM_CPU", "1", 1);
+        kl_env_set("KLLM_CPU", "1");
     return 0;
 }
 

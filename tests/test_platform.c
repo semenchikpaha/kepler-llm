@@ -42,6 +42,16 @@ static void *thread_worker(void *arg) {
     return NULL;
 }
 
+static int g_once_calls;
+static void once_probe(void) { g_once_calls++; }
+static void *once_worker(void *arg) {
+    int *flag = arg;
+    kl_once(flag, once_probe);
+    return NULL;
+}
+static volatile sig_atomic_t g_sig_seen;
+static void test_sig_handler(int sig) { g_sig_seen = sig; }
+
 int main(void) {
     const char *name = kl_platform_name();
     check(name && (!strcmp(name, "linux") || !strcmp(name, "windows") ||
@@ -1332,6 +1342,76 @@ int main(void) {
     kl_mutex_free(mu);
     kl_mutex_lock(NULL); kl_mutex_unlock(NULL); kl_cond_broadcast(NULL);
     kl_cond_free(NULL); kl_mutex_free(NULL);
+
+    {
+        KlMutex *rmu = kl_mutex_new_recursive();
+        check(rmu != NULL, "recursive mutex allocates");
+        if (rmu) {
+            kl_mutex_lock(rmu);
+            kl_mutex_lock(rmu);
+            kl_mutex_unlock(rmu);
+            kl_mutex_unlock(rmu);
+            kl_mutex_free(rmu);
+        }
+    }
+
+    // Once seam: concurrent callers run the initializer exactly once.
+    {
+        int once_flag = 0;
+        g_once_calls = 0;
+        KlThread *w[4];
+        char terr[128] = "";
+        for (int i = 0; i < 4; i++)
+            w[i] = kl_thread_start(once_worker, &once_flag, terr, sizeof terr);
+        for (int i = 0; i < 4; i++) {
+            if (w[i]) { kl_thread_join(w[i], terr, sizeof terr); kl_thread_free(w[i]); }
+        }
+        kl_once(&once_flag, once_probe);
+        check(g_once_calls == 1, "once seam runs the initializer once");
+        check(kl_once(NULL, once_probe) == -1 && kl_once(&once_flag, NULL) == -1,
+              "once seam rejects invalid arguments");
+    }
+
+    // Signal seam: install a stop handler and observe a delivered signal.
+    {
+        g_sig_seen = 0;
+        int rc = kl_signal_set_stop(test_sig_handler);
+        check(rc == 0, "stop signal handlers install");
+        if (rc == 0) {
+            raise(SIGINT);
+            check(g_sig_seen == SIGINT, "stop handler receives SIGINT");
+        }
+        check(kl_signal_set_stop(NULL) == -1, "signal seam rejects NULL handler");
+        int wrc = kl_signal_set_winch(test_sig_handler);
+#if defined(SIGWINCH)
+        check(wrc == 0, "winch handler installs where SIGWINCH exists");
+#else
+        check(wrc == -1, "winch handler reports unsupported platform");
+#endif
+    }
+
+    // Environment seam: set, observe and unset without leaking POSIX calls.
+    {
+        unsetenv("KEPLER_PLATFORM_TEST_ENV");
+        check(kl_env_set("KEPLER_PLATFORM_TEST_ENV", "yes") == 0 &&
+              getenv("KEPLER_PLATFORM_TEST_ENV") &&
+              !strcmp(getenv("KEPLER_PLATFORM_TEST_ENV"), "yes"),
+              "environment seam sets a value");
+        check(kl_env_set("KEPLER_PLATFORM_TEST_ENV", NULL) == 0 &&
+              getenv("KEPLER_PLATFORM_TEST_ENV") == NULL,
+              "environment seam removes a value");
+        check(kl_env_set(NULL, "x") == -1 && kl_env_set("", "x") == -1,
+              "environment seam rejects an empty name");
+    }
+
+    // Monotonic nanosecond seam and wall clock.
+    {
+        long long n0 = kl_platform_mono_ns();
+        kl_sleep_ms(2);
+        long long n1 = kl_platform_mono_ns();
+        check(n0 > 0 && n1 >= n0 && kl_platform_real_ms() > 0,
+              "monotonic nanosecond and wall clocks advance");
+    }
 
     // Directory creation seam: nested parents, idempotence, and a concrete
     // error when a path component is a regular file.

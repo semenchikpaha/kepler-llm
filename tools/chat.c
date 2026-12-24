@@ -184,14 +184,14 @@ int main(int argc, char **argv) {
     KeplerConfig kc;
     kc_defaults(&kc);
     for (int i = 1; i < argc; i++)
-        if (!strcmp(argv[i], "--config") && i + 1 < argc) { setenv("KEPLER_CONFIG", argv[++i], 1); }
+        if (!strcmp(argv[i], "--config") && i + 1 < argc) { kl_env_set("KEPLER_CONFIG", argv[++i]); }
     kc_load_default(&kc);
     kc_export_kv(&kc);
-    if (!getenv("KLLM_CPU") && kc_backend_cpu(&kc)) setenv("KLLM_CPU", "1", 1);
+    if (!getenv("KLLM_CPU") && kc_backend_cpu(&kc)) kl_env_set("KLLM_CPU", "1");
     if (kc.threads > 0 && !getenv("KLLM_THREADS")) {
         char tb[16];
         snprintf(tb, sizeof tb, "%d", kc.threads);
-        setenv("KLLM_THREADS", tb, 1);
+        kl_env_set("KLLM_THREADS", tb);
     }
 
     ChatConfig base;
@@ -288,7 +288,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--seed"))                          { c.sp.seed = strtoull(v, NULL, 10); i++; }
         else if (!strcmp(a, "-n") || !strcmp(a, "--n-predict")) { c.npred = atoi(v); i++; }
         else if (!strcmp(a, "--ctx"))                           { ctx = atoi(v); i++; }
-        else if (!strcmp(a, "--n-gpu-layers") || !strcmp(a, "-ngl")) { setenv("KLLM_GPU_LAYERS", v, 1); i++; }
+        else if (!strcmp(a, "--n-gpu-layers") || !strcmp(a, "-ngl")) { kl_env_set("KLLM_GPU_LAYERS", v); i++; }
         else if (!strcmp(a, "--mode"))                          {
             if (!strcmp(v, "agent")) c.mode = MODE_AGENT;
             else if (!strcmp(v, "plan")) c.mode = MODE_PLAN;
@@ -351,8 +351,8 @@ int main(int argc, char **argv) {
             i++;
         }
         else if (!strcmp(a, "--mic-file"))                      { mic_file = v; mic_on = 1; i++; }
-        else if (!strcmp(a, "--loopback"))                      { setenv("KEPLER_AUDIO_SRC", "@DEFAULT_MONITOR@", 1); }
-        else if (!strcmp(a, "--audio-src"))                     { setenv("KEPLER_AUDIO_SRC", v, 1); i++; }
+        else if (!strcmp(a, "--loopback"))                      { kl_env_set("KEPLER_AUDIO_SRC", "@DEFAULT_MONITOR@"); }
+        else if (!strcmp(a, "--audio-src"))                     { kl_env_set("KEPLER_AUDIO_SRC", v); i++; }
         else if (!strcmp(a, "--asr-model"))                     {
             if (!*v || strlen(v) >= sizeof c.cfg.asr_model) { fprintf(stderr, "chat: bad --asr-model\n"); return 1; }
             snprintf(c.cfg.asr_model, sizeof c.cfg.asr_model, "%s", v); i++;

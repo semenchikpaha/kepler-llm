@@ -259,13 +259,30 @@ int kl_platform_memory(KlPlatformMemory *out) {
 #endif
 }
 
-long long kl_platform_mono_ms(void) {
+long long kl_platform_mono_ns(void) {
 #if defined(_WIN32)
-    return (long long)GetTickCount64();
+    LARGE_INTEGER freq, ctr;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0)
+        return (long long)GetTickCount64() * 1000000LL;
+    QueryPerformanceCounter(&ctr);
+    return (long long)((double)ctr.QuadPart * 1e9 / (double)freq.QuadPart);
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#endif
+}
+
+long long kl_platform_mono_ms(void) {
+    return kl_platform_mono_ns() / 1000000LL;
+}
+
+int kl_env_set(const char *name, const char *value) {
+    if (!name || !*name) return -1;
+#if defined(_WIN32)
+    return _putenv_s(name, value ? value : "") == 0 ? 0 : -1;
+#else
+    return (value ? setenv(name, value, 1) : unsetenv(name)) == 0 ? 0 : -1;
 #endif
 }
 
@@ -3050,6 +3067,24 @@ void kl_signal_ignore_pipe(void) {
 #endif
 }
 
+int kl_signal_set_stop(void (*handler)(int)) {
+    if (!handler) return -1;
+    if (signal(SIGINT, handler) == SIG_ERR) return -1;
+#ifdef SIGTERM
+    if (signal(SIGTERM, handler) == SIG_ERR) return -1;
+#endif
+    return 0;
+}
+
+int kl_signal_set_winch(void (*handler)(int)) {
+    if (!handler) return -1;
+#if defined(SIGWINCH)
+    return signal(SIGWINCH, handler) == SIG_ERR ? -1 : 0;
+#else
+    return -1;
+#endif
+}
+
 // ---- terminal / stdio -----------------------------------------------------
 #if defined(_WIN32)
 static DWORD g_term_saved_mode;
@@ -3466,6 +3501,10 @@ KlMutex *kl_mutex_new(void) {
     InitializeCriticalSection(&m->cs);
     return m;
 }
+KlMutex *kl_mutex_new_recursive(void) {
+    /* Windows critical sections are reentrant by definition. */
+    return kl_mutex_new();
+}
 void kl_mutex_free(KlMutex *m) {
     if (!m) return;
     DeleteCriticalSection(&m->cs);
@@ -3518,6 +3557,20 @@ KlMutex *kl_mutex_new(void) {
     if (pthread_mutex_init(&m->mu, NULL) != 0) { free(m); return NULL; }
     return m;
 }
+KlMutex *kl_mutex_new_recursive(void) {
+    KlMutex *m = malloc(sizeof *m);
+    if (!m) return NULL;
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) != 0) { free(m); return NULL; }
+    if (pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) != 0 ||
+        pthread_mutex_init(&m->mu, &attr) != 0) {
+        pthread_mutexattr_destroy(&attr);
+        free(m);
+        return NULL;
+    }
+    pthread_mutexattr_destroy(&attr);
+    return m;
+}
 void kl_mutex_free(KlMutex *m) {
     if (!m) return;
     pthread_mutex_destroy(&m->mu);
@@ -3568,6 +3621,31 @@ void kl_cond_broadcast(KlCond *c) {
     if (c) pthread_cond_broadcast(&c->cv);
 }
 #endif
+
+int kl_once(int *flag, void (*fn)(void)) {
+    if (!flag || !fn) return -1;
+#if defined(_WIN32)
+    if (InterlockedCompareExchange((volatile LONG *)flag, 1, 0) == 0) {
+        fn();
+        InterlockedExchange((volatile LONG *)flag, 2);
+        return 0;
+    }
+    while (InterlockedCompareExchange((volatile LONG *)flag, 2, 2) != 2)
+        Sleep(1);
+    return 0;
+#else
+    int expected = 0;
+    if (__atomic_compare_exchange_n(flag, &expected, 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        fn();
+        __atomic_store_n(flag, 2, __ATOMIC_RELEASE);
+        return 0;
+    }
+    while (__atomic_load_n(flag, __ATOMIC_ACQUIRE) != 2)
+        kl_sleep_ms(1);
+    return 0;
+#endif
+}
 
 typedef struct {
     char *buf;

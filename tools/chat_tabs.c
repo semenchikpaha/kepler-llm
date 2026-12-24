@@ -445,7 +445,7 @@ int session_worker_run(Chat *c) {
     const char *lf = getenv("KEPLER_SESSION_LOCK_FD");
     if (lf && *lf) {
         int fd = atoi(lf);
-        unsetenv("KEPLER_SESSION_LOCK_FD");
+        kl_env_set("KEPLER_SESSION_LOCK_FD", NULL);
         lock = kl_file_lock_adopt(fd);
     }
     if (!lock) lock = session_lock_try(journal);

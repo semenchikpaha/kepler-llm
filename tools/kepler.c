@@ -633,7 +633,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!strcmp(argv[i], "--device") && i + 1 < argc) {
-            setenv("KLLM_DEVICE", argv[i + 1], 1);
+            kl_env_set("KLLM_DEVICE", argv[i + 1]);
             for (int j = i; j + 2 <= argc; j++) argv[j] = argv[j + 2];
             argc -= 2;
             i--;

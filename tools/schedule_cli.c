@@ -959,9 +959,8 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     g_queue_stop = 0;
     g_queue_rc = 0;
     pthread_mutex_unlock(&g_queue_mu);
-    if (signal(SIGINT, sched_stop_handler) == SIG_ERR ||
-        signal(SIGTERM, sched_stop_handler) == SIG_ERR) {
-        cli_err("cannot install signal handlers: %s", strerror(errno));
+    if (kl_signal_set_stop(sched_stop_handler) != 0) {
+        cli_err("cannot install signal handlers");
         schedule_speak_queue_free(speakq);
         free(path);
         if (qlock) kl_file_unlock(qlock);

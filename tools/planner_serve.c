@@ -1945,8 +1945,7 @@ int planner_serve_run(int port, int json) {
     char csrf[33];
     ps_make_csrf(csrf);
     g_ps_stop = 0;
-    signal(SIGINT, ps_sig_handler);
-    signal(SIGTERM, ps_sig_handler);
+    (void)kl_signal_set_stop(ps_sig_handler);
     if (json) {
         printf("{\"format\":\"kepler-planner-serve\",\"url\":"
                "\"http://127.0.0.1:%d/\",\"port\":%d}\n",

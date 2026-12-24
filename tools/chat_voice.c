@@ -43,9 +43,9 @@ static const char *asr_cmd(const ChatConfig *cfg) {
 static void asr_env(const ChatConfig *cfg) {
     const char *m = getenv("KEPLER_ASR_MODEL");
     if ((!m || !*m) && cfg && cfg->asr_model[0])
-        setenv("KEPLER_ASR_MODEL", cfg->asr_model, 1);
+        kl_env_set("KEPLER_ASR_MODEL", cfg->asr_model);
     if (!getenv("KEPLER_ASR_AUTO_PULL"))
-        setenv("KEPLER_ASR_AUTO_PULL", cfg && cfg->asr_auto_pull ? "1" : "0", 1);
+        kl_env_set("KEPLER_ASR_AUTO_PULL", cfg && cfg->asr_auto_pull ? "1" : "0");
 }
 
 // Run the recogniser with `suffix` and collect stdout. Returns the trimmed,

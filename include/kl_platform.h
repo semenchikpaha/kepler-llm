@@ -106,10 +106,14 @@ int kl_platform_battery(int *percent, char *status, size_t cap);
 // WebSocket handshakes, temporary names). Returns 0 on success or -1 when the
 // OS random source is unavailable; `out == NULL` with `n > 0` is rejected.
 int kl_random_bytes(void *out, size_t n);
-// Monotonic milliseconds from an arbitrary platform epoch (never decreases
-// during the process) and Unix-epoch wall-clock milliseconds.
+// Monotonic time from an arbitrary platform epoch (never decreases during the
+// process) and Unix-epoch wall-clock milliseconds.
+long long kl_platform_mono_ns(void);
 long long kl_platform_mono_ms(void);
 long long kl_platform_real_ms(void);
+// Set an environment variable, or remove it when `value` is NULL. Returns 0 on
+// success and -1 on invalid arguments/failure.
+int kl_env_set(const char *name, const char *value);
 // Write the whole buffer to an OS file descriptor, retrying interrupted
 // writes. Returns 0 on success or -1 on error/short write.
 int kl_fd_write_all(int fd, const void *buf, size_t n);
@@ -483,6 +487,12 @@ void kl_socket_close(KlSocket s);
 // Ignore SIGPIPE on POSIX so a broken child/socket cannot kill the process.
 // No-op on Windows, which has no SIGPIPE.
 void kl_signal_ignore_pipe(void);
+// Install simple handlers for graceful shutdown (SIGINT/SIGTERM) and terminal
+// resize (SIGWINCH). Handlers run in signal context and may only set a
+// volatile sig_atomic_t flag. Return 0 on success, -1 when unsupported or the
+// handler cannot be installed.
+int kl_signal_set_stop(void (*handler)(int));
+int kl_signal_set_winch(void (*handler)(int));
 
 // ---- terminal / stdio -----------------------------------------------------
 // Minimal terminal primitives for the interactive chat UI. The seam hides
@@ -576,6 +586,9 @@ typedef struct KlMutex KlMutex;
 typedef struct KlCond KlCond;
 
 KlMutex *kl_mutex_new(void);
+// Recursive variant for callers that lock the same mutex through nested
+// helpers; ownership still must be released by the locking thread.
+KlMutex *kl_mutex_new_recursive(void);
 void kl_mutex_free(KlMutex *m);
 void kl_mutex_lock(KlMutex *m);
 void kl_mutex_unlock(KlMutex *m);
@@ -585,6 +598,11 @@ void kl_cond_free(KlCond *c);
 void kl_cond_wait(KlCond *c, KlMutex *m);
 int  kl_cond_wait_until(KlCond *c, KlMutex *m, long long mono_deadline_ms);
 void kl_cond_broadcast(KlCond *c);
+
+// Run `fn` exactly once across all threads. `flag` must point to a static
+// zero-initialized int and outlive the callers. Returns 0 on success, -1 for
+// invalid arguments.
+int kl_once(int *flag, void (*fn)(void));
 
 // ---- dynamic libraries ----------------------------------------------------
 // Thin wrappers over dlopen/dlsym/dlclose (POSIX) and

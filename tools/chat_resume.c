@@ -951,11 +951,11 @@ static int engine_path_remote(const char *m) {
 // and only chat's own pin is undone when switching models.
 void model_vision_env(Chat *c, const char *model) {
     if (c->cpu_auto_vision) {
-        unsetenv("KLLM_CPU");
+        kl_env_set("KLLM_CPU", NULL);
         c->cpu_auto_vision = 0;
     }
     if (c->gpu_reserve_auto) {
-        unsetenv("KLLM_GPU_RESERVE_MB");
+        kl_env_set("KLLM_GPU_RESERVE_MB", NULL);
         c->gpu_reserve_auto = 0;
     }
     c->mmproj[0] = 0;
@@ -974,10 +974,10 @@ void model_vision_env(Chat *c, const char *model) {
         vision_peek_arch(c->mmproj, &va, NULL, 0) == 0 &&
         va == VISION_ARCH_GEMMA4V) {
         if (!getenv("KLLM_CPU")) c->cpu_auto_vision = 1;
-        setenv("KLLM_CPU", "1", 1);
+        kl_env_set("KLLM_CPU", "1");
     }
     if (c->mmproj[0] && vision_on && !getenv("KLLM_GPU_RESERVE_MB")) {
-        setenv("KLLM_GPU_RESERVE_MB", "96", 1);
+        kl_env_set("KLLM_GPU_RESERVE_MB", "96");
         c->gpu_reserve_auto = 1;
     }
 }
