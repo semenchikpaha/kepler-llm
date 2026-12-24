@@ -304,6 +304,11 @@ tools/budget: tools/budget.c $(OBJ_MODEL) $(OBJ_CORE)
 src/%.o: src/%.c $(wildcard include/*.h src/*.h)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# Tool-local objects compiled by the implicit rule (chat_voice.o/chat_engine.o)
+# still depend on the shared headers so a seam change rebuilds them.
+tools/%.o: tools/%.c $(wildcard include/*.h tools/*.h)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
 # PIC variants go only into libkepler; the tools keep the plain objects.
 src/%.pic.o: src/%.c $(wildcard include/*.h src/*.h)
 	$(CC) $(CFLAGS) -fPIC -c -o $@ $<
@@ -727,6 +732,7 @@ clean:
 	rm -f $(OBJ_CORE) $(OBJ_MODEL) $(LIB_OBJ) $(TOOLS) $(TEST_PROGS) tests/testsuite $(TEST_LIB) kernels/*.ptx
 	rm -rf build/tests build/plugins
 	rm -f src/kepler.o src/tool_guard.o src/audio_capture.o src/audio_output.o src/audio_front.o tools/serve_http.o tools/chat_speak.o tools/schedule_speak.o
+	rm -f tools/*.o
 	rm -f $(REMOTE_OBJ) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) $(CHATD_CLI_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
 	rm -rf kernels/sm_*
 	rm -rf lib
