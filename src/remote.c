@@ -562,7 +562,7 @@ int remote_scan(RemoteInfo *out, int max) {
     else snprintf(ports, sizeof ports, "8080,8081,8082,8083,8084,8085,18080");
     int n = 0;
     char *save = NULL;
-    for (char *p = strtok_r(ports, ", ", &save); p && n < max; p = strtok_r(NULL, ", ", &save)) {
+    for (char *p = kl_strtok_r(ports, ", ", &save); p && n < max; p = kl_strtok_r(NULL, ", ", &save)) {
         char url[256];
         if (snprintf(url, sizeof url, "llama://127.0.0.1:%s", p) >= (int)sizeof url) continue;
         RemoteInfo info;

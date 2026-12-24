@@ -9,6 +9,7 @@
 #include "onnx.h"
 #include "onnx_exec.h"
 #include "kl_platform.h"
+#include "kl_util.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -116,7 +117,7 @@ static Recs parse_array(const char *json, const char *key) {
         if (!open) break;
         const char *close = memchr(open, '}', (size_t)(end - open));
         if (!close) break;
-        char *obj = strndup(open, (size_t)(close - open + 1));
+        char *obj = kl_strndup(open, (size_t)(close - open + 1));
         if (!obj) break;
         Rec rec;
         memset(&rec, 0, sizeof rec);

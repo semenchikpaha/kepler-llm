@@ -1847,7 +1847,7 @@ static char *tool_arg_raw(const char *args, const char *key) {
     while (v < end && (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r')) v++;
     while (end > v && (end[-1] == ' ' || end[-1] == '\t' ||
                        end[-1] == '\n' || end[-1] == '\r')) end--;
-    return strndup(v, (size_t)(end - v));
+    return kl_strndup(v, (size_t)(end - v));
 }
 
 static int tool_write_report(const char *args, char **out) {

@@ -49,8 +49,8 @@ static int resolve_default_sink(char *out, size_t cap) {
     int ok = -1;
     if (!res.timed_out && !res.cancelled && res.exit_code == 0 && res.out) {
         char *save = NULL;
-        for (char *line = strtok_r(res.out, "\n", &save); line;
-             line = strtok_r(NULL, "\n", &save)) {
+        for (char *line = kl_strtok_r(res.out, "\n", &save); line;
+             line = kl_strtok_r(NULL, "\n", &save)) {
             unsigned id;
             if (sscanf(line, "id %u", &id) == 1) {
                 snprintf(out, cap, "%u", id);

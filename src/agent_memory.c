@@ -1561,8 +1561,8 @@ static int tag_matches(const char *tags, const char *want_folded) {
     if (!copy) return 0;
     int ok = 0;
     char *save = NULL;
-    for (char *tok = strtok_r(copy, ",", &save); tok;
-         tok = strtok_r(NULL, ",", &save)) {
+    for (char *tok = kl_strtok_r(copy, ",", &save); tok;
+         tok = kl_strtok_r(NULL, ",", &save)) {
         char *t = trim_inplace(tok);
         char *f = mem_fold_dup(t);
         if (f && !strcmp(f, want_folded)) ok = 1;
@@ -1863,8 +1863,8 @@ static int mem_select(const MemList *list, const char *query_in,
             goto done;
         }
         char *save = NULL;
-        for (char *t = strtok_r(qwork, " \t\r\n", &save); t;
-             t = strtok_r(NULL, " \t\r\n", &save))
+        for (char *t = kl_strtok_r(qwork, " \t\r\n", &save); t;
+             t = kl_strtok_r(NULL, " \t\r\n", &save))
             terms[nterms++] = t;
     }
     if (list->n > 0) {
@@ -2699,7 +2699,7 @@ int agent_memory_extract(const char *text, const char *scope_in,
             if (end - start < 2 || end - start > 4000) continue;
 
             size_t slen = (size_t)(end - start);
-            char *orig = strndup(start, slen);
+            char *orig = kl_strndup(start, slen);
             char *fold = orig ? mem_fold_dup(orig) : NULL;
             if (!orig || !fold) { free(orig); free(fold); continue; }
             size_t core = 0;

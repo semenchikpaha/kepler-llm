@@ -285,7 +285,7 @@ static void html_inline(KlBuf *b, const char *s) {
         if (!strncmp(s, "**", 2)) {
             const char *end = strstr(s + 2, "**");
             if (end) {
-                char *tmp = strndup(s + 2, (size_t)(end - (s + 2)));
+                char *tmp = kl_strndup(s + 2, (size_t)(end - (s + 2)));
                 kl_buf_s(b, "<strong>");
                 if (tmp) { html_escape(b, tmp); free(tmp); }
                 kl_buf_s(b, "</strong>");
@@ -295,7 +295,7 @@ static void html_inline(KlBuf *b, const char *s) {
         } else if (*s == '`') {
             const char *end = strchr(s + 1, '`');
             if (end) {
-                char *tmp = strndup(s + 1, (size_t)(end - (s + 1)));
+                char *tmp = kl_strndup(s + 1, (size_t)(end - (s + 1)));
                 kl_buf_s(b, "<code>");
                 if (tmp) { html_escape(b, tmp); free(tmp); }
                 kl_buf_s(b, "</code>");
@@ -305,7 +305,7 @@ static void html_inline(KlBuf *b, const char *s) {
         } else if (*s == '*') {
             const char *end = strchr(s + 1, '*');
             if (end && end > s + 1) {
-                char *tmp = strndup(s + 1, (size_t)(end - (s + 1)));
+                char *tmp = kl_strndup(s + 1, (size_t)(end - (s + 1)));
                 kl_buf_s(b, "<em>");
                 if (tmp) { html_escape(b, tmp); free(tmp); }
                 kl_buf_s(b, "</em>");

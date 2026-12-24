@@ -78,6 +78,25 @@ static inline char *kl_strndup(const char *s, size_t n) {
     return r;
 }
 
+// Reentrant tokenizer portable to C11/Windows (strtok_r is POSIX-only).
+static inline char *kl_strtok_r(char *str, const char *delim, char **save) {
+    char *s = str ? str : (save ? *save : NULL);
+    if (!s) return NULL;
+    s += strspn(s, delim);
+    if (!*s) {
+        if (save) *save = s;
+        return NULL;
+    }
+    char *e = s + strcspn(s, delim);
+    if (*e) {
+        *e = 0;
+        if (save) *save = e + 1;
+    } else if (save) {
+        *save = e;
+    }
+    return s;
+}
+
 // printf-style allocation. The va_list variant consumes `ap` like vsnprintf.
 static inline char *kl_vasprintf(const char *fmt, va_list ap) {
     va_list aq;

@@ -18,7 +18,7 @@ static int            g_done;
 static int            g_n;
 static void         (*g_fn)(void *, int);
 static void          *g_arg;
-static __thread int   g_tid;
+static _Thread_local int g_tid;
 
 static int par_cpu_count(void) {
     long n = kl_platform_cpu_count();
