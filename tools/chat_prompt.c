@@ -11,11 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <errno.h>
 #include <limits.h>
-#include <dirent.h>
-#include <sys/stat.h>
 #include <time.h>
 
 // ---- cross-session prefix cache -------------------------------------------
@@ -31,16 +27,7 @@ static char g_pfx_dir[PATH_MAX];
 static int g_pfx_ready;
 
 static int pfx_mkdirs(const char *dir) {
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof tmp, "%s", dir);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
-        *p = '/';
-    }
-    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
-    return 0;
+    return kl_dir_create_p(dir, 0700, NULL, 0);
 }
 
 static const char *pfx_dir(void) {
@@ -117,34 +104,34 @@ static void pfx_path(const Chat *c, const char *text, int cut, char *out, size_t
 static void pfx_prune(int keep) {
     const char *dir = pfx_dir();
     if (!dir) return;
-    DIR *d = opendir(dir);
-    if (!d) return;
-    struct { char name[NAME_MAX + 1]; time_t mt; } *v = NULL;
+    KlDirList list;
+    if (kl_dir_list(dir, ".kv", 1, &list, NULL, 0) != 0) return;
+    struct { char name[NAME_MAX + 1]; long long mt; } *v = NULL;
     int n = 0, cap = 0;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (strncmp(e->d_name, "pfx-", 4) != 0) continue;
+    for (size_t i = 0; i < list.count; i++) {
+        const char *name = list.names[i];
+        if (strncmp(name, "pfx-", 4) != 0) continue;
         char p[PATH_MAX];
-        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
-        struct stat st;
-        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (snprintf(p, sizeof p, "%s/%s", dir, name) >= (int)sizeof p) continue;
+        long long mt = 0;
+        if (kl_file_mtime(p, &mt) != 0) continue;
         if (n == cap) {
             int nc = cap ? cap * 2 : 16;
             void *nv = realloc(v, (size_t)nc * sizeof *v);
             if (!nv) break;
             v = nv; cap = nc;
         }
-        snprintf(v[n].name, sizeof v[n].name, "%s", e->d_name);
-        v[n].mt = st.st_mtime;
+        snprintf(v[n].name, sizeof v[n].name, "%s", name);
+        v[n].mt = mt;
         n++;
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     while (n > keep) {
         int oldest = 0;
         for (int i = 1; i < n; i++) if (v[i].mt < v[oldest].mt) oldest = i;
         char p[PATH_MAX];
         snprintf(p, sizeof p, "%s/%s", dir, v[oldest].name);
-        unlink(p);
+        kl_file_remove(p, NULL, 0);
         v[oldest] = v[--n];
     }
     free(v);
@@ -166,15 +153,14 @@ static int pfx_feed(Chat *c, const char *text, int *ids, int n, int *ptok) {
     const int dbg = getenv("KLLM_DBG_PREFIX") != NULL;
 
     int cached = 0;
-    struct stat st;
-    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+    if (kl_file_regular(path)) {
         RtSnap *s = rt_snapshot_load(rt, path);
         if (s) {
             int ml = rt_snapshot_match(s, ids, n);
             if (ml >= plen && rt_restore(rt, s) == 0) cached = ml;
             rt_snapshot_free(s);
         }
-        if (!cached) remove(path);   // stale or from another build
+        if (!cached) kl_file_remove(path, NULL, 0);   // stale or from another build
     }
     if (cached > 0) {
         if (rt_prefill(rt, ids + cached, n - cached)) return -1;

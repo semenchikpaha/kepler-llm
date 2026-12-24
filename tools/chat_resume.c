@@ -14,10 +14,7 @@
 #include <string.h>
 #include <time.h>
 #include <limits.h>
-#include <unistd.h>
 #include <errno.h>
-#include <dirent.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef KEPLER_VERSION
@@ -68,18 +65,17 @@ static int session_list(SessionEntry **out) {
     *out = NULL;
     char dir[PATH_MAX];
     if (slog_default_dir(dir, sizeof dir) != 0) return 0;
-    DIR *d = opendir(dir);
-    if (!d) return 0;
+    KlDirList list;
+    if (kl_dir_list(dir, NULL, 0, &list, NULL, 0) != 0) return 0;
     SessionEntry *v = NULL;
     int n = 0, cap = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (!slog_is_journal_name(e->d_name)) continue;
+    for (size_t li = 0; li < list.count; li++) {
+        const char *name = list.names[li];
+        if (!slog_is_journal_name(name)) continue;
         char path[PATH_MAX];
-        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path)
+        if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path)
             continue;
-        struct stat st;
-        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (!kl_file_regular(path)) continue;
         int msgs = 0;
         char *first = NULL;
         if (slog_peek(path, &msgs, &first) != 0 || msgs <= 0) { free(first); continue; }
@@ -93,7 +89,9 @@ static int session_list(SessionEntry **out) {
         SessionEntry *s = &v[n];
         memset(s, 0, sizeof *s);
         snprintf(s->path, sizeof s->path, "%s", path);
-        s->mtime = st.st_mtime;
+        long long mt = 0;
+        kl_file_mtime(path, &mt);
+        s->mtime = (time_t)mt;
         s->msgs = msgs;
         s->snap_mb = slog_snap_mb(path);
         SlogMeta jm;
@@ -109,7 +107,7 @@ static int session_list(SessionEntry **out) {
         free(first);
         n++;
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     if (n > 1) qsort(v, (size_t)n, sizeof *v, session_cmp);
     *out = v;
     return n;
@@ -143,28 +141,29 @@ static void sessions_prune(Chat *c, int days, int mb, int yes, int quiet) {
                                  "каталог журналов не найден"));
         return;
     }
-    DIR *d = opendir(dir);
-    if (!d) return;
+    KlDirList list;
+    if (kl_dir_list(dir, NULL, 0, &list, NULL, 0) != 0) return;
     const char *cur = c->log ? slog_path(c->log) : NULL;
     PruneEntry *v = NULL;
     int n = 0, cap = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (!slog_is_journal_name(e->d_name)) continue;
+    for (size_t li = 0; li < list.count; li++) {
+        const char *name = list.names[li];
+        if (!slog_is_journal_name(name)) continue;
         char path[PATH_MAX];
-        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >=
+        if (snprintf(path, sizeof path, "%s/%s", dir, name) >=
             (int)sizeof path) continue;
         if (cur && !strcmp(path, cur)) continue;
-        struct stat st;
-        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        long long bytes = st.st_size;
+        if (!kl_file_regular(path)) continue;
+        unsigned long long base_sz = 0;
+        if (kl_file_size(path, &base_sz) != 0) continue;
+        long long bytes = (long long)base_sz;
         static const char *const ext[] = { ".kv", ".meta" };
         for (int i = 0; i < 2; i++) {
             char x[PATH_MAX + 8];
-            struct stat xs;
+            unsigned long long xsz = 0;
             if (snprintf(x, sizeof x, "%s%s", path, ext[i]) < (int)sizeof x &&
-                stat(x, &xs) == 0 && S_ISREG(xs.st_mode))
-                bytes += xs.st_size;
+                kl_file_regular(x) && kl_file_size(x, &xsz) == 0)
+                bytes += (long long)xsz;
         }
         if (n == cap) {
             int nc = cap ? cap * 2 : 16;
@@ -174,12 +173,14 @@ static void sessions_prune(Chat *c, int days, int mb, int yes, int quiet) {
             cap = nc;
         }
         snprintf(v[n].path, sizeof v[n].path, "%s", path);
-        snprintf(v[n].name, sizeof v[n].name, "%s", e->d_name);
-        v[n].mtime = st.st_mtime;
+        snprintf(v[n].name, sizeof v[n].name, "%s", name);
+        long long mt = 0;
+        kl_file_mtime(path, &mt);
+        v[n].mtime = (time_t)mt;
         v[n].bytes = bytes;
         n++;
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     if (n > 0) qsort(v, (size_t)n, sizeof *v, prune_cmp);
     unsigned char *del = n > 0 ? calloc((size_t)n, 1) : NULL;
     if (n > 0 && !del) { free(v); return; }
@@ -628,8 +629,7 @@ int resume_find_path(const char *arg, char *out, size_t cap) {
         return ok;
     }
     free(v);
-    struct stat st;
-    if (stat(arg, &st) == 0) {
+    if (kl_file_exists(arg)) {
         snprintf(out, cap, "%s", arg);
         return 1;
     }
@@ -659,8 +659,7 @@ int resume_session_ex(Chat *c, char *arg, int quiet) {
         }
         snprintf(path, sizeof path, "%s", v[idx - 1].path);
     } else {
-        struct stat st;
-        if (stat(arg, &st) == 0) {
+        if (kl_file_exists(arg)) {
             snprintf(path, sizeof path, "%s", arg);
         } else {
             char dir[PATH_MAX];
@@ -896,9 +895,9 @@ int resume_session(Chat *c, char *arg) { return resume_session_ex(c, arg, 0); }
 
 long long session_journal_size(Chat *c) {
     const char *p = c && c->log ? slog_path(c->log) : NULL;
-    struct stat st;
-    if (!p || !*p || stat(p, &st) != 0) return -1;
-    return (long long)st.st_size;
+    unsigned long long sz = 0;
+    if (!p || !*p || kl_file_size(p, &sz) != 0) return -1;
+    return (long long)sz;
 }
 
 // Undo a parked turn: truncate the journal back to `size` and rebuild the
@@ -908,7 +907,7 @@ int session_rollback(Chat *c, const char *path, long long size) {
     chat_lock();
     if (c->log) { slog_close(c->log); c->log = NULL; }
     chat_unlock();
-    if (truncate(path, (off_t)size) != 0) return -1;
+    if (kl_file_truncate(path, (unsigned long long)size) != 0) return -1;
     ctx_clear(c);
     char arg[PATH_MAX];
     if (snprintf(arg, sizeof arg, "%s", path) >= (int)sizeof arg) return -1;

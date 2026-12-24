@@ -5,10 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <dirent.h>
 #include <limits.h>
-#include <sys/stat.h>
 
 // ---- settings panel --------------------------------------------------------
 // A floating list drawn over the bottom rows (the transcript above stays
@@ -283,22 +280,23 @@ static int cmp_pick(const void *a, const void *b) {
 static int pick_scan(const char *dir, const char *current) {
     g_pick_n = 0;
     if (dir && *dir) {
-        DIR *d = opendir(dir);
-        if (d) {
-            struct dirent *e;
-            while ((e = readdir(d)) && g_pick_n < MAX_PICK_MODELS) {
-                size_t n = strlen(e->d_name);
-                if (n < 6 || strcmp(e->d_name + n - 5, ".gguf")) continue;
+        KlDirList list;
+        if (kl_dir_list(dir, ".gguf", 1, &list, NULL, 0) == 0) {
+            for (size_t i = 0; i < list.count && g_pick_n < MAX_PICK_MODELS; i++) {
+                const char *name = list.names[i];
+                size_t n = strlen(name);
+                if (n < 6) continue;
                 PickModel *m = &g_pick[g_pick_n];
                 memset(m, 0, sizeof *m);
-                snprintf(m->name, sizeof m->name, "%s", e->d_name);
+                snprintf(m->name, sizeof m->name, "%s", name);
                 m->name[n - 5] = 0;
-                snprintf(m->path, sizeof m->path, "%s/%s", dir, e->d_name);
-                struct stat st;
-                m->size = stat(m->path, &st) == 0 ? (unsigned long long)st.st_size : 0;
+                snprintf(m->path, sizeof m->path, "%s/%s", dir, name);
+                unsigned long long sz = 0;
+                kl_file_size(m->path, &sz);
+                m->size = sz;
                 g_pick_n++;
             }
-            closedir(d);
+            kl_dir_list_free(&list);
         }
     }
     qsort(g_pick, (size_t)g_pick_n, sizeof g_pick[0], cmp_pick);
@@ -353,8 +351,9 @@ static int pick_scan(const char *dir, const char *current) {
                 char *dot = strrchr(g_pick[0].name, '.');
                 if (dot && dot != g_pick[0].name) *dot = 0;
             }
-            struct stat st;
-            g_pick[0].size = stat(current, &st) == 0 ? (unsigned long long)st.st_size : 0;
+            unsigned long long sz = 0;
+            kl_file_size(current, &sz);
+            g_pick[0].size = sz;
             g_pick_n++;
         }
     }
@@ -500,7 +499,7 @@ int model_picker_startup(const char *dir, const char *current,
                 dir && *dir ? dir : "~/models");
         return 0;
     }
-    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 0;
+    if (!kl_term_is_tty(KL_STDIO_IN) || !kl_term_is_tty(KL_STDIO_OUT)) return 0;
     term_raw();
     atexit(term_restore);
     g_cui = cui_new();
