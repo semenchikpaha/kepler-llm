@@ -944,6 +944,15 @@ int kl_file_truncate(const char *path, unsigned long long size) {
 #endif
 }
 
+int kl_file_rename(const char *from, const char *to) {
+    if (!from || !*from || !to || !*to) return -1;
+#if defined(_WIN32)
+    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+#else
+    return rename(from, to) == 0 ? 0 : -1;
+#endif
+}
+
 int kl_file_remove(const char *path, char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (!path || !*path) {

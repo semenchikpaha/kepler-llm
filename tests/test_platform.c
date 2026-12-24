@@ -89,6 +89,18 @@ int main(void) {
                   kl_file_size(fpath, &fsz) == 0 && fsz == 5 &&
                   kl_file_truncate("/definitely/no/such/file", 1) == -1,
                   "file truncate resizes an existing file");
+            char rpath[768];
+            int rbuilt = snprintf(rpath, sizeof rpath,
+                                  "%s/kepler-file-seam-renamed.tmp", tdir) > 0;
+            check(rbuilt && kl_file_rename(fpath, rpath) == 0 &&
+                  kl_file_exists(fpath) == 0 && kl_file_exists(rpath) == 1 &&
+                  kl_file_rename("", rpath) == -1 &&
+                  kl_file_rename(fpath, "") == -1,
+                  "file rename moves a file and rejects empty names");
+            if (rbuilt) {
+                kl_file_remove(rpath, NULL, 0);
+                kl_file_remove(fpath, NULL, 0);
+            }
             check(kl_file_remove(fpath, ferr, sizeof ferr) == 0 &&
                   kl_file_exists(fpath) == 0,
                   "file remove deletes the file");

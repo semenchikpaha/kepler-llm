@@ -93,6 +93,8 @@ int  kl_file_regular_nofollow(const char *path);
 int  kl_file_size(const char *path, unsigned long long *out);
 int  kl_file_mtime(const char *path, long long *out);
 int  kl_file_remove(const char *path, char *err, size_t cap);
+// Rename/replace `from` with `to` on the same filesystem. Returns 0 or -1.
+int  kl_file_rename(const char *from, const char *to);
 // Truncate an existing file to `size` bytes (grow/keep/extend accepted).
 int  kl_file_truncate(const char *path, unsigned long long size);
 // Create an empty, uniquely named file under the platform temp directory.
