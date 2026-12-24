@@ -131,7 +131,7 @@ static void child_registry_remove(const char *model) {
     if (!g_runs[0] || !model || !*model) return;
     char path[1200];
     run_file_of(model, path, sizeof path);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
 }
 
 static void handle_signal(int s) { (void)s; g_done = 1; }
@@ -373,7 +373,7 @@ static int resolve_model(const char *want, char *out, size_t cap) {
         goto done;
     }
     if (def[0]) {
-        if (access(def, R_OK) == 0) { snprintf(out, cap, "%s", def); rc = 0; goto done; }
+        if (kl_file_readable(def)) { snprintf(out, cap, "%s", def); rc = 0; goto done; }
         for (int i = 0; i < g_nent; i++)
             if (!strcmp(g_ent[i].name, def)) {
                 rc = path_under_model_dir(g_ent[i].path, out, cap);
@@ -1113,7 +1113,7 @@ static void status_json(KlSocket fd) {
         "\"workers\":%d,\"pool_workers\":%d,"
         "\"worker_pids\":[%s],\"worker_ports\":[%s],\"worker_active\":[%s],"
         "\"resident_models\":%d,\"max_models\":%d,\"models\":[",
-        (int)getpid(), g_kc.port, hj, st, mj, pj, mdj, dj, dnj,
+        (int)kl_process_id(), g_kc.port, hj, st, mj, pj, mdj, dj, dnj,
         g_kc.ctx, g_idle, exp, loaded, elapsed, s.last_load_ms, s.active,
         s.child, s.port, s.nworkers, g_want_workers, wpids, wports, wact,
         s.resident, g_max_models);
@@ -1284,7 +1284,7 @@ static void write_registry(void) {
     if (!g_reg[0]) return;
     FILE *f = fopen(g_reg, "w");
     if (!f) return;
-    fprintf(f, "pid=%d\nhost=%s\nport=%d\nstarted=%lld\n", (int)getpid(), g_host, g_kc.port,
+    fprintf(f, "pid=%d\nhost=%s\nport=%d\nstarted=%lld\n", (int)kl_process_id(), g_host, g_kc.port,
             (long long)time(NULL));
     fclose(f);
 }
@@ -1634,7 +1634,7 @@ int main(int argc, char **argv) {
     }
 
     sd_notify_send("STOPPING=1", NULL, 0);
-    if (g_reg[0]) unlink(g_reg);
+    if (g_reg[0]) kl_file_remove(g_reg, NULL, 0);
     kl_socket_close(g_srv);
     __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_ctl_mtx);
