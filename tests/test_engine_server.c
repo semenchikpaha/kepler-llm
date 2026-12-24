@@ -10,12 +10,12 @@
 #include "gpu.h"
 #include "gpu_pool.h"
 #include "kl_platform.h"
+#include "test_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
 static int fails;
 
@@ -126,8 +126,10 @@ int main(int argc, char **argv) {
     const char *worker = argc > 2 ? argv[2] : "tools/engine_worker";
     if (!model || !*model) return 2;
 
-    char path[256];
-    snprintf(path, sizeof path, "/tmp/kllm_server_%ld.sock", (long)getpid());
+    char *sockdir = test_mkdtemp("kllm-server");
+    if (!sockdir) { printf("FAIL temp dir\n"); return 1; }
+    char path[1024];
+    snprintf(path, sizeof path, "%s/main.sock", sockdir);
     int nrep = 2;
     const char *er = getenv("KLLM_TEST_REPLICAS");
     if (er && *er) nrep = atoi(er);
@@ -156,7 +158,12 @@ int main(int argc, char **argv) {
         srv = engine_server_start(&cfg, err, sizeof err);
     }
     check(srv != NULL, "start the engine server");
-    if (!srv) { printf("start failed: %s\n", err); return 1; }
+    if (!srv) {
+        printf("start failed: %s\n", err);
+        test_rmtree(sockdir);
+        free(sockdir);
+        return 1;
+    }
     int ngpu = engine_server_gpu_count(srv);
     printf("     workers: %d, socket %s, gpus: %d, leased: %lld MB\n",
            engine_server_worker_count(srv), engine_server_socket_path(srv),
@@ -287,8 +294,8 @@ int main(int argc, char **argv) {
     if (ngpu >= 1) {
         // A replica that cannot be placed in any card's budget is refused by
         // the ledger before spawning.
-        char bpath[256];
-        snprintf(bpath, sizeof bpath, "/tmp/kllm_server_budget_%ld.sock", (long)getpid());
+        char bpath[1024];
+        snprintf(bpath, sizeof bpath, "%s/budget.sock", sockdir);
         EngineServerConfig bc = cfg;
         bc.socket_path = bpath;
         bc.n_workers = 1;
@@ -314,9 +321,8 @@ int main(int argc, char **argv) {
                 need = pd.usable_mb - 10;
             gpu_pool_destroy(tp);
             if (need > 0) {
-                char rpath[256];
-                snprintf(rpath, sizeof rpath,
-                         "/tmp/kllm_server_rollback_%ld.sock", (long)getpid());
+                char rpath[1024];
+                snprintf(rpath, sizeof rpath, "%s/rollback.sock", sockdir);
                 EngineServerConfig rc = cfg;
                 rc.socket_path = rpath;
                 rc.n_workers = 2;
@@ -326,7 +332,7 @@ int main(int argc, char **argv) {
                 EngineServer *rs = engine_server_start(&rc, rerr, sizeof rerr);
                 check(rs == NULL && strstr(rerr, "worker 1 lease") != NULL &&
                       strstr(rerr, "MB") != NULL &&
-                      access(rpath, F_OK) != 0,
+                      !kl_file_exists(rpath),
                       "second replica over budget rolls back worker and socket");
                 if (rs) engine_server_stop(rs);
             }
@@ -335,8 +341,8 @@ int main(int argc, char **argv) {
         // Layer-split group worker: two virtual slots on card 0 (as in
         // KLLM_DEVICES=0,0) are leased atomically and produce the same
         // deterministic continuation as the resident replicas.
-        char gpath[256];
-        snprintf(gpath, sizeof gpath, "/tmp/kllm_server_group_%ld.sock", (long)getpid());
+        char gpath[1024];
+        snprintf(gpath, sizeof gpath, "%s/group.sock", sockdir);
         EngineServerConfig gc = cfg;
         gc.socket_path = gpath;
         gc.n_workers = 1;
@@ -390,6 +396,8 @@ int main(int argc, char **argv) {
             check(engine_server_stop(gs) == 0, "group server stops cleanly");
         }
     }
+    test_rmtree(sockdir);
+    free(sockdir);
     printf(fails ? "test_engine_server: %d FAILED\n"
                  : "test_engine_server: all checks passed\n", fails);
     return fails ? 1 : 0;
