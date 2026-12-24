@@ -120,12 +120,20 @@ capabilities, а не на россыпь проверок `sm` по коду.
   потоки, процессы и сокеты. Публичные контракты не используют POSIX-типы.
   Шов — `include/kl_platform.h` (`kl_platform_name`,
   `kl_platform_app_dir`, `kl_platform_tmp_dir`, `kl_platform_self_exe`,
-  правила абсолютных путей и разделителя списка, `kl_dir_list` (сортированный
+  `kl_platform_cwd`, `kl_path_find_exe`, правила абсолютных путей и
+  разделителя списка, `kl_dir_list` (сортированный
   обход каталога с фильтром суффикса и regular-only), `kl_process_run_capture`
-  (argv без shell, env-override/unset, захват вывода, таймаут),
+  (argv без shell, env-override/unset, захват вывода с tail/санитизацией и
+  отдельным stderr, stdin, `discard_stderr`/`inherit_stdio`, группа
+  процессов, отмена и таймаут), `kl_process_spawn_detached` (фоновый
+  отсоединённый процесс с логом и наследуемым fd), `kl_process_exec_replace`
+  (замена образа процесса / запуск с ожиданием на Windows),
+  `kl_process_start`/`kl_process_try_wait`/`kl_process_wait_pid`
+  (управляемый дочерний процесс с наследуемым stdio), `kl_process_id`,
+  `kl_process_exists`/`kl_process_terminate`,
   `kl_child_spawn_socket`/`kl_child_poll`/`wait`/`terminate` (долгоживущий
   дочерний процесс с socketpair и endpoint'ом в fd 3 / унаследованном
-  handle), `kl_process_id`, `kl_socket_tcp_connect` (TCP с таймаутом и
+  handle), `kl_socket_tcp_connect` (TCP с таймаутом и
   резолвом имени), `kl_socket_local_connect/listen/accept`,
   `kl_socket_poll/read/write/shutdown/set_timeout/close` (локальный и TCP
   потоковый транспорт), `kl_thread_start`/`kl_thread_join`/`kl_thread_detach`/
