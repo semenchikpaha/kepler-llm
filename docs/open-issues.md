@@ -117,7 +117,7 @@
   собирает и линкует `build/mingw/{kepler,chat,serve,engine_worker}.exe`,
   а `make mingw-test-build` — объединённый `build/mingw/tests/testsuite.exe`.
   В CI джоба `windows-mingw` после кросс-сборки ставит Wine/Xvfb и
-  прогоняет smoke из 55 переносимых тестов (ядра, форматы, конфиги,
+  прогоняет smoke из 59 переносимых тестов (ядра, форматы, конфиги,
   пайплайны, чат/сессии, сэмплер, TTS/VAD и платформенный шов);
   `test_platform` проходит полностью — process-тесты используют
   self-helper вместо `/bin/sh`, а путь локального сокета (AF_UNIX) под
@@ -136,7 +136,7 @@
      `kepler serve`/`chat`; при необходимости вернуть Windows-реализации
      POSIX-only обвязок (AF_UNIX-локальные сокеты и т. п.) вместо `SKIP`.
   3. Добавить в CI полный прогон Windows-fast-набора и smoke-теста
-     продуктивных `.exe` под Wine (сейчас `windows-mingw` запускает 55
+     продуктивных `.exe` под Wine (сейчас `windows-mingw` запускает 59
      тестовых бинарников и ещё не запускает `kepler.exe`).
   4. Явно отключить или адаптировать Linux-only инструменты (рабочий стол,
      `/proc`, сигналы, termios/raw TTY, голосовые устройства), чтобы
