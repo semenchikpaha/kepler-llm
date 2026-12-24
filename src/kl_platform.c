@@ -835,6 +835,67 @@ int kl_socket_tcp_connect(KlSocket *out, const char *host, int port,
     return -1;
 }
 
+int kl_socket_tcp_listen(KlSocket *out, const char *host, int port,
+                         int backlog, int *bound_port, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (bound_port) *bound_port = 0;
+    if (!out || !host || !host[0] || port < 0 || port > 65535) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid listen arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    if (socket_ensure_init(err, cap)) return -1;
+    char portstr[16];
+    snprintf(portstr, sizeof portstr, "%d", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, portstr, &hints, &res);
+    if (gai != 0) {
+        if (err && cap)
+            snprintf(err, cap, "resolve %s: %s", host, gai_strerrorA(gai));
+        return -1;
+    }
+    int last_err = 0;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s == INVALID_SOCKET) {
+            last_err = WSAGetLastError();
+            continue;
+        }
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one,
+                   sizeof one);
+        if (bind(s, ai->ai_addr, (int)ai->ai_addrlen) != 0 ||
+            listen(s, backlog > 0 ? backlog : 16) != 0) {
+            last_err = WSAGetLastError();
+            closesocket(s);
+            continue;
+        }
+        if (bound_port) {
+            struct sockaddr_storage ss;
+            int slen = (int)sizeof ss;
+            memset(&ss, 0, sizeof ss);
+            if (getsockname(s, (struct sockaddr *)&ss, &slen) == 0) {
+                if (ss.ss_family == AF_INET)
+                    *bound_port = ntohs(((struct sockaddr_in *)&ss)->sin_port);
+                else if (ss.ss_family == AF_INET6)
+                    *bound_port = ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+            }
+        }
+        freeaddrinfo(res);
+        *out = (KlSocket)s;
+        return 0;
+    }
+    freeaddrinfo(res);
+    if (err && cap)
+        snprintf(err, cap, "listen %s:%d failed: %d", host, port, last_err);
+    return -1;
+}
+
 int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
                             char *err, size_t cap) {
     if (err && cap) err[0] = 0;
@@ -1135,6 +1196,68 @@ int kl_socket_tcp_connect(KlSocket *out, const char *host, int port,
     if (err && cap)
         snprintf(err, cap, "connect %s:%d: %s", host, port,
                  strerror(last_err ? last_err : ECONNREFUSED));
+    return -1;
+}
+
+int kl_socket_tcp_listen(KlSocket *out, const char *host, int port,
+                         int backlog, int *bound_port, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (bound_port) *bound_port = 0;
+    if (!out || !host || !host[0] || port < 0 || port > 65535) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid listen arguments");
+        return -1;
+    }
+    *out = KL_SOCKET_INVALID;
+    char portstr[16];
+    snprintf(portstr, sizeof portstr, "%d", port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, portstr, &hints, &res);
+    if (gai != 0) {
+        if (err && cap)
+            snprintf(err, cap, "resolve %s: %s", host, gai_strerror(gai));
+        return -1;
+    }
+    int last_err = 0;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) {
+            last_err = errno;
+            continue;
+        }
+        int fdfl = fcntl(fd, F_GETFD, 0);
+        if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) != 0 ||
+            listen(fd, backlog > 0 ? backlog : 16) != 0) {
+            last_err = errno;
+            close(fd);
+            continue;
+        }
+        if (bound_port) {
+            struct sockaddr_storage ss;
+            socklen_t slen = sizeof ss;
+            memset(&ss, 0, sizeof ss);
+            if (getsockname(fd, (struct sockaddr *)&ss, &slen) == 0) {
+                if (ss.ss_family == AF_INET)
+                    *bound_port = ntohs(((struct sockaddr_in *)&ss)->sin_port);
+                else if (ss.ss_family == AF_INET6)
+                    *bound_port = ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+            }
+        }
+        freeaddrinfo(res);
+        *out = (KlSocket)fd;
+        return 0;
+    }
+    freeaddrinfo(res);
+    if (err && cap)
+        snprintf(err, cap, "listen %s:%d: %s", host, port,
+                 strerror(last_err ? last_err : EADDRINUSE));
     return -1;
 }
 

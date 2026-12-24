@@ -850,6 +850,45 @@ int main(void) {
     }
 #endif
 
+    // TCP listen seam: ephemeral parameter binding, accept/connect roundtrip
+    // and concrete errors for bad arguments.
+    {
+        KlSocket ls = KL_SOCKET_INVALID, cs = KL_SOCKET_INVALID;
+        KlSocket as = KL_SOCKET_INVALID;
+        char terr[256] = "";
+        int bport = 0;
+        int rc = kl_socket_tcp_listen(&ls, "127.0.0.1", 0, 4, &bport, terr,
+                                      sizeof terr);
+        check(rc == 0 && ls != KL_SOCKET_INVALID && bport > 0,
+              "TCP listen binds an ephemeral loopback port");
+        if (rc == 0) {
+            rc = kl_socket_tcp_connect(&cs, "127.0.0.1", bport, 1000, terr,
+                                       sizeof terr);
+            check(rc == 0 && cs != KL_SOCKET_INVALID,
+                  "TCP connect reaches the seam listener");
+            check(kl_socket_accept(ls, &as, terr, sizeof terr) == 0 &&
+                  as != KL_SOCKET_INVALID,
+                  "TCP listen seam accepts a connection");
+            if (cs != KL_SOCKET_INVALID && as != KL_SOCKET_INVALID) {
+                check(kl_socket_write(cs, "http", 4, terr, sizeof terr) == 4,
+                      "TCP listener I/O write succeeds");
+                char tb[8] = "";
+                check(kl_socket_read(as, tb, sizeof tb, terr, sizeof terr) == 4 &&
+                      !memcmp(tb, "http", 4),
+                      "TCP listener I/O read succeeds");
+            }
+            kl_socket_close(cs); kl_socket_close(as); kl_socket_close(ls);
+        }
+        terr[0] = 0;
+        check(kl_socket_tcp_listen(NULL, "127.0.0.1", 0, 4, NULL, terr,
+                                   sizeof terr) == -1 && terr[0] &&
+              kl_socket_tcp_listen(&ls, "", 0, 4, NULL, terr,
+                                   sizeof terr) == -1 &&
+              kl_socket_tcp_listen(&ls, "127.0.0.1", 70000, 4, NULL, terr,
+                                   sizeof terr) == -1,
+              "TCP listen rejects bad arguments");
+    }
+
     // Stream-socket seam: stale-path cleanup, listen/accept/connect, I/O and
     // concrete errors for a missing endpoint or an overlong path.
     {
