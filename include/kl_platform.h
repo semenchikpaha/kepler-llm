@@ -591,6 +591,9 @@ KlMutex *kl_mutex_new(void);
 KlMutex *kl_mutex_new_recursive(void);
 void kl_mutex_free(KlMutex *m);
 void kl_mutex_lock(KlMutex *m);
+// Non-blocking acquire: returns 1 when acquired and 0 when already held, or
+// 0 for a NULL mutex. Release a successful acquire with kl_mutex_unlock.
+int  kl_mutex_trylock(KlMutex *m);
 void kl_mutex_unlock(KlMutex *m);
 
 KlCond *kl_cond_new(void);

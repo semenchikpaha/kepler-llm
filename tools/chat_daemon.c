@@ -16,7 +16,6 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -67,8 +66,8 @@ typedef struct AskJob {
     int max_steps;       // -1 = keep current, else override for this turn
     int speak;           // -1 = daemon default, 0 = silent, 1 = speak
     int has_reply;       // connection job: wait for completion + reply
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+    KlMutex *mu;
+    KlCond *cv;
     int done;
     char *reply;
     struct AskJob *next;
@@ -88,14 +87,14 @@ typedef struct Daemon {
     time_t started;
 
     // serialized ask queue
-    pthread_mutex_t q_mu;
-    pthread_cond_t q_cv;
+    KlMutex *q_mu;
+    KlCond *q_cv;
     AskJob *q_head, *q_tail;
     int q_len;
 
     // shared observable state
-    pthread_mutex_t state_mu;
-    pthread_cond_t state_cv;
+    KlMutex *state_mu;
+    KlCond *state_cv;
     int busy, turn_active, listening;
     int active_conns;
     long long requests, turns;
@@ -103,17 +102,17 @@ typedef struct Daemon {
     char *last_answer;
 
     // voice capture
-    pthread_mutex_t voice_ctl_mu;
-    pthread_mutex_t voice_mu;
-    pthread_t voice_thr;
+    KlMutex *voice_ctl_mu;
+    KlMutex *voice_mu;
+    KlThread *voice_thr;
     int voice_started, voice_on, voice_stop;
 
     // watchdog thread
-    pthread_t notify_thr;
+    KlThread *notify_thr;
     int notify_started;
     long long hb_ms;
-    pthread_mutex_t notify_mu;
-    pthread_cond_t notify_cv;
+    KlMutex *notify_mu;
+    KlCond *notify_cv;
 } Daemon;
 
 static volatile sig_atomic_t g_chatd_stop;
@@ -180,8 +179,15 @@ static AskJob *askjob_new(const char *text, int mode, int max_steps,
     if (!j) return NULL;
     j->text = strdup(text ? text : "");
     if (!j->text) { free(j); return NULL; }
-    pthread_mutex_init(&j->mu, NULL);
-    pthread_cond_init(&j->cv, NULL);
+    j->mu = kl_mutex_new();
+    j->cv = kl_cond_new();
+    if (!j->mu || !j->cv) {
+        kl_mutex_free(j->mu);
+        kl_cond_free(j->cv);
+        free(j->text);
+        free(j);
+        return NULL;
+    }
     j->mode = mode;
     j->max_steps = max_steps;
     j->speak = speak;
@@ -193,32 +199,32 @@ static void askjob_free(AskJob *j) {
     if (!j) return;
     free(j->text);
     free(j->reply);
-    pthread_mutex_destroy(&j->mu);
-    pthread_cond_destroy(&j->cv);
+    kl_mutex_free(j->mu);
+    kl_cond_free(j->cv);
     free(j);
 }
 
 static int ask_enqueue(Daemon *d, AskJob *job) {
-    pthread_mutex_lock(&d->q_mu);
-    if (g_chatd_stop) { pthread_mutex_unlock(&d->q_mu); return -1; }
-    if (d->q_len >= 64) { pthread_mutex_unlock(&d->q_mu); return -2; }
+    kl_mutex_lock(d->q_mu);
+    if (g_chatd_stop) { kl_mutex_unlock(d->q_mu); return -1; }
+    if (d->q_len >= 64) { kl_mutex_unlock(d->q_mu); return -2; }
     job->next = NULL;
     if (d->q_tail) d->q_tail->next = job;
     else d->q_head = job;
     d->q_tail = job;
     d->q_len++;
-    pthread_cond_signal(&d->q_cv);
-    pthread_mutex_unlock(&d->q_mu);
+    kl_cond_broadcast(d->q_cv);
+    kl_mutex_unlock(d->q_mu);
     return 0;
 }
 
 static void job_finish(AskJob *job, char *reply) {
     if (job->has_reply) {
-        pthread_mutex_lock(&job->mu);
+        kl_mutex_lock(job->mu);
         job->reply = reply;
         job->done = 1;
-        pthread_cond_signal(&job->cv);
-        pthread_mutex_unlock(&job->mu);
+        kl_cond_broadcast(job->cv);
+        kl_mutex_unlock(job->mu);
     } else {
         free(reply);
         askjob_free(job);
@@ -240,9 +246,9 @@ static char *build_ask_reply(Daemon *d, AskJob *job, HeadlessTurn *ht,
     KlBuf b = {0};
     if (failed) {
         const char *err = ht->error && *ht->error ? ht->error : "agent turn failed";
-        pthread_mutex_lock(&d->state_mu);
+        kl_mutex_lock(d->state_mu);
         snprintf(d->last_error, sizeof d->last_error, "%s", err);
-        pthread_mutex_unlock(&d->state_mu);
+        kl_mutex_unlock(d->state_mu);
         if (kl_buf_s(&b, "{\"ok\":false,\"error\":") || kl_json_quote(&b, err) ||
             kl_buf_s(&b, "}")) {
             kl_buf_free(&b);
@@ -275,11 +281,11 @@ static char *build_ask_reply(Daemon *d, AskJob *job, HeadlessTurn *ht,
         kl_json_quote(&b, d->journal) || kl_buf_s(&b, "}"))
         goto oom;
 
-    pthread_mutex_lock(&d->state_mu);
+    kl_mutex_lock(d->state_mu);
     d->last_error[0] = 0;
     free(d->last_answer);
     d->last_answer = strdup(ans);
-    pthread_mutex_unlock(&d->state_mu);
+    kl_mutex_unlock(d->state_mu);
 
     int do_speak = job->speak > 0 ? 1
                  : job->speak == 0 ? 0
@@ -322,9 +328,9 @@ static char *daemon_run_job(Daemon *d, AskJob *job) {
     if (mode_changed) daemon_set_mode(c, old_mode);
     c->max_steps = old_max;
 
-    pthread_mutex_lock(&d->state_mu);
+    kl_mutex_lock(d->state_mu);
     d->turns++;
-    pthread_mutex_unlock(&d->state_mu);
+    kl_mutex_unlock(d->state_mu);
 
     return reply;
 }
@@ -332,36 +338,36 @@ static char *daemon_run_job(Daemon *d, AskJob *job) {
 static void *turn_thread(void *arg) {
     Daemon *d = arg;
     for (;;) {
-        pthread_mutex_lock(&d->q_mu);
+        kl_mutex_lock(d->q_mu);
         while (!d->q_head && !g_chatd_stop)
-            pthread_cond_wait(&d->q_cv, &d->q_mu);
+            kl_cond_wait(d->q_cv, d->q_mu);
         if (!d->q_head) {
-            pthread_mutex_unlock(&d->q_mu);
+            kl_mutex_unlock(d->q_mu);
             break;
         }
         AskJob *job = d->q_head;
         d->q_head = job->next;
         if (!d->q_head) d->q_tail = NULL;
         d->q_len--;
-        pthread_mutex_unlock(&d->q_mu);
+        kl_mutex_unlock(d->q_mu);
 
         if (g_chatd_stop) {
             job_finish(job, reply_error("chatd is stopping"));
             continue;
         }
-        pthread_mutex_lock(&d->state_mu);
+        kl_mutex_lock(d->state_mu);
         d->busy = 1;
         d->turn_active = 1;
         g_intr = 0;                 // a stale stop must not kill the new turn
-        pthread_mutex_unlock(&d->state_mu);
+        kl_mutex_unlock(d->state_mu);
 
         char *reply = daemon_run_job(d, job);
 
-        pthread_mutex_lock(&d->state_mu);
+        kl_mutex_lock(d->state_mu);
         d->busy = 0;
         d->turn_active = 0;
         g_intr = 0;
-        pthread_mutex_unlock(&d->state_mu);
+        kl_mutex_unlock(d->state_mu);
 
         job_finish(job, reply);
     }
@@ -372,18 +378,18 @@ static void *turn_thread(void *arg) {
 
 static int voice_stop_requested(Daemon *d) {
     if (g_chatd_stop) return 1;
-    pthread_mutex_lock(&d->voice_mu);
+    kl_mutex_lock(d->voice_mu);
     int s = d->voice_stop;
-    pthread_mutex_unlock(&d->voice_mu);
+    kl_mutex_unlock(d->voice_mu);
     return s;
 }
 
 static int voice_idle_stop(void *ctx) {
     Daemon *d = ctx;
     if (voice_stop_requested(d)) return 1;
-    pthread_mutex_lock(&d->state_mu);
+    kl_mutex_lock(d->state_mu);
     int busy = d->busy;
-    pthread_mutex_unlock(&d->state_mu);
+    kl_mutex_unlock(d->state_mu);
     return busy || chat_speak_busy();
 }
 
@@ -393,9 +399,9 @@ static int voice_barge_stop(void *ctx) {
     VoiceBarge *b = ctx;
     if (voice_stop_requested(b->d)) return 1;
     if (b->woken) return 0;
-    pthread_mutex_lock(&b->d->state_mu);
+    kl_mutex_lock(b->d->state_mu);
     int busy = b->d->busy;
-    pthread_mutex_unlock(&b->d->state_mu);
+    kl_mutex_unlock(b->d->state_mu);
     return busy || !chat_speak_busy();
 }
 
@@ -407,15 +413,15 @@ static void voice_barge_wake(void *ctx) {
 }
 
 static void voice_snapshot_cfg(Daemon *d, ChatConfig *cfg) {
-    pthread_mutex_lock(&d->voice_mu);
+    kl_mutex_lock(d->voice_mu);
     memcpy(cfg, &d->c->cfg, sizeof *cfg);
-    pthread_mutex_unlock(&d->voice_mu);
+    kl_mutex_unlock(d->voice_mu);
 }
 
 static void voice_set_listening(Daemon *d, int v) {
-    pthread_mutex_lock(&d->state_mu);
+    kl_mutex_lock(d->state_mu);
     d->listening = v;
-    pthread_mutex_unlock(&d->state_mu);
+    kl_mutex_unlock(d->state_mu);
 }
 
 static void *voice_thread_fn(void *arg) {
@@ -424,9 +430,9 @@ static void *voice_thread_fn(void *arg) {
     for (;;) {
         if (voice_stop_requested(d)) break;
 
-        pthread_mutex_lock(&d->state_mu);
+        kl_mutex_lock(d->state_mu);
         int busy = d->busy;
-        pthread_mutex_unlock(&d->state_mu);
+        kl_mutex_unlock(d->state_mu);
         int speaking = chat_speak_busy();
         if (busy) {
             kl_sleep_ms(100);
@@ -453,10 +459,10 @@ static void *voice_thread_fn(void *arg) {
             int still = !b.woken && !busy && chat_speak_busy();
             if (failed && !b.woken && !still) { free(heard); continue; }
             if (failed) {
-                pthread_mutex_lock(&d->state_mu);
+                kl_mutex_lock(d->state_mu);
                 snprintf(d->last_error, sizeof d->last_error,
                          "microphone unavailable during playback");
-                pthread_mutex_unlock(&d->state_mu);
+                kl_mutex_unlock(d->state_mu);
                 free(heard);
                 continue;
             }
@@ -481,13 +487,13 @@ static void *voice_thread_fn(void *arg) {
         voice_set_listening(d, 0);
         if (voice_stop_requested(d)) { free(heard); break; }
         if (failed) {
-            pthread_mutex_lock(&d->state_mu);
+            kl_mutex_lock(d->state_mu);
             snprintf(d->last_error, sizeof d->last_error,
                      "microphone or recogniser unavailable");
-            pthread_mutex_unlock(&d->state_mu);
-            pthread_mutex_lock(&d->voice_mu);
+            kl_mutex_unlock(d->state_mu);
+            kl_mutex_lock(d->voice_mu);
             d->voice_on = 0;
-            pthread_mutex_unlock(&d->voice_mu);
+            kl_mutex_unlock(d->voice_mu);
             fprintf(stderr, "chatd: voice capture unavailable; microphone/ASR "
                             "disabled\n");
             fflush(stderr);
@@ -513,18 +519,18 @@ static void *voice_thread_fn(void *arg) {
         }
         if (cmd == 3) {
             free(request);
-            pthread_mutex_lock(&d->state_mu);
+            kl_mutex_lock(d->state_mu);
             char *ans = d->last_answer ? strdup(d->last_answer) : NULL;
-            pthread_mutex_unlock(&d->state_mu);
+            kl_mutex_unlock(d->state_mu);
             if (ans && *ans) chat_speak_play(&cfg, ans);
             free(ans);
             continue;
         }
         if (cmd == 4) {
             free(request);
-            pthread_mutex_lock(&d->voice_mu);
+            kl_mutex_lock(d->voice_mu);
             c->cfg.hands_free = 1;
-            pthread_mutex_unlock(&d->voice_mu);
+            kl_mutex_unlock(d->voice_mu);
             continue;
         }
         AskJob *job = askjob_new(request, -1, -1, -1, 0);
@@ -536,36 +542,42 @@ static void *voice_thread_fn(void *arg) {
 }
 
 static void voice_disable(Daemon *d) {
-    pthread_mutex_lock(&d->voice_ctl_mu);
-    pthread_t th;
-    pthread_mutex_lock(&d->voice_mu);
+    kl_mutex_lock(d->voice_ctl_mu);
+    KlThread *th = NULL;
+    kl_mutex_lock(d->voice_mu);
     d->voice_stop = 1;
     int have = d->voice_started != 0;
-    if (have) { th = d->voice_thr; d->voice_started = 0; }
+    if (have) { th = d->voice_thr; d->voice_started = 0; d->voice_thr = NULL; }
     d->voice_on = 0;
     d->c->cfg.hands_free = 0;
-    pthread_mutex_unlock(&d->voice_mu);
-    if (have) pthread_join(th, NULL);
-    pthread_mutex_lock(&d->state_mu);
+    kl_mutex_unlock(d->voice_mu);
+    if (have) {
+        kl_thread_join(th, NULL, 0);
+        kl_thread_free(th);
+    }
+    kl_mutex_lock(d->state_mu);
     d->listening = 0;
-    pthread_mutex_unlock(&d->state_mu);
-    pthread_mutex_unlock(&d->voice_ctl_mu);
+    kl_mutex_unlock(d->state_mu);
+    kl_mutex_unlock(d->voice_ctl_mu);
 }
 
 static int voice_enable(Daemon *d, const char *wake_word, char *err, size_t errcap) {
     if (err && errcap) err[0] = 0;
-    pthread_mutex_lock(&d->voice_ctl_mu);
+    kl_mutex_lock(d->voice_ctl_mu);
     // Join a previous thread (stopped on request or exited after a mic error).
     {
-        pthread_t old;
-        pthread_mutex_lock(&d->voice_mu);
+        KlThread *old = NULL;
+        kl_mutex_lock(d->voice_mu);
         d->voice_stop = 1;
         int have = d->voice_started != 0;
-        if (have) { old = d->voice_thr; d->voice_started = 0; }
-        pthread_mutex_unlock(&d->voice_mu);
-        if (have) pthread_join(old, NULL);
+        if (have) { old = d->voice_thr; d->voice_started = 0; d->voice_thr = NULL; }
+        kl_mutex_unlock(d->voice_mu);
+        if (have) {
+            kl_thread_join(old, NULL, 0);
+            kl_thread_free(old);
+        }
     }
-    pthread_mutex_lock(&d->voice_mu);
+    kl_mutex_lock(d->voice_mu);
     d->voice_stop = 0;
     d->c->cfg.hands_free = 1;
     d->c->cfg.speak = 1;
@@ -578,19 +590,19 @@ static int voice_enable(Daemon *d, const char *wake_word, char *err, size_t errc
             snprintf(d->c->cfg.wake_word, sizeof d->c->cfg.wake_word, "%s",
                      wake_word);
     }
-    pthread_mutex_unlock(&d->voice_mu);
-    int rc = pthread_create(&d->voice_thr, NULL, voice_thread_fn, d);
-    if (rc != 0) {
+    kl_mutex_unlock(d->voice_mu);
+    d->voice_thr = kl_thread_start(voice_thread_fn, d, NULL, 0);
+    if (!d->voice_thr) {
         if (err && errcap)
-            snprintf(err, errcap, "cannot start voice thread: %s", strerror(rc));
-        pthread_mutex_unlock(&d->voice_ctl_mu);
+            snprintf(err, errcap, "cannot start voice thread");
+        kl_mutex_unlock(d->voice_ctl_mu);
         return -1;
     }
-    pthread_mutex_lock(&d->voice_mu);
+    kl_mutex_lock(d->voice_mu);
     d->voice_started = 1;
     d->voice_on = 1;
-    pthread_mutex_unlock(&d->voice_mu);
-    pthread_mutex_unlock(&d->voice_ctl_mu);
+    kl_mutex_unlock(d->voice_mu);
+    kl_mutex_unlock(d->voice_ctl_mu);
     return 0;
 }
 
@@ -607,22 +619,22 @@ static char *reply_ping(void) {
 }
 
 static char *reply_status(Daemon *d) {
-    pthread_mutex_lock(&d->state_mu);
+    kl_mutex_lock(d->state_mu);
     int busy = d->busy, q = 0, listening = d->listening;
     long long requests = d->requests, turns = d->turns;
     char last_error[512];
     memcpy(last_error, d->last_error, sizeof last_error);
     last_error[sizeof last_error - 1] = 0;
-    pthread_mutex_unlock(&d->state_mu);
-    pthread_mutex_lock(&d->q_mu);
+    kl_mutex_unlock(d->state_mu);
+    kl_mutex_lock(d->q_mu);
     q = d->q_len;
-    pthread_mutex_unlock(&d->q_mu);
-    pthread_mutex_lock(&d->voice_mu);
+    kl_mutex_unlock(d->q_mu);
+    kl_mutex_lock(d->voice_mu);
     int voice = d->voice_on;
     char wake[sizeof d->c->cfg.wake_word];
     snprintf(wake, sizeof wake, "%s", d->c->cfg.wake_word);
     int hands = d->c->cfg.hands_free;
-    pthread_mutex_unlock(&d->voice_mu);
+    kl_mutex_unlock(d->voice_mu);
 
     int speak_busy = chat_speak_busy() ? 1 : 0;
     int ctx = chat_ctx(d->c);
@@ -679,10 +691,10 @@ static char *handle_request(Daemon *d, const char *line) {
     } else if (!strcmp(op, "status")) {
         reply = reply_status(d);
     } else if (!strcmp(op, "stop")) {
-        pthread_mutex_lock(&d->state_mu);
+        kl_mutex_lock(d->state_mu);
         int active = d->turn_active;
         if (active) g_intr = 1;
-        pthread_mutex_unlock(&d->state_mu);
+        kl_mutex_unlock(d->state_mu);
         int speaking = chat_speak_busy() ? 1 : 0;
         if (speaking) chat_speak_stop();
         KlBuf b = {0};
@@ -752,11 +764,11 @@ static char *handle_request(Daemon *d, const char *line) {
                         reply = reply_error(rc == -2 ? "queue is full"
                                                      : "chatd is stopping");
                     } else {
-                        pthread_mutex_lock(&job->mu);
-                        while (!job->done) pthread_cond_wait(&job->cv, &job->mu);
+                        kl_mutex_lock(job->mu);
+                        while (!job->done) kl_cond_wait(job->cv, job->mu);
                         reply = job->reply;
                         job->reply = NULL;
-                        pthread_mutex_unlock(&job->mu);
+                        kl_mutex_unlock(job->mu);
                         askjob_free(job);
                     }
                 }
@@ -823,10 +835,10 @@ static char *handle_request(Daemon *d, const char *line) {
                             kl_buf_free(&b);
                             reply = reply_error("out of memory");
                         } else {
-                            pthread_mutex_lock(&d->voice_mu);
+                            kl_mutex_lock(d->voice_mu);
                             char wkp[sizeof d->c->cfg.wake_word];
                             snprintf(wkp, sizeof wkp, "%s", d->c->cfg.wake_word);
-                            pthread_mutex_unlock(&d->voice_mu);
+                            kl_mutex_unlock(d->voice_mu);
                             kl_json_quote(&b, wkp);
                             kl_buf_s(&b, "}");
                             reply = b.p;
@@ -834,14 +846,14 @@ static char *handle_request(Daemon *d, const char *line) {
                     }
                 } else {
                     if (wake) {
-                        pthread_mutex_lock(&d->voice_mu);
+                        kl_mutex_lock(d->voice_mu);
                         if (!strcmp(wake, "off") || !strcmp(wake, "any") ||
                             !strcmp(wake, "-"))
                             d->c->cfg.wake_word[0] = 0;
                         else
                             snprintf(d->c->cfg.wake_word,
                                      sizeof d->c->cfg.wake_word, "%s", wake);
-                        pthread_mutex_unlock(&d->voice_mu);
+                        kl_mutex_unlock(d->voice_mu);
                     }
                     voice_disable(d);
                     reply = strdup("{\"ok\":true,\"voice\":false}");
@@ -894,9 +906,9 @@ static void *conn_thread_fn(void *arg) {
             }
             break;
         }
-        pthread_mutex_lock(&d->state_mu);
+        kl_mutex_lock(d->state_mu);
         d->requests++;
-        pthread_mutex_unlock(&d->state_mu);
+        kl_mutex_unlock(d->state_mu);
 
         char *reply = handle_request(d, line);
         free(line);
@@ -917,10 +929,10 @@ static void *conn_thread_fn(void *arg) {
     }
     chatd_reader_free(&r);
     kl_socket_close(fd);
-    pthread_mutex_lock(&d->state_mu);
+    kl_mutex_lock(d->state_mu);
     d->active_conns--;
-    pthread_cond_broadcast(&d->state_cv);
-    pthread_mutex_unlock(&d->state_mu);
+    kl_cond_broadcast(d->state_cv);
+    kl_mutex_unlock(d->state_mu);
     return NULL;
 }
 
@@ -929,21 +941,13 @@ static void *conn_thread_fn(void *arg) {
 static void *notify_thread_fn(void *arg) {
     Daemon *d = arg;
     while (!g_chatd_stop) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        long long add = d->hb_ms * 1000000LL;
-        ts.tv_sec += (time_t)(add / 1000000000LL);
-        ts.tv_nsec += (long)(add % 1000000000LL);
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000L;
-        }
-        pthread_mutex_lock(&d->notify_mu);
-        int rc = 0;
-        while (!g_chatd_stop && rc != ETIMEDOUT)
-            rc = pthread_cond_timedwait(&d->notify_cv, &d->notify_mu, &ts);
+        long long deadline = kl_platform_mono_ms() + d->hb_ms;
+        kl_mutex_lock(d->notify_mu);
+        int woken = 1;
+        while (!g_chatd_stop && woken)
+            woken = kl_cond_wait_until(d->notify_cv, d->notify_mu, deadline);
         int stop = g_chatd_stop;
-        pthread_mutex_unlock(&d->notify_mu);
+        kl_mutex_unlock(d->notify_mu);
         if (stop) break;
         chatd_sd_notify("WATCHDOG=1", NULL, 0);
     }
@@ -1005,14 +1009,19 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
         fprintf(stderr, "chatd: socket path too long for lock file\n");
         return 1;
     }
-    pthread_mutex_init(&d.q_mu, NULL);
-    pthread_cond_init(&d.q_cv, NULL);
-    pthread_mutex_init(&d.state_mu, NULL);
-    pthread_cond_init(&d.state_cv, NULL);
-    pthread_mutex_init(&d.voice_ctl_mu, NULL);
-    pthread_mutex_init(&d.voice_mu, NULL);
-    pthread_mutex_init(&d.notify_mu, NULL);
-    pthread_cond_init(&d.notify_cv, NULL);
+    d.q_mu = kl_mutex_new();
+    d.q_cv = kl_cond_new();
+    d.state_mu = kl_mutex_new();
+    d.state_cv = kl_cond_new();
+    d.voice_ctl_mu = kl_mutex_new();
+    d.voice_mu = kl_mutex_new();
+    d.notify_mu = kl_mutex_new();
+    d.notify_cv = kl_cond_new();
+    if (!d.q_mu || !d.q_cv || !d.state_mu || !d.state_cv ||
+        !d.voice_ctl_mu || !d.voice_mu || !d.notify_mu || !d.notify_cv) {
+        fprintf(stderr, "chatd: cannot allocate synchronization objects\n");
+        goto fail;
+    }
 
     if (mkdir_parent_0700(d.sock_path) != 0) {
         fprintf(stderr, "chatd: cannot create socket directory: %s\n",
@@ -1066,8 +1075,8 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     if (c->cfg.hands_free) voice_enable(&d, NULL, NULL, 0);
 
     d.started = time(NULL);
-    pthread_t turn_thr;
-    if (pthread_create(&turn_thr, NULL, turn_thread, &d) != 0) {
+    KlThread *turn_thr = kl_thread_start(turn_thread, &d, NULL, 0);
+    if (!turn_thr) {
         fprintf(stderr, "chatd: cannot start turn thread\n");
         goto fail;
     }
@@ -1083,7 +1092,8 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     }
     d.hb_ms = chatd_watchdog_half_ms();
     if (d.hb_ms > 0 && getenv("NOTIFY_SOCKET")) {
-        if (pthread_create(&d.notify_thr, NULL, notify_thread_fn, &d) == 0)
+        d.notify_thr = kl_thread_start(notify_thread_fn, &d, NULL, 0);
+        if (d.notify_thr)
             d.notify_started = 1;
     }
 
@@ -1118,25 +1128,22 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
                 continue;
             }
             ConnArg *ca = malloc(sizeof *ca);
-            pthread_t th;
             if (!ca) { kl_socket_close(cfd); continue; }
             ca->d = &d;
             ca->fd = cfd;
-            pthread_mutex_lock(&d.state_mu);
+            kl_mutex_lock(d.state_mu);
             d.active_conns++;
-            pthread_mutex_unlock(&d.state_mu);
-            pthread_attr_t attr;
-            pthread_attr_init(&attr);
-            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-            int rc = pthread_create(&th, &attr, conn_thread_fn, ca);
-            pthread_attr_destroy(&attr);
-            if (rc != 0) {
+            kl_mutex_unlock(d.state_mu);
+            KlThread *th = kl_thread_start(conn_thread_fn, ca, NULL, 0);
+            if (!th) {
                 free(ca);
                 kl_socket_close(cfd);
-                pthread_mutex_lock(&d.state_mu);
+                kl_mutex_lock(d.state_mu);
                 d.active_conns--;
-                pthread_cond_broadcast(&d.state_cv);
-                pthread_mutex_unlock(&d.state_mu);
+                kl_cond_broadcast(d.state_cv);
+                kl_mutex_unlock(d.state_mu);
+            } else {
+                kl_thread_detach(th);
             }
         }
     }
@@ -1148,31 +1155,32 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     }
     g_chatd_stop = 1;
     g_intr = 1;
-    pthread_mutex_lock(&d.q_mu);
-    pthread_cond_broadcast(&d.q_cv);
-    pthread_mutex_unlock(&d.q_mu);
-    pthread_mutex_lock(&d.notify_mu);
-    pthread_cond_broadcast(&d.notify_cv);
-    pthread_mutex_unlock(&d.notify_mu);
+    kl_mutex_lock(d.q_mu);
+    kl_cond_broadcast(d.q_cv);
+    kl_mutex_unlock(d.q_mu);
+    kl_mutex_lock(d.notify_mu);
+    kl_cond_broadcast(d.notify_cv);
+    kl_mutex_unlock(d.notify_mu);
     if (d.notify_started) {
-        pthread_join(d.notify_thr, NULL);
+        kl_thread_join(d.notify_thr, NULL, 0);
+        kl_thread_free(d.notify_thr);
+        d.notify_thr = NULL;
         d.notify_started = 0;
     }
     voice_disable(&d);
-    pthread_join(turn_thr, NULL);
+    kl_thread_join(turn_thr, NULL, 0);
+    kl_thread_free(turn_thr);
+    turn_thr = NULL;
     chat_speak_stop();
 
     // Let connection threads flush any final stop/error reply before the
     // process (and this stack Daemon) goes away.
-    struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += 5;
-    pthread_mutex_lock(&d.state_mu);
-    while (d.active_conns > 0) {
-        if (pthread_cond_timedwait(&d.state_cv, &d.state_mu, &deadline) == ETIMEDOUT)
-            break;
+    long long deadline = kl_platform_mono_ms() + 5000;
+    kl_mutex_lock(d.state_mu);
+    while (d.active_conns > 0 &&
+           kl_cond_wait_until(d.state_cv, d.state_mu, deadline)) {
     }
-    pthread_mutex_unlock(&d.state_mu);
+    kl_mutex_unlock(d.state_mu);
 
     chatd_sd_notify("STOPPING=1", NULL, 0);
     chatd_cleanup(&d);
@@ -1180,14 +1188,14 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     if (d.wake[1] != KL_SOCKET_INVALID) kl_socket_close(d.wake[1]);
     g_chatd_wake_wr = KL_SOCKET_INVALID;
     g_chatd = NULL;
-    pthread_mutex_destroy(&d.q_mu);
-    pthread_cond_destroy(&d.q_cv);
-    pthread_mutex_destroy(&d.state_mu);
-    pthread_cond_destroy(&d.state_cv);
-    pthread_mutex_destroy(&d.voice_ctl_mu);
-    pthread_mutex_destroy(&d.voice_mu);
-    pthread_mutex_destroy(&d.notify_mu);
-    pthread_cond_destroy(&d.notify_cv);
+    kl_mutex_free(d.q_mu);
+    kl_cond_free(d.q_cv);
+    kl_mutex_free(d.state_mu);
+    kl_cond_free(d.state_cv);
+    kl_mutex_free(d.voice_ctl_mu);
+    kl_mutex_free(d.voice_mu);
+    kl_mutex_free(d.notify_mu);
+    kl_cond_free(d.notify_cv);
     return 0;
 
 fail:
@@ -1198,5 +1206,13 @@ fail:
     g_chatd = NULL;
     if (d.voice_started) voice_disable(&d);
     chatd_cleanup(&d);
+    kl_mutex_free(d.q_mu);
+    kl_cond_free(d.q_cv);
+    kl_mutex_free(d.state_mu);
+    kl_cond_free(d.state_cv);
+    kl_mutex_free(d.voice_ctl_mu);
+    kl_mutex_free(d.voice_mu);
+    kl_mutex_free(d.notify_mu);
+    kl_cond_free(d.notify_cv);
     return 1;
 }

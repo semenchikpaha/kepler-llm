@@ -1340,6 +1340,14 @@ int main(void) {
     }
     kl_cond_free(cv);
     kl_mutex_free(mu);
+    KlMutex *tmu = kl_mutex_new();
+    if (tmu) {
+        check(kl_mutex_trylock(tmu) == 1, "mutex trylock acquires a free mutex");
+        check(kl_mutex_trylock(tmu) == 0, "mutex trylock reports a held mutex");
+        kl_mutex_unlock(tmu);
+        kl_mutex_free(tmu);
+    }
+    check(kl_mutex_trylock(NULL) == 0, "mutex trylock rejects NULL");
     kl_mutex_lock(NULL); kl_mutex_unlock(NULL); kl_cond_broadcast(NULL);
     kl_cond_free(NULL); kl_mutex_free(NULL);
 

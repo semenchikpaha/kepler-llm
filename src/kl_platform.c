@@ -3513,6 +3513,9 @@ void kl_mutex_free(KlMutex *m) {
 void kl_mutex_lock(KlMutex *m) {
     if (m) EnterCriticalSection(&m->cs);
 }
+int kl_mutex_trylock(KlMutex *m) {
+    return m && TryEnterCriticalSection(&m->cs) ? 1 : 0;
+}
 void kl_mutex_unlock(KlMutex *m) {
     if (m) LeaveCriticalSection(&m->cs);
 }
@@ -3578,6 +3581,9 @@ void kl_mutex_free(KlMutex *m) {
 }
 void kl_mutex_lock(KlMutex *m) {
     if (m) pthread_mutex_lock(&m->mu);
+}
+int kl_mutex_trylock(KlMutex *m) {
+    return m && pthread_mutex_trylock(&m->mu) == 0 ? 1 : 0;
 }
 void kl_mutex_unlock(KlMutex *m) {
     if (m) pthread_mutex_unlock(&m->mu);
