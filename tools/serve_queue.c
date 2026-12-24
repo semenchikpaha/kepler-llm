@@ -4,7 +4,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 // ---- request queue ---------------------------------------------------------
 // One worker owns the single runtime/device, so requests are serialised, but

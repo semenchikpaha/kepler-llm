@@ -17,7 +17,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 #define REPORT_MAX_FIELD   512
 #define REPORT_MAX_SOURCE  2048

@@ -4,7 +4,6 @@
 #define QFMT_INTERNAL_H
 #include "qfmt.h"
 #include "cpu_isa.h"
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

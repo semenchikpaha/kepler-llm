@@ -22,14 +22,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <errno.h>
 #include <signal.h>
 #include <time.h>
 #include <stdarg.h>
 #include <math.h>
 #include <limits.h>
-#include <pthread.h>
 
 #ifndef PORT
 #define PORT 11434

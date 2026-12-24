@@ -19,7 +19,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 #define CDP_DEFAULT_URL          "http://127.0.0.1:9222"
 #define CDP_TIMEOUT_MS           8000

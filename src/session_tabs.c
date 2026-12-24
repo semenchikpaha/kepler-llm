@@ -7,13 +7,10 @@
 #include "kl_util.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
-#include <sys/wait.h>
 
 // ---- small helpers ---------------------------------------------------------
 

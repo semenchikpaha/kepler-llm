@@ -11,7 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 static void cache_tag(const char *in, char *out, size_t cap) {
     if (!out || cap == 0) return;

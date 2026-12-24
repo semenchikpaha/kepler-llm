@@ -19,7 +19,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 #define PDFR_MAX_OBJECTS   200000
 #define PDFR_MAX_PAGES     2000

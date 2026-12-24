@@ -9,7 +9,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 #define CALC_MAX_EXPR 1024
 #define CALC_MAX_NAME 32
