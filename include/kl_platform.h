@@ -77,6 +77,14 @@ int kl_platform_cwd(char *out, size_t cap);
 // or -1 when no executable file is found.
 int kl_path_find_exe(const char *name, char *out, size_t cap);
 
+// File presence/readability probes and idempotent cleanup for temporary and
+// control artifacts. exists/readable return 1 for yes, 0 for no; empty/NULL
+// paths are rejected as absent. remove returns 0 when the file/symlink was
+// removed or was already missing, -1 with a reason on a real failure.
+int  kl_file_exists(const char *path);
+int  kl_file_readable(const char *path);
+int  kl_file_remove(const char *path, char *err, size_t cap);
+
 // Create `path` and any missing parents (mkdir -p). `mode` is the POSIX mode
 // (e.g. 0755 or 0700); it is ignored on Windows. Returns 0 on success or -1
 // with a concrete reason in err (also when a component exists but is not a

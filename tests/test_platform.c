@@ -58,6 +58,33 @@ int main(void) {
         check(kl_random_bytes(NULL, 4) == -1,
               "random seam rejects a missing buffer");
     }
+    {
+        char tdir[512], fpath[768], ferr[128] = "";
+        int built = kl_platform_tmp_dir(tdir, sizeof tdir) == 0 &&
+                    snprintf(fpath, sizeof fpath, "%s/kepler-file-seam-%ld.tmp",
+                             tdir, kl_process_id()) > 0;
+        check(built, "file seam test path resolves under the temp dir");
+        if (built) {
+            kl_file_remove(fpath, NULL, 0);
+            check(kl_file_exists(fpath) == 0 && kl_file_readable(fpath) == 0,
+                  "file seam reports a missing path as absent");
+            FILE *ff = fopen(fpath, "wb");
+            int wrote = ff && fputs("x", ff) >= 0;
+            if (ff) fclose(ff);
+            check(wrote && kl_file_exists(fpath) == 1 &&
+                  kl_file_readable(fpath) == 1,
+                  "file seam sees a created readable file");
+            check(kl_file_remove(fpath, ferr, sizeof ferr) == 0 &&
+                  kl_file_exists(fpath) == 0,
+                  "file remove deletes the file");
+            check(kl_file_remove(fpath, NULL, 0) == 0,
+                  "file remove treats an absent path as success");
+            ferr[0] = 0;
+            check(kl_file_exists("") == 0 && kl_file_readable(NULL) == 0 &&
+                  kl_file_remove("", ferr, sizeof ferr) == -1 && ferr[0],
+                  "file seam rejects empty paths");
+        }
+    }
     check(kl_process_exists(kl_process_id()) == 1,
           "process liveness probe sees the current process");
     check(kl_process_exists(0) == 0 && kl_process_exists(-1) == 0,

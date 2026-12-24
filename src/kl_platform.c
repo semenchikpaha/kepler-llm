@@ -677,6 +677,46 @@ static int dir_is_directory(const char *path) {
 #endif
 }
 
+int kl_file_exists(const char *path) {
+    if (!path || !*path) return 0;
+#if defined(_WIN32)
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#else
+    return access(path, F_OK) == 0;
+#endif
+}
+
+int kl_file_readable(const char *path) {
+    if (!path || !*path) return 0;
+#if defined(_WIN32)
+    return _access(path, 4) == 0;
+#else
+    return access(path, R_OK) == 0;
+#endif
+}
+
+int kl_file_remove(const char *path, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "empty file path");
+        return -1;
+    }
+#if defined(_WIN32)
+    if (DeleteFileA(path)) return 0;
+    DWORD e = GetLastError();
+    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
+    if (err && cap) snprintf(err, cap, "remove %s failed: %lu", path,
+                             (unsigned long)e);
+    return -1;
+#else
+    if (unlink(path) == 0) return 0;
+    if (errno == ENOENT) return 0;
+    if (err && cap) snprintf(err, cap, "remove %s failed: %s", path,
+                             strerror(errno));
+    return -1;
+#endif
+}
+
 int kl_dir_create_p(const char *path, int mode, char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (!path || !*path) {
