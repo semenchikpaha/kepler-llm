@@ -174,10 +174,13 @@ int main(void) {
     kl_stderr_restore(saved_err);
 
     if (bad) {
-        const char *keep = "/tmp/kllm_fuzz_fail.gguf";
+        char tdir[1024], keep[1200];
+        if (kl_platform_tmp_dir(tdir, sizeof tdir) != 0)
+            snprintf(tdir, sizeof tdir, "%s", ".");
+        snprintf(keep, sizeof keep, "%s/kllm_fuzz_fail.gguf", tdir);
         kl_write_file_atomic_bytes(keep, fail_buf, fail_n, 0600, NULL, 0);
-        fprintf(stderr, "fuzz: FAIL after %llu cases (saved /tmp/kllm_fuzz_fail.gguf)\n",
-                (unsigned long long)cases);
+        fprintf(stderr, "fuzz: FAIL after %llu cases (saved %s)\n",
+                (unsigned long long)cases, keep);
         kl_file_remove(path, NULL, 0);
         return 1;
     }

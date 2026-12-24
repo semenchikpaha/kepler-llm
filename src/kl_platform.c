@@ -698,6 +698,7 @@ static int join(char *out, size_t cap, const char *base, const char *app,
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
 
+#if !defined(_WIN32)
 static int app_dir_posix(KllmAppDir which, const char *app, char *out,
                          size_t cap) {
     static const char *env_names[] = {
@@ -724,7 +725,9 @@ static int app_dir_posix(KllmAppDir which, const char *app, char *out,
     }
     return join(out, cap, ".", app, NULL);
 }
+#endif
 
+#if defined(_WIN32)
 static int app_dir_windows(KllmAppDir which, const char *app, char *out,
                            size_t cap) {
     if ((int)which < 0 || which > KLLM_APPDIR_STATE) return -1;
@@ -748,6 +751,7 @@ static int app_dir_windows(KllmAppDir which, const char *app, char *out,
     }
     return join(out, cap, base, app, tails[which]);
 }
+#endif
 
 int kl_platform_app_dir(KllmAppDir which, const char *app, char *out,
                         size_t cap) {
@@ -4656,21 +4660,6 @@ static ssize_t proc_write_no_sigpipe(int fd, const void *buf, size_t n) {
     return w;
 }
 
-
-static char *proc_env_lookup(const char *const *list, const char *name,
-                             size_t nlen, int *found) {
-    *found = 0;
-    if (!list) return NULL;
-    for (int i = 0; list[i]; i++) {
-        const char *eq = strchr(list[i], '=');
-        size_t l = eq ? (size_t)(eq - list[i]) : strlen(list[i]);
-        if (l == nlen && !strncmp(list[i], name, nlen)) {
-            *found = 1;
-            return strdup(list[i]);
-        }
-    }
-    return NULL;
-}
 
 static int proc_env_name_in(const char *name, size_t nlen,
                             const char *const *list) {

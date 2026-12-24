@@ -62,6 +62,10 @@ static void clean_tag(const char *in, char *out, size_t cap) {
 // keep an old slot alive.
 static unsigned long long proc_start_of(int pid) {
     if (pid <= 0) return 0;
+#if defined(_WIN32)
+    (void)pid;
+    return 0;
+#else
     char path[64];
     snprintf(path, sizeof path, "/proc/%d/stat", pid);
     FILE *f = fopen(path, "r");
@@ -88,6 +92,7 @@ static unsigned long long proc_start_of(int pid) {
         if (field == 22) return v;
     }
     return 0;
+#endif
 }
 
 static int pid_alive(int pid) {
@@ -254,6 +259,10 @@ int slot_list(Slot *out, int max, int clean, char *err, size_t errcap) {
 
 long long slot_rss_mb(int pid) {
     if (pid <= 0) return 0;
+#if defined(_WIN32)
+    (void)pid;
+    return 0;
+#else
     char path[64];
     snprintf(path, sizeof path, "/proc/%d/statm", pid);
     FILE *f = fopen(path, "r");
@@ -265,6 +274,7 @@ long long slot_rss_mb(int pid) {
     long page = kl_platform_page_size();
     if (page <= 0) return 0;
     return (long long)((double)resident * page / (1024.0 * 1024.0) + 0.5);
+#endif
 }
 
 long long slot_file_mb(const char *path) {

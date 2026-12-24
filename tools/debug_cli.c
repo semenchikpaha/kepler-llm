@@ -139,7 +139,17 @@ static int cmd_config(const KeplerConfig *c, int json) {
 // module (which would drag the whole tool layer into the manager CLI).
 static void chat_conf_paths(char *sys, size_t scap, char *user, size_t ucap) {
     const char *e = getenv("KLLM_CHAT_SYS_CONFIG");
-    snprintf(sys, scap, "%s", e && *e ? e : "/etc/kepler/chat.conf");
+    if (e && *e) {
+        snprintf(sys, scap, "%s", e);
+    } else {
+#if defined(_WIN32)
+        const char *pd = getenv("ProgramData");
+        if (!pd || !*pd) pd = "C:\\ProgramData";
+        snprintf(sys, scap, "%s\\kepler\\chat.conf", pd);
+#else
+        snprintf(sys, scap, "/etc/kepler/chat.conf");
+#endif
+    }
     e = getenv("KLLM_CHAT_CONFIG");
     if (e && *e) { snprintf(user, ucap, "%s", e); return; }
     const char *xdg = getenv("XDG_CONFIG_HOME");

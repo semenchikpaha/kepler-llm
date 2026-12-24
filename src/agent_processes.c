@@ -61,6 +61,7 @@ static void pb_line(PBuf *b, const char *fmt, ...) {
     va_end(ap);
 }
 
+#if !defined(_WIN32)
 static void trim_tail(char *s) {
     size_t n = strlen(s);
     while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' ||
@@ -130,11 +131,18 @@ static int read_proc_entry(const char *dir, ProcEntry *e) {
     return 0;
 }
 
+#endif
+
 int agent_list_processes(int limit, char **out) {
     if (out) *out = NULL;
     if (!out) return -1;
     if (limit <= 0) limit = 10;
     if (limit > 100) limit = 100;
+#if defined(_WIN32)
+    (void)limit;
+    *out = strdup("ERROR: process listing is not supported on Windows");
+    return -1;
+#else
     KlDirList list;
     char derr[256] = "";
     if (kl_dir_list("/proc", NULL, 0, &list, derr, sizeof derr) != 0) {
@@ -178,9 +186,16 @@ int agent_list_processes(int limit, char **out) {
     trim_tail(b.p);
     *out = b.p;
     return 0;
+#endif
 }
 
 static int read_comm(long pid, char *out, size_t cap) {
+#if defined(_WIN32)
+    (void)pid;
+    (void)cap;
+    out[0] = 0;
+    return -1;
+#else
     char path[64];
     out[0] = 0;
     if (snprintf(path, sizeof path, "/proc/%ld/comm", pid) >= (int)sizeof path)
@@ -197,6 +212,7 @@ static int read_comm(long pid, char *out, size_t cap) {
     clean_comm(buf, out, cap);
     free(buf);
     return out[0] ? 0 : -1;
+#endif
 }
 
 int agent_kill_process(long pid, const char *signal_name, char **out, char **err) {

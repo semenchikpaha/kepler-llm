@@ -798,9 +798,13 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
         const int had_audio = stream_text && *stream_text;
         const char *vdbg = getenv("KEPLER_VOICE_DEBUG");
         if (vdbg && *vdbg && *vdbg != '0') {
-            if (clip.n > 0)
-                audio_write_wav("/tmp/opencode/kepler-voice-debug.wav",
-                                clip.pcm, clip.n, 16000);
+            if (clip.n > 0) {
+                char tdir[PATH_MAX], wav[PATH_MAX];
+                if (kl_platform_tmp_dir(tdir, sizeof tdir) != 0)
+                    snprintf(tdir, sizeof tdir, "%s", ".");
+                snprintf(wav, sizeof wav, "%s/kepler-voice-debug.wav", tdir);
+                audio_write_wav(wav, clip.pcm, clip.n, 16000);
+            }
             chat_log("[voice: debug heard=\"%s\" wake=%d]\n",
                      stream_text ? stream_text : "(null)", wake_heard);
         }
@@ -841,7 +845,12 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
     }
     if (!rc && clip.n > 0) native_vad_trim(&clip, cfg);
     const char *dir = getenv("XDG_RUNTIME_DIR");
-    if (!dir || !*dir) dir = "/tmp";
+    char tdir[PATH_MAX];
+    if (!dir || !*dir) {
+        if (kl_platform_tmp_dir(tdir, sizeof tdir) != 0)
+            snprintf(tdir, sizeof tdir, "%s", ".");
+        dir = tdir;
+    }
     char wav[PATH_MAX];
     snprintf(wav, sizeof wav, "%s/kepler-voice-%d.wav", dir, (int)kl_process_id());
     if (audio_write_wav(wav, clip.pcm, clip.n, 16000)) {

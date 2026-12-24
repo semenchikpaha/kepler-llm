@@ -23,7 +23,17 @@ int chatc_user_path(char *out, size_t cap) {
 
 int chatc_sys_path(char *out, size_t cap) {
     const char *e = getenv("KLLM_CHAT_SYS_CONFIG");
-    int n = snprintf(out, cap, "%s", e && *e ? e : "/etc/kepler/chat.conf");
+    if (e && *e) {
+        int n = snprintf(out, cap, "%s", e);
+        return n > 0 && (size_t)n < cap - 1 ? 0 : -1;
+    }
+#if defined(_WIN32)
+    const char *pd = getenv("ProgramData");
+    if (!pd || !*pd) pd = "C:\\ProgramData";
+    int n = snprintf(out, cap, "%s\\kepler\\chat.conf", pd);
+#else
+    int n = snprintf(out, cap, "/etc/kepler/chat.conf");
+#endif
     return n > 0 && (size_t)n < cap - 1 ? 0 : -1;
 }
 
