@@ -749,8 +749,9 @@ mingw-check:
 	@fail=0; \
 	for f in $(MINGW_SRCS); do \
 	  $(MINGW_CC) -fsyntax-only -Iinclude -Itools -Isrc -Itests \
-	    -DKEPLER_VERSION='"$(LIB_VERSION)"' -Wall -Wextra \
-	    -Wno-unused-parameter -Wno-format-truncation -Werror "$$f" || fail=1; \
+	    -DKEPLER_VERSION='"$(LIB_VERSION)"' -D__USE_MINGW_ANSI_STDIO=1 \
+	    -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation \
+	    -Werror "$$f" || fail=1; \
 	done; \
 	if [ $$fail -ne 0 ]; then echo "mingw-check: FAILED"; exit 1; fi; \
 	echo "mingw-check: $(words $(MINGW_SRCS)) files OK"
@@ -760,6 +761,7 @@ mingw-check:
 MINGW_DIR       := build/mingw
 MINGW_CFLAGS    := -O2 -g -msse4.1 -Iinclude -Itools -Isrc -Wall -Wextra \
                    -Wno-unused-parameter -Wno-format-truncation -Werror \
+                   -D__USE_MINGW_ANSI_STDIO=1 \
                    -DKEPLER_VERSION='"$(LIB_VERSION)"'
 MINGW_LDLIBS    := -lws2_32 -lshell32 -lpsapi -luserenv -ladvapi32 \
                    -lole32 -luuid -lwinmm -lm
