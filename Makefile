@@ -126,7 +126,7 @@ TEST_PROGS := $(patsubst tests/%.c,tests/%,$(wildcard tests/test_*.c)) \
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
 
-.PHONY: all tests test-fast test kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test install-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx
+.PHONY: all tests test-fast test kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test install-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx mingw-check
 
 all: kernels $(TOOLS) $(PLUGINS)
 
@@ -736,3 +736,21 @@ clean:
 	rm -f $(REMOTE_OBJ) $(LINEEDIT_OBJ) $(AGENT_OBJ) $(TOOLPOLICY_OBJ) $(DEBUG_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) $(SESSIONLOG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) $(CHATD_CLI_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ)
 	rm -rf kernels/sm_*
 	rm -rf lib
+
+# ---- Windows cross-check (MinGW-w64) -----------------------------------
+# Syntax-check every production source, tool and test with the MinGW-w64
+# compiler so POSIX-only APIs do not creep back into portable code. Actual
+# Windows linking/running is tracked in docs/open-issues.md.
+MINGW_CC    ?= x86_64-w64-mingw32-gcc
+MINGW_SRCS  := $(wildcard src/*.c) \
+               $(filter-out tools/tools_call.c tools/ref_dump.c,$(wildcard tools/*.c)) \
+               $(wildcard tests/test_*.c)
+mingw-check:
+	@fail=0; \
+	for f in $(MINGW_SRCS); do \
+	  $(MINGW_CC) -fsyntax-only -Iinclude -Itools -Isrc -Itests \
+	    -DKEPLER_VERSION='"$(LIB_VERSION)"' -Wall -Wextra \
+	    -Wno-unused-parameter -Wno-format-truncation -Werror "$$f" || fail=1; \
+	done; \
+	if [ $$fail -ne 0 ]; then echo "mingw-check: FAILED"; exit 1; fi; \
+	echo "mingw-check: $(words $(MINGW_SRCS)) files OK"

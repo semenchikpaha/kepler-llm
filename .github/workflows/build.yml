@@ -57,3 +57,16 @@ jobs:
           make test-fast ARCHFLAGS="-msse2"
           make pull-test
           make install-test
+
+  # Cross-compile syntax check for the platform seam: keeps POSIX-only APIs out
+  # of portable sources/tools/tests. Full Windows build/runtime comes later.
+  windows-mingw:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install MinGW-w64 cross compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: MinGW syntax check
+        run: make mingw-check

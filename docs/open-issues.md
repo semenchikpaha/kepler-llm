@@ -96,32 +96,38 @@
   `include/device_provider.h` и реального backend-слоя, а не с обещаний в
   README.
 
-- **Windows.** Готовой Windows-сборки нет, в CI она не проверяется, а
-  основная разработка идёт на Linux. Каркас платформенного слоя уже есть:
-  `include/kl_platform.h` и `src/kl_platform.c` закрывают пути, app-каталоги,
-  временные файлы, процессы, сокеты, потоки, мьютексы/condvar, загрузку
-  библиотек, файловые блокировки и атомарную запись; `tests/test_platform`
-  проверяет ветки. Продуктивный код `src/` и `tools/` уже не включает
-  POSIX-заголовки напрямую (кроме `src/kl_platform.c`): потоки, сокеты,
-  процессы, время, env/signal, `/proc` и `/tmp` ушли в шов или под
-  `#if defined(_WIN32)`. Остаются тесты (в `tests/*.c` ещё есть
-  `setenv`/`clock_gettime`/`usleep`/`mkdtemp` и POSIX-заголовки) и
-  Linux-only инструменты: рабочий стол, голосовой ввод и системные
-  уведомления без Windows-бэкенда возвращают ошибку, а не падают.
+- **Windows.** Готовой Windows-сборки нет, а основная разработка идёт на
+  Linux. Каркас платформенного слоя уже есть: `include/kl_platform.h` и
+  `src/kl_platform.c` закрывают пути, app-каталоги, временные файлы,
+  процессы, сокеты, потоки, мьютексы/condvar, загрузку библиотек, файловые
+  блокировки и атомарную запись; `tests/test_platform` проверяет ветки.
+  Продуктивный код `src/` и `tools/` уже не включает POSIX-заголовки
+  напрямую (кроме `src/kl_platform.c`): потоки, сокеты, процессы, время,
+  env/signal, `/proc` и `/tmp` ушли в шов или под `#if defined(_WIN32)`.
+  Тесты `tests/test_*.c` тоже переведены на шов (`kl_env_set`,
+  `kl_temp_dir_create`, `kl_file_*`, `kl_socket_*`); POSIX-only
+  интеграционные обвязки (`fork/exec`/shell/raw sockets: `test_chatd`,
+  `test_agent_tools`, `test_mcp`, `test_engine_*` и др.) под `_WIN32`
+  собираются как явный `SKIP`. `make mingw-check` (и джоба
+  `windows-mingw` в CI) проверяет `-fsyntax-only -Werror` всех `src/`,
+  `tools/` и `tests/test_*.c` через MinGW-w64. Остаются Linux-only
+  инструменты: рабочий стол, голосовой ввод и системные уведомления без
+  Windows-бэкенда возвращают ошибку, а не падают.
 
   Что нужно:
 
-  1. Минимальная сборка CPU-пути под MinGW или MSVC. Для MinGW ближе всего
-     текущий GCC-код; для MSVC отдельно нужен слой совместимости под
+  1. Настоящая сборка и линковка CPU-пути под MinGW или MSVC (сейчас CI
+     делает только syntax-check). Для MinGW ближе всего текущий GCC-код;
+     для MSVC отдельно нужен слой совместимости под
      `__attribute__((target))`, интринсики, `__asm__` и `typeof` в
-     CPU/GPU-ядрах. Собрать список ошибок/недостающих заголовков в
-     отдельном issue.
-  2. Перенести оставшиеся сырые POSIX-вызовы (в основном в тестах) за
-     `kl_platform` или добавить `#if defined(_WIN32)`-ветки, не протаскивая
-     POSIX-типы в публичные контракты.
-  3. Прогнать `tests/test_platform`, `tests/run_tests.py fast` и
+     CPU/GPU-ядрах.
+  2. Довести Windows-ветки `kl_platform.c` и тесты от `-fsyntax-only` до
+     реального запуска: `tests/test_platform`, `tests/run_tests.py fast` и
      smoke-сценарий `kepler doctor` → CPU-инференс → `kepler serve`/`chat`;
-     добавить Windows-джоб в CI хотя бы для сборки и `test-fast`.
+     при необходимости вернуть Windows-реализации POSIX-only обвязок
+     (локальные сокеты/пайпы, процессы) вместо `SKIP`.
+  3. Добавить Windows-джоб в CI для сборки, `test-fast` и smoke-теста (на
+     данный момент есть только `windows-mingw` syntax-check).
   4. Явно отключить или адаптировать Linux-only инструменты (рабочий стол,
      `/proc`, сигналы, termios/raw TTY, голосовые устройства), чтобы
      неподдерживаемая функция давала понятную ошибку, а не падала.
