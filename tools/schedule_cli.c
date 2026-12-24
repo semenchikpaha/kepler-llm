@@ -20,8 +20,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -844,35 +842,10 @@ static void *daemon_queue_worker(void *arg) {
 // Best-effort sd_notify(3) equivalent: send one datagram state line to the
 // $NOTIFY_SOCKET unix socket (filesystem path or "@abstract" name) without
 // linking libsystemd. Returns 0 when no socket is configured or on success.
-static int sd_notify_send(const char *state) {
+static int sd_notify_send(const char *state, char *err, size_t cap) {
     const char *sock = getenv("NOTIFY_SOCKET");
     if (!sock || !*sock) return 0;
-    struct sockaddr_un sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sun_family = AF_UNIX;
-    size_t len = strlen(sock);
-    socklen_t alen;
-    if (sock[0] == '@') {
-        if (len > sizeof sa.sun_path) { errno = EINVAL; return -1; }
-        sa.sun_path[0] = '\0';
-        memcpy(sa.sun_path + 1, sock + 1, len - 1);
-        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len);
-    } else {
-        if (len >= sizeof sa.sun_path) { errno = EINVAL; return -1; }
-        memcpy(sa.sun_path, sock, len + 1);
-        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
-    }
-    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    ssize_t n;
-    do {
-        n = sendto(fd, state, strlen(state), MSG_NOSIGNAL,
-                   (struct sockaddr *)&sa, alen);
-    } while (n < 0 && errno == EINTR);
-    int e = errno;
-    close(fd);
-    errno = e;
-    return n < 0 ? -1 : 0;
+    return kl_socket_local_dgram_send(sock, state, strlen(state), err, cap);
 }
 
 // Half the watchdog period from $WATCHDOG_USEC, in milliseconds, or 0 when
@@ -903,7 +876,7 @@ static void daemon_sleep(long long seconds) {
         }
         if (g_sched_stop) break;
         remain_ms -= chunk;
-        if (hb_ms > 0 && remain_ms > 0) sd_notify_send("WATCHDOG=1");
+        if (hb_ms > 0 && remain_ms > 0) sd_notify_send("WATCHDOG=1", NULL, 0);
     }
 }
 
@@ -1018,9 +991,13 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
                "Ctrl-C to stop\n", path ? path : "?", interval, pid);
     }
     fflush(stdout);
-    if (sd_notify_send("READY=1") != 0 && getenv("NOTIFY_SOCKET"))
-        fprintf(stderr, "kepler daemon: cannot send READY=1 to "
-                        "NOTIFY_SOCKET: %s\n", strerror(errno));
+    if (getenv("NOTIFY_SOCKET")) {
+        char nerr[256] = "";
+        if (sd_notify_send("READY=1", nerr, sizeof nerr) != 0)
+            fprintf(stderr, "kepler daemon: cannot send READY=1 to "
+                            "NOTIFY_SOCKET: %s\n",
+                    nerr[0] ? nerr : "send failed");
+    }
 
     pthread_t qthr;
     DaemonQueueArg qarg = { json };
@@ -1076,7 +1053,7 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
             break;
         }
         if (!g_sched_stop) {
-            sd_notify_send("WATCHDOG=1");
+            sd_notify_send("WATCHDOG=1", NULL, 0);
             daemon_sleep(interval);
         }
     }
@@ -1093,7 +1070,7 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         agent_queue_set_cancel_flag(NULL);
     }
     schedule_speak_queue_free(speakq);
-    sd_notify_send("STOPPING=1");
+    sd_notify_send("STOPPING=1", NULL, 0);
     free(path);
     free(err);
     if (qlock) kl_file_unlock(qlock);

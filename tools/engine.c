@@ -150,35 +150,10 @@ static uint64_t now_ms(void) {
 
 // Best-effort sd_notify(3) without linking libsystemd: send one datagram to
 // $NOTIFY_SOCKET (filesystem or "@abstract" path). No socket is a no-op.
-static int sd_notify_send(const char *state) {
+static int sd_notify_send(const char *state, char *err, size_t cap) {
     const char *sock = getenv("NOTIFY_SOCKET");
     if (!sock || !*sock) return 0;
-    struct sockaddr_un sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sun_family = AF_UNIX;
-    size_t len = strlen(sock);
-    socklen_t alen;
-    if (sock[0] == '@') {
-        if (len > sizeof sa.sun_path) { errno = EINVAL; return -1; }
-        sa.sun_path[0] = '\0';
-        memcpy(sa.sun_path + 1, sock + 1, len - 1);
-        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len);
-    } else {
-        if (len >= sizeof sa.sun_path) { errno = EINVAL; return -1; }
-        memcpy(sa.sun_path, sock, len + 1);
-        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
-    }
-    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    ssize_t n;
-    do {
-        n = sendto(fd, state, strlen(state), MSG_NOSIGNAL,
-                   (struct sockaddr *)&sa, alen);
-    } while (n < 0 && errno == EINTR);
-    int e = errno;
-    close(fd);
-    errno = e;
-    return n < 0 ? -1 : 0;
+    return kl_socket_local_dgram_send(sock, state, strlen(state), err, cap);
 }
 
 // How long a backend `serve` gets to finish its current request/load and free
@@ -1643,8 +1618,12 @@ int main(int argc, char **argv) {
     write_registry();
     fprintf(stderr, "engine: listening on %s:%d, model dir %s, idle %ds, workers %d, max models %d\n",
             g_host, g_kc.port, g_kc.model_dir, g_idle, g_want_workers, g_max_models);
-    if (sd_notify_send("READY=1") != 0 && getenv("NOTIFY_SOCKET"))
-        fprintf(stderr, "engine: cannot notify systemd: %s\n", strerror(errno));
+    if (getenv("NOTIFY_SOCKET")) {
+        char nerr[256] = "";
+        if (sd_notify_send("READY=1", nerr, sizeof nerr) != 0)
+            fprintf(stderr, "engine: cannot notify systemd: %s\n",
+                    nerr[0] ? nerr : "send failed");
+    }
 
     while (!g_done) {
         struct pollfd pfd = { g_srv, POLLIN, 0 };
@@ -1668,7 +1647,7 @@ int main(int argc, char **argv) {
         pthread_detach(th);
     }
 
-    sd_notify_send("STOPPING=1");
+    sd_notify_send("STOPPING=1", NULL, 0);
     if (g_reg[0]) unlink(g_reg);
     close(g_srv);
     __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
