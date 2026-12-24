@@ -980,6 +980,10 @@ int kl_file_info(const char *path, KlFileInfo *out) {
     long long total_sec = (long long)(ft / 10000000ULL) - 11644473600LL;
     out->mtime_sec = total_sec;
     out->mtime_nsec = (long long)(ft % 10000000ULL) * 100LL;
+    ULONGLONG cft = ((ULONGLONG)d.ftCreationTime.dwHighDateTime << 32) |
+                    d.ftCreationTime.dwLowDateTime;
+    out->ctime_sec = (long long)(cft / 10000000ULL) - 11644473600LL;
+    out->ctime_nsec = (long long)(cft % 10000000ULL) * 100LL;
     int is_dir = (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     int is_link = (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
     out->regular = !is_dir;
@@ -993,10 +997,13 @@ int kl_file_info(const char *path, KlFileInfo *out) {
     if (lstat(path, &lst) != 0) lst = st;
     out->size = (unsigned long long)st.st_size;
     out->mtime_sec = (long long)st.st_mtime;
+    out->ctime_sec = (long long)st.st_ctime;
 #if defined(__APPLE__)
     out->mtime_nsec = (long long)st.st_mtimespec.tv_nsec;
+    out->ctime_nsec = (long long)st.st_ctimespec.tv_nsec;
 #else
     out->mtime_nsec = (long long)st.st_mtim.tv_nsec;
+    out->ctime_nsec = (long long)st.st_ctim.tv_nsec;
 #endif
     out->regular = S_ISREG(st.st_mode);
     out->regular_nofollow = S_ISREG(lst.st_mode);
@@ -1016,6 +1023,7 @@ int kl_file_read_all(const char *path, size_t max, int nofollow,
         return -1;
     }
 #if defined(_WIN32)
+    if (!kl_file_exists(path) && !kl_file_exists_nofollow(path)) return -2;
     if (nofollow) {
         DWORD a = GetFileAttributesA(path);
         if (a == INVALID_FILE_ATTRIBUTES ||
@@ -1069,6 +1077,7 @@ int kl_file_read_all(const char *path, size_t max, int nofollow,
 #endif
     int fd = open(path, flags);
     if (fd < 0) {
+        if (errno == ENOENT) return -2;
         if (err && cap) snprintf(err, cap, "open %s: %s", path, strerror(errno));
         return -1;
     }

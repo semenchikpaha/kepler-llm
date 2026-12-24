@@ -147,14 +147,16 @@ int main(void) {
             check(kl_file_info(fpath, &fi) == 0 && fi.size == 2 &&
                   fi.regular && fi.regular_nofollow &&
                   !fi.directory && !fi.directory_nofollow &&
-                  fi.mtime_sec > 0 &&
+                  fi.mtime_sec > 0 && fi.ctime_sec > 0 &&
                   kl_file_read_all(fpath, 16, 1, &rd, &rlen, rerr,
                                    sizeof rerr) == 0 &&
                   rlen == 2 && rd && !memcmp(rd, "hi", 2) &&
                   kl_file_read_all(fpath, 1, 0, &rd, &rlen, rerr,
                                    sizeof rerr) == -1 &&
                   kl_file_read_all("/", 16, 0, &rd, &rlen, rerr,
-                                   sizeof rerr) == -1,
+                                   sizeof rerr) == -1 &&
+                  kl_file_read_all("/definitely/no/such/file", 16, 0, &rd,
+                                   &rlen, rerr, sizeof rerr) == -2,
                   "file info and whole-file read report metadata and limits");
             free(rd);
             char tpath[768] = "", terr[128] = "";

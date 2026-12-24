@@ -103,6 +103,8 @@ typedef struct {
     unsigned long long size;
     long long mtime_sec;
     long long mtime_nsec;
+    long long ctime_sec;
+    long long ctime_nsec;
     int regular;
     int regular_nofollow;
     int directory;
@@ -112,7 +114,8 @@ int  kl_file_info(const char *path, KlFileInfo *out);
 
 // Read a whole regular file into a NUL-terminated heap buffer (rejects files
 // larger than max bytes). With nofollow, a final symlink is rejected. Returns
-// 0 and sets *out/*len, or -1 with a reason in err. Free *out with free().
+// 0 and sets *out/*len, -2 if the path does not exist, or -1 with a reason in
+// err. Free *out with free().
 int  kl_file_read_all(const char *path, size_t max, int nofollow,
                       char **out, size_t *len, char *err, size_t cap);
 int  kl_file_remove(const char *path, char *err, size_t cap);
