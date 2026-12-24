@@ -87,6 +87,9 @@ int kl_path_find_exe(const char *name, char *out, size_t cap);
 int  kl_file_exists(const char *path);
 int  kl_file_exists_nofollow(const char *path);
 int  kl_file_readable(const char *path);
+int  kl_file_writable(const char *path);
+int  kl_file_directory(const char *path);
+int  kl_file_directory_nofollow(const char *path);
 int  kl_file_regular(const char *path);
 int  kl_file_regular_nofollow(const char *path);
 // Size in bytes and modification time (Unix seconds) of an existing file.

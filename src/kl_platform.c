@@ -895,6 +895,39 @@ int kl_file_readable(const char *path) {
 #endif
 }
 
+int kl_file_writable(const char *path) {
+    if (!path || !*path) return 0;
+#if defined(_WIN32)
+    return _access(path, 2) == 0;
+#else
+    return access(path, W_OK) == 0;
+#endif
+}
+
+int kl_file_directory(const char *path) {
+    if (!path || !*path) return 0;
+#if defined(_WIN32)
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+int kl_file_directory_nofollow(const char *path) {
+    if (!path || !*path) return 0;
+#if defined(_WIN32)
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES &&
+           (a & FILE_ATTRIBUTE_DIRECTORY) &&
+           !(a & FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
 int kl_file_regular(const char *path) {
     if (!path || !*path) return 0;
 #if defined(_WIN32)

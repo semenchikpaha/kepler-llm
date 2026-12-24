@@ -75,8 +75,11 @@ int main(void) {
             if (ff) fclose(ff);
             check(wrote && kl_file_exists(fpath) == 1 &&
                   kl_file_readable(fpath) == 1 &&
+                  kl_file_writable(fpath) == 1 &&
                   kl_file_exists_nofollow(fpath) == 1 &&
-                  kl_file_regular_nofollow(fpath) == 1,
+                  kl_file_regular_nofollow(fpath) == 1 &&
+                  kl_file_directory(fpath) == 0 &&
+                  kl_file_directory_nofollow(fpath) == 0,
                   "file seam sees a created readable file");
             fsz = 0;
             fmt = 0;
@@ -111,7 +114,12 @@ int main(void) {
                   kl_file_remove("", ferr, sizeof ferr) == -1 && ferr[0],
                   "file seam rejects empty paths");
             check(kl_file_regular(fpath) == 0 &&
-                  kl_file_regular("/") == 0,
+                  kl_file_regular("/") == 0 &&
+                  kl_file_directory("/") == 1 &&
+                  kl_file_directory_nofollow("/") == 1 &&
+                  kl_file_directory(fpath) == 0 &&
+                  kl_file_directory_nofollow(fpath) == 0 &&
+                  kl_file_writable(fpath) == 0,
                   "regular-file probe rejects missing paths and directories");
             fsz = 99;
             fmt = 0;
