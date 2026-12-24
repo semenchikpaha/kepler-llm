@@ -14,17 +14,10 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -42,8 +35,8 @@ static int has_wayland(void) {
 }
 
 static int file_ok(const char *path) {
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    KlFileInfo fi;
+    return kl_file_info(path, &fi) == 0 && fi.regular_nofollow && fi.size > 0;
 }
 
 typedef struct {
@@ -337,18 +330,18 @@ int agent_desktop_capture_active(const char *path, int *fell_back, char **err) {
         snprintf(geo, sizeof geo, "%d,%d %dx%d", w.x, w.y, w.w, w.h);
         char *av[] = { "grim", "-g", geo, p, NULL };
         if (run_simple(av, 10000) == 0 && file_ok(path)) return 0;
-        unlink(path);
+        kl_file_remove(path, NULL, 0);
     }
     // GNOME / KDE Wayland helpers can capture the focused window themselves.
     if (have_exe("gnome-screenshot")) {
         char *av[] = { "gnome-screenshot", "-w", "-f", p, NULL };
         if (run_simple(av, 10000) == 0 && file_ok(path)) return 0;
-        unlink(path);
+        kl_file_remove(path, NULL, 0);
     }
     if (have_exe("spectacle")) {
         char *av[] = { "spectacle", "-a", "-b", "-n", "-o", p, NULL };
         if (run_simple(av, 15000) == 0 && file_ok(path)) return 0;
-        unlink(path);
+        kl_file_remove(path, NULL, 0);
     }
     // X11: capture the active window id directly (or the focused window via
     // scrot when only that is installed).
@@ -356,17 +349,17 @@ int agent_desktop_capture_active(const char *path, int *fell_back, char **err) {
         if (have_exe("import")) {
             char *av[] = { "import", "-window", w.id, p, NULL };
             if (run_simple(av, 10000) == 0 && file_ok(path)) return 0;
-            unlink(path);
+            kl_file_remove(path, NULL, 0);
         }
         if (have_exe("maim")) {
             char *av[] = { "maim", "-i", w.id, p, NULL };
             if (run_simple(av, 10000) == 0 && file_ok(path)) return 0;
-            unlink(path);
+            kl_file_remove(path, NULL, 0);
         }
         if (have_exe("scrot")) {
             char *av[] = { "scrot", "-u", "-o", p, NULL };
             if (run_simple(av, 10000) == 0 && file_ok(path)) return 0;
-            unlink(path);
+            kl_file_remove(path, NULL, 0);
         }
     }
     char *why = NULL;
