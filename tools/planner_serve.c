@@ -25,22 +25,16 @@
 #include "model_dir.h"
 #include "chat_engine.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #define PS_MAX_HEAD     8192u
 #define PS_MAX_TARGET   2048u
@@ -62,20 +56,14 @@ typedef struct {
 } PsQuery;
 
 static long long ps_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return kl_mono_ms();
 }
 
-static int ps_write_all(int fd, const char *p, size_t n) {
+static int ps_write_all(KlSocket fd, const char *p, size_t n) {
     while (n > 0) {
-        ssize_t w = write(fd, p, n);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (w == 0) return -1;
-        p += (size_t)w;
+        long w = kl_socket_write(fd, p, n, NULL, 0);
+        if (w <= 0) return -1;
+        p += w;
         n -= (size_t)w;
     }
     return 0;
@@ -124,7 +112,7 @@ static const char *const PS_CSP =
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
     "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
-static int ps_send(int fd, int code, const char *reason, const char *ctype,
+static int ps_send(KlSocket fd, int code, const char *reason, const char *ctype,
                    const char *extra_headers, const char *body, size_t len) {
     char head[4096];
     int n = snprintf(head, sizeof head,
@@ -142,19 +130,19 @@ static int ps_send(int fd, int code, const char *reason, const char *ctype,
     return len && ps_write_all(fd, body, len) != 0 ? -1 : 0;
 }
 
-static int ps_send_html(int fd, int code, const char *reason, const char *html) {
+static int ps_send_html(KlSocket fd, int code, const char *reason, const char *html) {
     char extra[1024];
     snprintf(extra, sizeof extra, "Content-Security-Policy: %s\r\n", PS_CSP);
     return ps_send(fd, code, reason, "text/html; charset=utf-8", extra,
                    html, html ? strlen(html) : 0);
 }
 
-static int ps_send_json(int fd, int code, const char *reason, const char *json) {
+static int ps_send_json(KlSocket fd, int code, const char *reason, const char *json) {
     return ps_send(fd, code, reason, "application/json; charset=utf-8", NULL,
                    json, json ? strlen(json) : 0);
 }
 
-static int ps_error_page(int fd, int code, const char *reason,
+static int ps_error_page(KlSocket fd, int code, const char *reason,
                          const char *message) {
     KlBuf b = {0};
     const char *msg = message ? message : reason;
@@ -177,7 +165,7 @@ static int ps_error_page(int fd, int code, const char *reason,
     return rc;
 }
 
-static int ps_json_error(int fd, int code, const char *reason,
+static int ps_json_error(KlSocket fd, int code, const char *reason,
                          const char *message) {
     KlBuf b = {0};
     if (kl_buf_s(&b, "{\"error\":") != 0 ||
@@ -588,7 +576,7 @@ static void ps_request_free(PsRequest *r) {
 }
 
 // Return 0 on success; on failure sets *status and returns -1.
-static int ps_read_request(int fd, const volatile sig_atomic_t *stop,
+static int ps_read_request(KlSocket fd, const volatile sig_atomic_t *stop,
                            PsRequest *r, int *status) {
     memset(r, 0, sizeof *r);
     *status = 400;
@@ -600,22 +588,14 @@ static int ps_read_request(int fd, const volatile sig_atomic_t *stop,
         if (stop && *stop) { *status = 0; return -1; }
         long long left = deadline - ps_now_ms();
         if (left <= 0) { *status = 408; return -1; }
-        struct pollfd pfd = { fd, POLLIN, 0 };
+        KlSocketPoll pfd = { fd, KL_SOCKET_POLL_READ, 0 };
         int wait = left > 200 ? 200 : (int)left;
-        int pr = poll(&pfd, 1, wait);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            *status = 400;
-            return -1;
-        }
+        int pr = kl_socket_poll(&pfd, 1, wait, NULL, 0);
+        if (pr < 0) { *status = 400; return -1; }
         if (pr == 0) continue;
-        ssize_t got = read(fd, head + hlen, sizeof head - 1 - hlen);
-        if (got < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-                continue;
-            *status = 400;
-            return -1;
-        }
+        long got = kl_socket_read(fd, head + hlen, sizeof head - 1 - hlen,
+                                  NULL, 0);
+        if (got < 0) { *status = 400; return -1; }
         if (got == 0) { *status = 400; return -1; }
         if (memchr(head + hlen, 0, (size_t)got)) { *status = 400; return -1; }
         size_t chunk_start = hlen;
@@ -699,23 +679,14 @@ static int ps_read_request(int fd, const volatile sig_atomic_t *stop,
         if (stop && *stop) { *status = 0; return -1; }
         long long left = deadline - ps_now_ms();
         if (left <= 0) { *status = 408; return -1; }
-        struct pollfd pfd = { fd, POLLIN, 0 };
+        KlSocketPoll pfd = { fd, KL_SOCKET_POLL_READ, 0 };
         int wait = left > 200 ? 200 : (int)left;
-        int pr = poll(&pfd, 1, wait);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            *status = 400;
-            return -1;
-        }
+        int pr = kl_socket_poll(&pfd, 1, wait, NULL, 0);
+        if (pr < 0) { *status = 400; return -1; }
         if (pr == 0) continue;
-        ssize_t n = read(fd, r->body + got_body, clen - got_body);
-        if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-                continue;
-            *status = 400;
-            return -1;
-        }
-        if (n == 0) { *status = 400; return -1; }
+        long n = kl_socket_read(fd, r->body + got_body, clen - got_body,
+                                NULL, 0);
+        if (n <= 0) { *status = 400; return -1; }
         got_body += (size_t)n;
     }
     r->body[clen] = 0;
@@ -877,7 +848,7 @@ static int ps_resolve_model(const char *model, const char *dir,
     return 0;
 }
 
-static int ps_redirect_to(int fd, const char *path, const char *notice,
+static int ps_redirect_to(KlSocket fd, const char *path, const char *notice,
                           int is_error) {
     char clipped[PS_NOTICE_CAP + 1];
     ps_clip(clipped, sizeof clipped, notice ? notice : "");
@@ -1054,7 +1025,7 @@ static int ps_apply_form(ChatConfig *cfg, KeplerConfig *kc, const PsField *f,
     return 0;
 }
 
-static int ps_action_settings_save(int fd, const PsField *f, int nf) {
+static int ps_action_settings_save(KlSocket fd, const PsField *f, int nf) {
     ChatConfig cfg;
     KeplerConfig kc;
     ps_settings_load(&cfg, &kc);
@@ -1088,7 +1059,7 @@ static int ps_action_settings_save(int fd, const PsField *f, int nf) {
     return ps_redirect_to(fd, "/settings", notice, 0);
 }
 
-static int ps_action_preset(int fd, const PsField *f, int nf) {
+static int ps_action_preset(KlSocket fd, const PsField *f, int nf) {
     const char *preset = ps_get(f, nf, "preset");
     if (!preset || (strcmp(preset, "voice") && strcmp(preset, "text"))) {
         return ps_redirect_to(fd, "/settings", "Неизвестный пресет.", 1);
@@ -1120,7 +1091,7 @@ static int ps_action_preset(int fd, const PsField *f, int nf) {
                           0);
 }
 
-static int ps_action_engine(int fd, const PsField *f, int nf) {
+static int ps_action_engine(KlSocket fd, const PsField *f, int nf) {
     const char *action = ps_get(f, nf, "action");
     PsEngine e;
     ps_engine_query(&e);
@@ -1214,7 +1185,7 @@ static void ps_html_check(KlBuf *b, const char *name, const char *label,
     kl_buf_s(b, "</span></label>\n");
 }
 
-static int ps_render_settings(int fd, const char *csrf, const char *notice,
+static int ps_render_settings(KlSocket fd, const char *csrf, const char *notice,
                               int notice_error) {
     ChatConfig cfg;
     KeplerConfig kc;
@@ -1537,7 +1508,7 @@ static int ps_now_ym(long long now, int *year, int *month) {
     return 0;
 }
 
-static int ps_redirect(int fd, int year, int month, const char *notice,
+static int ps_redirect(KlSocket fd, int year, int month, const char *notice,
                        int is_error) {
     char clipped[PS_NOTICE_CAP + 1];
     ps_clip(clipped, sizeof clipped, notice ? notice : "");
@@ -1560,7 +1531,7 @@ static int ps_redirect(int fd, int year, int month, const char *notice,
                    "See Other\n", 10);
 }
 
-static int ps_render_page(int fd, long long now, int year, int month,
+static int ps_render_page(KlSocket fd, long long now, int year, int month,
                           const char *csrf, const char *notice,
                           int notice_error) {
     AgentScheduleSnapshot sched;
@@ -1599,7 +1570,7 @@ static int ps_render_page(int fd, long long now, int year, int month,
     return rc;
 }
 
-static int ps_revision_json(int fd, long long now) {
+static int ps_revision_json(KlSocket fd, long long now) {
     AgentScheduleSnapshot sched;
     AgentQueueSnapshot queue;
     memset(&sched, 0, sizeof sched);
@@ -1621,7 +1592,7 @@ static int ps_revision_json(int fd, long long now) {
     return ps_send_json(fd, 200, "OK", json);
 }
 
-static int ps_handle_get(int fd, const PsRequest *r, const char *csrf) {
+static int ps_handle_get(KlSocket fd, const PsRequest *r, const char *csrf) {
     long long now = (long long)time(NULL);
     PsField *qf = NULL;
     int nqf = 0;
@@ -1703,7 +1674,7 @@ static void ps_strip_newline(char *s) {
     }
 }
 
-static int ps_action_add(int fd, long long now, const char *csrf,
+static int ps_action_add(KlSocket fd, long long now, const char *csrf,
                          const PsRequest *r, const PsField *f, int nf,
                          int year, int month) {
     if (!ps_csrf_ok(ps_get(f, nf, "csrf"), csrf)) {
@@ -1773,7 +1744,7 @@ static int ps_action_add(int fd, long long now, const char *csrf,
     return ps_redirect(fd, year, month, notice, is_err);
 }
 
-static int ps_action_cancel(int fd, int year, int month, const char *csrf,
+static int ps_action_cancel(KlSocket fd, int year, int month, const char *csrf,
                             const PsField *f, int nf, int queue) {
     if (!ps_csrf_ok(ps_get(f, nf, "csrf"), csrf)) {
         ps_error_page(fd, 403, "Forbidden",
@@ -1802,7 +1773,7 @@ static int ps_action_cancel(int fd, int year, int month, const char *csrf,
     return ps_redirect(fd, year, month, notice, is_err);
 }
 
-static int ps_action_run(int fd, long long now, int year, int month,
+static int ps_action_run(KlSocket fd, long long now, int year, int month,
                          const char *csrf, const PsField *f, int nf) {
     if (!ps_csrf_ok(ps_get(f, nf, "csrf"), csrf)) {
         ps_error_page(fd, 403, "Forbidden",
@@ -1827,7 +1798,7 @@ static int ps_action_run(int fd, long long now, int year, int month,
     return ps_redirect(fd, year, month, notice, is_err);
 }
 
-static int ps_action_clear(int fd, int year, int month, const char *csrf,
+static int ps_action_clear(KlSocket fd, int year, int month, const char *csrf,
                            const PsField *f, int nf) {
     if (!ps_csrf_ok(ps_get(f, nf, "csrf"), csrf)) {
         ps_error_page(fd, 403, "Forbidden",
@@ -1849,7 +1820,7 @@ static int ps_action_clear(int fd, int year, int month, const char *csrf,
     return ps_redirect(fd, year, month, notice, is_err);
 }
 
-static int ps_handle_post(int fd, const PsRequest *r, const char *csrf) {
+static int ps_handle_post(KlSocket fd, const PsRequest *r, const char *csrf) {
     static const char *const routes[] = {
         "/schedule/add", "/schedule/cancel", "/schedule/run",
         "/queue/cancel", "/queue/clear",
@@ -1904,7 +1875,7 @@ static int ps_handle_post(int fd, const PsRequest *r, const char *csrf) {
     return rc;
 }
 
-int planner_serve_conn(int fd, const char *csrf, const volatile sig_atomic_t *stop) {
+int planner_serve_conn(KlSocket fd, const char *csrf, const volatile sig_atomic_t *stop) {
     PsRequest r;
     int status = 400;
     if (ps_read_request(fd, stop, &r, &status) != 0) {
@@ -1939,25 +1910,10 @@ static void ps_sig_handler(int sig) {
 
 static void ps_make_csrf(char out[33]) {
     unsigned char b[16];
-    int ok = 0;
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        size_t got = 0;
-        while (got < sizeof b) {
-            ssize_t r = read(fd, b + got, sizeof b - got);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            if (r == 0) break;
-            got += (size_t)r;
-        }
-        if (got == sizeof b) ok = 1;
-        close(fd);
-    }
+    int ok = kl_random_bytes(b, sizeof b) == 0;
     if (!ok) {
         uint64_t x = (uint64_t)time(NULL) * 0x9e3779b97f4a7c15ULL ^
-                     ((uint64_t)getpid() << 32) ^ (uintptr_t)b;
+                     ((uint64_t)kl_process_id() << 32) ^ (uintptr_t)b;
         for (size_t i = 0; i < sizeof b; i++) {
             x ^= x >> 12;
             x ^= x << 25;
@@ -1978,35 +1934,15 @@ int planner_serve_run(int port, int json) {
         fprintf(stderr, "kepler planner: --port must be between 0 and 65535\n");
         return 1;
     }
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0) {
-        fprintf(stderr, "kepler planner: cannot create socket: %s\n",
-                strerror(errno));
-        return 1;
-    }
-    int one = 1;
-    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons((uint16_t)port);
-    if (bind(lfd, (struct sockaddr *)&a, sizeof a) != 0) {
+    KlSocket lfd = KL_SOCKET_INVALID;
+    int bound_port = 0;
+    char lerr[256] = "";
+    if (kl_socket_tcp_listen(&lfd, "127.0.0.1", port, 8, &bound_port,
+                             lerr, sizeof lerr) != 0) {
         fprintf(stderr, "kepler planner: cannot listen on 127.0.0.1:%d: %s\n",
-                port, strerror(errno));
-        close(lfd);
+                port, lerr[0] ? lerr : "listen failed");
         return 1;
     }
-    if (listen(lfd, 8) != 0) {
-        fprintf(stderr, "kepler planner: cannot listen on 127.0.0.1:%d: %s\n",
-                port, strerror(errno));
-        close(lfd);
-        return 1;
-    }
-    socklen_t alen = sizeof a;
-    int bound_port = port;
-    if (getsockname(lfd, (struct sockaddr *)&a, &alen) == 0)
-        bound_port = ntohs(a.sin_port);
     char csrf[33];
     ps_make_csrf(csrf);
     g_ps_stop = 0;
@@ -2026,26 +1962,22 @@ int planner_serve_run(int port, int json) {
     }
     fflush(stdout);
     while (!g_ps_stop) {
-        struct pollfd pfd = { lfd, POLLIN, 0 };
-        int pr = poll(&pfd, 1, 250);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
+        KlSocketPoll pfd = { lfd, KL_SOCKET_POLL_READ, 0 };
+        int pr = kl_socket_poll(&pfd, 1, 250, NULL, 0);
+        if (pr < 0) break;
         if (pr == 0) continue;
-        if (!(pfd.revents & POLLIN)) {
-            if (pfd.revents & (POLLERR | POLLNVAL)) break;
+        if (!(pfd.revents & KL_SOCKET_POLL_READ)) {
+            if (pfd.revents & KL_SOCKET_POLL_ERR) break;
             continue;
         }
-        int c = accept(lfd, NULL, NULL);
-        if (c < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-                continue;
-            break;
+        KlSocket c = KL_SOCKET_INVALID;
+        if (kl_socket_accept(lfd, &c, NULL, 0) != 0) {
+            if (g_ps_stop) break;
+            continue;
         }
         planner_serve_conn(c, csrf, &g_ps_stop);
-        close(c);
+        kl_socket_close(c);
     }
-    close(lfd);
+    kl_socket_close(lfd);
     return 0;
 }
