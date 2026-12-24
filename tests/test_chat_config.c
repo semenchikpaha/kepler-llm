@@ -136,6 +136,9 @@ int main(void) {
     check(chatc_set(&c, "seed", "42") == 0 && c.seed == 42 && c.seed_set,
           "set: seed accepted");
     kl_env_set("HOME", dir);
+#if defined(_WIN32)
+    kl_env_set("USERPROFILE", dir);
+#endif
     check(chatc_set(&c, "model", "~/models/m.gguf") == 0,
           "set: model with ~");
     char tilde[1024];
