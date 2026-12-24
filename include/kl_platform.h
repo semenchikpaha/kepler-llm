@@ -163,6 +163,10 @@ int  kl_file_info(const char *path, KlFileInfo *out);
 // err. Free *out with free().
 int  kl_file_read_all(const char *path, size_t max, int nofollow,
                       char **out, size_t *len, char *err, size_t cap);
+// Read one line from `f` into *line/*cap, growing the buffer as needed and
+// including the trailing newline when present. Returns the byte count or -1
+// at EOF/error.
+long kl_file_getline(char **line, size_t *cap, FILE *f);
 // Map a regular non-empty file read-only. On success fills `data`/`size`
 // and sets `mapped` to 1 for a true mapping or 0 when the seam fell back to
 // a heap copy; release with kl_file_unmap. Returns 0 or -1 with a reason.

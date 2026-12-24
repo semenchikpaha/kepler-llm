@@ -1424,6 +1424,21 @@ int main(void) {
               "atomic mode write applies the requested permissions");
     }
     {
+        FILE *gf = tmpfile();
+        char *gline = NULL; size_t gcap = 0;
+        int gok = gf && fputs("one\n\nlast", gf) >= 0 &&
+                  fflush(gf) == 0 && fseek(gf, 0, SEEK_SET) == 0;
+        long g1 = gok ? kl_file_getline(&gline, &gcap, gf) : -1;
+        long g2 = gok ? kl_file_getline(&gline, &gcap, gf) : -1;
+        long g3 = gok ? kl_file_getline(&gline, &gcap, gf) : -1;
+        long g4 = gok ? kl_file_getline(&gline, &gcap, gf) : -1;
+        check(g1 == 4 && g2 == 1 && g3 == 4 && g4 == -1 &&
+              kl_file_getline(&gline, &gcap, NULL) == -1,
+              "getline seam reads lines through EOF");
+        free(gline);
+        if (gf) fclose(gf);
+    }
+    {
         void *mdata = NULL; size_t msize = 0; int mmapped = 0;
         char merr[128] = "";
         int mrc = kl_file_map_readonly(apath, &mdata, &msize,

@@ -955,6 +955,39 @@ int kl_file_lock_write(void *lock, const void *data, size_t n,
 #endif
 }
 
+long kl_file_getline(char **line, size_t *cap, FILE *f) {
+    if (!f || !line || !cap) return -1;
+#if !defined(_WIN32)
+    ssize_t n = getline(line, cap, f);
+    if (n < 0 || (uint64_t)n > (uint64_t)LONG_MAX) return -1;
+    return (long)n;
+#else
+    if (!*line || *cap == 0) {
+        *cap = 128;
+        *line = malloc(*cap);
+        if (!*line) return -1;
+    }
+    size_t n = 0;
+    for (;;) {
+        int c = fgetc(f);
+        if (c == EOF) break;
+        if (n + 2 > *cap) {
+            size_t nc = *cap * 2;
+            char *p = realloc(*line, nc);
+            if (!p) return -1;
+            *line = p;
+            *cap = nc;
+        }
+        (*line)[n++] = (char)c;
+        if (c == '\n') break;
+    }
+    if (n == 0 && ferror(f)) return -1;
+    if (n == 0) return -1;
+    (*line)[n] = 0;
+    return (long)n;
+#endif
+}
+
 int kl_file_map_readonly(const char *path, void **data, size_t *size,
                          int *mapped, char *err, size_t cap) {
     if (data) *data = NULL;
