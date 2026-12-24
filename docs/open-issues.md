@@ -105,11 +105,13 @@
   напрямую (кроме `src/kl_platform.c`): потоки, сокеты, процессы, время,
   env/signal, `/proc` и `/tmp` ушли в шов или под `#if defined(_WIN32)`.
   Тесты `tests/test_*.c` тоже переведены на шов (`kl_env_set`,
-  `kl_temp_dir_create`, `kl_file_*`, `kl_socket_*`); POSIX-only
-  интеграционные обвязки (`fork/exec`/shell/raw sockets: `test_chatd`,
-  `test_agent_tools`, `test_mcp`, `test_engine_*` и др.) под `_WIN32`
-  собираются как явный `SKIP`. `make mingw-check` (джоба `windows-mingw`
-  в CI) проверяет `-fsyntax-only -Werror` всех `src/`, `tools/` и
+  `kl_temp_dir_create`, `kl_file_*`, `kl_platform_mono_*`,
+  `kl_process_start_id`/`kl_process_rss_mb`, `kl_socket_*`); POSIX-only
+  интеграционные обвязки (`fork/exec`/shell/raw sockets/dup2: `test_chatd`,
+  `test_agent_tools`, `test_mcp`, `test_engine_*`, `test_audio`,
+  `test_memory_cli`, `test_voice_*` — 19 файлов) под `_WIN32` собираются
+  как явный `SKIP`. `make mingw-check` (джоба `windows-mingw` в CI)
+  проверяет `-fsyntax-only -Werror` всех `src/`, `tools/` и
   `tests/test_*.c` через MinGW-w64; `make mingw-build` тем же компилятором
   собирает и линкует `build/mingw/{kepler,chat,serve,engine_worker}.exe`.
   Остаются Linux-only инструменты: рабочий стол, голосовой ввод и
