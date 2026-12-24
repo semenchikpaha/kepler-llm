@@ -125,7 +125,7 @@ static void queue_save(Chat *c) {
     if (a->qn == 0) { kl_file_remove(path, NULL, 0); return; }
     char tmp[PATH_MAX + 24];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
+    FILE *f = fopen(tmp, "wb");
     if (!f) return;
     for (int i = 0; i < a->qn; i++) q_escape(f, a->q[i]);
     if (fclose(f) == 0) kl_file_rename(tmp, path);
@@ -137,7 +137,7 @@ static void queue_load(Chat *c) {
     char path[PATH_MAX + 16];
     queue_path(c, path, sizeof path);
     if (!path[0]) return;
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "rb");
     if (!f) return;
     char *line = NULL;
     size_t cap = 0;
