@@ -13,12 +13,12 @@
 #include "model_dir.h"
 #include "onnx_exec.h"
 #include "slots.h"
+#include "kl_platform.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
 
 #define SILERO_RATE 48000
@@ -54,10 +54,8 @@ static int want_timing(void) {
 }
 
 static unsigned long long file_bytes(const char *path) {
-    struct stat st;
-    return path && stat(path, &st) == 0 && st.st_size > 0
-               ? (unsigned long long)st.st_size
-               : 0;
+    unsigned long long size = 0;
+    return path && kl_file_size(path, &size) == 0 && size > 0 ? size : 0;
 }
 
 static int open_aux(OnnxPipeline *p, const char *root, const char *name,

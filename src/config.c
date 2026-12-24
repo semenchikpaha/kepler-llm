@@ -8,14 +8,13 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 // ---------------------------------------------------------------- defaults
 
 static const char *home_dir(void) {
-    const char *h = getenv("HOME");
-    return h && *h ? h : ".";
+    static char home[4096];
+    return kl_platform_home_dir(home, sizeof home) == 0 ? home : ".";
 }
 
 static void copy_str(char *dst, size_t cap, const char *src) {
@@ -253,8 +252,7 @@ int kc_load(KeplerConfig *c, const char *path) {
 }
 
 static int exists(const char *p) {
-    struct stat st;
-    return stat(p, &st) == 0 && S_ISREG(st.st_mode);
+    return kl_file_regular(p);
 }
 
 int kc_load_default(KeplerConfig *c) {

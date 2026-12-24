@@ -12,7 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 static void cache_tag(const char *in, char *out, size_t cap) {
@@ -925,7 +924,7 @@ int gpu_tuning_report(GpuTuningReport *out) {
                           strcmp(force, "generic") && strcmp(force, "off") &&
                           strcmp(force, "none") && strcmp(force, "0") &&
                           !strcmp(force, out->id.profile);
-    if (out->cache_path[0] && access(out->cache_path, F_OK) == 0) {
+    if (out->cache_path[0] && kl_file_exists(out->cache_path)) {
         int n = cache_load_ex(out->cache_path, &out->id, 1, 0, 0, 0);
         if (n >= 0) {
             out->cache_state = GPU_TUNING_CACHE_VALID;
@@ -1002,7 +1001,7 @@ int gpu_apply_launch_plan(void) {
                 n += c;
                 if (getenv("KLLM_DBG_CFG"))
                     fprintf(stderr, "[cfg] autotune cache: %d shape(s) from %s\n", c, path);
-            } else if (access(path, F_OK) == 0 && getenv("KLLM_DBG_CFG")) {
+            } else if (kl_file_exists(path) && getenv("KLLM_DBG_CFG")) {
                 fprintf(stderr, "[cfg] autotune cache ignored (stale/foreign/bad): %s\n", path);
             }
         }

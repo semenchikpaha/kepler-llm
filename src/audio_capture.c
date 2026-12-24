@@ -10,7 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 struct AudioCapture {
     long pid;
@@ -624,6 +623,6 @@ int audio_write_wav(const char *path, const short *pcm, int n, int rate) {
     int bad = fwrite(h, 1, sizeof h, f) != sizeof h ||
               fwrite(pcm, 2, (size_t)n, f) != (size_t)n;
     if (fclose(f) != 0) bad = 1;
-    if (bad) { set_err("write %s failed", path); unlink(path); return -1; }
+    if (bad) { set_err("write %s failed", path); kl_file_remove(path, NULL, 0); return -1; }
     return 0;
 }

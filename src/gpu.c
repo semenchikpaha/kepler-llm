@@ -368,7 +368,7 @@ const char *gpu_shape_kernel(qfmt_t f, int M, int K) {
 #define KLLM_KERNELS_DIR "kernels"
 #endif
 
-static int dir_readable(const char *d) { return d && *d && access(d, R_OK) == 0; }
+static int dir_readable(const char *d) { return d && *d && kl_file_readable(d); }
 
 // Optional per-architecture kernel packs: a build can emit several sm_<N>
 // directories (make kernel-packs SM_PACKS="30 50 61 75 86"). Pick the newest

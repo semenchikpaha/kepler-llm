@@ -158,7 +158,7 @@ void cui_usage(ChatUI *u, int *blocks, size_t *bytes) {
 int cui_start(ChatUI *u, const char *version, const char *model,
               const char *backend, const char *mode, int ctx) {
     if (!u || u->on) return u && u->on;
-    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 0;
+    if (!kl_term_is_tty(KL_STDIO_IN) || !kl_term_is_tty(KL_STDIO_OUT)) return 0;
     snprintf(u->version, sizeof u->version, "%s", version ? version : "");
     snprintf(u->model, sizeof u->model, "%s", model ? model : "");
     snprintf(u->backend, sizeof u->backend, "%s", backend ? backend : "cpu");
@@ -167,8 +167,9 @@ int cui_start(ChatUI *u, const char *version, const char *model,
 
     char cwd[sizeof u->cwd];
     if (kl_platform_cwd(cwd, sizeof cwd) == 0) {
-        const char *home = getenv("HOME");
-        if (home && *home && !strncmp(cwd, home, strlen(home)) &&
+        char home[4096];
+        if (kl_platform_home_dir(home, sizeof home) == 0 && home[0] &&
+            !strncmp(cwd, home, strlen(home)) &&
             (cwd[strlen(home)] == '/' || cwd[strlen(home)] == 0))
             snprintf(u->cwd, sizeof u->cwd, "~%s", cwd + strlen(home));
         else
@@ -177,7 +178,7 @@ int cui_start(ChatUI *u, const char *version, const char *model,
 
     u->on = 1;
     static const char enter[] = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
-    kl_write_all(STDOUT_FILENO, enter, sizeof enter - 1);
+    kl_stdout_write(enter, sizeof enter - 1);
     cui_render(u);
     return 1;
 }
@@ -189,7 +190,7 @@ void cui_stop(ChatUI *u) {
     pthread_mutex_unlock(&u->mtx);
     if (u->thr_on) { pthread_join(u->thr, NULL); u->thr_on = 0; }
     static const char leave[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
-    kl_write_all(STDOUT_FILENO, leave, sizeof leave - 1);
+    kl_stdout_write(leave, sizeof leave - 1);
     u->on = 0;
 }
 
