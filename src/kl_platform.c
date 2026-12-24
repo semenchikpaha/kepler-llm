@@ -603,6 +603,65 @@ void *kl_file_lock_adopt(int fd) {
 #endif
 }
 
+int kl_file_lock_write(void *lock, const void *data, size_t n,
+                       char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!lock || (!data && n)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid lock write");
+        return -1;
+    }
+#if defined(_WIN32)
+    HANDLE h = (HANDLE)lock;
+    if (SetFilePointer(h, 0, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER) {
+        if (err && cap) snprintf(err, cap, "seek lock file failed: %lu",
+                                 (unsigned long)GetLastError());
+        return -1;
+    }
+    if (!SetEndOfFile(h)) {
+        if (err && cap) snprintf(err, cap, "truncate lock file failed: %lu",
+                                 (unsigned long)GetLastError());
+        return -1;
+    }
+    const char *p = data;
+    size_t off = 0;
+    while (off < n) {
+        DWORD chunk = n - off > 0xffffffffu ? 0xffffffffu : (DWORD)(n - off);
+        DWORD wrote = 0;
+        if (!WriteFile(h, p + off, chunk, &wrote, NULL) || !wrote) {
+            if (err && cap) snprintf(err, cap, "write lock file failed: %lu",
+                                     (unsigned long)GetLastError());
+            return -1;
+        }
+        off += wrote;
+    }
+    return 0;
+#else
+    int fd = ((const int *)lock)[0];
+    if (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) < 0) {
+        if (err && cap) snprintf(err, cap, "truncate lock file failed: %s",
+                                 strerror(errno));
+        return -1;
+    }
+    const char *p = data;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, p + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            if (err && cap) snprintf(err, cap, "write lock file failed: %s",
+                                     strerror(errno));
+            return -1;
+        }
+        if (w == 0) {
+            if (err && cap) snprintf(err, cap, "%s", "write lock file stalled");
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    return 0;
+#endif
+}
+
 int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
                          char *err, size_t cap) {
     if (err && cap) err[0] = 0;
@@ -693,6 +752,79 @@ int kl_file_readable(const char *path) {
 #else
     return access(path, R_OK) == 0;
 #endif
+}
+
+int kl_file_regular(const char *path) {
+    if (!path || !*path) return 0;
+#if defined(_WIN32)
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+int kl_temp_file_create(const char *tag, const char *suffix,
+                        char *path, size_t path_cap,
+                        char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!tag || !*tag || !path || path_cap < 2) {
+        if (err && err_cap) snprintf(err, err_cap, "%s", "invalid temp-file argument");
+        return -1;
+    }
+    if (!suffix) suffix = "";
+    char dir[PATH_MAX];
+    if (kl_platform_tmp_dir(dir, sizeof dir) != 0) {
+        if (err && err_cap) snprintf(err, err_cap, "%s", "no temp directory");
+        return -1;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned char rnd[12];
+        if (kl_random_bytes(rnd, sizeof rnd) != 0) {
+            if (err && err_cap) snprintf(err, err_cap, "%s", "random bytes failed");
+            return -1;
+        }
+        static const char hex[] = "0123456789abcdef";
+        char token[sizeof rnd * 2 + 1];
+        for (size_t i = 0; i < sizeof rnd; i++) {
+            token[i * 2] = hex[rnd[i] >> 4];
+            token[i * 2 + 1] = hex[rnd[i] & 15];
+        }
+        token[sizeof rnd * 2] = 0;
+        int n = snprintf(path, path_cap, "%s/%s-%s%s", dir, tag, token, suffix);
+        if (n < 0 || (size_t)n >= path_cap) {
+            if (err && err_cap) snprintf(err, err_cap, "%s", "temp path too long");
+            return -1;
+        }
+#if defined(_WIN32)
+        HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            return 0;
+        }
+        DWORD e = GetLastError();
+        if (e != ERROR_FILE_EXISTS && e != ERROR_ALREADY_EXISTS) {
+            if (err && err_cap) snprintf(err, err_cap, "create %s failed: %lu",
+                                         path, (unsigned long)e);
+            return -1;
+        }
+#else
+        int fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            close(fd);
+            return 0;
+        }
+        if (errno != EEXIST) {
+            if (err && err_cap) snprintf(err, err_cap, "create %s failed: %s",
+                                         path, strerror(errno));
+            return -1;
+        }
+#endif
+    }
+    if (err && err_cap) snprintf(err, err_cap, "%s", "temp file name collision");
+    return -1;
 }
 
 int kl_file_remove(const char *path, char *err, size_t cap) {

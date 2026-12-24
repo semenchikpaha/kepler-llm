@@ -83,7 +83,14 @@ int kl_path_find_exe(const char *name, char *out, size_t cap);
 // removed or was already missing, -1 with a reason on a real failure.
 int  kl_file_exists(const char *path);
 int  kl_file_readable(const char *path);
+int  kl_file_regular(const char *path);
 int  kl_file_remove(const char *path, char *err, size_t cap);
+// Create an empty, uniquely named file under the platform temp directory.
+// `tag` is the stable basename prefix, `suffix` includes the leading dot.
+// Fills `path` on success and returns 0; -1 fails with `err`.
+int  kl_temp_file_create(const char *tag, const char *suffix,
+                         char *path, size_t path_cap,
+                         char *err, size_t err_cap);
 
 // Create `path` and any missing parents (mkdir -p). `mode` is the POSIX mode
 // (e.g. 0755 or 0700); it is ignored on Windows. Returns 0 on success or -1
@@ -437,6 +444,10 @@ void kl_file_unlock(void *lock);
 // Both are used when a detached worker takes over a journal lock.
 int  kl_file_lock_fd(const void *lock);
 void *kl_file_lock_adopt(int fd);
+// Replace the held lock file's contents with `data` (used for pid files).
+// Returns 0 on success, -1 with a reason in err.
+int  kl_file_lock_write(void *lock, const void *data, size_t n,
+                        char *err, size_t cap);
 
 // ---- atomic file replacement ----------------------------------------------
 // Writes a sibling temporary file, flushes/fsyncs it and renames it over

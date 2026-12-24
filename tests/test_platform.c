@@ -83,6 +83,28 @@ int main(void) {
             check(kl_file_exists("") == 0 && kl_file_readable(NULL) == 0 &&
                   kl_file_remove("", ferr, sizeof ferr) == -1 && ferr[0],
                   "file seam rejects empty paths");
+            check(kl_file_regular(fpath) == 0 &&
+                  kl_file_regular("/") == 0,
+                  "regular-file probe rejects missing paths and directories");
+            char tpath[768] = "", terr[128] = "";
+            int trc = kl_temp_file_create("kepler-test", ".tmp", tpath,
+                                          sizeof tpath, terr, sizeof terr);
+            check(trc == 0 && tpath[0] && kl_file_exists(tpath) &&
+                  kl_file_regular(tpath),
+                  "temp-file seam creates a unique regular file");
+            char tpath2[768] = "";
+            check(trc == 0 && kl_temp_file_create("kepler-test", ".tmp", tpath2,
+                                                  sizeof tpath2, terr,
+                                                  sizeof terr) == 0 &&
+                  strcmp(tpath, tpath2) != 0,
+                  "temp-file seam creates distinct names");
+            if (tpath[0]) kl_file_remove(tpath, NULL, 0);
+            if (tpath2[0]) kl_file_remove(tpath2, NULL, 0);
+            check(kl_temp_file_create("", ".tmp", tpath, sizeof tpath, terr,
+                                      sizeof terr) == -1 && terr[0] &&
+                  kl_temp_file_create("tag", ".tmp", NULL, 0, terr,
+                                      sizeof terr) == -1,
+                  "temp-file seam rejects invalid arguments");
         }
     }
     check(kl_process_exists(kl_process_id()) == 1,
@@ -283,6 +305,24 @@ int main(void) {
     kl_file_unlock(lk);
     lk = kl_file_lock(lockpath, 1, 1, lerr, sizeof lerr);
     check(lk != NULL, "lock is released after unlock");
+    {
+        char werr[128] = "";
+        int wrc = lk ? kl_file_lock_write(lk, "12345\n", 6, werr, sizeof werr) : -1;
+        FILE *rf = fopen(lockpath, "rb");
+        char rbuf[32] = {0};
+        size_t rn = rf ? fread(rbuf, 1, sizeof rbuf - 1, rf) : 0;
+        if (rf) fclose(rf);
+        int wrc2 = lk ? kl_file_lock_write(lk, "7\n", 2, werr, sizeof werr) : -1;
+        rf = fopen(lockpath, "rb");
+        char rbuf2[32] = {0};
+        size_t rn2 = rf ? fread(rbuf2, 1, sizeof rbuf2 - 1, rf) : 0;
+        if (rf) fclose(rf);
+        check(wrc == 0 && rn == 6 && !strcmp(rbuf, "12345\n") &&
+              wrc2 == 0 && rn2 == 2 && !strcmp(rbuf2, "7\n"),
+              "lock write replaces contents and truncates leftovers");
+        check(kl_file_lock_write(NULL, "x", 1, werr, sizeof werr) == -1 &&
+              werr[0], "lock write rejects a missing lock");
+    }
     kl_file_unlock(lk);
     lk = kl_file_lock(lockpath, 0, 1, lerr, sizeof lerr);
     check(lk != NULL, "shared lock succeeds when uncontended");
