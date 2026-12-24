@@ -2093,6 +2093,136 @@ int kl_process_wait_pid(long pid, int *exit_code) {
     return w == WAIT_OBJECT_0 ? 0 : -1;
 }
 
+int kl_process_terminate_group(long pid, int hard) {
+    // Windows has no process-group kill for CREATE_NEW_PROCESS_GROUP from a
+    // non-console parent; terminate the direct child. POSIX kills the group.
+    return kl_process_terminate(pid, hard);
+}
+
+int kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
+                           char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (child) { child->pid = 0; child->in = KL_PIPE_INVALID;
+                 child->out = KL_PIPE_INVALID; }
+    if (!spec || !child || !spec->argv || !spec->argv[0] || !*spec->argv[0]) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid pipe process specification");
+        return -1;
+    }
+    char *cmd = NULL;
+    size_t cmdlen = 0, cmdcap = 0;
+    for (int i = 0; spec->argv[i]; i++)
+        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
+            free(cmd);
+            if (err && cap) snprintf(err, cap, "%s", "out of memory");
+            return -1;
+        }
+    char *envblk = (spec->env_set || spec->env_unset)
+        ? build_env_block(spec->env_set, spec->env_unset) : NULL;
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE pin_r = NULL, pin_w = NULL, pout_r = NULL, pout_w = NULL;
+    DWORD ce = 0;
+    if (spec->pipe_stdin && !CreatePipe(&pin_r, &pin_w, &sa, 0)) {
+        ce = GetLastError();
+        if (err && cap) snprintf(err, cap, "CreatePipe failed: %lu", (unsigned long)ce);
+        free(cmd); free(envblk);
+        return -1;
+    }
+    if (spec->pipe_stdout && !CreatePipe(&pout_r, &pout_w, &sa, 0)) {
+        ce = GetLastError();
+        if (err && cap) snprintf(err, cap, "CreatePipe failed: %lu", (unsigned long)ce);
+        if (pin_r) CloseHandle(pin_r);
+        if (pin_w) CloseHandle(pin_w);
+        free(cmd); free(envblk);
+        return -1;
+    }
+    if (pin_w) SetHandleInformation(pin_w, HANDLE_FLAG_INHERIT, 0);
+    if (pout_r) SetHandleInformation(pout_r, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = INVALID_HANDLE_VALUE;
+    if (spec->discard_stderr) {
+        nul = CreateFileA("NUL", GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = pin_r ? pin_r : GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = pout_w ? pout_w : GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = nul != INVALID_HANDLE_VALUE ? nul : GetStdHandle(STD_ERROR_HANDLE);
+    DWORD flags = spec->process_group ? CREATE_NEW_PROCESS_GROUP : 0;
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, flags, envblk, NULL,
+                             &si, &pi);
+    ce = ok ? 0 : GetLastError();
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (pin_r) CloseHandle(pin_r);
+    if (pout_w) CloseHandle(pout_w);
+    free(cmd);
+    free(envblk);
+    if (!ok) {
+        if (pin_w) CloseHandle(pin_w);
+        if (pout_r) CloseHandle(pout_r);
+        if (err && cap) snprintf(err, cap, "CreateProcess failed: %lu",
+                                 (unsigned long)ce);
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    child->pid = (long)pi.dwProcessId;
+    child->in = pin_w ? (KlPipe)(uintptr_t)pin_w : KL_PIPE_INVALID;
+    child->out = pout_r ? (KlPipe)(uintptr_t)pout_r : KL_PIPE_INVALID;
+    return 0;
+}
+
+long kl_pipe_read(KlPipe p, void *buf, size_t n) {
+    if (p == KL_PIPE_INVALID || !buf) return -1;
+    if (n == 0) return 0;
+    DWORD want = n > 0x7fffffff ? 0x7fffffff : (DWORD)n;
+    DWORD got = 0;
+    if (ReadFile((HANDLE)(uintptr_t)p, buf, want, &got, NULL)) return (long)got;
+    DWORD e = GetLastError();
+    if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) return 0;
+    return -1;
+}
+
+long kl_pipe_write(KlPipe p, const void *buf, size_t n) {
+    if (p == KL_PIPE_INVALID || (!buf && n)) return -1;
+    const char *q = buf;
+    size_t off = 0;
+    while (off < n) {
+        DWORD want = (n - off) > 0x7fffffff ? 0x7fffffff : (DWORD)(n - off);
+        DWORD wrote = 0;
+        if (!WriteFile((HANDLE)(uintptr_t)p, q + off, want, &wrote, NULL))
+            return -1;
+        if (!wrote) return -1;
+        off += wrote;
+    }
+    return (long)n;
+}
+
+int kl_pipe_poll(KlPipe p, int timeout_ms) {
+    if (p == KL_PIPE_INVALID) return -1;
+    ULONGLONG start = GetTickCount64();
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe((HANDLE)(uintptr_t)p, NULL, 0, NULL, &avail, NULL))
+            return 1;   // closed/broken pipe: a read will report EOF
+        if (avail > 0) return 1;
+        if (timeout_ms <= 0) return 0;
+        if (GetTickCount64() - start >= (ULONGLONG)timeout_ms) return 0;
+        Sleep(10);
+    }
+}
+
+void kl_pipe_close(KlPipe p) {
+    if (p != KL_PIPE_INVALID) CloseHandle((HANDLE)(uintptr_t)p);
+}
+
 struct KlChild {
     HANDLE process;
     long   pid;
@@ -2862,6 +2992,133 @@ int kl_process_wait_pid(long pid, int *exit_code) {
         else *exit_code = -1;
     }
     return 0;
+}
+
+int kl_process_terminate_group(long pid, int hard) {
+    if (pid <= 0) return -1;
+    if (kill(-(pid_t)pid, hard ? SIGKILL : SIGTERM) == 0) return 0;
+    return errno == ESRCH ? 0 : -1;
+}
+
+int kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
+                           char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (child) { child->pid = 0; child->in = KL_PIPE_INVALID;
+                 child->out = KL_PIPE_INVALID; }
+    if (!spec || !child || !spec->argv || !spec->argv[0] || !*spec->argv[0]) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid pipe process specification");
+        return -1;
+    }
+    char **envp = (spec->env_set || spec->env_unset)
+        ? build_envp(spec->env_set, spec->env_unset) : NULL;
+    if ((spec->env_set || spec->env_unset) && !envp) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    int pin[2] = { -1, -1 }, pout[2] = { -1, -1 };
+    int bad = 0;
+    if (spec->pipe_stdin && pipe(pin) != 0) bad = 1;
+    if (!bad && spec->pipe_stdout && pipe(pout) != 0) bad = 1;
+    if (bad) {
+        int e = errno;
+        if (pin[0] >= 0) close(pin[0]);
+        if (pin[1] >= 0) close(pin[1]);
+        if (pout[0] >= 0) close(pout[0]);
+        if (pout[1] >= 0) close(pout[1]);
+        if (envp) { for (char **x = envp; *x; x++) free(*x); free(envp); }
+        if (err && cap) snprintf(err, cap, "pipe failed: %s", strerror(e));
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        if (pin[0] >= 0) close(pin[0]);
+        if (pin[1] >= 0) close(pin[1]);
+        if (pout[0] >= 0) close(pout[0]);
+        if (pout[1] >= 0) close(pout[1]);
+        if (envp) { for (char **x = envp; *x; x++) free(*x); free(envp); }
+        if (err && cap) snprintf(err, cap, "fork failed: %s", strerror(e));
+        return -1;
+    }
+    if (pid == 0) {
+        if (spec->process_group) setpgid(0, 0);
+        if (spec->pipe_stdin) {
+            close(pin[1]);
+            if (dup2(pin[0], STDIN_FILENO) < 0) _exit(127);
+            if (pin[0] > STDERR_FILENO) close(pin[0]);
+        }
+        if (spec->pipe_stdout) {
+            close(pout[0]);
+            if (dup2(pout[1], STDOUT_FILENO) < 0) _exit(127);
+            if (pout[1] > STDERR_FILENO) close(pout[1]);
+        }
+        if (spec->discard_stderr) {
+            int nul = open("/dev/null", O_WRONLY);
+            if (nul >= 0) {
+                dup2(nul, STDERR_FILENO);
+                if (nul > STDERR_FILENO) close(nul);
+            }
+        }
+        if (spec->close_extra_fds) {
+            long maxfd = sysconf(_SC_OPEN_MAX);
+            if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
+            for (int fd = 3; fd < maxfd; fd++) close(fd);
+        }
+        if (envp) environ = envp;
+        execvp(spec->argv[0], (char *const *)spec->argv);
+        _exit(127);
+    }
+    if (spec->process_group) setpgid(pid, pid);
+    if (spec->pipe_stdin) {
+        close(pin[0]);
+        fcntl(pin[1], F_SETFD, FD_CLOEXEC);
+        child->in = pin[1];
+    }
+    if (spec->pipe_stdout) {
+        close(pout[1]);
+        fcntl(pout[0], F_SETFD, FD_CLOEXEC);
+        child->out = pout[0];
+    }
+    if (envp) { for (char **x = envp; *x; x++) free(*x); free(envp); }
+    child->pid = (long)pid;
+    return 0;
+}
+
+long kl_pipe_read(KlPipe p, void *buf, size_t n) {
+    if (p == KL_PIPE_INVALID || (!buf && n)) return -1;
+    ssize_t r;
+    do { r = read(p, buf, n); } while (r < 0 && errno == EINTR);
+    return (long)r;
+}
+
+long kl_pipe_write(KlPipe p, const void *buf, size_t n) {
+    if (p == KL_PIPE_INVALID || (!buf && n)) return -1;
+    const char *q = buf;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = proc_write_no_sigpipe(p, q + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        off += (size_t)w;
+    }
+    return (long)n;
+}
+
+int kl_pipe_poll(KlPipe p, int timeout_ms) {
+    if (p == KL_PIPE_INVALID) return -1;
+    struct pollfd pfd = { p, POLLIN, 0 };
+    int pr;
+    do { pr = poll(&pfd, 1, timeout_ms); } while (pr < 0 && errno == EINTR);
+    if (pr < 0) return -1;
+    if (pr == 0) return 0;
+    return (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) ? 1 : 0;
+}
+
+void kl_pipe_close(KlPipe p) {
+    if (p != KL_PIPE_INVALID) close(p);
 }
 
 struct KlChild {

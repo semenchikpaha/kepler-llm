@@ -193,6 +193,52 @@ int  kl_process_try_wait(long pid, int *exit_code);
 // Block until the child exits and reap it. Returns 0 on success, -1 on error.
 int  kl_process_wait_pid(long pid, int *exit_code);
 
+// ---- streaming child pipes -------------------------------------------------
+// One end of a unidirectional byte pipe. On POSIX this is a file descriptor;
+// on Windows a pipe HANDLE. KL_PIPE_INVALID marks an unused end.
+#if defined(_WIN32)
+typedef uintptr_t KlPipe;
+#define KL_PIPE_INVALID ((KlPipe)~(uintptr_t)0)
+#else
+typedef int KlPipe;
+#define KL_PIPE_INVALID ((KlPipe)-1)
+#endif
+
+typedef struct {
+    const char *const *argv;
+    const char *const *env_set;
+    const char *const *env_unset;
+    int process_group;
+    int close_extra_fds;   // POSIX: close descriptors above stderr before exec
+    int pipe_stdin;        // parent gets a write end for the child's stdin
+    int pipe_stdout;       // parent gets a read end for the child's stdout
+    int discard_stderr;    // send child stderr to the null device
+} KlPipeSpec;
+
+typedef struct {
+    long pid;
+    KlPipe in;    // KL_PIPE_INVALID unless spec->pipe_stdin
+    KlPipe out;   // KL_PIPE_INVALID unless spec->pipe_stdout
+} KlPipeChild;
+
+// Start a child with optional stdin/stdout pipes. Use kl_process_try_wait /
+// kl_process_wait_pid / kl_process_terminate_group on child.pid, and
+// kl_pipe_* on the endpoints. Returns 0 on success, -1 with err on failure.
+int  kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
+                            char *err, size_t cap);
+// Read up to n bytes: >0 bytes read, 0 on clean EOF, -1 on error. Retries
+// EINTR. Write sends all bytes unless the pipe breaks (returns -1, SIGPIPE
+// suppressed). Poll waits up to timeout_ms and returns 1 when readable or
+// closed, 0 on timeout, -1 on error.
+long kl_pipe_read(KlPipe p, void *buf, size_t n);
+long kl_pipe_write(KlPipe p, const void *buf, size_t n);
+int  kl_pipe_poll(KlPipe p, int timeout_ms);
+void kl_pipe_close(KlPipe p);
+
+// Terminate a process started with process_group set, including descendants
+// where the platform supports it. `hard` forces immediate termination.
+int  kl_process_terminate_group(long pid, int hard);
+
 // ---- stream sockets -------------------------------------------------------
 // Local (Unix-domain) stream endpoints for the engine transport. KlSocket is
 // a POSIX file descriptor or a Windows SOCKET; KL_SOCKET_INVALID is closed.

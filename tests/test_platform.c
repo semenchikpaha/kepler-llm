@@ -499,6 +499,74 @@ int main(void) {
         kl_process_result_free(NULL);
     }
 
+    // Streaming child pipe seam: stdin feeding, stdout polling, clean EOF and
+    // explicit process-group termination.
+    {
+        const char *av_pipe[] = { "/bin/sh", "-c",
+            "read line; printf 'got:%s' \"$line\"; printf err >&2", NULL };
+        KlPipeSpec pp = { 0 };
+        pp.argv = av_pipe;
+        pp.process_group = 1;
+        pp.pipe_stdin = 1;
+        pp.pipe_stdout = 1;
+        pp.discard_stderr = 1;
+        KlPipeChild pc;
+        char perr[160] = "";
+        int rc = kl_process_spawn_pipes(&pp, &pc, perr, sizeof perr);
+        check(rc == 0 && pc.pid > 0 && pc.in != KL_PIPE_INVALID &&
+              pc.out != KL_PIPE_INVALID,
+              "pipe process spawn returns both endpoints");
+        if (rc == 0) {
+            check(kl_pipe_write(pc.in, "hello\n", 6) == 6,
+                  "pipe write feeds the child stdin");
+            kl_pipe_close(pc.in);
+            char pbuf[64] = "";
+            size_t got = 0;
+            int closed = 0;
+            for (int i = 0; i < 100; i++) {
+                int pr = kl_pipe_poll(pc.out, 500);
+                if (pr == 0) continue;
+                if (pr < 0) break;
+                long n = kl_pipe_read(pc.out, pbuf + got,
+                                      sizeof pbuf - 1 - got);
+                if (n == 0) { closed = 1; break; }
+                if (n < 0) break;
+                got += (size_t)n;
+                if (got >= sizeof pbuf - 1) break;
+            }
+            int pcode = -1;
+            int wrc = kl_process_wait_pid(pc.pid, &pcode);
+            check(closed && wrc == 0 && pcode == 0 &&
+                  !strcmp(pbuf, "got:hello"),
+                  "pipe stdout reaches clean EOF and reports exit status");
+            kl_pipe_close(pc.out);
+        }
+        const char *av_sl[] = { "/bin/sh", "-c", "sleep 5", NULL };
+        KlPipeSpec ps = { 0 };
+        ps.argv = av_sl;
+        ps.process_group = 1;
+        ps.pipe_stdout = 1;
+        KlPipeChild sc;
+        perr[0] = 0;
+        rc = kl_process_spawn_pipes(&ps, &sc, perr, sizeof perr);
+        if (rc == 0) {
+            check(kl_pipe_poll(sc.out, 40) == 0,
+                  "pipe poll reports timeout while the child is quiet");
+            check(kl_process_terminate_group(sc.pid, 1) == 0,
+                  "process group termination stops a piped child");
+            int scode = 0;
+            check(kl_process_wait_pid(sc.pid, &scode) == 0,
+                  "terminated piped child is reaped");
+            kl_pipe_close(sc.out);
+        } else {
+            check(0, "pipe process spawn starts a quiet child");
+        }
+        KlPipeSpec bad = { 0 };
+        KlPipeChild bc;
+        check(kl_process_spawn_pipes(&bad, &bc, perr, sizeof perr) == -1 &&
+              perr[0], "pipe process spawn rejects a missing argv");
+    }
+
 #if !defined(_WIN32)
     // Detached process seam: new session, log redirection, returned pid and
     // no zombie left as a waitable child.
