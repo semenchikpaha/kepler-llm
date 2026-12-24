@@ -47,6 +47,11 @@ long kl_process_id(void);
 // Sleep the calling thread for at least `ms` milliseconds (negative/zero is a
 // no-op). Used by cold process supervision; hot GPU loops never call this.
 void kl_sleep_ms(int ms);
+
+// Redirect stderr to the null device, returning a restore token (>= 0) or -1.
+// kl_stderr_restore restores and closes it; negative tokens are ignored.
+int  kl_stderr_silence(void);
+void kl_stderr_restore(int token);
 // Non-destructive liveness probe for a process id (1 = alive, 0 = gone).
 int  kl_process_exists(long pid);
 // Ask a process to stop: `hard` 0 requests a graceful termination (SIGTERM on

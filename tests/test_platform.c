@@ -54,6 +54,11 @@ int main(void) {
     kl_sleep_ms(0);
     kl_sleep_ms(-5);
     check(1, "sleep seam accepts zero and negative durations");
+    int stok = kl_stderr_silence();
+    check(stok >= 0, "stderr silence returns a restore token");
+    kl_stderr_restore(stok);
+    kl_stderr_restore(-1);
+    check(1, "stderr restore accepts a negative token");
 #if defined(_WIN32)
     check(kl_path_list_sep() == ';', "Windows uses ';' in path lists");
     check(kl_path_is_abs("C:\\kepler") && kl_path_is_abs("/x") &&

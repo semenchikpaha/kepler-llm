@@ -11,6 +11,7 @@
 // Set KLLM_FUZZ_VERBOSE=1 to see the parser's own diagnostics.
 #include "gguf.h"
 #include "qfmt.h"
+#include "kl_platform.h"
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -122,12 +123,8 @@ int main(void) {
     if (!rng_state) rng_state = 1;
 
     int verbose = getenv("KLLM_FUZZ_VERBOSE") != NULL;
-    int saved_err = -1, devnull = -1;
-    if (!verbose && !HAVE_ASAN) {
-        saved_err = dup(STDERR_FILENO);
-        devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) dup2(devnull, STDERR_FILENO);
-    }
+    int saved_err = -1;
+    if (!verbose && !HAVE_ASAN) saved_err = kl_stderr_silence();
 
     uint64_t cases = 0, accepted = 0;
     int bad = 0;
@@ -176,8 +173,7 @@ int main(void) {
         }
     }
 
-    if (saved_err >= 0) { dup2(saved_err, STDERR_FILENO); close(saved_err); }
-    if (devnull >= 0) close(devnull);
+    kl_stderr_restore(saved_err);
 
     if (bad) {
         char keep[] = "/tmp/kllm_fuzz_fail.gguf";

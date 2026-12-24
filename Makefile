@@ -415,7 +415,7 @@ fuzz: tools/fuzz_gguf tools/fuzz_json tools/fuzz_jstr
 	./tools/fuzz_json
 	./tools/fuzz_jstr
 
-tools/fuzz_gguf: tools/fuzz_gguf.c src/gguf.c src/qfmt.c src/cpu_isa.c
+tools/fuzz_gguf: tools/fuzz_gguf.c src/gguf.c src/qfmt.c src/cpu_isa.c src/kl_platform.o
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $^ $(LDLIBS)
 
 tools/fuzz_json: tools/fuzz_json.c src/jsongram.c

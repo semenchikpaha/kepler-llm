@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <errno.h>
 #include <direct.h>
+#include <fcntl.h>
 #include <io.h>
 #include <process.h>
 #else
@@ -63,6 +64,41 @@ void kl_sleep_ms(int ms) {
 #else
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+#endif
+}
+
+int kl_stderr_silence(void) {
+#if defined(_WIN32)
+    int saved = _dup(2);
+    if (saved < 0) return -1;
+    int nul = _open("NUL", _O_WRONLY);
+    if (nul < 0) { _close(saved); return -1; }
+    if (_dup2(nul, 2) < 0) { _close(nul); _close(saved); return -1; }
+    _close(nul);
+    return saved;
+#else
+    int saved = dup(STDERR_FILENO);
+    if (saved < 0) return -1;
+    int nul = open("/dev/null", O_WRONLY);
+    if (nul < 0) { close(saved); return -1; }
+    if (dup2(nul, STDERR_FILENO) < 0) {
+        close(nul);
+        close(saved);
+        return -1;
+    }
+    if (nul != STDERR_FILENO) close(nul);
+    return saved;
+#endif
+}
+
+void kl_stderr_restore(int token) {
+    if (token < 0) return;
+#if defined(_WIN32)
+    _dup2(token, 2);
+    _close(token);
+#else
+    dup2(token, STDERR_FILENO);
+    close(token);
 #endif
 }
 
