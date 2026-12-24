@@ -17,6 +17,7 @@ __pycache__/
 /tests/test_*
 !/tests/test_*.c
 !/tests/test_*.cpp
+!/tests/test_*.h
 !/tests/test_*.py
 !/tests/test_*.sh
 /tests/bench_*
