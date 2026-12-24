@@ -23,9 +23,7 @@ static void check(int ok, const char *what) {
 }
 
 static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+    return (double)kl_platform_mono_ns() / 1e6;
 }
 
 static int gen_ref(const char *model, const char *prompt, int n, int *out,

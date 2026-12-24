@@ -1,5 +1,6 @@
 // test_fmt.c — validate + benchmark the universal quant GEMV kernels on real GGUF tensors.
 #include "clocksub.h"
+#include "kl_platform.h"
 #include "test_model.h"
 #include "gguf.h"
 #include "qfmt.h"
@@ -10,7 +11,7 @@
 #include <math.h>
 #include <time.h>
 
-static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec*1000.0 + ts.tv_nsec/1e6; }
+static double now_ms(void) { return (double)kl_platform_mono_ns() / 1e6; }
 
 // bytes actually read from memory by one GEMV of this tensor
 static double tensor_bytes(const QTensor *t) {

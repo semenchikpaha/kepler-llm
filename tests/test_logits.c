@@ -1,6 +1,7 @@
 // test_logits.c — run the CPU reference forward on a token sequence produced by
 // tools/ref_dump and compare the final logits against libllama.
 #include "clocksub.h"
+#include "kl_platform.h"
 #include "test_model.h"
 #include "forward.h"
 #include <stdio.h>
@@ -11,7 +12,7 @@
 
 typedef struct { int n_tok; int *tok; int n_logits; float *logits; } Ref;
 
-static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec*1000.0 + ts.tv_nsec/1e6; }
+static double now_ms(void) { return (double)kl_platform_mono_ns() / 1e6; }
 
 static int load_ref(const char *path, Ref *r) {
     FILE *f = fopen(path, "r");

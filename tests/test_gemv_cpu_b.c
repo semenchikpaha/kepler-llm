@@ -11,7 +11,7 @@
 #include <math.h>
 #include <unistd.h>
 #include <time.h>
-static double now_ms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000.0+t.tv_nsec/1e6;}
+static double now_ms(void){return (double)kl_platform_mono_ns()/1e6;}
 static double cosine(const float *a, const float *b, int n) {
     double ab = 0, aa = 0, bb = 0;
     for (int i = 0; i < n; i++) { ab += (double)a[i]*b[i]; aa += (double)a[i]*a[i]; bb += (double)b[i]*b[i]; }
@@ -108,7 +108,7 @@ static int check_prepared(const char *name, const QTensor *t) {
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
-    if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     QwModel m;
     if (qw_load(&m, path)) { fprintf(stderr, "load failed: %s\n", path); return 1; }
     int recr = -1, attn = -1;

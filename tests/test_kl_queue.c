@@ -16,9 +16,7 @@ static void ok(int cond, const char *what) {
 }
 
 static long long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return kl_platform_mono_ms();
 }
 
 static atomic_int g_active, g_max_active;
