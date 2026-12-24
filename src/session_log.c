@@ -1,6 +1,4 @@
 // session_log.c — append-only JSON Lines journal for one chat session.
-#define _POSIX_C_SOURCE 200809L
-
 #include "kl_platform.h"
 #include "session_log.h"
 #include "kl_util.h"
@@ -132,7 +130,7 @@ SessionLog *slog_open(const char *dir) {
         free(l);
         return NULL;
     }
-    if (ftello(l->fp) < 0) l->broken = 1;
+    if (kl_file_tell(l->fp) < 0) l->broken = 1;
     return l;
 }
 
@@ -149,15 +147,15 @@ int slog_count(const SessionLog *l) { return l ? l->n : 0; }
 
 // Record the byte offset of every complete line. A torn final append (no
 // newline) is not indexed: appending after it would glue two records together.
-static int index_scan(FILE *f, long **offp, int *np, off_t *complete,
+static int index_scan(FILE *f, long **offp, int *np, long long *complete,
                       char **first_text) {
     long *off = NULL;
     int n = 0, cap = 0;
-    off_t end = 0;
+    long long end = 0;
     char *line = NULL;
     size_t lc = 0;
     for (;;) {
-        off_t at = ftello(f);
+        long long at = kl_file_tell(f);
         if (at < 0 || at > LONG_MAX) { free(off); free(line); return -1; }
         long got = kl_file_getline(&line, &lc, f);
         if (got < 0) break;
@@ -171,7 +169,7 @@ static int index_scan(FILE *f, long **offp, int *np, off_t *complete,
             cap = nc;
         }
         off[n++] = (long)at;
-        end = at + (off_t)got;
+        end = at + got;
         if (n == 1 && first_text) {
             char *r = NULL, *t = NULL;
             if (parse_line(line, &r, &t, NULL) == 0) *first_text = t;
@@ -191,7 +189,7 @@ SessionLog *slog_open_path(const char *path) {
     if (!rf) return NULL;
     long *off = NULL;
     int n = 0;
-    off_t complete = 0;
+    long long complete = 0;
     if (index_scan(rf, &off, &n, &complete, NULL) != 0) {
         fclose(rf);
         free(off);
@@ -218,9 +216,9 @@ SessionLog *slog_open_path(const char *path) {
         return NULL;
     }
     // fopen("a") starts its stream position at 0 even though writes go to the
-    // end; without this ftello() would report 0 and the first new record would
-    // be indexed at the wrong byte.
-    if (fseeko(l->fp, 0, SEEK_END) != 0) l->broken = 1;
+    // end; without this the stream offset would report 0 and the first new
+    // record would be indexed at the wrong byte.
+    if (kl_file_seek(l->fp, 0, SEEK_END) != 0) l->broken = 1;
     l->off = off;
     l->n = n;
     l->cap = n;
@@ -290,7 +288,7 @@ done:
 
 int slog_append(SessionLog *l, const char *role, const char *text) {
     if (!l || l->broken || !l->fp) return -1;
-    off_t at = ftello(l->fp);
+    long long at = kl_file_tell(l->fp);
     if (at < 0 || at > LONG_MAX) { l->broken = 1; return -1; }
     fputs("{\"role\":\"", l->fp);
     kl_json_fput(l->fp, role ? role : "");
@@ -425,7 +423,7 @@ static int read_at(FILE *f, long off, char **role, char **text,
                    long long *ts) {
     char *line = NULL;
     size_t cap = 0;
-    if (fseeko(f, (off_t)off, SEEK_SET) != 0) return -1;
+    if (kl_file_seek(f, off, SEEK_SET) != 0) return -1;
     long got = kl_file_getline(&line, &cap, f);
     if (got < 0) { free(line); return -1; }
     int rc = parse_line(line, role, text, ts);
@@ -478,7 +476,7 @@ int slog_scan_file(const char *path, SlogScanVisit fn, void *ctx) {
     size_t lc = 0;
     int idx = 0, rc = 0;
     for (;;) {
-        off_t at = ftello(f);
+        long long at = kl_file_tell(f);
         if (at < 0 || at > LONG_MAX) { rc = -1; break; }
         long got = kl_file_getline(&line, &lc, f);
         if (got < 0) break;

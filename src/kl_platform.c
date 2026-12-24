@@ -1226,6 +1226,25 @@ long kl_file_getline(char **line, size_t *cap, FILE *f) {
 #endif
 }
 
+long long kl_file_tell(FILE *f) {
+    if (!f) return -1;
+#if defined(_WIN32)
+    return (long long)_ftelli64(f);
+#else
+    off_t at = ftello(f);
+    return at < 0 ? -1 : (long long)at;
+#endif
+}
+
+int kl_file_seek(FILE *f, long long offset, int whence) {
+    if (!f) return -1;
+#if defined(_WIN32)
+    return _fseeki64(f, offset, whence) == 0 ? 0 : -1;
+#else
+    return fseeko(f, (off_t)offset, whence) == 0 ? 0 : -1;
+#endif
+}
+
 int kl_file_map_readonly(const char *path, void **data, size_t *size,
                          int *mapped, char *err, size_t cap) {
     if (data) *data = NULL;

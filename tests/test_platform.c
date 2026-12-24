@@ -1539,6 +1539,21 @@ int main(void) {
         if (gf) fclose(gf);
     }
     {
+        FILE *sf = tmpfile();
+        int sok = sf && fputs("abcdef", sf) >= 0 && fflush(sf) == 0;
+        long long p0 = sok ? kl_file_tell(sf) : -1;
+        long long p1 = (sok && kl_file_seek(sf, 2, SEEK_SET) == 0)
+                           ? kl_file_tell(sf) : -1;
+        int c = sok ? fgetc(sf) : EOF;
+        long long p2 = sok ? kl_file_tell(sf) : -1;
+        check(sok && p0 == 6 && p1 == 2 && c == 'c' && p2 == 3 &&
+              kl_file_tell(NULL) == -1 &&
+              kl_file_seek(NULL, 0, SEEK_SET) == -1 &&
+              kl_file_seek(sf, -100, SEEK_SET) == -1,
+              "tell/seek seam tracks 64-bit offsets and rejects errors");
+        if (sf) fclose(sf);
+    }
+    {
         void *mdata = NULL; size_t msize = 0; int mmapped = 0;
         char merr[128] = "";
         int mrc = kl_file_map_readonly(apath, &mdata, &msize,

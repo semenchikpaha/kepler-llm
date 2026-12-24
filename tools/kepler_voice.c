@@ -1660,7 +1660,7 @@ static int tar_extract_members(const char *tar_path, const char *dir,
         seen[idx] = 1;
         unsigned long long pad = (512ULL - (size % 512ULL)) % 512ULL;
         if (!need[idx]) {
-            if (fseeko(in, (off_t)(size + pad), SEEK_CUR) != 0) {
+            if (kl_file_seek(in, size + pad, SEEK_CUR) != 0) {
                 snprintf(err, cap, "cannot skip archive member '%s'", name);
                 goto done;
             }
@@ -1700,7 +1700,7 @@ static int tar_extract_members(const char *tar_path, const char *dir,
             snprintf(err, cap, "member %s sha256 mismatch (got %s)", name, hex);
             goto done;
         }
-        if (pad && fseeko(in, (off_t)pad, SEEK_CUR) != 0) {
+        if (pad && kl_file_seek(in, pad, SEEK_CUR) != 0) {
             snprintf(err, cap, "truncated archive member '%s'", name);
             goto done;
         }

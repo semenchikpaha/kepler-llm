@@ -379,7 +379,7 @@ static int chatd_start_run(KeplerConfig *c, const ChatdStartOpts *o,
         free(model_resolved);
         return 1;
     }
-    pid_t pid = (pid_t)dpid;
+    long pid = dpid;
 
     int started = 0, exited = 0;
     long long server_pid = 0;

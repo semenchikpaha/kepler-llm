@@ -68,7 +68,7 @@ enum { ENG_IDLE = 0, ENG_LOADING, ENG_READY };
 #define ENG_MAX_WORKERS 8
 #define ENG_MAX_MODELS  4
 typedef struct {
-    pid_t pid;
+    long  pid;
     int   port;
     int   active;               // proxied requests currently on this worker
 } EngWorker;
@@ -565,7 +565,7 @@ static void snap_get(EngSnap *s) {
 // Send SIGTERM to every backend at once, wait up to the shared grace period,
 // then force only the stubborn ones with SIGKILL (logged). Caller holds
 // g_ctl_mtx. Already-reaped children are treated as stopped.
-static void stop_pids(pid_t *pids, int n) {
+static void stop_pids(long *pids, int n) {
     if (n <= 0) return;
     int reaped[ENG_MAX_WORKERS] = {0};
     int left = 0;
@@ -578,7 +578,7 @@ static void stop_pids(pid_t *pids, int n) {
     while (left > 0 && now_ms() - t0 < (uint64_t)grace_ms) {
         for (int i = 0; i < n; i++) {
             if (reaped[i]) continue;
-            if (kl_process_try_wait((long)pids[i], NULL) == 1) {
+            if (kl_process_try_wait(pids[i], NULL) == 1) {
                 reaped[i] = 1;
                 left--;
             }
@@ -587,15 +587,15 @@ static void stop_pids(pid_t *pids, int n) {
     }
     for (int i = 0; i < n; i++) {
         if (reaped[i]) continue;
-        fprintf(stderr, "engine: backend pid %d did not stop in %d ms; forcing\n",
-                (int)pids[i], grace_ms);
+        fprintf(stderr, "engine: backend pid %ld did not stop in %d ms; forcing\n",
+                pids[i], grace_ms);
         kl_process_terminate(pids[i], 1);
-        kl_process_wait_pid((long)pids[i], NULL);
+        kl_process_wait_pid(pids[i], NULL);
     }
 }
 
 static void stop_workers(const EngWorker *w, int n) {
-    pid_t pids[ENG_MAX_WORKERS];
+    long pids[ENG_MAX_WORKERS];
     int np = 0;
     for (int i = 0; i < n && i < ENG_MAX_WORKERS; i++)
         if (w[i].pid > 0) pids[np++] = w[i].pid;
@@ -696,7 +696,7 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
     snprintf(bin, sizeof bin, "%s/serve", g_self_dir);
     snprintf(ctx_s, sizeof ctx_s, "%d", ctx);
 
-    pid_t pids[ENG_MAX_WORKERS];
+    long pids[ENG_MAX_WORKERS];
     int ports[ENG_MAX_WORKERS];
     int np = 0;
     uint64_t t0 = now_ms();
@@ -753,8 +753,8 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
     kl_cond_broadcast(state_cv());
     kl_mutex_unlock(state_mtx());
 
-    fprintf(stderr, "engine: loading %s (%d ctx) with %d worker(s), first :%d (pid %d)\n",
-            path, ctx, np, ports[0], (int)pids[0]);
+    fprintf(stderr, "engine: loading %s (%d ctx) with %d worker(s), first :%d (pid %ld)\n",
+            path, ctx, np, ports[0], pids[0]);
     int ready[ENG_MAX_WORKERS] = {0};
     int nready = 0;
     int cancelled = 0;
@@ -764,9 +764,9 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
         for (int i = 0; i < np; i++) {
             if (ready[i]) continue;
             int st;
-            if (kl_process_try_wait((long)pids[i], &st) == 1) {
-                fprintf(stderr, "engine: serve worker %d for %s exited during load (pid %d)\n",
-                        i, path, (int)pids[i]);
+            if (kl_process_try_wait(pids[i], &st) == 1) {
+                fprintf(stderr, "engine: serve worker %d for %s exited during load (pid %ld)\n",
+                        i, path, pids[i]);
                 failed = 1;
                 break;
             }
@@ -783,8 +783,8 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
             m->expire = g_idle > 0 ? time(NULL) + g_idle : 0;
             kl_cond_broadcast(state_cv());
             kl_mutex_unlock(state_mtx());
-            fprintf(stderr, "engine: loaded %s with %d worker(s) (first :%d, pid %d, %.1fs)\n",
-                    path, np, ports[0], (int)pids[0], (double)ms / 1000.0);
+            fprintf(stderr, "engine: loaded %s with %d worker(s) (first :%d, pid %ld, %.1fs)\n",
+                    path, np, ports[0], pids[0], (double)ms / 1000.0);
             child_registry_write(path);
             return 0;
         }
