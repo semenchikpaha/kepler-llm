@@ -1,12 +1,10 @@
 // serve_queue.c — bounded FIFO request queue and idle prewarming.
 #include "serve_internal.h"
 #include "idle_gate.h"
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <time.h>
 
 // ---- request queue ---------------------------------------------------------
 // One worker owns the single runtime/device, so requests are serialised, but
@@ -22,9 +20,16 @@ static int g_q_max = 8;
 static double g_q_timeout = 60.0;
 static int g_q_stop;
 static int g_q_started;
-static pthread_mutex_t g_q_mtx = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_q_cv  = PTHREAD_COND_INITIALIZER;
-static pthread_t g_q_thread;
+static KlMutex *g_q_mtx;
+static KlCond  *g_q_cv;
+static KlThread *g_q_thread;
+static int g_q_once;
+
+static void q_sync_init(void) {
+    g_q_mtx = kl_mutex_new();
+    g_q_cv = kl_cond_new();
+}
+static void q_sync(void) { kl_once(&g_q_once, q_sync_init); }
 
 static double now_sec(void) {
     return (double)serve_now_ns() / 1e9;
@@ -49,17 +54,17 @@ static void queue_busy_reply(KlSocket fd, const char *reason) {
 }
 
 static int queue_push(KlSocket fd) {
-    pthread_mutex_lock(&g_q_mtx);
+    q_sync(); kl_mutex_lock(g_q_mtx);
     if (g_q_stop || g_q_count >= g_q_max) {
-        pthread_mutex_unlock(&g_q_mtx);
+        kl_mutex_unlock(g_q_mtx);
         return -1;
     }
     QueuedReq *q = &g_q[(g_q_head + g_q_count) % SRV_QMAX];
     q->fd = fd;
     q->t_enq = now_sec();
     g_q_count++;
-    pthread_cond_signal(&g_q_cv);
-    pthread_mutex_unlock(&g_q_mtx);
+    kl_cond_broadcast(g_q_cv);
+    kl_mutex_unlock(g_q_mtx);
     return 0;
 }
 
@@ -67,7 +72,7 @@ static void queue_expire(void) {
     int expired[SRV_QMAX];
     int nexp = 0;
     double now = now_sec();
-    pthread_mutex_lock(&g_q_mtx);
+    q_sync(); kl_mutex_lock(g_q_mtx);
     int keep = 0;
     for (int i = 0; i < g_q_count; i++) {
         QueuedReq *q = &g_q[(g_q_head + i) % SRV_QMAX];
@@ -77,7 +82,7 @@ static void queue_expire(void) {
             g_q[(g_q_head + keep++) % SRV_QMAX] = *q;
     }
     g_q_count = keep;
-    pthread_mutex_unlock(&g_q_mtx);
+    kl_mutex_unlock(g_q_mtx);
     for (int i = 0; i < nexp; i++) {
         queue_busy_reply(expired[i], "request queue timeout");
         kl_socket_close(expired[i]);
@@ -222,20 +227,15 @@ static void prewarm_run(unsigned bit) {
 static void queue_wait_ms(long long ms) {
     if (ms < 0) ms = 0;
     if (ms > 3600000) ms = 3600000;
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += (time_t)(ms / 1000);
-    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
-    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    pthread_cond_timedwait(&g_q_cv, &g_q_mtx, &ts);
+    kl_cond_wait_until(g_q_cv, g_q_mtx, kl_platform_mono_ms() + ms);
 }
 
 static void *queue_worker(void *arg) {
     (void)arg;
     for (;;) {
-        pthread_mutex_lock(&g_q_mtx);
+        q_sync(); kl_mutex_lock(g_q_mtx);
         if (g_q_stop) {
-            pthread_mutex_unlock(&g_q_mtx);
+            kl_mutex_unlock(g_q_mtx);
             break;                 // main drains queued fds on shutdown
         }
         if (g_q_count == 0) {
@@ -243,27 +243,27 @@ static void *queue_worker(void *arg) {
             if (bit) {
                 long long rem = idle_gate_remaining_ms(g_prewarm_gate);
                 if (rem == 0) {
-                    pthread_mutex_unlock(&g_q_mtx);
+                    kl_mutex_unlock(g_q_mtx);
                     prewarm_run(bit);
                 } else if (rem > 0) {
                     queue_wait_ms(rem);
-                    pthread_mutex_unlock(&g_q_mtx);
+                    kl_mutex_unlock(g_q_mtx);
                 } else {
                     // Foreground is active on this gate (not expected for the
                     // single worker): park until it ends instead of prewarming.
-                    pthread_cond_wait(&g_q_cv, &g_q_mtx);
-                    pthread_mutex_unlock(&g_q_mtx);
+                    kl_cond_wait(g_q_cv, g_q_mtx);
+                    kl_mutex_unlock(g_q_mtx);
                 }
                 continue;
             }
-            pthread_cond_wait(&g_q_cv, &g_q_mtx);
-            pthread_mutex_unlock(&g_q_mtx);
+            kl_cond_wait(g_q_cv, g_q_mtx);
+            kl_mutex_unlock(g_q_mtx);
             continue;
         }
         QueuedReq q = g_q[g_q_head];
         g_q_head = (g_q_head + 1) % SRV_QMAX;
         g_q_count--;
-        pthread_mutex_unlock(&g_q_mtx);
+        kl_mutex_unlock(g_q_mtx);
         if (g_prewarm_gate) idle_gate_foreground_begin(g_prewarm_gate);
         serve_connection(q.fd);
         if (g_prewarm_gate) idle_gate_foreground_end(g_prewarm_gate);
@@ -287,7 +287,12 @@ void serve_queue_configure(void) {
 }
 
 int serve_queue_start(void) {
-    if (pthread_create(&g_q_thread, NULL, queue_worker, NULL)) {
+    q_sync();
+    kl_mutex_lock(g_q_mtx);
+    g_q_stop = 0;
+    kl_mutex_unlock(g_q_mtx);
+    g_q_thread = kl_thread_start(queue_worker, NULL, NULL, 0);
+    if (!g_q_thread) {
         if (g_prewarm_gate) { idle_gate_free(g_prewarm_gate); g_prewarm_gate = NULL; }
         return -1;
     }
@@ -309,11 +314,16 @@ void serve_queue_accept(KlSocket fd) {
 }
 
 void serve_queue_stop(void) {
-    pthread_mutex_lock(&g_q_mtx);
+    q_sync(); kl_mutex_lock(g_q_mtx);
     g_q_stop = 1;
-    pthread_cond_broadcast(&g_q_cv);
-    pthread_mutex_unlock(&g_q_mtx);
-    if (g_q_started) pthread_join(g_q_thread, NULL);
+    kl_cond_broadcast(g_q_cv);
+    kl_mutex_unlock(g_q_mtx);
+    if (g_q_started) {
+        kl_thread_join(g_q_thread, NULL, 0);
+        kl_thread_free(g_q_thread);
+        g_q_thread = NULL;
+        g_q_started = 0;
+    }
     if (g_prewarm_gate) {
         idle_gate_stop(g_prewarm_gate);
         idle_gate_free(g_prewarm_gate);
@@ -321,13 +331,13 @@ void serve_queue_stop(void) {
     }
     KlSocket pending[SRV_QMAX];
     int npending = 0;
-    pthread_mutex_lock(&g_q_mtx);
+    q_sync(); kl_mutex_lock(g_q_mtx);
     while (g_q_count > 0) {
         pending[npending++] = g_q[g_q_head].fd;
         g_q_head = (g_q_head + 1) % SRV_QMAX;
         g_q_count--;
     }
-    pthread_mutex_unlock(&g_q_mtx);
+    kl_mutex_unlock(g_q_mtx);
     queue_reject_flush();
     for (int i = 0; i < npending; i++) {
         queue_busy_reply(pending[i], "server is stopping");

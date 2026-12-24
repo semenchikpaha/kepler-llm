@@ -12,15 +12,14 @@
 #include "kl_util.h"
 #include "remote.h"
 #include <limits.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef struct ChatAsync {
-    pthread_mutex_t mtx;
-    pthread_cond_t cv;
-    pthread_t thr;
+    KlMutex *mtx;
+    KlCond *cv;
+    KlThread *thr;
     int started;
     int exit;
     int busy;                   // worker is loading or running a turn
@@ -256,7 +255,7 @@ static void *worker_fn(void *arg) {
     Chat *c = arg;
     ChatAsync *a = c->async;
     t_in_worker = 1;
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     // Own the journal before touching its queue: another attached TUI or a
     // background session worker may still be finishing a turn for this tab.
     while (!a->exit && !a->lock_ok) {
@@ -269,21 +268,17 @@ static void *worker_fn(void *arg) {
         }
         void *lk = session_lock_try(jp);
         if (lk) { a->lock = lk; a->lock_ok = 1; break; }
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 100 * 1000000L;
-        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-        pthread_cond_timedwait(&a->cv, &a->mtx, &ts);
+        kl_cond_wait_until(a->cv, a->mtx, kl_platform_mono_ms() + 100);
     }
     if (!a->lock_ok) {
-        pthread_mutex_unlock(&a->mtx);
+        kl_mutex_unlock(a->mtx);
         t_in_worker = 0;
         return NULL;
     }
     for (;;) {
         while (!a->exit && !a->have_req && !a->apply &&
                (a->qn == 0 || park_waiting(c) || !chat_model_ready(c)))
-            pthread_cond_wait(&a->cv, &a->mtx);
+            kl_cond_wait(a->cv, a->mtx);
         if (a->exit) {
             if (a->apply) { a->apply = 0; a->busy = 0; }
             break;
@@ -291,9 +286,9 @@ static void *worker_fn(void *arg) {
         if (a->apply) {
             a->busy = 1;
             a->apply = 0;
-            pthread_mutex_unlock(&a->mtx);
+            kl_mutex_unlock(a->mtx);
             apply_pending(c);
-            pthread_mutex_lock(&a->mtx);
+            kl_mutex_lock(a->mtx);
             a->busy = a->have_req || a->apply ||
                       (a->qn > 0 && !park_waiting(c) && chat_model_ready(c));
             continue;
@@ -306,7 +301,7 @@ static void *worker_fn(void *arg) {
             a->busy = 1;
             a->loading = 1;
             a->load_t0 = now_ms();
-            pthread_mutex_unlock(&a->mtx);
+            kl_mutex_unlock(a->mtx);
 
             loading_ui(c, model);
             g_intr = 0;
@@ -342,7 +337,7 @@ static void *worker_fn(void *arg) {
                 if (fixed) chatc_save(&c->cfg);
                 refresh_meta(c);
             }
-            pthread_mutex_lock(&a->mtx);
+            kl_mutex_lock(a->mtx);
             a->loading = 0;
             a->busy = a->have_req || a->apply ||
                       (a->qn > 0 && !park_waiting(c) && chat_model_ready(c));
@@ -356,7 +351,7 @@ static void *worker_fn(void *arg) {
             a->busy = 1;
             a->turn = 1;
             a->turn_t0 = now_ms();
-            pthread_mutex_unlock(&a->mtx);
+            kl_mutex_unlock(a->mtx);
 
             char jp[PATH_MAX];
             current_journal(c, jp, sizeof jp);
@@ -371,7 +366,7 @@ static void *worker_fn(void *arg) {
                 chat_log("[%s]\n", trc("no model loaded yet: /model or /settings",
                                          "модель ещё не загружена: /model или /settings"));
             int parked = c->parked;
-            pthread_mutex_lock(&a->mtx);
+            kl_mutex_lock(a->mtx);
             if (parked) {
                 // Discard the partial turn so it restarts cleanly after the
                 // approval, and put its message back at the queue head.
@@ -395,14 +390,14 @@ static void *worker_fn(void *arg) {
         // A parked turn or missing model leaves nothing to do until the user
         // acts; wait for a cond signal rather than spinning on the file.
         if (!a->exit && a->qn > 0)
-            pthread_cond_wait(&a->cv, &a->mtx);
+            kl_cond_wait(a->cv, a->mtx);
     }
     a->busy = 0;
     a->started = 0;
     void *lk = a->lock;
     a->lock = NULL;
     a->lock_ok = 0;
-    pthread_mutex_unlock(&a->mtx);
+    kl_mutex_unlock(a->mtx);
     session_lock_release(lk);
     t_in_worker = 0;
     return NULL;
@@ -414,46 +409,54 @@ void chat_async_start(Chat *c) {
     if (!c || c->async) return;
     ChatAsync *a = calloc(1, sizeof *a);
     if (!a) return;
-    pthread_mutex_init(&a->mtx, NULL);
-    pthread_cond_init(&a->cv, NULL);
+    a->mtx = kl_mutex_new();
+    a->cv = kl_cond_new();
+    if (!a->mtx || !a->cv) {
+        kl_mutex_free(a->mtx);
+        kl_cond_free(a->cv);
+        free(a);
+        return;
+    }
     c->async = a;
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     queue_load(c);
-    pthread_mutex_unlock(&a->mtx);
-    if (pthread_create(&a->thr, NULL, worker_fn, c) != 0) {
+    kl_mutex_unlock(a->mtx);
+    a->thr = kl_thread_start(worker_fn, c, NULL, 0);
+    if (!a->thr) {
         queue_save(c); // path only
         for (int i = 0; i < a->qn; i++) free(a->q[i]);
         free(a->q);
-        pthread_mutex_destroy(&a->mtx);
-        pthread_cond_destroy(&a->cv);
+        kl_mutex_free(a->mtx);
+        kl_cond_free(a->cv);
         free(a);
         c->async = NULL;
         return;
     }
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     a->started = 1;
-    if (a->qn > 0) pthread_cond_signal(&a->cv);
-    pthread_mutex_unlock(&a->mtx);
+    if (a->qn > 0) kl_cond_broadcast(a->cv);
+    kl_mutex_unlock(a->mtx);
 }
 
 void chat_async_stop(Chat *c) {
     ChatAsync *a = c ? c->async : NULL;
     if (!a) return;
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     a->exit = 1;
     a->have_req = 0;
     a->apply = 0;
-    pthread_cond_broadcast(&a->cv);
-    pthread_mutex_unlock(&a->mtx);
+    kl_cond_broadcast(a->cv);
+    kl_mutex_unlock(a->mtx);
     g_intr = 1;                 // interrupt a running generation
-    pthread_join(a->thr, NULL);
+    kl_thread_join(a->thr, NULL, 0);
+    kl_thread_free(a->thr);
     // Queued messages stay in a->q until the worker exits; an interrupted
     // turn puts its own message back at the front, and the whole queue is
     // already persisted beside the journal for the next start.
     for (int i = 0; i < a->qn; i++) free(a->q[i]);
     free(a->q);
-    pthread_mutex_destroy(&a->mtx);
-    pthread_cond_destroy(&a->cv);
+    kl_mutex_free(a->mtx);
+    kl_cond_free(a->cv);
     free(a);
     c->async = NULL;
     g_intr = 0;
@@ -462,28 +465,28 @@ void chat_async_stop(Chat *c) {
 int chat_async_queue_reload(Chat *c) {
     ChatAsync *a = c ? c->async : NULL;
     if (!a) return 0;
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     for (int i = 0; i < a->qn; i++) free(a->q[i]);
     a->qn = 0;
     queue_load(c);
     int n = a->qn;
     a->busy = a->have_req || a->apply ||
               (n > 0 && !park_waiting(c) && chat_model_ready(c));
-    pthread_cond_broadcast(&a->cv);
-    pthread_mutex_unlock(&a->mtx);
+    kl_cond_broadcast(a->cv);
+    kl_mutex_unlock(a->mtx);
     return n;
 }
 
 void chat_async_request_model(Chat *c, const char *model, int ctx) {
     ChatAsync *a = c ? c->async : NULL;
     if (!a || !model || !*model) return;
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     snprintf(a->req_model, sizeof a->req_model, "%s", model);
     a->req_ctx = ctx;
     a->have_req = 1;
     a->busy = 1;
-    pthread_cond_signal(&a->cv);
-    pthread_mutex_unlock(&a->mtx);
+    kl_cond_broadcast(a->cv);
+    kl_mutex_unlock(a->mtx);
 }
 
 void chat_async_submit(Chat *c, const char *line) {
@@ -491,90 +494,90 @@ void chat_async_submit(Chat *c, const char *line) {
     if (!a || !line) return;
     char *copy = strdup(line);
     if (!copy) return;
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     if (a->qn == a->qcap) {
         int nc = a->qcap ? a->qcap * 2 : 8;
         char **v = realloc(a->q, sizeof *v * (size_t)nc);
-        if (!v) { pthread_mutex_unlock(&a->mtx); free(copy); return; }
+        if (!v) { kl_mutex_unlock(a->mtx); free(copy); return; }
         a->q = v; a->qcap = nc;
     }
     a->q[a->qn++] = copy;
     queue_save(c);
     a->busy = 1;
-    pthread_cond_signal(&a->cv);
-    pthread_mutex_unlock(&a->mtx);
+    kl_cond_broadcast(a->cv);
+    kl_mutex_unlock(a->mtx);
 }
 
 void chat_async_cancel(Chat *c) {
     ChatAsync *a = c ? c->async : NULL;
     if (!a) return;
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     int turning = a->turn;
-    pthread_mutex_unlock(&a->mtx);
+    kl_mutex_unlock(a->mtx);
     if (turning) g_intr = 1;
 }
 
 void chat_async_request_apply(Chat *c) {
     ChatAsync *a = c ? c->async : NULL;
     if (!a) return;
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     a->apply = 1;
     a->busy = 1;
-    pthread_cond_signal(&a->cv);
-    pthread_mutex_unlock(&a->mtx);
+    kl_cond_broadcast(a->cv);
+    kl_mutex_unlock(a->mtx);
 }
 
 int chat_async_busy(const Chat *c) {
     ChatAsync *a = c ? (ChatAsync *)c->async : NULL;
     if (!a) return 0;
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     int b = a->loading || a->turn || a->have_req || a->apply ||
             (a->qn > 0 && !park_waiting((Chat *)c) && chat_model_ready((Chat *)c));
-    pthread_mutex_unlock(&a->mtx);
+    kl_mutex_unlock(a->mtx);
     return b;
 }
 
 int chat_async_parked(const Chat *c) {
     ChatAsync *a = c ? (ChatAsync *)c->async : NULL;
     if (!a) return park_waiting((Chat *)c);
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     int p = park_waiting((Chat *)c);
-    pthread_mutex_unlock(&a->mtx);
+    kl_mutex_unlock(a->mtx);
     return p;
 }
 
 void chat_async_resume(Chat *c) {
     ChatAsync *a = c ? c->async : NULL;
     if (!a) return;
-    pthread_mutex_lock(&a->mtx);
-    pthread_cond_broadcast(&a->cv);
-    pthread_mutex_unlock(&a->mtx);
+    kl_mutex_lock(a->mtx);
+    kl_cond_broadcast(a->cv);
+    kl_mutex_unlock(a->mtx);
 }
 
 int chat_async_loading(const Chat *c) {
     ChatAsync *a = c ? c->async : NULL;
     if (!a) return 0;
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     int b = a->loading || a->have_req;
-    pthread_mutex_unlock(&a->mtx);
+    kl_mutex_unlock(a->mtx);
     return b;
 }
 
 int chat_async_turn_busy(const Chat *c) {
     ChatAsync *a = c ? c->async : NULL;
     if (!a) return 0;
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     int b = a->turn;
-    pthread_mutex_unlock(&a->mtx);
+    kl_mutex_unlock(a->mtx);
     return b;
 }
 
 int chat_async_queue_len(const Chat *c) {
     ChatAsync *a = c ? c->async : NULL;
     if (!a) return 0;
-    pthread_mutex_lock(&a->mtx);
+    kl_mutex_lock(a->mtx);
     int n = a->qn;
-    pthread_mutex_unlock(&a->mtx);
+    kl_mutex_unlock(a->mtx);
     return n;
 }
 
@@ -586,7 +589,7 @@ void chat_async_status(Chat *c) {
     int qctx = 0, qn = 0, loading = 0, turn = 0;
     double since = 0;
     if (a) {
-        pthread_mutex_lock(&a->mtx);
+        kl_mutex_lock(a->mtx);
         loading = a->loading || a->have_req;
         turn = a->turn;
         qn = a->qn;
@@ -594,7 +597,7 @@ void chat_async_status(Chat *c) {
         if (loading && qmodel[0]) snprintf(qmodel, sizeof qmodel, "%s", a->req_model);
         if (a->loading) since = (now_ms() - a->load_t0) / 1000.0;
         else if (turn) since = (now_ms() - a->turn_t0) / 1000.0;
-        pthread_mutex_unlock(&a->mtx);
+        kl_mutex_unlock(a->mtx);
         state = loading ? "loading" : turn ? "generating" : (qn > 0 ? "queued" : "idle");
     }
     int parked = chat_async_parked(c);

@@ -7,7 +7,7 @@
 #include "gpu_split.h"
 #include "forward.h"
 #include "gpu.h"
-#include <pthread.h>
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -148,8 +148,8 @@ typedef struct {
     GpuSplit *sp;
     int n, pos0;
     int err;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+    KlMutex *mu;
+    KlCond *cv;
     PipeRing ring[GPU_MAX_SLOTS];   // ring[i] carries stage i -> stage i+1
 } SplitPipe;
 
@@ -159,10 +159,10 @@ typedef struct {
 } PipeWorkerArg;
 
 static void pipe_fail(SplitPipe *P) {
-    pthread_mutex_lock(&P->mu);
+    kl_mutex_lock(P->mu);
     P->err = 1;
-    pthread_cond_broadcast(&P->cv);
-    pthread_mutex_unlock(&P->mu);
+    kl_cond_broadcast(P->cv);
+    kl_mutex_unlock(P->mu);
 }
 
 static void *pipe_worker(void *arg) {
@@ -178,13 +178,13 @@ static void *pipe_worker(void *arg) {
         int s = c & 1;
         PipeRing *in = &P->ring[st - 1];
         int nb, p0;
-        pthread_mutex_lock(&P->mu);
+        kl_mutex_lock(P->mu);
         while (!P->err && !in->ready[s])
-            pthread_cond_wait(&P->cv, &P->mu);
-        if (P->err) { pthread_mutex_unlock(&P->mu); break; }
+            kl_cond_wait(P->cv, P->mu);
+        if (P->err) { kl_mutex_unlock(P->mu); break; }
         nb = in->count[s];
         p0 = in->cpos[s];
-        pthread_mutex_unlock(&P->mu);
+        kl_mutex_unlock(P->mu);
 
         if (last) {
             qw_forward_gpu_suffix_prefill_batch((QwModel *)P->m, sp->g[st],
@@ -195,11 +195,11 @@ static void *pipe_worker(void *arg) {
             gpu_stream_sync();
         } else {
             PipeRing *out = &P->ring[st];
-            pthread_mutex_lock(&P->mu);
+            kl_mutex_lock(P->mu);
             while (!P->err && out->ready[s])
-                pthread_cond_wait(&P->cv, &P->mu);
-            if (P->err) { pthread_mutex_unlock(&P->mu); break; }
-            pthread_mutex_unlock(&P->mu);
+                kl_cond_wait(P->cv, P->mu);
+            if (P->err) { kl_mutex_unlock(P->mu); break; }
+            kl_mutex_unlock(P->mu);
             if (qw_forward_gpu_suffix_hidden_batch((QwModel *)P->m, sp->g[st],
                                                    sp->s[st], in->buf[s], p0, nb,
                                                    out->buf[s])) {
@@ -207,7 +207,7 @@ static void *pipe_worker(void *arg) {
                 break;
             }
         }
-        pthread_mutex_lock(&P->mu);
+        kl_mutex_lock(P->mu);
         in->ready[s] = 0;
         if (!last) {
             PipeRing *out = &P->ring[st];
@@ -215,8 +215,8 @@ static void *pipe_worker(void *arg) {
             out->cpos[s] = p0;
             out->ready[s] = 1;
         }
-        pthread_cond_broadcast(&P->cv);
-        pthread_mutex_unlock(&P->mu);
+        kl_cond_broadcast(P->cv);
+        kl_mutex_unlock(P->mu);
     }
     gpu_stream_sync();
     return NULL;
@@ -229,8 +229,9 @@ static int gpu_split_prefill_pipe(GpuSplit *sp, const int *tokens, int n, int po
     SplitPipe P;
     memset(&P, 0, sizeof P);
     P.m = m; P.sp = sp; P.n = n; P.pos0 = pos0;
-    pthread_mutex_init(&P.mu, NULL);
-    pthread_cond_init(&P.cv, NULL);
+    P.mu = kl_mutex_new();
+    P.cv = kl_cond_new();
+    if (!P.mu || !P.cv) { P.err = 1; goto fail; }
 
     // Pinned host rings make the stage-to-stage DMA cheap; fall back to plain
     // heap buffers when page-locked allocation is unavailable.
@@ -253,20 +254,22 @@ static int gpu_split_prefill_pipe(GpuSplit *sp, const int *tokens, int n, int po
         }
     }
 
-    pthread_t th[GPU_MAX_SLOTS];
+    KlThread *th[GPU_MAX_SLOTS];
     PipeWorkerArg args[GPU_MAX_SLOTS];
     int created[GPU_MAX_SLOTS] = {0};
     for (int st = 1; st < ns; st++) {
         args[st].P = &P;
         args[st].stage = st;
-        if (pthread_create(&th[st], NULL, pipe_worker, &args[st])) {
+        th[st] = kl_thread_start(pipe_worker, &args[st], NULL, 0);
+        if (!th[st]) {
             pipe_fail(&P);
             break;
         }
         created[st] = 1;
     }
     if (P.err) {
-        for (int st = 1; st < ns; st++) if (created[st]) pthread_join(th[st], NULL);
+        for (int st = 1; st < ns; st++)
+            if (created[st]) { kl_thread_join(th[st], NULL, 0); kl_thread_free(th[st]); }
         goto fail;
     }
 
@@ -278,11 +281,11 @@ static int gpu_split_prefill_pipe(GpuSplit *sp, const int *tokens, int n, int po
         if (nb > split_chunk()) nb = split_chunk();
         int s = chunk & 1;
         PipeRing *out = &P.ring[0];
-        pthread_mutex_lock(&P.mu);
+        kl_mutex_lock(P.mu);
         while (!P.err && out->ready[s])
-            pthread_cond_wait(&P.cv, &P.mu);
-        if (P.err) { pthread_mutex_unlock(&P.mu); break; }
-        pthread_mutex_unlock(&P.mu);
+            kl_cond_wait(P.cv, P.mu);
+        if (P.err) { kl_mutex_unlock(P.mu); break; }
+        kl_mutex_unlock(P.mu);
 
         if (qw_forward_gpu_hidden_batch((QwModel *)m, sp->g[0], sp->s[0],
                                         tokens + done, nb, pos0 + done,
@@ -290,17 +293,18 @@ static int gpu_split_prefill_pipe(GpuSplit *sp, const int *tokens, int n, int po
             pipe_fail(&P);
             break;
         }
-        pthread_mutex_lock(&P.mu);
+        kl_mutex_lock(P.mu);
         out->count[s] = nb;
         out->cpos[s] = pos0 + done;
         out->ready[s] = 1;
-        pthread_cond_broadcast(&P.cv);
-        pthread_mutex_unlock(&P.mu);
+        kl_cond_broadcast(P.cv);
+        kl_mutex_unlock(P.mu);
         done += nb;
         chunk++;
     }
     if (done < n && !P.err) pipe_fail(&P);
-    for (int st = 1; st < ns; st++) if (created[st]) pthread_join(th[st], NULL);
+    for (int st = 1; st < ns; st++)
+        if (created[st]) { kl_thread_join(th[st], NULL, 0); kl_thread_free(th[st]); }
     if (qw_gpu_select(sp->g[0])) P.err = 1;
 
 fail:
@@ -311,8 +315,8 @@ fail:
             else free(P.ring[i].buf[s]);
         }
     }
-    pthread_mutex_destroy(&P.mu);
-    pthread_cond_destroy(&P.cv);
+    kl_cond_free(P.cv);
+    kl_mutex_free(P.mu);
     return P.err ? -1 : 0;
 }
 

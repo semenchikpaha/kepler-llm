@@ -12,7 +12,6 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -760,9 +759,16 @@ int schedule_cmd(int argc, char **argv, int json) {
 // ---- foreground daemon -----------------------------------------------------
 
 static volatile sig_atomic_t g_sched_stop;
-static pthread_mutex_t g_print_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t g_queue_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_queue_cv = PTHREAD_COND_INITIALIZER;
+static KlMutex *g_print_mu;
+static KlMutex *g_queue_mu;
+static KlCond *g_queue_cv;
+static int g_sched_sync_once;
+static void sched_sync_init(void) {
+    g_print_mu = kl_mutex_new();
+    g_queue_mu = kl_mutex_new();
+    g_queue_cv = kl_cond_new();
+}
+static void sched_sync(void) { kl_once(&g_sched_sync_once, sched_sync_init); }
 static int g_queue_tick;
 static int g_queue_stop;
 static int g_queue_rc;
@@ -776,10 +782,11 @@ static void sched_stop_handler(int sig) {
 
 static void print_stdout_locked(const char *s) {
     if (!s) return;
-    pthread_mutex_lock(&g_print_mu);
+    sched_sync();
+    kl_mutex_lock(g_print_mu);
     fputs(s, stdout);
     fflush(stdout);
-    pthread_mutex_unlock(&g_print_mu);
+    kl_mutex_unlock(g_print_mu);
 }
 
 typedef struct {
@@ -792,19 +799,15 @@ typedef struct {
 // still use queue.lock so `kepler queue list/show/add/cancel` remain safe.
 static void *daemon_queue_worker(void *arg) {
     DaemonQueueArg *qa = arg;
-    sigset_t set;
-    sigemptyset(&set);
-    sigaddset(&set, SIGINT);
-    sigaddset(&set, SIGTERM);
-    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    sched_sync();
     for (;;) {
-        pthread_mutex_lock(&g_queue_mu);
+        kl_mutex_lock(g_queue_mu);
         while (!g_queue_tick && !g_queue_stop && !g_queue_cancel)
-            pthread_cond_wait(&g_queue_cv, &g_queue_mu);
+            kl_cond_wait(g_queue_cv, g_queue_mu);
         int stop = g_queue_stop || g_queue_cancel;
         int run = !stop && g_queue_tick;
         g_queue_tick = 0;
-        pthread_mutex_unlock(&g_queue_mu);
+        kl_mutex_unlock(g_queue_mu);
         if (stop) break;
         if (!run) continue;
         char *qout = NULL, *qerr = NULL;
@@ -813,15 +816,15 @@ static void *daemon_queue_worker(void *arg) {
         if (agent_queue_run_locked(now, 0, qa->json, &qst, &qout, &qerr) != 0) {
             const char *qs = qerr ? qerr : "unknown error";
             if (!strncmp(qs, "ERROR: ", 7)) qs += 7;
-            pthread_mutex_lock(&g_print_mu);
+            kl_mutex_lock(g_print_mu);
             fprintf(stderr, "kepler daemon: queue: %s\n", qs);
             fflush(stderr);
-            pthread_mutex_unlock(&g_print_mu);
+            kl_mutex_unlock(g_print_mu);
             free(qerr);
             free(qout);
-            pthread_mutex_lock(&g_queue_mu);
+            kl_mutex_lock(g_queue_mu);
             g_queue_rc = 1;
-            pthread_mutex_unlock(&g_queue_mu);
+            kl_mutex_unlock(g_queue_mu);
             break;
         }
         free(qerr);
@@ -954,11 +957,12 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
 
     g_sched_stop = 0;
     g_queue_cancel = 0;
-    pthread_mutex_lock(&g_queue_mu);
+    sched_sync();
+    kl_mutex_lock(g_queue_mu);
     g_queue_tick = 0;
     g_queue_stop = 0;
     g_queue_rc = 0;
-    pthread_mutex_unlock(&g_queue_mu);
+    kl_mutex_unlock(g_queue_mu);
     if (kl_signal_set_stop(sched_stop_handler) != 0) {
         cli_err("cannot install signal handlers");
         schedule_speak_queue_free(speakq);
@@ -987,24 +991,17 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
                     nerr[0] ? nerr : "send failed");
     }
 
-    pthread_t qthr;
+    KlThread *qthr = NULL;
     DaemonQueueArg qarg = { json };
     int qstarted = 0;
     if (qlock) {
         agent_queue_set_cancel_flag(&g_queue_cancel);
-        sigset_t block, oldmask;
-        sigemptyset(&block);
-        sigaddset(&block, SIGINT);
-        sigaddset(&block, SIGTERM);
-        pthread_sigmask(SIG_BLOCK, &block, &oldmask);
-        int prc = pthread_create(&qthr, NULL, daemon_queue_worker, &qarg);
-        pthread_sigmask(SIG_SETMASK, &oldmask, NULL);
-        if (prc == 0) {
+        qthr = kl_thread_start(daemon_queue_worker, &qarg, NULL, 0);
+        if (qthr) {
             qstarted = 1;
         } else {
             agent_queue_set_cancel_flag(NULL);
-            fprintf(stderr, "kepler daemon: queue worker thread failed: %s\n",
-                    strerror(prc));
+            fprintf(stderr, "kepler daemon: queue worker thread failed\n");
         }
     }
 
@@ -1028,14 +1025,14 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         if (st.fired > 0 && out) print_stdout_locked(out);
         free(out);
         int qrc = 0;
-        pthread_mutex_lock(&g_queue_mu);
+        kl_mutex_lock(g_queue_mu);
         if (g_queue_rc) {
             qrc = 1;
         } else if (qstarted && !g_sched_stop) {
             g_queue_tick = 1;
-            pthread_cond_signal(&g_queue_cv);
+            kl_cond_broadcast(g_queue_cv);
         }
-        pthread_mutex_unlock(&g_queue_mu);
+        kl_mutex_unlock(g_queue_mu);
         if (qrc) {
             rc = 1;
             break;
@@ -1046,12 +1043,14 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         }
     }
     if (qstarted) {
-        pthread_mutex_lock(&g_queue_mu);
+        kl_mutex_lock(g_queue_mu);
         g_queue_stop = 1;
         g_queue_cancel = 1;
-        pthread_cond_signal(&g_queue_cv);
-        pthread_mutex_unlock(&g_queue_mu);
-        pthread_join(qthr, NULL);
+        kl_cond_broadcast(g_queue_cv);
+        kl_mutex_unlock(g_queue_mu);
+        kl_thread_join(qthr, NULL, 0);
+        kl_thread_free(qthr);
+        qthr = NULL;
         agent_queue_set_cancel_flag(NULL);
         if (g_queue_rc) rc = 1;
     } else if (qlock) {

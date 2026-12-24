@@ -13,7 +13,6 @@
 
 #include <limits.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -265,9 +264,9 @@ char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
 typedef struct {
     AsrEngine *asr;
     int started, failed, quit, finish, done;
-    pthread_t th;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+    KlThread *th;
+    KlMutex *mu;
+    KlCond *cv;
     short *q;
     int qn, qcap;
     char *partial;
@@ -288,9 +287,9 @@ static void voice_stream_mark_wake(VoiceStream *v, const char *text) {
 }
 
 static int voice_stream_wake_seen(VoiceStream *v) {
-    pthread_mutex_lock(&v->mu);
+    kl_mutex_lock(v->mu);
     int seen = v->wake_heard;
-    pthread_mutex_unlock(&v->mu);
+    kl_mutex_unlock(v->mu);
     return seen;
 }
 
@@ -299,10 +298,10 @@ static int voice_stream_wake_seen(VoiceStream *v) {
 // must not end such a turn; the user is about to say the request.
 static int voice_stream_wake_only(VoiceStream *v) {
     if (!v->wake[0]) return 0;
-    pthread_mutex_lock(&v->mu);
+    kl_mutex_lock(v->mu);
     char *p = v->partial ? strdup(v->partial) : NULL;
     int heard = v->wake_heard;
-    pthread_mutex_unlock(&v->mu);
+    kl_mutex_unlock(v->mu);
     if (!p) return heard;
     int only = speech_wake_match(p, v->wake) != 0;
     char *rest = speech_wake_strip(p, v->wake);
@@ -317,9 +316,9 @@ static int voice_stream_wake_only(VoiceStream *v) {
 // only chooses between the short hybrid endpoint and the full 4 s fallback.
 static int voice_stream_request_complete(VoiceStream *v) {
     if (!v || !v->wake[0]) return 0;
-    pthread_mutex_lock(&v->mu);
+    kl_mutex_lock(v->mu);
     char *p = v->partial ? strdup(v->partial) : NULL;
-    pthread_mutex_unlock(&v->mu);
+    kl_mutex_unlock(v->mu);
     if (!p) return 0;
     int complete = speech_request_complete(p, v->wake);
     free(p);
@@ -332,19 +331,19 @@ static void *voice_stream_worker(void *arg) {
     char err[512] = {0};
     AsrStream *st = asr_stream_open(v->asr, err, sizeof err);
     if (!st) {
-        pthread_mutex_lock(&v->mu);
+        kl_mutex_lock(v->mu);
         snprintf(v->err, sizeof v->err, "%s", err);
         v->failed = 1;
         v->done = 1;
-        pthread_mutex_unlock(&v->mu);
+        kl_mutex_unlock(v->mu);
         return NULL;
     }
     for (;;) {
-        pthread_mutex_lock(&v->mu);
+        kl_mutex_lock(v->mu);
         while (!v->quit && v->qn == 0)
-            pthread_cond_wait(&v->cv, &v->mu);
+            kl_cond_wait(v->cv, v->mu);
         if (v->qn == 0) {
-            pthread_mutex_unlock(&v->mu);
+            kl_mutex_unlock(v->mu);
             break;
         }
         int n = v->qn;
@@ -356,33 +355,33 @@ static void *voice_stream_worker(void *arg) {
         }
         int failed = v->failed;
         int run = !failed && asr_stream_ready(st, 0);
-        pthread_mutex_unlock(&v->mu);
+        kl_mutex_unlock(v->mu);
         if (failed) break;
         if (!run) continue;
         err[0] = 0;
         char *txt = asr_stream_update(st, 0, err, sizeof err);
         if (!txt) {
-            pthread_mutex_lock(&v->mu);
+            kl_mutex_lock(v->mu);
             snprintf(v->err, sizeof v->err, "%s", err);
             v->failed = 1;
             v->done = 1;
-            pthread_mutex_unlock(&v->mu);
+            kl_mutex_unlock(v->mu);
             break;
         }
-        pthread_mutex_lock(&v->mu);
+        kl_mutex_lock(v->mu);
         free(v->partial);
         v->partial = txt;
         v->gen++;
         voice_stream_mark_wake(v, txt);
-        pthread_mutex_unlock(&v->mu);
+        kl_mutex_unlock(v->mu);
     }
-    pthread_mutex_lock(&v->mu);
+    kl_mutex_lock(v->mu);
     int finish = v->quit && v->finish && !v->failed;
-    pthread_mutex_unlock(&v->mu);
+    kl_mutex_unlock(v->mu);
     if (finish) {
         err[0] = 0;
         char *txt = asr_stream_update(st, 1, err, sizeof err);
-        pthread_mutex_lock(&v->mu);
+        kl_mutex_lock(v->mu);
         if (!txt) {
             snprintf(v->err, sizeof v->err, "%s", err);
             v->failed = 1;
@@ -390,12 +389,12 @@ static void *voice_stream_worker(void *arg) {
             v->final_text = txt;
             voice_stream_mark_wake(v, txt);
         }
-        pthread_mutex_unlock(&v->mu);
+        kl_mutex_unlock(v->mu);
     }
     asr_stream_close(st);
-    pthread_mutex_lock(&v->mu);
+    kl_mutex_lock(v->mu);
     v->done = 1;
-    pthread_mutex_unlock(&v->mu);
+    kl_mutex_unlock(v->mu);
     return NULL;
 }
 
@@ -408,11 +407,21 @@ static int voice_stream_start(VoiceStream *v, AsrEngine *asr,
     v->pctx = pctx;
     if (wake && *wake)
         snprintf(v->wake, sizeof v->wake, "%s", wake);
-    pthread_mutex_init(&v->mu, NULL);
-    pthread_cond_init(&v->cv, NULL);
-    if (pthread_create(&v->th, NULL, voice_stream_worker, v)) {
-        pthread_cond_destroy(&v->cv);
-        pthread_mutex_destroy(&v->mu);
+    v->mu = kl_mutex_new();
+    v->cv = kl_cond_new();
+    if (!v->mu || !v->cv) {
+        kl_mutex_free(v->mu);
+        kl_cond_free(v->cv);
+        v->mu = NULL;
+        v->cv = NULL;
+        return -1;
+    }
+    v->th = kl_thread_start(voice_stream_worker, v, NULL, 0);
+    if (!v->th) {
+        kl_cond_free(v->cv);
+        kl_mutex_free(v->mu);
+        v->cv = NULL;
+        v->mu = NULL;
         return -1;
     }
     v->started = 1;
@@ -420,8 +429,11 @@ static int voice_stream_start(VoiceStream *v, AsrEngine *asr,
 }
 
 static void voice_stream_release(VoiceStream *v) {
-    pthread_cond_destroy(&v->cv);
-    pthread_mutex_destroy(&v->mu);
+    kl_mutex_free(v->mu);
+    kl_cond_free(v->cv);
+    v->mu = NULL;
+    v->cv = NULL;
+    v->th = NULL;
     free(v->q);
     free(v->partial);
     free(v->final_text);
@@ -433,12 +445,13 @@ static void voice_stream_release(VoiceStream *v) {
 
 static void voice_stream_stop(VoiceStream *v) {
     if (!v->started) return;
-    pthread_mutex_lock(&v->mu);
+    kl_mutex_lock(v->mu);
     v->quit = 1;
     v->finish = 0;
-    pthread_cond_signal(&v->cv);
-    pthread_mutex_unlock(&v->mu);
-    pthread_join(v->th, NULL);
+    kl_cond_broadcast(v->cv);
+    kl_mutex_unlock(v->mu);
+    kl_thread_join(v->th, NULL, 0);
+    kl_thread_free(v->th);
     voice_stream_release(v);
 }
 
@@ -454,13 +467,14 @@ static int voice_stream_finish(VoiceStream *v, char **final, int *wake_heard,
         if (err && cap) snprintf(err, cap, "streaming ASR not started");
         return -1;
     }
-    pthread_mutex_lock(&v->mu);
+    kl_mutex_lock(v->mu);
     v->quit = 1;
     v->finish = 1;
-    pthread_cond_signal(&v->cv);
-    pthread_mutex_unlock(&v->mu);
-    pthread_join(v->th, NULL);
-    pthread_mutex_lock(&v->mu);
+    kl_cond_broadcast(v->cv);
+    kl_mutex_unlock(v->mu);
+    kl_thread_join(v->th, NULL, 0);
+    kl_thread_free(v->th);
+    kl_mutex_lock(v->mu);
     int failed = v->failed;
     if (failed) {
         if (err && cap)
@@ -473,7 +487,7 @@ static int voice_stream_finish(VoiceStream *v, char **final, int *wake_heard,
         }
         if (wake_heard) *wake_heard = v->wake_heard;
     }
-    pthread_mutex_unlock(&v->mu);
+    kl_mutex_unlock(v->mu);
     voice_stream_release(v);
     return failed ? -1 : 0;
 }
@@ -483,7 +497,7 @@ static int voice_stream_finish(VoiceStream *v, char **final, int *wake_heard,
 static void voice_stream_feed(void *ctx, const short *pcm, int n) {
     VoiceStream *v = ctx;
     char *fresh = NULL;
-    pthread_mutex_lock(&v->mu);
+    kl_mutex_lock(v->mu);
     if (v->qn + n > v->qcap) {
         int cap = v->qcap ? v->qcap : 16000;
         while (cap < v->qn + n) cap *= 2;
@@ -493,13 +507,13 @@ static void voice_stream_feed(void *ctx, const short *pcm, int n) {
     if (v->qn + n <= v->qcap) {
         memcpy(v->q + v->qn, pcm, sizeof(short) * (size_t)n);
         v->qn += n;
-        pthread_cond_signal(&v->cv);
+        kl_cond_broadcast(v->cv);
     }
     if (v->partial && v->gen != v->seen) {
         v->seen = v->gen;
         fresh = strdup(v->partial);
     }
-    pthread_mutex_unlock(&v->mu);
+    kl_mutex_unlock(v->mu);
     if (fresh && v->on_partial) v->on_partial(v->pctx, fresh);
     free(fresh);
 }

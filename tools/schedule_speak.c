@@ -8,12 +8,12 @@
 #include "schedule_speak.h"
 
 #include "audio_output.h"
+#include "kl_platform.h"
 #include "gpu.h"
 #include "speech_text.h"
 #include "tts.h"
 
 #include <math.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -228,9 +228,9 @@ typedef struct SpeakJob {
 } SpeakJob;
 
 struct SchedSpeakQueue {
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    pthread_t th;
+    KlMutex *mu;
+    KlCond *cv;
+    KlThread *th;
     SpeakJob *head, *tail;
     int pending, cap;
     int stop, started;
@@ -256,9 +256,9 @@ static void *speak_queue_worker(void *arg) {
     // The TTS engine may use the process GPU context; bind it to this thread.
     gpu_bind_thread();
     for (;;) {
-        pthread_mutex_lock(&q->mu);
+        kl_mutex_lock(q->mu);
         while (!q->head && !q->stop)
-            pthread_cond_wait(&q->cv, &q->mu);
+            kl_cond_wait(q->cv, q->mu);
         if (q->stop) {
             // Drop anything still queued; an in-flight announcement is
             // cancelled through q->cancel and finishes before this returns.
@@ -269,13 +269,13 @@ static void *speak_queue_worker(void *arg) {
                 speak_job_free(j);
             }
             q->tail = NULL;
-            pthread_mutex_unlock(&q->mu);
+            kl_mutex_unlock(q->mu);
             break;
         }
         SpeakJob *j = q->head;
         q->head = j->next;
         if (!q->head) q->tail = NULL;
-        pthread_mutex_unlock(&q->mu);
+        kl_mutex_unlock(q->mu);
 
         char err[256] = "";
         int rc;
@@ -291,9 +291,9 @@ static void *speak_queue_worker(void *arg) {
             fflush(stderr);
         }
         speak_job_free(j);
-        pthread_mutex_lock(&q->mu);
+        kl_mutex_lock(q->mu);
         if (q->pending > 0) q->pending--;
-        pthread_mutex_unlock(&q->mu);
+        kl_mutex_unlock(q->mu);
     }
     if (q->tts) tts_close(q->tts);
     return NULL;
@@ -302,21 +302,21 @@ static void *speak_queue_worker(void *arg) {
 SchedSpeakQueue *schedule_speak_queue_new_ex(int max_pending, SchedSpeakFn fn) {
     SchedSpeakQueue *q = calloc(1, sizeof *q);
     if (!q) return NULL;
-    if (pthread_mutex_init(&q->mu, NULL) != 0) {
-        free(q);
-        return NULL;
-    }
-    if (pthread_cond_init(&q->cv, NULL) != 0) {
-        pthread_mutex_destroy(&q->mu);
+    q->mu = kl_mutex_new();
+    q->cv = kl_cond_new();
+    if (!q->mu || !q->cv) {
+        kl_cond_free(q->cv);
+        kl_mutex_free(q->mu);
         free(q);
         return NULL;
     }
     q->cap = max_pending > 0 ? max_pending : 16;
     q->fn = fn;
     atomic_init(&q->cancel, 0);
-    if (pthread_create(&q->th, NULL, speak_queue_worker, q) != 0) {
-        pthread_cond_destroy(&q->cv);
-        pthread_mutex_destroy(&q->mu);
+    q->th = kl_thread_start(speak_queue_worker, q, NULL, 0);
+    if (!q->th) {
+        kl_cond_free(q->cv);
+        kl_mutex_free(q->mu);
         free(q);
         return NULL;
     }
@@ -339,9 +339,9 @@ int schedule_speak_queue_push(SchedSpeakQueue *q, const char *title,
         speak_job_free(j);
         return -1;
     }
-    pthread_mutex_lock(&q->mu);
+    kl_mutex_lock(q->mu);
     if (q->stop || q->pending >= q->cap) {
-        pthread_mutex_unlock(&q->mu);
+        kl_mutex_unlock(q->mu);
         speak_job_free(j);
         return -1;
     }
@@ -349,34 +349,38 @@ int schedule_speak_queue_push(SchedSpeakQueue *q, const char *title,
     else q->head = j;
     q->tail = j;
     q->pending++;
-    pthread_cond_signal(&q->cv);
-    pthread_mutex_unlock(&q->mu);
+    kl_cond_broadcast(q->cv);
+    kl_mutex_unlock(q->mu);
     return 0;
 }
 
 int schedule_speak_queue_pending(SchedSpeakQueue *q) {
     if (!q) return 0;
-    pthread_mutex_lock(&q->mu);
+    kl_mutex_lock(q->mu);
     int n = q->pending;
-    pthread_mutex_unlock(&q->mu);
+    kl_mutex_unlock(q->mu);
     return n;
 }
 
 void schedule_speak_queue_free(SchedSpeakQueue *q) {
     if (!q) return;
-    pthread_mutex_lock(&q->mu);
+    kl_mutex_lock(q->mu);
     q->stop = 1;
     atomic_store(&q->cancel, 1);
-    pthread_cond_signal(&q->cv);
-    pthread_mutex_unlock(&q->mu);
-    if (q->started) pthread_join(q->th, NULL);
+    kl_cond_broadcast(q->cv);
+    kl_mutex_unlock(q->mu);
+    if (q->started) {
+        kl_thread_join(q->th, NULL, 0);
+        kl_thread_free(q->th);
+        q->th = NULL;
+    }
     while (q->head) {
         SpeakJob *j = q->head;
         q->head = j->next;
         speak_job_free(j);
     }
-    pthread_cond_destroy(&q->cv);
-    pthread_mutex_destroy(&q->mu);
+    kl_cond_free(q->cv);
+    kl_mutex_free(q->mu);
     free(q);
 }
 

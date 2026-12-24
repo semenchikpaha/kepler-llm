@@ -327,7 +327,7 @@ int main(void) {
     ChatConfig bgcfg = cfg;
     bgcfg.wake_word[0] = 0;
     snprintf(bgcfg.lang, sizeof bgcfg.lang, "en");
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     g_hfbg_stop = 0;
     g_hfbg_failed = 0;
     g_hfbg_allow_idle = 1;
@@ -336,41 +336,41 @@ int main(void) {
     g_hfbg_cfg = bgcfg;
     for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i]);
     g_hfbg_qn = 0;
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_mutex_unlock(g_hfbg_m);
     ui_voice_hint(NULL);
-    pthread_t bgth;
-    int bgstarted = pthread_create(&bgth, NULL, hfbg_thread_fn, NULL) == 0;
+    KlThread *bgth = kl_thread_start(hfbg_thread_fn, NULL, NULL, 0);
+    int bgstarted = bgth != NULL;
     check(bgstarted && wait_hint("listening", 1, 2000),
           "async hands-free: background listener starts");
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     g_hfbg_allow_idle = 0;
-    pthread_cond_broadcast(&g_hfbg_cv);
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_cond_broadcast(g_hfbg_cv);
+    kl_mutex_unlock(g_hfbg_m);
     check(wait_hint("listening", 0, 2000),
           "async hands-free: busy main thread pauses listening");
     sleep_ms(120);
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     int bgpaused_q = g_hfbg_qn, bgpaused_fail = g_hfbg_failed;
     g_hfbg_allow_idle = 1;
-    pthread_cond_broadcast(&g_hfbg_cv);
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_cond_broadcast(g_hfbg_cv);
+    kl_mutex_unlock(g_hfbg_m);
     check(!bgpaused_q && !bgpaused_fail &&
           wait_hint("listening", 1, 2000),
           "async hands-free: pause is not a failure and resumes after busy");
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     g_hfbg_stop = 1;
     g_hfbg_allow_idle = g_hfbg_allow_barge = 0;
-    pthread_cond_broadcast(&g_hfbg_cv);
-    pthread_mutex_unlock(&g_hfbg_m);
-    if (bgstarted) pthread_join(bgth, NULL);
-    pthread_mutex_lock(&g_hfbg_m);
+    kl_cond_broadcast(g_hfbg_cv);
+    kl_mutex_unlock(g_hfbg_m);
+    if (bgstarted) { kl_thread_join(bgth, NULL, 0); kl_thread_free(bgth); }
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     check(!g_hfbg_failed,
           "async hands-free: aborting listen does not disable hands-free");
     for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i]);
     g_hfbg_qn = 0;
     g_hfbg_stop = 0;
     g_hfbg_failed = 0;
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_mutex_unlock(g_hfbg_m);
     setenv("PATH", newpath, 1);
     unlink(slowarec);
     rmdir(slowbin);

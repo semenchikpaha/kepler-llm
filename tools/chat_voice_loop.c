@@ -20,7 +20,6 @@
 #include "../src/agent_tools_internal.h"
 
 #include <math.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -90,14 +89,8 @@ static void *hf_chime_thread(void *ctx) {
 }
 
 static void hf_chime_play(void) {
-    pthread_t th;
-    pthread_attr_t attr;
-    if (pthread_attr_init(&attr) != 0) return;
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&th, &attr, hf_chime_thread, NULL) != 0)
-        pthread_attr_destroy(&attr);
-    else
-        pthread_attr_destroy(&attr);
+    KlThread *th = kl_thread_start((KlThreadFn)hf_chime_thread, NULL, NULL, 0);
+    if (th) kl_thread_detach(th);
 }
 
 // Test seam: the loop tests replace the audio chime with a counter.
@@ -637,9 +630,15 @@ int chat_hands_free_loop(Chat *c) {
 // queue and submits requests to the chat worker.
 
 #define HF_BG_QUEUE 16
-static pthread_mutex_t g_hfbg_m = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_hfbg_cv = PTHREAD_COND_INITIALIZER;
-static pthread_t g_hfbg_thread;
+static KlMutex *g_hfbg_m;
+static KlCond *g_hfbg_cv;
+static KlThread *g_hfbg_thread;
+static int g_hfbg_sync_once;
+static void hfbg_sync_init(void) {
+    g_hfbg_m = kl_mutex_new();
+    g_hfbg_cv = kl_cond_new();
+}
+static void hfbg_sync(void) { kl_once(&g_hfbg_sync_once, hfbg_sync_init); }
 static int g_hfbg_on, g_hfbg_stop, g_hfbg_failed;
 static int g_hfbg_allow_idle, g_hfbg_allow_barge, g_hfbg_skip_barge;
 static ChatConfig g_hfbg_cfg;
@@ -652,20 +651,20 @@ static int hfbg_ru(const ChatConfig *cfg) {
 
 static int hfbg_stop_idle(void *ctx) {
     (void)ctx;
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     int stop = g_hfbg_stop || !g_hfbg_allow_idle;
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_mutex_unlock(g_hfbg_m);
     return stop;
 }
 
 static int hfbg_stop_barge(void *ctx) {
     HfBarge *b = ctx;
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     // Once the wake word fired, let the phrase finish even though TTS has
     // stopped and the main thread has already cleared allow_barge.
     int stop = g_hfbg_stop ||
                (!b->woken && (!g_hfbg_allow_barge || !hf_speak_busy_fn()));
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_mutex_unlock(g_hfbg_m);
     return stop;
 }
 
@@ -673,66 +672,66 @@ static void hfbg_push(const char *text) {
     if (!text || !*text) return;
     char *copy = strdup(text);
     if (!copy) return;
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     if (g_hfbg_qn < HF_BG_QUEUE) g_hfbg_q[g_hfbg_qn++] = copy;
     else free(copy);
-    pthread_cond_broadcast(&g_hfbg_cv);
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_cond_broadcast(g_hfbg_cv);
+    kl_mutex_unlock(g_hfbg_m);
 }
 
 static char *hfbg_pop(void) {
     char *s = NULL;
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     if (g_hfbg_qn > 0) {
         s = g_hfbg_q[0];
         memmove(g_hfbg_q, g_hfbg_q + 1, sizeof *g_hfbg_q * (size_t)(g_hfbg_qn - 1));
         g_hfbg_qn--;
     }
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_mutex_unlock(g_hfbg_m);
     return s;
 }
 
 static int hfbg_hard_stopped(void) {
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     int stop = g_hfbg_stop;
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_mutex_unlock(g_hfbg_m);
     return stop;
 }
 
 static int hfbg_idle_allowed(void) {
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     int ok = !g_hfbg_stop && g_hfbg_allow_idle;
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_mutex_unlock(g_hfbg_m);
     return ok;
 }
 
 static int hfbg_barge_allowed(void) {
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     int ok = !g_hfbg_stop && g_hfbg_allow_barge && !g_hfbg_skip_barge;
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_mutex_unlock(g_hfbg_m);
     return ok;
 }
 
 static void *hfbg_thread_fn(void *arg) {
     (void)arg;
     for (;;) {
-        pthread_mutex_lock(&g_hfbg_m);
+        hfbg_sync(); kl_mutex_lock(g_hfbg_m);
         while (!g_hfbg_stop && g_hfbg_qn == 0) {
             if (g_hfbg_allow_idle || !g_hfbg_allow_barge) g_hfbg_skip_barge = 0;
             int idle = g_hfbg_allow_idle;
             int barge = !idle && g_hfbg_allow_barge && !g_hfbg_skip_barge;
             if (idle || barge) break;
-            pthread_cond_wait(&g_hfbg_cv, &g_hfbg_m);
+            kl_cond_wait(g_hfbg_cv, g_hfbg_m);
         }
         if (g_hfbg_stop) {
-            pthread_mutex_unlock(&g_hfbg_m);
+            kl_mutex_unlock(g_hfbg_m);
             break;
         }
         int queued = g_hfbg_qn > 0;
         int idle = !queued && g_hfbg_allow_idle;
         int barge = !queued && !idle && g_hfbg_allow_barge && !g_hfbg_skip_barge;
         ChatConfig cfg = g_hfbg_cfg;
-        pthread_mutex_unlock(&g_hfbg_m);
+        kl_mutex_unlock(g_hfbg_m);
         if (queued) {
             // Wait for the main thread to dispatch the pending phrase so a
             // new capture cannot overlap its turn or playback.
@@ -757,9 +756,9 @@ static void *hfbg_thread_fn(void *arg) {
             if (failed) {
                 free(heard);
                 if (b.woken || !still) continue;
-                pthread_mutex_lock(&g_hfbg_m);
+                hfbg_sync(); kl_mutex_lock(g_hfbg_m);
                 g_hfbg_skip_barge = 1;
-                pthread_mutex_unlock(&g_hfbg_m);
+                kl_mutex_unlock(g_hfbg_m);
                 chat_log(ru ? "[hands-free: микрофон недоступен во время озвучки; "
                               "barge-in выключен до конца ответа]\n"
                             : "[hands-free: microphone unavailable during playback; "
@@ -789,10 +788,10 @@ static void *hfbg_thread_fn(void *arg) {
         // partial result and wait for the next idle window.
         if (!hfbg_idle_allowed()) { free(heard); continue; }
         if (failed) {
-            pthread_mutex_lock(&g_hfbg_m);
+            hfbg_sync(); kl_mutex_lock(g_hfbg_m);
             g_hfbg_failed = 1;
-            pthread_cond_broadcast(&g_hfbg_cv);
-            pthread_mutex_unlock(&g_hfbg_m);
+            kl_cond_broadcast(g_hfbg_cv);
+            kl_mutex_unlock(g_hfbg_m);
             free(heard);
             break;
         }
@@ -861,22 +860,24 @@ static void hfbg_dispatch(Chat *c, char *request) {
 
 void chat_hands_free_stop(Chat *c) {
     (void)c;
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     int on = g_hfbg_on;
     g_hfbg_stop = 1;
     g_hfbg_allow_idle = g_hfbg_allow_barge = 0;
     g_hfbg_skip_barge = 0;
-    pthread_cond_broadcast(&g_hfbg_cv);
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_cond_broadcast(g_hfbg_cv);
+    kl_mutex_unlock(g_hfbg_m);
     if (!on) return;
-    pthread_join(g_hfbg_thread, NULL);
-    pthread_mutex_lock(&g_hfbg_m);
+    kl_thread_join(g_hfbg_thread, NULL, 0);
+    kl_thread_free(g_hfbg_thread);
+    g_hfbg_thread = NULL;
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     g_hfbg_on = 0;
     g_hfbg_stop = 0;
     g_hfbg_failed = 0;
     for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i]);
     g_hfbg_qn = 0;
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_mutex_unlock(g_hfbg_m);
     ui_voice_hint(NULL);
 }
 
@@ -893,7 +894,7 @@ void chat_hands_free_sync(Chat *c) {
     ChatConfig snap = c->cfg;
 
     int started = 0;
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     if (!g_hfbg_on) {
         g_hfbg_stop = 0;
         g_hfbg_failed = 0;
@@ -902,7 +903,8 @@ void chat_hands_free_sync(Chat *c) {
         for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i]);
         g_hfbg_qn = 0;
         g_hfbg_cfg = snap;
-        if (pthread_create(&g_hfbg_thread, NULL, hfbg_thread_fn, NULL) == 0) {
+        g_hfbg_thread = kl_thread_start(hfbg_thread_fn, NULL, NULL, 0);
+        if (g_hfbg_thread) {
             g_hfbg_on = 1;
             started = 1;
         }
@@ -910,7 +912,7 @@ void chat_hands_free_sync(Chat *c) {
         g_hfbg_cfg = snap;
     }
     int failed = g_hfbg_failed;
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_mutex_unlock(g_hfbg_m);
 
     if (!g_hfbg_on) return;
     const int ru = hfbg_ru(&snap);
@@ -958,9 +960,9 @@ void chat_hands_free_sync(Chat *c) {
     }
     int allow_idle = !busy && !speaking;
     int allow_barge = !busy && speaking && snap.barge_in && snap.wake_word[0];
-    pthread_mutex_lock(&g_hfbg_m);
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     g_hfbg_allow_idle = allow_idle;
     g_hfbg_allow_barge = allow_barge;
-    pthread_cond_broadcast(&g_hfbg_cv);
-    pthread_mutex_unlock(&g_hfbg_m);
+    kl_cond_broadcast(g_hfbg_cv);
+    kl_mutex_unlock(g_hfbg_m);
 }
