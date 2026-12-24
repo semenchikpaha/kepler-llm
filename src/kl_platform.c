@@ -939,6 +939,16 @@ int kl_file_regular(const char *path) {
 #endif
 }
 
+int kl_file_chmod(const char *path, int mode) {
+    if (!path || !*path) return -1;
+#if defined(_WIN32)
+    (void)mode;
+    return 0;
+#else
+    return chmod(path, (mode_t)mode);
+#endif
+}
+
 int kl_file_regular_nofollow(const char *path) {
     if (!path || !*path) return 0;
 #if defined(_WIN32)

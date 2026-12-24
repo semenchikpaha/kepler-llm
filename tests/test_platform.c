@@ -159,6 +159,9 @@ int main(void) {
                                    &rlen, rerr, sizeof rerr) == -2,
                   "file info and whole-file read report metadata and limits");
             free(rd);
+            check(kl_file_chmod("", 0600) == -1 &&
+                  kl_file_chmod(fpath, 0600) == 0,
+                  "file chmod rejects empty paths and updates files");
             char tpath[768] = "", terr[128] = "";
             int trc = kl_temp_file_create("kepler-test", ".tmp", tpath,
                                           sizeof tpath, terr, sizeof terr);
