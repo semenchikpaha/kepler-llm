@@ -1032,38 +1032,58 @@ int kl_file_read_all(const char *path, size_t max, int nofollow,
             return -1;
         }
     }
-    unsigned long long sz = 0;
-    if (kl_file_size(path, &sz) != 0) {
-        if (err && cap) snprintf(err, cap, "stat %s: %s", path, strerror(errno));
-        return -1;
-    }
-    if (sz > max || sz > (unsigned long long)SIZE_MAX - 1) {
-        if (err && cap) snprintf(err, cap, "%s", "file too large");
-        return -1;
-    }
     FILE *f = fopen(path, "rb");
     if (!f) {
         if (err && cap) snprintf(err, cap, "open %s: %s", path, strerror(errno));
         return -1;
     }
-    size_t want = (size_t)sz;
-    char *buf = malloc(want + 1);
+    size_t cap_alloc = max < 4096 ? max : 4096;
+    char *buf = malloc(cap_alloc + 1);
     if (!buf) {
         fclose(f);
         if (err && cap) snprintf(err, cap, "%s", "out of memory");
         return -1;
     }
-    size_t got = fread(buf, 1, want, f);
-    int bad = got != want || ferror(f);
-    fclose(f);
-    if (bad) {
-        free(buf);
-        if (err && cap) snprintf(err, cap, "%s", "short read");
-        return -1;
+    size_t got = 0;
+    for (;;) {
+        if (got == cap_alloc) {
+            if (got >= max) {
+                int extra = fgetc(f);
+                if (extra == EOF) break;
+                free(buf);
+                fclose(f);
+                if (err && cap) snprintf(err, cap, "%s", "file too large");
+                return -1;
+            }
+            size_t ncap = cap_alloc ? cap_alloc * 2 : 4096;
+            if (ncap < cap_alloc || ncap > max) ncap = max;
+            char *nb = realloc(buf, ncap + 1);
+            if (!nb) {
+                free(buf);
+                fclose(f);
+                if (err && cap) snprintf(err, cap, "%s", "out of memory");
+                return -1;
+            }
+            buf = nb;
+            cap_alloc = ncap;
+        }
+        size_t room = cap_alloc - got;
+        size_t r = fread(buf + got, 1, room, f);
+        got += r;
+        if (r < room) {
+            if (ferror(f)) {
+                free(buf);
+                fclose(f);
+                if (err && cap) snprintf(err, cap, "%s", "short read");
+                return -1;
+            }
+            break;
+        }
     }
-    buf[want] = 0;
+    fclose(f);
+    buf[got] = 0;
     *out = buf;
-    *len = want;
+    *len = got;
     return 0;
 #else
     int flags = O_RDONLY;
@@ -1098,29 +1118,68 @@ int kl_file_read_all(const char *path, size_t max, int nofollow,
         close(fd);
         return -1;
     }
-    size_t size = (size_t)st.st_size;
-    char *buf = malloc(size + 1);
+    size_t cap_alloc;
+    if (st.st_size > 0) {
+        cap_alloc = (size_t)st.st_size;
+        if (cap_alloc > max) cap_alloc = max;
+    } else {
+        cap_alloc = max < 4096 ? max : 4096;
+    }
+    char *buf = malloc(cap_alloc + 1);
     if (!buf) {
         close(fd);
         if (err && cap) snprintf(err, cap, "%s", "out of memory");
         return -1;
     }
     size_t got = 0;
-    while (got < size) {
-        ssize_t r = read(fd, buf + got, size - got);
+    for (;;) {
+        if (got == cap_alloc) {
+            if (got >= max) {
+                char extra;
+                ssize_t r;
+                do r = read(fd, &extra, 1);
+                while (r < 0 && errno == EINTR);
+                if (r == 0) break;
+                if (r > 0) {
+                    free(buf);
+                    close(fd);
+                    if (err && cap) snprintf(err, cap, "%s", "file too large");
+                    return -1;
+                }
+                free(buf);
+                close(fd);
+                if (err && cap) snprintf(err, cap, "%s", "short read");
+                return -1;
+            }
+            size_t ncap = cap_alloc ? cap_alloc * 2 : 4096;
+            if (ncap < cap_alloc || ncap > max) ncap = max;
+            char *nb = realloc(buf, ncap + 1);
+            if (!nb) {
+                free(buf);
+                close(fd);
+                if (err && cap) snprintf(err, cap, "%s", "out of memory");
+                return -1;
+            }
+            buf = nb;
+            cap_alloc = ncap;
+        }
+        size_t room = cap_alloc - got;
+        ssize_t r = read(fd, buf + got, room);
         if (r > 0) got += (size_t)r;
-        else if (r < 0 && errno == EINTR) continue;
-        else break;
+        else if (r == 0) break;
+        else if (errno == EINTR) continue;
+        else {
+            free(buf);
+            close(fd);
+            if (err && cap) snprintf(err, cap, "read %s: %s", path,
+                                     strerror(errno));
+            return -1;
+        }
     }
     close(fd);
-    if (got != size) {
-        free(buf);
-        if (err && cap) snprintf(err, cap, "%s", "short read");
-        return -1;
-    }
-    buf[size] = 0;
+    buf[got] = 0;
     *out = buf;
-    *len = size;
+    *len = got;
     return 0;
 #endif
 }
