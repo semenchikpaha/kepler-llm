@@ -93,6 +93,8 @@ int  kl_file_regular_nofollow(const char *path);
 int  kl_file_size(const char *path, unsigned long long *out);
 int  kl_file_mtime(const char *path, long long *out);
 int  kl_file_remove(const char *path, char *err, size_t cap);
+// Truncate an existing file to `size` bytes (grow/keep/extend accepted).
+int  kl_file_truncate(const char *path, unsigned long long size);
 // Create an empty, uniquely named file under the platform temp directory.
 // `tag` is the stable basename prefix, `suffix` includes the leading dot.
 // Fills `path` on success and returns 0; -1 fails with `err`.

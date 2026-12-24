@@ -83,6 +83,12 @@ int main(void) {
             check(kl_file_size(fpath, &fsz) == 0 && fsz == 1 &&
                   kl_file_mtime(fpath, &fmt) == 0 && fmt > 0,
                   "file metadata probes report size and mtime");
+            check(kl_file_truncate(fpath, 0) == 0 &&
+                  kl_file_size(fpath, &fsz) == 0 && fsz == 0 &&
+                  kl_file_truncate(fpath, 5) == 0 &&
+                  kl_file_size(fpath, &fsz) == 0 && fsz == 5 &&
+                  kl_file_truncate("/definitely/no/such/file", 1) == -1,
+                  "file truncate resizes an existing file");
             check(kl_file_remove(fpath, ferr, sizeof ferr) == 0 &&
                   kl_file_exists(fpath) == 0,
                   "file remove deletes the file");

@@ -926,6 +926,24 @@ int kl_temp_file_create(const char *tag, const char *suffix,
     return -1;
 }
 
+int kl_file_truncate(const char *path, unsigned long long size) {
+    if (!path || !*path) return -1;
+#if defined(_WIN32)
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ |
+                           FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER li;
+    li.QuadPart = (LONGLONG)size;
+    BOOL ok = SetFilePointerEx(h, li, NULL, FILE_BEGIN) &&
+              SetEndOfFile(h);
+    CloseHandle(h);
+    return ok ? 0 : -1;
+#else
+    return truncate(path, (off_t)size) == 0 ? 0 : -1;
+#endif
+}
+
 int kl_file_remove(const char *path, char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (!path || !*path) {
