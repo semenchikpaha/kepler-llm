@@ -3,12 +3,10 @@
 #include "gpu.h"
 #include "kv_fmt.h"
 #include "qfmt.h"
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#include <fcntl.h>
 
 // ---- prefix snapshots (GPU path) -------------------------------------------
 // The reconstructible state at position P is: KV rows [0,P) for every full
@@ -30,9 +28,9 @@ static uint64_t snap_fingerprint(const Runtime *rt) {
     const char *path = rt->mdl->path ? rt->mdl->path : "";
     uint64_t h = 0xcbf29ce484222325ull;
     h = snap_hash(h, path, strlen(path));
-    struct stat st;
-    if (stat(path, &st) == 0) {
-        uint64_t meta[2] = { (uint64_t)st.st_size, (uint64_t)st.st_mtime };
+    KlFileInfo fi;
+    if (kl_file_info(path, &fi) == 0) {
+        uint64_t meta[2] = { fi.size, (uint64_t)fi.mtime_sec };
         h = snap_hash(h, meta, sizeof meta);
     }
     const QwGpu *w = rt->mdl->g;
@@ -213,6 +211,46 @@ static int snap_get(FILE *f, void *p, size_t n, uint64_t *sum) {
     return 0;
 }
 
+typedef struct {
+    const RtSnap *s;
+    int v2;
+    SnapHdr h;
+    SnapHdrV2 h2;
+} SnapSaveCtx;
+
+static int snap_write_cb(FILE *f, void *vctx) {
+    SnapSaveCtx *c = vctx;
+    const RtSnap *s = c->s;
+    if (!c->v2) {
+        if (fwrite(&c->h, sizeof c->h, 1, f) != 1) return -1;
+    } else {
+        if (fwrite(&c->h2, sizeof c->h2, 1, f) != 1) return -1;
+    }
+    uint64_t sum = 0xcbf29ce484222325ull;
+    if (!c->v2) {
+        if (snap_put(f, s->hist, (size_t)s->n * sizeof(int), &sum) ||
+            snap_put(f, s->logits, s->logits_bytes, &sum) ||
+            snap_put(f, s->rec, s->rec_bytes, &sum) ||
+            snap_put(f, s->kv, s->kv_bytes, &sum) ||
+            snap_put(f, s->crec, s->crec_bytes, &sum) ||
+            snap_put(f, s->ckv, s->ckv_bytes, &sum)) return -1;
+        c->h.payload_sum = sum;
+        if (fseek(f, 0, SEEK_SET) != 0 ||
+            fwrite(&c->h, sizeof c->h, 1, f) != 1) return -1;
+    } else {
+        if (snap_put(f, s->hist, (size_t)s->n * sizeof(int), &sum) ||
+            snap_put(f, s->logits, s->logits_bytes, &sum)) return -1;
+        for (int i = 0; i < s->n_stages && i < GPU_MAX_SLOTS; i++) {
+            if (snap_put(f, s->srec[i], s->srec_bytes[i], &sum) ||
+                snap_put(f, s->skv[i], s->skv_bytes[i], &sum)) return -1;
+        }
+        c->h2.payload_sum = sum;
+        if (fseek(f, 0, SEEK_SET) != 0 ||
+            fwrite(&c->h2, sizeof c->h2, 1, f) != 1) return -1;
+    }
+    return 0;
+}
+
 int rt_snapshot_save(const RtSnap *s, const char *path) {
     if (!s || !path || !*path || s->n <= 0) return -1;
     int v2 = s->n_stages >= 2;
@@ -263,57 +301,15 @@ int rt_snapshot_save(const RtSnap *s, const char *path) {
             h2.st[i].kv_vtype = s->kv_vtype;
         }
     }
-    // Write to a per-process temp file and rename it into place. A crash in the
-    // middle of a save then leaves the previous cache intact; only a full,
-    // fsynced file ever replaces it. The checksum still guards torn writes on
-    // filesystems that do not honour rename+fsync.
-    size_t plen = strlen(path);
-    char *tmp = malloc(plen + 32);
-    if (!tmp) return -1;
-    snprintf(tmp, plen + 32, "%s.tmp.%ld", path, (long)getpid());
-    // 0600 up front: a snapshot carries the token history of the conversation.
-    // mkstemp-style permissions matter here, so do not rely on the umask.
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) { free(tmp); return -1; }
-    (void)fchmod(fd, 0600);
-    FILE *f = fdopen(fd, "wb");
-    if (!f) { close(fd); remove(tmp); free(tmp); return -1; }
-    if (!v2) {
-        if (fwrite(&h, sizeof h, 1, f) != 1) goto fail;
-    } else {
-        if (fwrite(&h2, sizeof h2, 1, f) != 1) goto fail;
-    }
-    uint64_t sum = 0xcbf29ce484222325ull;
-    if (!v2) {
-        if (snap_put(f, s->hist, (size_t)s->n * sizeof(int), &sum) ||
-            snap_put(f, s->logits, s->logits_bytes, &sum) ||
-            snap_put(f, s->rec, s->rec_bytes, &sum) ||
-            snap_put(f, s->kv, s->kv_bytes, &sum) ||
-            snap_put(f, s->crec, s->crec_bytes, &sum) ||
-            snap_put(f, s->ckv, s->ckv_bytes, &sum)) goto fail;
-        h.payload_sum = sum;
-        if (fseek(f, 0, SEEK_SET) != 0 || fwrite(&h, sizeof h, 1, f) != 1) goto fail;
-    } else {
-        if (snap_put(f, s->hist, (size_t)s->n * sizeof(int), &sum) ||
-            snap_put(f, s->logits, s->logits_bytes, &sum)) goto fail;
-        for (int i = 0; i < s->n_stages && i < GPU_MAX_SLOTS; i++) {
-            if (snap_put(f, s->srec[i], s->srec_bytes[i], &sum) ||
-                snap_put(f, s->skv[i], s->skv_bytes[i], &sum)) goto fail;
-        }
-        h2.payload_sum = sum;
-        if (fseek(f, 0, SEEK_SET) != 0 || fwrite(&h2, sizeof h2, 1, f) != 1) goto fail;
-    }
-    if (fflush(f) != 0 || fsync(fileno(f)) != 0) goto fail;
-    if (fclose(f) != 0) { f = NULL; goto fail; }
-    f = NULL;
-    if (rename(tmp, path) != 0) goto fail;
-    free(tmp);
-    return 0;
-fail:
-    if (f) fclose(f);
-    remove(tmp);
-    free(tmp);
-    return -1;
+    SnapSaveCtx sc;
+    memset(&sc, 0, sizeof sc);
+    sc.s = s;
+    sc.v2 = v2;
+    sc.h = h;
+    sc.h2 = h2;
+    char aerr[128] = "";
+    return kl_write_file_atomic_mode(path, snap_write_cb, &sc, 0600,
+                                     aerr, sizeof aerr);
 }
 
 RtSnap *rt_snapshot_load(const Runtime *rt, const char *path) {
