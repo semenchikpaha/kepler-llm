@@ -8,7 +8,6 @@
 #include "runtime.h"
 
 #include <limits.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -372,11 +371,11 @@ static int handle_is_eog(Worker *w, const ErpcHeader *h, ErpcReader *r,
 // that is not CANCEL during GENERATE is a protocol error: the client must not
 // have another request outstanding while consuming a token stream.
 static int poll_cancel(Worker *w, uint32_t req, char *err, size_t errcap) {
-    struct pollfd pfd = { .fd = w->fd, .events = POLLIN };
-    int pr = poll(&pfd, 1, 0);
+    KlSocketPoll pfd = { w->fd, KL_SOCKET_POLL_READ, 0 };
+    int pr = kl_socket_poll(&pfd, 1, 0, NULL, 0);
     if (pr <= 0) return 0;
-    if (!(pfd.revents & POLLIN)) {
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+    if (!(pfd.revents & KL_SOCKET_POLL_READ)) {
+        if (pfd.revents & (KL_SOCKET_POLL_ERR | KL_SOCKET_POLL_HUP)) {
             snprintf(err, errcap, "connection closed during GENERATE");
             return -1;
         }
