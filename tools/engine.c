@@ -1052,7 +1052,7 @@ static void ps_json(KlSocket fd) {
         json_esc(pj, sizeof pj, rows[i].path);
         if (rows[i].state == ENG_READY && rows[i].expire > 0) {
             struct tm tmv;
-            gmtime_r(&rows[i].expire, &tmv);
+            kl_time_utc(rows[i].expire, &tmv);
             strftime(exp, sizeof exp, "%Y-%m-%dT%H:%M:%SZ", &tmv);
         }
         const char *st = rows[i].state == ENG_LOADING ? "loading" : "ready";

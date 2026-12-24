@@ -1,6 +1,7 @@
 // sessions_cli.c — list/export/delete saved chat journals from the manager.
 #define _POSIX_C_SOURCE 200809L
 
+#include "kl_platform.h"
 #include "sessions_cli.h"
 #include "session_log.h"
 #include "kl_util.h"
@@ -204,7 +205,7 @@ static void print_table(const SessionRow *v, int n) {
     for (int i = 0; i < n; i++) {
         char when[32] = "";
         struct tm tm;
-        localtime_r(&v[i].mtime, &tm);
+        kl_time_local(v[i].mtime, &tm);
         strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tm);
         char ctx[16] = "-";
         if (v[i].ctx > 0) snprintf(ctx, sizeof ctx, "%d", v[i].ctx);

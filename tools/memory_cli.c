@@ -1,6 +1,7 @@
 // memory_cli.c — `kepler memory` list/search/set/forget/export/import/path.
 #define _POSIX_C_SOURCE 200809L
 
+#include "kl_platform.h"
 #include "memory_cli.h"
 #include "../src/agent_tools_internal.h"
 #include "../src/kl_json.h"
@@ -66,7 +67,7 @@ static int parse_limit(const char *s, int min, int max, int *out,
 static void fmt_time(long long t, char *out, size_t cap) {
     time_t tt = (time_t)t;
     struct tm tm;
-    if (!gmtime_r(&tt, &tm) || !strftime(out, cap, "%Y-%m-%d %H:%M UTC", &tm))
+    if (kl_time_utc(tt, &tm) != 0 || !strftime(out, cap, "%Y-%m-%d %H:%M UTC", &tm))
         snprintf(out, cap, "?");
 }
 

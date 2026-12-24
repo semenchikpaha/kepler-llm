@@ -3,6 +3,7 @@
 // Pure text: no model and no audio. The chat frontend and the HTTP server
 // share it so "/v1/audio/speech" and "speak" cut sentences the same way.
 #define _POSIX_C_SOURCE 200809L
+#include "kl_platform.h"
 #include "speech_text.h"
 
 #include <ctype.h>
@@ -1755,14 +1756,14 @@ static long long sched_local_due(long long now, int day_offset, int has_day,
     *ok = 0;
     time_t tt = (time_t)now;
     struct tm base;
-    if (!localtime_r(&tt, &base)) return 0;
+    if (kl_time_local(tt, &base) != 0) return 0;
     struct tm tm = base;
     if (has_day) tm.tm_mday += day_offset;
     tm.tm_hour = hour;
     tm.tm_min = minute;
     tm.tm_sec = 0;
     tm.tm_isdst = -1;
-    time_t when = mktime(&tm);
+    time_t when = kl_time_local_to_epoch(&tm);
     if (when == (time_t)-1) return 0;
     long long due = (long long)when;
     if (due <= now) {
@@ -1773,7 +1774,7 @@ static long long sched_local_due(long long now, int day_offset, int has_day,
         tm.tm_min = minute;
         tm.tm_sec = 0;
         tm.tm_isdst = -1;
-        when = mktime(&tm);
+        when = kl_time_local_to_epoch(&tm);
         if (when == (time_t)-1) return 0;
         due = (long long)when;
         if (due <= now) return 0;

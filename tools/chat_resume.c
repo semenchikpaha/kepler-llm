@@ -211,7 +211,7 @@ static void sessions_prune(Chat *c, int days, int mb, int yes, int quiet) {
         for (int i = 0; i < n && shown < 10; i++) {
             if (!del[i]) continue;
             struct tm tm;
-            localtime_r(&v[i].mtime, &tm);
+            kl_time_local(v[i].mtime, &tm);
             chat_log("  %04d-%02d-%02d %02d:%02d  %6lld MB  %s\n",
                      tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
                      tm.tm_hour, tm.tm_min,
@@ -288,7 +288,7 @@ void sessions_command(Chat *c, const char *arg) {
     chat_log("[sessions in %s]\n", dir);
     for (int i = 0; i < n && i < 20; i++) {
         struct tm tm;
-        localtime_r(&v[i].mtime, &tm);
+        kl_time_local(v[i].mtime, &tm);
         char kvm[20] = "";
         if (v[i].snap_mb > 0)
             snprintf(kvm, sizeof kvm, "  kv %ldM", v[i].snap_mb);

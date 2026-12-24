@@ -12,6 +12,7 @@
 // session. Push-to-talk (Ctrl+G) and Ctrl+T keep working at the prompt.
 // Spoken controls also include "повтори"/"repeat" to replay the last answer
 // and "включи режим свободные руки" to re-confirm hands-free listening.
+#include "kl_platform.h"
 #include "chat_internal.h"
 #include "audio_output.h"
 #include "speech_text.h"
@@ -223,7 +224,7 @@ static void hf_fmt_local_time(long long ts, int ru, char *out, size_t cap) {
     };
     time_t tt = (time_t)ts;
     struct tm tm;
-    if (!localtime_r(&tt, &tm) || tm.tm_mon < 0 || tm.tm_mon > 11) {
+    if (kl_time_local(tt, &tm) != 0 || tm.tm_mon < 0 || tm.tm_mon > 11) {
         snprintf(out, cap, "?");
         return;
     }

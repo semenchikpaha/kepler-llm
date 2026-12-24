@@ -1,6 +1,7 @@
 // session_log.c — append-only JSON Lines journal for one chat session.
 #define _POSIX_C_SOURCE 200809L
 
+#include "kl_platform.h"
 #include "session_log.h"
 #include "kl_util.h"
 
@@ -125,10 +126,10 @@ SessionLog *slog_open(const char *dir) {
     char path[PATH_MAX];
     time_t t = time(NULL);
     struct tm tm;
-    localtime_r(&t, &tm);
+    kl_time_local(t, &tm);
     snprintf(path, sizeof path, "%s/chat-%04d%02d%02d-%02d%02d%02d-%ld.jsonl",
              dir, tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-             tm.tm_hour, tm.tm_min, tm.tm_sec, (long)getpid());
+             tm.tm_hour, tm.tm_min, tm.tm_sec, (long)kl_process_id());
 
     l->path = strdup(path);
     if (!l->path) { free(l); return NULL; }

@@ -17,6 +17,7 @@
 // All POSTs require the per-process CSRF token embedded in the served HTML.
 // Only 127.0.0.1 is bound; there are no external assets or scripts.
 #define _POSIX_C_SOURCE 200809L
+#include "kl_platform.h"
 #include "planner_serve.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
@@ -369,10 +370,10 @@ static int ps_parse_local_time(const char *s, long long *out) {
     tm.tm_min = mi;
     tm.tm_sec = sec;
     tm.tm_isdst = -1;
-    time_t t = mktime(&tm);
+    time_t t = kl_time_local_to_epoch(&tm);
     if (t == (time_t)-1) return -1;
     struct tm chk;
-    if (!localtime_r(&t, &chk)) return -1;
+    if (kl_time_local(t, &chk) != 0) return -1;
     if (chk.tm_year != y - 1900 || chk.tm_mon != mo - 1 ||
         chk.tm_mday != d || chk.tm_hour != h || chk.tm_min != mi ||
         chk.tm_sec != sec)
@@ -1500,7 +1501,7 @@ static int ps_render_settings(KlSocket fd, const char *csrf, const char *notice,
 static int ps_now_ym(long long now, int *year, int *month) {
     time_t t = (time_t)now;
     struct tm tm;
-    if (!localtime_r(&t, &tm)) return -1;
+    if (kl_time_local(t, &tm) != 0) return -1;
     *year = tm.tm_year + 1900;
     *month = tm.tm_mon + 1;
     return 0;

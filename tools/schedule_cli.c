@@ -51,7 +51,7 @@ static void print_message(const char *msg) {
 static void fmt_time(long long t, char *out, size_t cap) {
     time_t tt = (time_t)t;
     struct tm tm;
-    if (!gmtime_r(&tt, &tm) || !strftime(out, cap, "%Y-%m-%d %H:%M UTC", &tm))
+    if (kl_time_utc(tt, &tm) != 0 || !strftime(out, cap, "%Y-%m-%d %H:%M UTC", &tm))
         snprintf(out, cap, "?");
 }
 
@@ -525,7 +525,7 @@ int planner_cmd(int argc, char **argv, int json) {
     long long now = (long long)time(NULL);
     struct tm ltm;
     time_t tt = (time_t)now;
-    if (!localtime_r(&tt, &ltm)) {
+    if (kl_time_local(tt, &ltm) != 0) {
         cli_err("planner: cannot read local time");
         return 1;
     }

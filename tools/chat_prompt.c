@@ -297,7 +297,7 @@ static const char *speak_style(const Chat *c) {
 static void turn_time_note(const Chat *c, time_t when, char *out, size_t cap) {
     time_t now = when ? when : time(NULL);
     struct tm tm;
-    if (now == (time_t)-1 || !localtime_r(&now, &tm)) {
+    if (now == (time_t)-1 || kl_time_local(now, &tm) != 0) {
         out[0] = 0;
         return;
     }
