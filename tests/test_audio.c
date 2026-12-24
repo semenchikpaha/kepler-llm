@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (shell scripts, fd redirection, popen or
+// POSIX temp/files); Windows coverage tracks docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_audio: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_audio — VAD bounds and WAV round-trip without a microphone.
 #include "audio_capture.h"
 #include "kl_platform.h"
@@ -651,3 +660,4 @@ int main(void) {
     printf("\n%s (%d failures)\n", fails ? "audio: FAILED" : "audio: passed", fails);
     return fails ? 1 : 0;
 }
+#endif

@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (shell scripts, fd redirection, popen or
+// POSIX temp/files); Windows coverage tracks docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_memory_cli: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_memory_cli.c — `kepler memory` editing/export/import and core limits.
 #define _POSIX_C_SOURCE 200809L
 #include "../tools/memory_cli.h"
@@ -1010,3 +1019,4 @@ int main(void) {
            fails);
     return fails ? 1 : 0;
 }
+#endif

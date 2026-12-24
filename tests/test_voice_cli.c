@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (shell scripts, fd redirection, popen or
+// POSIX temp/files); Windows coverage tracks docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_voice_cli: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_voice_cli — `kepler voice status|list|check|pull` against the built
 // manager binary. No model is loaded: discovery and file checks only, with
 // isolated HOME directories and a local file:// mirror for pull.
@@ -975,3 +984,4 @@ int main(void) {
     else printf("test_voice_cli: all checks passed\n");
     return fails ? 1 : 0;
 }
+#endif

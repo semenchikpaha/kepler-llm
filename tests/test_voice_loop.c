@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (shell scripts, fd redirection, popen or
+// POSIX temp/files); Windows coverage tracks docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_voice_loop: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_voice_loop — hands-free voice loop and silence-terminated listening.
 //
 // No model, no microphone and no terminal: a fake `arecord` writes a short
@@ -539,3 +548,4 @@ int main(void) {
     printf("test_voice_loop: %s (%d failures)\n", fails ? "FAILED" : "passed", fails);
     return fails ? 1 : 0;
 }
+#endif

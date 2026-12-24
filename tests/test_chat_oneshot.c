@@ -1,3 +1,12 @@
+#if defined(_WIN32)
+// POSIX-only integration harness (shell scripts, fd redirection, popen or
+// POSIX temp/files); Windows coverage tracks docs/open-issues.md.
+#include <stdio.h>
+int main(void) {
+    printf("SKIP test_chat_oneshot: POSIX integration harness\n");
+    return 0;
+}
+#else
 // test_chat_oneshot.c — one-shot --format json / --quiet / stdin-as-context
 // against the real chat binary: skips model tests if KLLM_TEST_MODEL is unset.
 #define _POSIX_C_SOURCE 200809L
@@ -428,3 +437,4 @@ int main(void) {
     printf("\ntest_chat_oneshot: passed (%d failures)\n", fails);
     return fails ? 1 : 0;
 }
+#endif
