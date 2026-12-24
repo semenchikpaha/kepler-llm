@@ -9,7 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -53,7 +56,116 @@ static void *once_worker(void *arg) {
 static volatile sig_atomic_t g_sig_seen;
 static void test_sig_handler(int sig) { g_sig_seen = sig; }
 
-int main(void) {
+// Child helper for the process-seam tests. The suite binary re-executes itself
+// with `test_platform --helper <mode> ...` so the tests never depend on a
+// POSIX shell, /bin/cat or shell quoting rules.
+static int helper_run(int argc, char **argv, int at) {
+#if defined(_WIN32)
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+#endif
+    if (at + 1 >= argc) return 2;
+    const char *mode = argv[at + 1];
+    if (!strcmp(mode, "exit"))
+        return at + 2 < argc ? atoi(argv[at + 2]) : 0;
+    if (!strcmp(mode, "echo")) {
+        if (at + 2 < argc)
+            fwrite(argv[at + 2], 1, strlen(argv[at + 2]), stdout);
+        if (at + 3 < argc)
+            fwrite(argv[at + 3], 1, strlen(argv[at + 3]), stderr);
+        return 0;
+    }
+    if (!strcmp(mode, "outcode")) {
+        if (at + 2 < argc)
+            fwrite(argv[at + 2], 1, strlen(argv[at + 2]), stdout);
+        return at + 3 < argc ? atoi(argv[at + 3]) : 0;
+    }
+    if (!strcmp(mode, "env")) {
+        const char *a = getenv("FOO");
+        const char *b = getenv("BAR");
+        const char *c = getenv("KEPLER_PROC_TEST");
+        printf("%s/%s/%s", a ? a : "", b ? b : "", c ? c : "");
+        return 0;
+    }
+    if (!strcmp(mode, "upper") || !strcmp(mode, "cat") ||
+        !strcmp(mode, "readall")) {
+        int upper = !strcmp(mode, "upper");
+        int discard = !strcmp(mode, "readall");
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, stdin)) > 0) {
+            if (discard) continue;
+            if (upper)
+                for (size_t i = 0; i < n; i++)
+                    if (buf[i] >= 'a' && buf[i] <= 'z')
+                        buf[i] -= 'a' - 'A';
+            fwrite(buf, 1, n, stdout);
+        }
+        return 0;
+    }
+    if (!strcmp(mode, "repeat")) {
+        int count = at + 2 < argc ? atoi(argv[at + 2]) : 0;
+        const char *chunk = at + 3 < argc ? argv[at + 3] : "";
+        for (int i = 0; i < count; i++) fputs(chunk, stdout);
+        return 0;
+    }
+    if (!strcmp(mode, "shaped")) {
+        fwrite("a\rbOUT-END", 1, 10, stdout);
+        fwrite("ERR-1\nerr-tail", 1, 14, stderr);
+        return 0;
+    }
+    if (!strcmp(mode, "cr")) {
+        fwrite("x\ry", 1, 3, stdout);
+        return 0;
+    }
+    if (!strcmp(mode, "sleep")) {
+        kl_sleep_ms(at + 2 < argc ? atoi(argv[at + 2]) : 1);
+        return 0;
+    }
+    if (!strcmp(mode, "readline")) {
+        char buf[256];
+        if (fgets(buf, sizeof buf, stdin)) {
+            size_t l = strlen(buf);
+            while (l && (buf[l - 1] == '\n' || buf[l - 1] == '\r'))
+                buf[--l] = 0;
+            printf("got:%s", buf);
+        }
+        return 0;
+    }
+    return 2;
+}
+
+typedef struct {
+    char exe[4096];
+    char **av;
+} HelperArgv;
+
+static int helper_argv_init(HelperArgv *ha, const char *const *extra) {
+    if (!ha || kl_platform_self_exe(ha->exe, sizeof ha->exe) != 0) return -1;
+    int n = 0;
+    while (extra && extra[n]) n++;
+    ha->av = malloc((size_t)(n + 4) * sizeof *ha->av);
+    if (!ha->av) return -1;
+    ha->av[0] = ha->exe;
+    ha->av[1] = (char *)"test_platform";
+    ha->av[2] = (char *)"--helper";
+    for (int i = 0; i < n; i++) ha->av[3 + i] = (char *)extra[i];
+    ha->av[3 + n] = NULL;
+    return 0;
+}
+static void helper_argv_free(HelperArgv *ha) {
+    if (!ha) return;
+    free(ha->av);
+    ha->av = NULL;
+}
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--helper"))
+            return helper_run(argc, argv, i);
+    (void)argc;
+    (void)argv;
     const char *name = kl_platform_name();
     check(name && (!strcmp(name, "linux") || !strcmp(name, "windows") ||
                    !strcmp(name, "macos") || !strcmp(name, "unknown")),
@@ -125,9 +237,9 @@ int main(void) {
                   kl_file_remove("", ferr, sizeof ferr) == -1 && ferr[0],
                   "file seam rejects empty paths");
             check(kl_file_regular(fpath) == 0 &&
-                  kl_file_regular("/") == 0 &&
-                  kl_file_directory("/") == 1 &&
-                  kl_file_directory_nofollow("/") == 1 &&
+                  kl_file_regular(".") == 0 &&
+                  kl_file_directory(".") == 1 &&
+                  kl_file_directory_nofollow(".") == 1 &&
                   kl_file_directory(fpath) == 0 &&
                   kl_file_directory_nofollow(fpath) == 0 &&
                   kl_file_writable(fpath) == 0,
@@ -346,7 +458,54 @@ int main(void) {
     kl_env_set("XDG_CONFIG_HOME", NULL);
     kl_env_set("XDG_CACHE_HOME", NULL);
     kl_env_set("XDG_STATE_HOME", NULL);
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    {
+        char old_local[512] = "", old_appdata[512] = "", old_prof[512] = "";
+        char old_temp[512] = "";
+        const char *v;
+        if ((v = getenv("LOCALAPPDATA"))) snprintf(old_local, sizeof old_local, "%s", v);
+        if ((v = getenv("APPDATA"))) snprintf(old_appdata, sizeof old_appdata, "%s", v);
+        if ((v = getenv("USERPROFILE"))) snprintf(old_prof, sizeof old_prof, "%s", v);
+        if ((v = getenv("TEMP"))) snprintf(old_temp, sizeof old_temp, "%s", v);
+        kl_env_set("LOCALAPPDATA", "C:\\Users\\tester\\AppData\\Local");
+        kl_env_set("APPDATA", "C:\\Users\\tester\\AppData\\Roaming");
+        kl_env_set("USERPROFILE", "C:\\Users\\tester");
+        check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
+              !strcmp(out, "C:\\Users\\tester\\AppData\\Local\\kepler"),
+              "Windows data dir: LOCALAPPDATA\\kepler");
+        check(kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", out, sizeof out) == 0 &&
+              !strcmp(out, "C:\\Users\\tester\\AppData\\Local\\kepler\\cache"),
+              "Windows cache dir: LOCALAPPDATA\\kepler\\cache");
+        check(kl_platform_app_dir(KLLM_APPDIR_CONFIG, "kepler", out, sizeof out) == 0 &&
+              !strcmp(out, "C:\\Users\\tester\\AppData\\Roaming\\kepler"),
+              "Windows config dir: APPDATA\\kepler");
+        check(kl_platform_app_dir(KLLM_APPDIR_STATE, "kepler", out, sizeof out) == 0 &&
+              !strcmp(out, "C:\\Users\\tester\\AppData\\Local\\kepler\\state"),
+              "Windows state dir: LOCALAPPDATA\\kepler\\state");
+        kl_env_set("LOCALAPPDATA", NULL);
+        kl_env_set("APPDATA", NULL);
+        check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
+              !strcmp(out, "C:\\Users\\tester\\AppData\\Local\\kepler") &&
+              kl_platform_app_dir(KLLM_APPDIR_CONFIG, "kepler", out, sizeof out) == 0 &&
+              !strcmp(out, "C:\\Users\\tester\\AppData\\Roaming\\kepler"),
+              "Windows app dirs fall back to USERPROFILE AppData");
+        kl_env_set("USERPROFILE", NULL);
+        kl_env_set("TEMP", "C:\\Temp");
+        check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
+              !strcmp(out, ".\\kepler") &&
+              kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", out, sizeof out) == 0 &&
+              !strcmp(out, "C:\\Temp\\kepler-0"),
+              "Windows app dirs fall back to current dir and temp");
+        if (old_local[0]) kl_env_set("LOCALAPPDATA", old_local);
+        else kl_env_set("LOCALAPPDATA", NULL);
+        if (old_appdata[0]) kl_env_set("APPDATA", old_appdata);
+        else kl_env_set("APPDATA", NULL);
+        if (old_prof[0]) kl_env_set("USERPROFILE", old_prof);
+        else kl_env_set("USERPROFILE", NULL);
+        if (old_temp[0]) kl_env_set("TEMP", old_temp);
+        else kl_env_set("TEMP", NULL);
+    }
+#else
     check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
           !strcmp(out, "/home/tester/.local/share/kepler"),
           "data dir: HOME/.local/share/kepler");
@@ -605,7 +764,8 @@ int main(void) {
             lf = fopen(f1, "wb"); if (lf) fclose(lf);
             lf = fopen(f2, "wb"); if (lf) fclose(lf);
             lf = fopen(f3, "wb"); if (lf) fclose(lf);
-            int linked = kl_file_symlink(f2, lnk) == 0;
+            int linked = kl_file_symlink(f2, lnk) == 0 &&
+                         kl_file_exists(lnk) == 1;
             KlDirList dl;
             char derr2[256] = "";
             int lrc = kl_dir_list(base, ".json", 1, &dl, derr2, sizeof derr2);
@@ -640,27 +800,27 @@ int main(void) {
     // Child-process seam: argv without shell, captured output, exit status,
     // environment overrides/unset, timeout and missing executable.
     {
-        const char *av_ok[] = { "/bin/sh", "-c", "printf out; exit 3", NULL };
+        HelperArgv ha = { 0 };
         KlProcessSpec ps = { 0 };
-        ps.argv = av_ok;
         ps.timeout_ms = 3000;
         KlProcessResult pr;
         char perr[256] = "";
+        const char *ex_ok[] = { "outcode", "out", "3", NULL };
+        check(helper_argv_init(&ha, ex_ok) == 0, "process helper argv");
+        ps.argv = (const char *const *)ha.av;
         int rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
         check(rc == 0 && pr.exit_code == 3 && !pr.timed_out && pr.out &&
               !strcmp(pr.out, "out"),
               "process capture returns output and exit status");
         kl_process_result_free(&pr);
+        helper_argv_free(&ha);
 
         kl_env_set("KEPLER_PROC_TEST", "leak");
-        const char *av_env[] = {
-            "/bin/sh", "-c",
-            "printf '%s/%s/%s' \"$FOO\" \"${BAR-}\" \"${KEPLER_PROC_TEST-}\"",
-            NULL
-        };
+        const char *ex_env[] = { "env", NULL };
         const char *env_set[] = { "FOO=bar", "KEPLER_PROC_TEST=kept", NULL };
         const char *env_unset[] = { "BAR", NULL };
-        ps.argv = av_env;
+        check(helper_argv_init(&ha, ex_env) == 0, "process helper env argv");
+        ps.argv = (const char *const *)ha.av;
         ps.env_set = env_set;
         ps.env_unset = env_unset;
         perr[0] = 0;
@@ -669,6 +829,7 @@ int main(void) {
               !strcmp(pr.out, "bar//kept"),
               "process capture applies env overrides and unsets");
         kl_process_result_free(&pr);
+        helper_argv_free(&ha);
         kl_env_set("KEPLER_PROC_TEST", NULL);
         ps.env_set = NULL;
         ps.env_unset = NULL;
@@ -680,18 +841,19 @@ int main(void) {
               "missing executable reports exit code 127 and errno");
         kl_process_result_free(&pr);
 
-        const char *av_sleep[] = { "/bin/sh", "-c", "sleep 5", NULL };
-        ps.argv = av_sleep;
+        const char *ex_sleep[] = { "sleep", "5000", NULL };
+        check(helper_argv_init(&ha, ex_sleep) == 0, "process helper sleep argv");
+        ps.argv = (const char *const *)ha.av;
         ps.timeout_ms = 120;
         rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
         check(rc == 0 && pr.timed_out == 1 && pr.exit_code == 124,
               "process timeout kills the child and reports 124");
         kl_process_result_free(&pr);
+        helper_argv_free(&ha);
 
-        const char *av_err[] = {
-            "/bin/sh", "-c", "printf out; printf err >&2", NULL
-        };
-        ps.argv = av_err;
+        const char *ex_err[] = { "echo", "out", "err", NULL };
+        check(helper_argv_init(&ha, ex_err) == 0, "process helper err argv");
+        ps.argv = (const char *const *)ha.av;
         ps.timeout_ms = 3000;
         ps.discard_stderr = 1;
         rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
@@ -699,21 +861,25 @@ int main(void) {
               !strcmp(pr.out, "out"),
               "process capture can discard stderr instead of merging it");
         kl_process_result_free(&pr);
+        helper_argv_free(&ha);
         ps.discard_stderr = 0;
 
-        const char *av_inh[] = { "/bin/sh", "-c", "exit 5", NULL };
-        ps.argv = av_inh;
+        const char *ex_inh[] = { "exit", "5", NULL };
+        check(helper_argv_init(&ha, ex_inh) == 0, "process helper inherit argv");
+        ps.argv = (const char *const *)ha.av;
         ps.timeout_ms = 3000;
         ps.inherit_stdio = 1;
         rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
         check(rc == 0 && pr.exit_code == 5 && pr.out && !pr.out[0],
               "process capture can inherit stdio without capturing output");
         kl_process_result_free(&pr);
+        helper_argv_free(&ha);
         ps.inherit_stdio = 0;
 
-        const char *av_stdin[] = { "/bin/sh", "-c", "tr a-z A-Z", NULL };
+        const char *ex_upper[] = { "upper", NULL };
         const char *sin = "hello stdin\n";
-        ps.argv = av_stdin;
+        check(helper_argv_init(&ha, ex_upper) == 0, "process helper upper argv");
+        ps.argv = (const char *const *)ha.av;
         ps.timeout_ms = 3000;
         ps.stdin_data = sin;
         ps.stdin_len = strlen(sin);
@@ -722,11 +888,13 @@ int main(void) {
               !strcmp(pr.out, "HELLO STDIN\n"),
               "process capture feeds stdin to the child");
         kl_process_result_free(&pr);
+        helper_argv_free(&ha);
 
         char big_in[140000];
         for (size_t i = 0; i < sizeof big_in; i++) big_in[i] = (char)('a' + (i % 26));
-        const char *av_cat[] = { "/bin/cat", NULL };
-        ps.argv = av_cat;
+        const char *ex_cat[] = { "cat", NULL };
+        check(helper_argv_init(&ha, ex_cat) == 0, "process helper cat argv");
+        ps.argv = (const char *const *)ha.av;
         ps.max_output = sizeof big_in + 1;
         ps.stdin_data = big_in;
         ps.stdin_len = sizeof big_in;
@@ -735,26 +903,27 @@ int main(void) {
               !memcmp(pr.out, big_in, sizeof big_in),
               "process capture writes large stdin without deadlocking");
         kl_process_result_free(&pr);
+        helper_argv_free(&ha);
         ps.stdin_data = NULL;
         ps.stdin_len = 0;
         ps.max_output = 0;
 
-        const char *av_epipe[] = { "/bin/sh", "-c", "exit 0", NULL };
-        ps.argv = av_epipe;
+        const char *ex_epipe[] = { "exit", "0", NULL };
+        check(helper_argv_init(&ha, ex_epipe) == 0, "process helper epipe argv");
+        ps.argv = (const char *const *)ha.av;
         ps.stdin_data = big_in;
         ps.stdin_len = sizeof big_in;
         rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
         check(rc == 0 && pr.exit_code == 0,
               "process capture ignores a closed stdin pipe");
         kl_process_result_free(&pr);
+        helper_argv_free(&ha);
         ps.stdin_data = NULL;
         ps.stdin_len = 0;
 
-        const char *av_big[] = {
-            "/bin/sh", "-c", "i=0; while [ $i -lt 50 ]; do printf 1234567890; i=$((i+1)); done",
-            NULL
-        };
-        ps.argv = av_big;
+        const char *ex_big[] = { "repeat", "50", "1234567890", NULL };
+        check(helper_argv_init(&ha, ex_big) == 0, "process helper big argv");
+        ps.argv = (const char *const *)ha.av;
         ps.timeout_ms = 3000;
         ps.max_output = 100;
         rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
@@ -762,12 +931,11 @@ int main(void) {
               pr.exit_code == 0,
               "process output cap sets truncated and keeps exit status");
         kl_process_result_free(&pr);
+        helper_argv_free(&ha);
 
-        const char *av_tail[] = {
-            "/bin/sh", "-c",
-            "printf 'a\\rbOUT-END'; printf 'ERR-1\\nerr-tail' >&2", NULL
-        };
-        ps.argv = av_tail;
+        const char *ex_tail[] = { "shaped", NULL };
+        check(helper_argv_init(&ha, ex_tail) == 0, "process helper shaped argv");
+        ps.argv = (const char *const *)ha.av;
         ps.timeout_ms = 3000;
         ps.max_output = 4;
         ps.max_stderr = 4;
@@ -781,27 +949,28 @@ int main(void) {
               !strcmp(pr.err_out, "tail"),
               "process capture keeps shaped output and stderr tails");
         kl_process_result_free(&pr);
+        helper_argv_free(&ha);
         ps.max_output = 0;
         ps.max_stderr = 0;
         ps.tail_output = 0;
         ps.sanitize_output = 0;
         ps.capture_stderr = 0;
 
-        const char *av_cr[] = {
-            "/bin/sh", "-c", "printf 'x\\ry'", NULL
-        };
-        ps.argv = av_cr;
+        const char *ex_cr[] = { "cr", NULL };
+        check(helper_argv_init(&ha, ex_cr) == 0, "process helper cr argv");
+        ps.argv = (const char *const *)ha.av;
         ps.sanitize_output = 1;
         rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
         check(rc == 0 && pr.out && !strcmp(pr.out, "x y"),
               "process capture sanitizes control bytes");
         kl_process_result_free(&pr);
+        helper_argv_free(&ha);
         ps.sanitize_output = 0;
 
-#if !defined(_WIN32)
         volatile sig_atomic_t cancel = 1;
-        const char *av_cancel[] = { "/bin/sh", "-c", "sleep 5", NULL };
-        ps.argv = av_cancel;
+        const char *ex_cancel[] = { "sleep", "5000", NULL };
+        check(helper_argv_init(&ha, ex_cancel) == 0, "process helper cancel argv");
+        ps.argv = (const char *const *)ha.av;
         ps.timeout_ms = 1000;
         ps.cancel = &cancel;
         rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
@@ -811,6 +980,10 @@ int main(void) {
         kl_process_result_free(&pr);
         ps.cancel = NULL;
         cancel = 0;
+        helper_argv_free(&ha);
+        ps.timeout_ms = 3000;
+
+#if !defined(_WIN32)
 
         const char *av_sig[] = { "/bin/sh", "-c", "kill -TERM $$", NULL };
         ps.argv = av_sig;
@@ -852,10 +1025,12 @@ int main(void) {
     // Streaming child pipe seam: stdin feeding, stdout polling, clean EOF and
     // explicit process-group termination.
     {
-        const char *av_pipe[] = { "/bin/sh", "-c",
-            "read line; printf 'got:%s' \"$line\"; printf err >&2", NULL };
+        HelperArgv hpipe = { 0 }, hsleep = { 0 };
+        const char *ex_pipe[] = { "readline", NULL };
+        check(helper_argv_init(&hpipe, ex_pipe) == 0,
+              "pipe process helper argv");
         KlPipeSpec pp = { 0 };
-        pp.argv = av_pipe;
+        pp.argv = (const char *const *)hpipe.av;
         pp.process_group = 1;
         pp.pipe_stdin = 1;
         pp.pipe_stdout = 1;
@@ -863,6 +1038,7 @@ int main(void) {
         KlPipeChild pc;
         char perr[160] = "";
         int rc = kl_process_spawn_pipes(&pp, &pc, perr, sizeof perr);
+        helper_argv_free(&hpipe);
         check(rc == 0 && pc.pid > 0 && pc.in != KL_PIPE_INVALID &&
               pc.out != KL_PIPE_INVALID,
               "pipe process spawn returns both endpoints");
@@ -891,14 +1067,17 @@ int main(void) {
                   "pipe stdout reaches clean EOF and reports exit status");
             kl_pipe_close(pc.out);
         }
-        const char *av_sl[] = { "/bin/sh", "-c", "sleep 5", NULL };
+        const char *ex_sl[] = { "sleep", "5000", NULL };
+        check(helper_argv_init(&hsleep, ex_sl) == 0,
+              "pipe sleep helper argv");
         KlPipeSpec ps = { 0 };
-        ps.argv = av_sl;
+        ps.argv = (const char *const *)hsleep.av;
         ps.process_group = 1;
         ps.pipe_stdout = 1;
         KlPipeChild sc;
         perr[0] = 0;
         rc = kl_process_spawn_pipes(&ps, &sc, perr, sizeof perr);
+        helper_argv_free(&hsleep);
         if (rc == 0) {
             check(kl_pipe_poll(sc.out, 40) == 0,
                   "pipe poll reports timeout while the child is quiet");
@@ -1217,54 +1396,65 @@ int main(void) {
         KlSocket ls = KL_SOCKET_INVALID, cs = KL_SOCKET_INVALID;
         KlSocket as = KL_SOCKET_INVALID;
         char serr[256] = "";
-        int rc = kl_socket_local_listen(&ls, spath, 4, serr, sizeof serr);
-        check(rc == 0 && ls != KL_SOCKET_INVALID,
-              "local socket listen replaces a stale path and binds");
-        rc = kl_socket_local_connect(&cs, spath, 500, serr, sizeof serr);
-        check(rc == 0 && cs != KL_SOCKET_INVALID,
-              "local socket connect reaches the listener");
-        rc = kl_socket_accept(ls, &as, serr, sizeof serr);
-        check(rc == 0 && as != KL_SOCKET_INVALID,
-              "local socket accept returns a connected endpoint");
-#if !defined(_WIN32)
-        check(as != KL_SOCKET_INVALID && (fcntl(as, F_GETFD, 0) & FD_CLOEXEC),
-              "accepted socket is close-on-exec");
-#endif
-        KlSocketPoll pp[2] = {
-            { .sock = as, .events = KL_SOCKET_POLL_READ },
-            { .sock = cs, .events = KL_SOCKET_POLL_READ },
-        };
-        serr[0] = 0;
-        check(kl_socket_poll(pp, 2, 20, serr, sizeof serr) == 0 &&
-              pp[0].revents == 0 && pp[1].revents == 0,
-              "socket poll reports a timeout when no endpoint is ready");
-        check(kl_socket_write(cs, "ping", 4, serr, sizeof serr) == 4,
-              "socket write transfers the payload");
-        serr[0] = 0;
-        check(kl_socket_poll(pp, 2, 1000, serr, sizeof serr) >= 1 &&
-              (pp[0].revents & KL_SOCKET_POLL_READ),
-              "socket poll wakes on readable accepted endpoint");
         char sbuf[16] = "";
-        check(kl_socket_read(as, sbuf, sizeof sbuf, serr, sizeof serr) == 4 &&
-              !memcmp(sbuf, "ping", 4),
-              "socket read receives the payload");
-        KlSocketPoll wpp = { cs, KL_SOCKET_POLL_WRITE, 0 };
-        check(kl_socket_poll(&wpp, 1, 1000, serr, sizeof serr) >= 1 &&
-              (wpp.revents & KL_SOCKET_POLL_WRITE),
-              "socket poll reports a writable endpoint");
-        check(kl_socket_set_timeouts(cs, 30000, 60000, serr, sizeof serr) == 0,
-              "separate socket receive/send timeouts succeed");
+        int rc = kl_socket_local_listen(&ls, spath, 4, serr, sizeof serr);
+        int af_unix_ok = rc == 0;
+#if defined(_WIN32)
+        if (rc != 0 && !strncmp(serr, "socket failed:", 14)) {
+            printf("%-62s SKIP (AF_UNIX unavailable)\n",
+                   "local socket path seam");
+            af_unix_ok = 0;
+        } else
+#endif
+        check(af_unix_ok && ls != KL_SOCKET_INVALID,
+              "local socket listen replaces a stale path and binds");
+        if (af_unix_ok) {
+            rc = kl_socket_local_connect(&cs, spath, 500, serr, sizeof serr);
+            check(rc == 0 && cs != KL_SOCKET_INVALID,
+                  "local socket connect reaches the listener");
+            rc = kl_socket_accept(ls, &as, serr, sizeof serr);
+            check(rc == 0 && as != KL_SOCKET_INVALID,
+                  "local socket accept returns a connected endpoint");
+#if !defined(_WIN32)
+            check(as != KL_SOCKET_INVALID && (fcntl(as, F_GETFD, 0) & FD_CLOEXEC),
+                  "accepted socket is close-on-exec");
+#endif
+            KlSocketPoll pp[2] = {
+                { .sock = as, .events = KL_SOCKET_POLL_READ },
+                { .sock = cs, .events = KL_SOCKET_POLL_READ },
+            };
+            serr[0] = 0;
+            check(kl_socket_poll(pp, 2, 20, serr, sizeof serr) == 0 &&
+                  pp[0].revents == 0 && pp[1].revents == 0,
+                  "socket poll reports a timeout when no endpoint is ready");
+            check(kl_socket_write(cs, "ping", 4, serr, sizeof serr) == 4,
+                  "socket write transfers the payload");
+            serr[0] = 0;
+            check(kl_socket_poll(pp, 2, 1000, serr, sizeof serr) >= 1 &&
+                  (pp[0].revents & KL_SOCKET_POLL_READ),
+                  "socket poll wakes on readable accepted endpoint");
+            check(kl_socket_read(as, sbuf, sizeof sbuf, serr, sizeof serr) == 4 &&
+                  !memcmp(sbuf, "ping", 4),
+                  "socket read receives the payload");
+            KlSocketPoll wpp = { cs, KL_SOCKET_POLL_WRITE, 0 };
+            check(kl_socket_poll(&wpp, 1, 1000, serr, sizeof serr) >= 1 &&
+                  (wpp.revents & KL_SOCKET_POLL_WRITE),
+                  "socket poll reports a writable endpoint");
+            check(kl_socket_set_timeouts(cs, 30000, 60000, serr,
+                                         sizeof serr) == 0,
+                  "separate socket receive/send timeouts succeed");
+            check(kl_socket_shutdown_write(cs) == 0,
+                  "socket write half-close succeeds");
+            check(kl_socket_shutdown(cs) == 0, "socket shutdown succeeds");
+            check(kl_socket_read(as, sbuf, sizeof sbuf, serr, sizeof serr) == 0,
+                  "socket read reports clean EOF after peer shutdown");
+            kl_socket_close(cs); kl_socket_close(as); kl_socket_close(ls);
+        }
+        kl_file_remove(spath, NULL, 0);
         serr[0] = 0;
         check(kl_socket_set_timeouts(KL_SOCKET_INVALID, 1, 1, serr,
                                      sizeof serr) == -1 && serr[0],
               "socket timeouts reject an invalid endpoint");
-        check(kl_socket_shutdown_write(cs) == 0,
-              "socket write half-close succeeds");
-        check(kl_socket_shutdown(cs) == 0, "socket shutdown succeeds");
-        check(kl_socket_read(as, sbuf, sizeof sbuf, serr, sizeof serr) == 0,
-              "socket read reports clean EOF after peer shutdown");
-        kl_socket_close(cs); kl_socket_close(as); kl_socket_close(ls);
-        kl_file_remove(spath, NULL, 0);
 
         serr[0] = 0;
         check(kl_socket_local_connect(&cs, spath, 0, serr, sizeof serr) == -1 &&
@@ -1591,7 +1781,14 @@ int main(void) {
     }
 #endif
     {
-        FILE *gf = tmpfile();
+        char gpath[1024] = "";
+        char gdir[512] = "";
+        FILE *gf = NULL;
+        if (kl_platform_tmp_dir(gdir, sizeof gdir) == 0) {
+            snprintf(gpath, sizeof gpath, "%s/kepler-getline-%ld.tmp",
+                     gdir, kl_process_id());
+            gf = fopen(gpath, "w+b");
+        }
         char *gline = NULL; size_t gcap = 0;
         int gok = gf && fputs("one\n\nlast", gf) >= 0 &&
                   fflush(gf) == 0 && fseek(gf, 0, SEEK_SET) == 0;
@@ -1604,9 +1801,17 @@ int main(void) {
               "getline seam reads lines through EOF");
         free(gline);
         if (gf) fclose(gf);
+        if (gpath[0]) kl_file_remove(gpath, NULL, 0);
     }
     {
-        FILE *sf = tmpfile();
+        char spath2[1024] = "";
+        char sdir[512] = "";
+        FILE *sf = NULL;
+        if (kl_platform_tmp_dir(sdir, sizeof sdir) == 0) {
+            snprintf(spath2, sizeof spath2, "%s/kepler-seek-%ld.tmp",
+                     sdir, kl_process_id());
+            sf = fopen(spath2, "w+b");
+        }
         int sok = sf && fputs("abcdef", sf) >= 0 && fflush(sf) == 0;
         long long p0 = sok ? kl_file_tell(sf) : -1;
         long long p1 = (sok && kl_file_seek(sf, 2, SEEK_SET) == 0)
@@ -1619,6 +1824,7 @@ int main(void) {
               kl_file_seek(sf, -100, SEEK_SET) == -1,
               "tell/seek seam tracks 64-bit offsets and rejects errors");
         if (sf) fclose(sf);
+        if (spath2[0]) kl_file_remove(spath2, NULL, 0);
     }
     {
         void *mdata = NULL; size_t msize = 0; int mmapped = 0;
@@ -1715,7 +1921,7 @@ int main(void) {
     int brc = kl_platform_battery(&bpct, bstat, sizeof bstat);
     check(brc == 0 ? (bpct >= 0 && bpct <= 100) : (brc == -1),
           "platform battery info returns a valid reading or is unavailable");
-    char hbuf[16];
+    char hbuf[2];
     check(kl_platform_home_dir(NULL, 0) == -1 &&
           kl_platform_home_dir(hbuf, sizeof hbuf) == -1,
           "platform home rejects tiny buffers");
