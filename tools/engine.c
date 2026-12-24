@@ -619,9 +619,7 @@ static void stop_pids(pid_t *pids, int n) {
     while (left > 0 && now_ms() - t0 < (uint64_t)grace_ms) {
         for (int i = 0; i < n; i++) {
             if (reaped[i]) continue;
-            int st;
-            pid_t r = waitpid(pids[i], &st, WNOHANG);
-            if (r == pids[i] || (r < 0 && errno == ECHILD)) {
+            if (kl_process_try_wait((long)pids[i], NULL) == 1) {
                 reaped[i] = 1;
                 left--;
             }
@@ -633,7 +631,7 @@ static void stop_pids(pid_t *pids, int n) {
         fprintf(stderr, "engine: backend pid %d did not stop in %d ms; forcing\n",
                 (int)pids[i], grace_ms);
         kl_process_terminate(pids[i], 1);
-        waitpid(pids[i], NULL, 0);
+        kl_process_wait_pid((long)pids[i], NULL);
     }
 }
 
@@ -751,33 +749,31 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
         }
         char port_s[16];
         snprintf(port_s, sizeof port_s, "%d", port);
-        pid_t pid = fork();
-        if (pid < 0) {
-            fprintf(stderr, "engine: fork backend %d failed: %s\n", i, strerror(errno));
-            goto fail;
+        const char *env_set[3];
+        int ne = 0;
+        if (kc_backend_cpu(&g_kc)) env_set[ne++] = "KLLM_CPU=1";
+        const char *env_unset[2] = { NULL, NULL };
+        char device_env[32] = "";
+        if (g_ndevices > 0) {
+            snprintf(device_env, sizeof device_env, "KLLM_DEVICE=%d",
+                     g_devices[i % g_ndevices]);
+            env_set[ne++] = device_env;
+            env_unset[0] = "KLLM_DEVICES";
         }
-        if (pid == 0) {
-            // The engine serves each client in its own thread, so another
-            // thread may hold an accepted socket (e.g. the /api/kepler/load
-            // request). Do not leak any of those fds into the backend:
-            // otherwise the client waits for EOF until the model is unloaded.
-            long maxfd = sysconf(_SC_OPEN_MAX);
-            if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
-            for (int fd = 3; fd < maxfd; fd++) close(fd);
-            if (kc_backend_cpu(&g_kc)) setenv("KLLM_CPU", "1", 1);
-            if (g_ndevices > 0) {
-                char dev[16];
-                snprintf(dev, sizeof dev, "%d", g_devices[i % g_ndevices]);
-                unsetenv("KLLM_DEVICES");
-                setenv("KLLM_DEVICE", dev, 1);
-            }
-            char *args[] = { bin, "--model", (char *)path, "--port", port_s,
-                             "--ctx", ctx_s, NULL };
-            char eerr[160] = "";
-            kl_process_exec_replace((const char *const *)args, eerr,
-                                    sizeof eerr);
-            fprintf(stderr, "engine: %s\n", eerr[0] ? eerr : bin);
-            _exit(127);
+        env_set[ne] = NULL;
+        char *args[] = { bin, "--model", (char *)path, "--port", port_s,
+                         "--ctx", ctx_s, NULL };
+        KlProcSpec pspec = { 0 };
+        pspec.argv = (const char *const *)args;
+        pspec.env_set = ne ? env_set : NULL;
+        pspec.env_unset = env_unset[0] ? env_unset : NULL;
+        pspec.close_extra_fds = 1;
+        long pid = 0;
+        char eerr[160] = "";
+        if (kl_process_start(&pspec, &pid, eerr, sizeof eerr) != 0) {
+            fprintf(stderr, "engine: cannot start backend %d: %s\n", i,
+                    eerr[0] ? eerr : "unknown error");
+            goto fail;
         }
         pids[np] = pid;
         ports[np] = port;
@@ -809,8 +805,7 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
         for (int i = 0; i < np; i++) {
             if (ready[i]) continue;
             int st;
-            pid_t w = waitpid(pids[i], &st, WNOHANG);
-            if (w == pids[i]) {
+            if (kl_process_try_wait((long)pids[i], &st) == 1) {
                 fprintf(stderr, "engine: serve worker %d for %s exited during load (pid %d)\n",
                         i, path, (int)pids[i]);
                 failed = 1;

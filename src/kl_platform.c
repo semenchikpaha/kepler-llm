@@ -2015,6 +2015,84 @@ int kl_process_exec_replace(const char *const *argv, char *err, size_t cap) {
     ExitProcess(code);
 }
 
+int kl_process_start(const KlProcSpec *spec, long *pid_out,
+                     char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (pid_out) *pid_out = 0;
+    if (!spec || !spec->argv || !spec->argv[0] || !*spec->argv[0]) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid process specification");
+        return -1;
+    }
+    char *cmd = NULL;
+    size_t cmdlen = 0, cmdcap = 0;
+    for (int i = 0; spec->argv[i]; i++)
+        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
+            free(cmd);
+            if (err && cap) snprintf(err, cap, "%s", "out of memory");
+            return -1;
+        }
+    char *envblk = (spec->env_set || spec->env_unset)
+        ? build_env_block(spec->env_set, spec->env_unset) : NULL;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD flags = spec->process_group ? CREATE_NEW_PROCESS_GROUP : 0;
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, flags, envblk, NULL,
+                             &si, &pi);
+    DWORD ce = ok ? 0 : GetLastError();
+    free(cmd);
+    free(envblk);
+    if (!ok) {
+        if (err && cap) snprintf(err, cap, "CreateProcess failed: %lu",
+                                 (unsigned long)ce);
+        return -1;
+    }
+    if (pid_out) *pid_out = (long)pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+
+int kl_process_try_wait(long pid, int *exit_code) {
+    if (exit_code) *exit_code = 0;
+    if (pid <= 0) return -1;
+    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                           FALSE, (DWORD)pid);
+    if (!h) return GetLastError() == ERROR_INVALID_PARAMETER ? 1 : -1;
+    DWORD w = WaitForSingleObject(h, 0);
+    if (w == WAIT_OBJECT_0) {
+        DWORD ec = 0;
+        GetExitCodeProcess(h, &ec);
+        if (exit_code) *exit_code = (int)ec;
+        CloseHandle(h);
+        return 1;
+    }
+    CloseHandle(h);
+    return w == WAIT_TIMEOUT ? 0 : -1;
+}
+
+int kl_process_wait_pid(long pid, int *exit_code) {
+    if (exit_code) *exit_code = 0;
+    if (pid <= 0) return -1;
+    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                           FALSE, (DWORD)pid);
+    if (!h) return GetLastError() == ERROR_INVALID_PARAMETER ? 0 : -1;
+    DWORD w = WaitForSingleObject(h, INFINITE);
+    if (exit_code) {
+        DWORD ec = 0;
+        if (w == WAIT_OBJECT_0 && GetExitCodeProcess(h, &ec))
+            *exit_code = (int)ec;
+    }
+    CloseHandle(h);
+    return w == WAIT_OBJECT_0 ? 0 : -1;
+}
+
 struct KlChild {
     HANDLE process;
     long   pid;
@@ -2712,6 +2790,78 @@ int kl_process_exec_replace(const char *const *argv, char *err, size_t cap) {
     if (err && cap)
         snprintf(err, cap, "%s: %s", argv[0], strerror(errno));
     return -1;
+}
+
+int kl_process_start(const KlProcSpec *spec, long *pid_out,
+                     char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (pid_out) *pid_out = 0;
+    if (!spec || !spec->argv || !spec->argv[0] || !*spec->argv[0]) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid process specification");
+        return -1;
+    }
+    char **envp = (spec->env_set || spec->env_unset)
+        ? build_envp(spec->env_set, spec->env_unset) : NULL;
+    if ((spec->env_set || spec->env_unset) && !envp) {
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        if (envp) { for (char **p = envp; *p; p++) free(*p); free(envp); }
+        if (err && cap) snprintf(err, cap, "fork failed: %s", strerror(e));
+        return -1;
+    }
+    if (pid == 0) {
+        if (spec->process_group) setpgid(0, 0);
+        if (spec->close_extra_fds) {
+            long maxfd = sysconf(_SC_OPEN_MAX);
+            if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
+            for (int fd = 3; fd < maxfd; fd++) close(fd);
+        }
+        if (envp) environ = envp;
+        execvp(spec->argv[0], (char *const *)spec->argv);
+        _exit(127);
+    }
+    if (spec->process_group) setpgid(pid, pid);
+    if (envp) { for (char **p = envp; *p; p++) free(*p); free(envp); }
+    if (pid_out) *pid_out = (long)pid;
+    return 0;
+}
+
+int kl_process_try_wait(long pid, int *exit_code) {
+    if (exit_code) *exit_code = 0;
+    if (pid <= 0) return -1;
+    int st = 0;
+    pid_t r = waitpid((pid_t)pid, &st, WNOHANG);
+    if (r == 0) return 0;
+    if (r < 0) {
+        if (errno == EINTR) return 0;
+        if (errno == ECHILD) return 1;
+        return -1;
+    }
+    if (exit_code) {
+        if (WIFEXITED(st)) *exit_code = WEXITSTATUS(st);
+        else if (WIFSIGNALED(st)) *exit_code = -WTERMSIG(st);
+        else *exit_code = -1;
+    }
+    return 1;
+}
+
+int kl_process_wait_pid(long pid, int *exit_code) {
+    if (exit_code) *exit_code = 0;
+    if (pid <= 0) return -1;
+    int st = 0;
+    pid_t r;
+    do { r = waitpid((pid_t)pid, &st, 0); } while (r < 0 && errno == EINTR);
+    if (r < 0) return errno == ECHILD ? 0 : -1;
+    if (exit_code) {
+        if (WIFEXITED(st)) *exit_code = WEXITSTATUS(st);
+        else if (WIFSIGNALED(st)) *exit_code = -WTERMSIG(st);
+        else *exit_code = -1;
+    }
+    return 0;
 }
 
 struct KlChild {

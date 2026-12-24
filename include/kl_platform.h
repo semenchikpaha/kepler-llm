@@ -172,6 +172,27 @@ int  kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,
 // cannot be started, with a message in err.
 int  kl_process_exec_replace(const char *const *argv, char *err, size_t cap);
 
+// Start a supervised child that inherits the parent's stdio and exposes its
+// pid. Unlike kl_process_spawn_detached the child stays a waitable child of
+// the caller. `process_group` puts it in its own group; `close_extra_fds`
+// (POSIX) closes descriptors above stderr before exec so server sockets do
+// not leak into the child.
+typedef struct {
+    const char *const *argv;
+    const char *const *env_set;
+    const char *const *env_unset;
+    int process_group;
+    int close_extra_fds;
+} KlProcSpec;
+
+int  kl_process_start(const KlProcSpec *spec, long *pid_out,
+                      char *err, size_t cap);
+// Non-blocking probe: 1 when the child exited (and is reaped; *exit_code is
+// the status, negative signal on POSIX), 0 while still running, -1 on error.
+int  kl_process_try_wait(long pid, int *exit_code);
+// Block until the child exits and reap it. Returns 0 on success, -1 on error.
+int  kl_process_wait_pid(long pid, int *exit_code);
+
 // ---- stream sockets -------------------------------------------------------
 // Local (Unix-domain) stream endpoints for the engine transport. KlSocket is
 // a POSIX file descriptor or a Windows SOCKET; KL_SOCKET_INVALID is closed.

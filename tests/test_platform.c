@@ -551,6 +551,34 @@ int main(void) {
         char xerr[160] = "";
         check(kl_process_exec_replace(avbad, xerr, sizeof xerr) == -1 &&
               xerr[0], "exec replace reports a missing program");
+        const char *avspawn[] = { "/bin/sh", "-c", "exit 7", NULL };
+        KlProcSpec ks = { 0 };
+        ks.argv = avspawn;
+        ks.close_extra_fds = 1;
+        long kp = 0;
+        int kcode = -1;
+        int krc = kl_process_start(&ks, &kp, xerr, sizeof xerr);
+        if (krc == 0) {
+            for (int i = 0; i < 100; i++) {
+                int tr = kl_process_try_wait(kp, &kcode);
+                if (tr == 1 || tr < 0) break;
+                struct timespec ts = { 0, 10 * 1000 * 1000 };
+                nanosleep(&ts, NULL);
+            }
+        }
+        check(krc == 0 && kp > 0 && kcode == 7,
+              "supervised process start reports exit status");
+        long wp = 0;
+        int wcode = -1;
+        check(kl_process_start(&ks, &wp, xerr, sizeof xerr) == 0 &&
+              wp > 0 && kl_process_wait_pid(wp, &wcode) == 0 && wcode == 7,
+              "supervised process wait reaps the child");
+        KlProcSpec kbad = { 0 };
+        long bp = 0;
+        check(kl_process_start(&kbad, &bp, xerr, sizeof xerr) == -1 && xerr[0] &&
+              kl_process_try_wait(0, &kcode) == -1 &&
+              kl_process_wait_pid(0, &kcode) == -1,
+              "supervised process start rejects invalid arguments");
         char fdp[256];
         snprintf(fdp, sizeof fdp, "/tmp/kepler-detach-fd-%ld.txt",
                  (long)getpid());
