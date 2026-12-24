@@ -11,7 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 // ---- /v1/audio/transcriptions -------------------------------------------
 
@@ -164,39 +163,32 @@ int handle_transcriptions(KlSocket fd, const char *head, const char *body,
         return reply_error(fd, 400, "Bad Request", "no WAV file part found");
     }
 
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    char tmpl[PATH_MAX];
-    snprintf(tmpl, sizeof tmpl, "%s/kepler-asr-XXXXXX.wav",
-             rt && *rt ? rt : "/tmp");
-    int tfd = mkstemps(tmpl, 4);
-    if (tfd < 0) {
+    char tmpl[PATH_MAX], terr[128] = "";
+    if (kl_temp_file_create("kepler-asr", ".wav", tmpl, sizeof tmpl,
+                            terr, sizeof terr) != 0) {
         free(audio);
         return reply_error(fd, 500, "Internal Server Error", "cannot create temp file");
     }
     int bad = 0;
-    size_t off = 0;
-    while (off < alen) {
-        ssize_t w = write(tfd, audio + off, alen - off);
-        if (w <= 0) { bad = 1; break; }
-        off += (size_t)w;
-    }
-    close(tfd);
+    FILE *tf = fopen(tmpl, "wb");
+    if (!tf || fwrite(audio, 1, alen, tf) != alen) bad = 1;
+    if (tf && fclose(tf) != 0) bad = 1;
     free(audio);
     if (bad) {
-        unlink(tmpl);
+        kl_file_remove(tmpl, NULL, 0);
         return reply_error(fd, 500, "Internal Server Error", "cannot write temp WAV");
     }
 
     AsrEngine *a = serve_asr();
     if (!a) {
-        unlink(tmpl);
+        kl_file_remove(tmpl, NULL, 0);
         return reply_error(fd, 503, "Service Unavailable",
                            g_asr_err[0] ? g_asr_err : "native ASR unavailable");
     }
     char err[512] = {0};
     char *text = asr_transcribe_wav(a, tmpl, err, sizeof err);
     asr_cost_refresh();
-    unlink(tmpl);
+    kl_file_remove(tmpl, NULL, 0);
     if (!text)
         return reply_error(fd, 422, "Unprocessable Entity",
                            err[0] ? err : "transcription failed");

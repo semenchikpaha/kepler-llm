@@ -8,8 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 VisionEngine *g_vis;
 char g_mmproj[PATH_MAX];
@@ -27,7 +25,7 @@ static void imgtemps_add(ImgTemps *t, char *p) {
     t->v[t->n++] = p;
 }
 void imgtemps_clear(ImgTemps *t) {
-    for (int i = 0; i < t->n; i++) { unlink(t->v[i]); free(t->v[i]); }
+    for (int i = 0; i < t->n; i++) { kl_file_remove(t->v[i], NULL, 0); free(t->v[i]); }
     free(t->v);
     t->v = NULL; t->n = t->cap = 0;
 }
@@ -61,14 +59,14 @@ static unsigned char *b64_decode(const char *s, size_t len, size_t *out) {
 // Write image bytes to a temp file. The extension does not matter: stb_image
 // sniffs the container. Returns a tracked path, or NULL.
 static char *img_write_temp(const unsigned char *data, size_t n, ImgTemps *t) {
-    const char *dir = getenv("XDG_RUNTIME_DIR");
-    if (!dir || !*dir) dir = "/tmp";
-    char path[PATH_MAX];
-    snprintf(path, sizeof path, "%s/kepler-api-img-%d-%d.img", dir, (int)getpid(), t->n);
+    char path[PATH_MAX], terr[128] = "";
+    if (kl_temp_file_create("kepler-api-img", ".img", path, sizeof path,
+                            terr, sizeof terr) != 0)
+        return NULL;
     FILE *f = fopen(path, "wb");
-    if (!f) return NULL;
+    if (!f) { kl_file_remove(path, NULL, 0); return NULL; }
     int bad = fwrite(data, 1, n, f) != n || fclose(f) != 0;
-    if (bad) { unlink(path); return NULL; }
+    if (bad) { kl_file_remove(path, NULL, 0); return NULL; }
     imgtemps_add(t, strdup(path));
     return strdup(path);
 }
@@ -88,29 +86,21 @@ static char *img_from_url(const char *url, ImgTemps *t) {
         return p;
     }
     const char *p = !strncmp(url, "file://", 7) ? url + 7 : url;
-    struct stat st;
-    if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) return strdup(p);
+    if (kl_file_regular(p)) return strdup(p);
     return NULL;
 }
 
 // input_audio arrives as base64 PCM in a container the client names. Write it
 // to a temp WAV (the ASR engine reads a path) and hand back the transcript.
 static char *audio_temp(const unsigned char *b, size_t n) {
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    char tmpl[PATH_MAX];
-    snprintf(tmpl, sizeof tmpl, "%s/kepler-api-audio-XXXXXX.wav",
-             rt && *rt ? rt : "/tmp");
-    int fd = mkstemps(tmpl, 4);
-    if (fd < 0) return NULL;
-    size_t off = 0;
-    int bad = 0;
-    while (off < n) {
-        ssize_t w = write(fd, b + off, n - off);
-        if (w <= 0) { bad = 1; break; }
-        off += (size_t)w;
-    }
-    if (close(fd)) bad = 1;
-    if (bad) { unlink(tmpl); return NULL; }
+    char tmpl[PATH_MAX], terr[128] = "";
+    if (kl_temp_file_create("kepler-api-audio", ".wav", tmpl, sizeof tmpl,
+                            terr, sizeof terr) != 0)
+        return NULL;
+    FILE *f = fopen(tmpl, "wb");
+    if (!f) { kl_file_remove(tmpl, NULL, 0); return NULL; }
+    int bad = fwrite(b, 1, n, f) != n || fclose(f) != 0;
+    if (bad) { kl_file_remove(tmpl, NULL, 0); return NULL; }
     return strdup(tmpl);
 }
 
@@ -140,7 +130,7 @@ static void audio_part(SB *b, J *el) {
     char err[256] = {0};
     char *text = asr ? asr_transcribe_wav(asr, path, err, sizeof err) : NULL;
     asr_cost_refresh();
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     free(path);
     if (text) {
         kl_buf_s(b, text);
