@@ -349,6 +349,10 @@ int main(void) {
 
     kl_signal_ignore_pipe();
     check(1, "SIGPIPE ignore helper is callable on every platform");
+    (void)kl_term_is_tty(KL_STDIO_IN);
+    (void)kl_term_is_tty(KL_STDIO_OUT);
+    (void)kl_term_is_tty(KL_STDIO_ERR);
+    check(1, "terminal TTY probe accepts stdin, stdout and stderr");
 
     // Terminal seam: non-TTY safety and argument validation.
     {

@@ -2556,10 +2556,11 @@ static int g_term_saved_valid;
 #endif
 
 int kl_term_is_tty(int which) {
+    int fd = which == KL_STDIO_IN ? 0 : (which == KL_STDIO_ERR ? 2 : 1);
 #if defined(_WIN32)
-    return _isatty(which == KL_STDIO_IN ? 0 : 1);
+    return _isatty(fd);
 #else
-    return isatty(which == KL_STDIO_IN ? STDIN_FILENO : STDOUT_FILENO);
+    return isatty(fd == 0 ? STDIN_FILENO : (fd == 2 ? STDERR_FILENO : STDOUT_FILENO));
 #endif
 }
 

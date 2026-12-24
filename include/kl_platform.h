@@ -442,6 +442,7 @@ void kl_signal_ignore_pipe(void);
 // or raw mode cannot be set; raw_leave restores the saved mode.
 #define KL_STDIO_IN  0
 #define KL_STDIO_OUT 1
+#define KL_STDIO_ERR 2
 int  kl_term_is_tty(int which);
 int  kl_term_raw_enter(char *err, size_t cap);
 void kl_term_raw_leave(void);
