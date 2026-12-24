@@ -156,6 +156,7 @@ int main(void) {
     snprintf(want, sizeof want, "%s/kepler", dir);
     kl_dir_remove(want, NULL, 0);
     kl_dir_remove(dir, NULL, 0);
+    free(dir);
 
     printf("slots: all checks passed (%d failures)\n", fails);
     return fails ? 1 : 0;

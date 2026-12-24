@@ -141,7 +141,7 @@ int main(void) {
     // S16_LE. The tail must outlast the default 1600 ms silence hang and the
     // 3000 ms wake-gated hang so the capture ends by silence, not EOF.
     FILE *pf = fopen(pcm, "wb");
-    if (!pf) { perror(pcm); return 1; }
+    if (!pf) { perror(pcm); free(dir); return 1; }
     for (int i = 0; i < 4000; i++) { short z = 0; fwrite(&z, 2, 1, pf); }
     for (int i = 0; i < 8000; i++) {
         short v = (short)(8000 * ((i % 36 < 18) ? 1 : -1));   // square tone
@@ -544,6 +544,7 @@ int main(void) {
     kl_dir_remove(empty, NULL, 0);
     kl_dir_remove(dir, NULL, 0);
     kl_env_set("PATH", oldpath);
+    free(dir);
 
     printf("test_voice_loop: %s (%d failures)\n", fails ? "FAILED" : "passed", fails);
     return fails ? 1 : 0;

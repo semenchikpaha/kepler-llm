@@ -459,6 +459,7 @@ int main(void) {
         printf("gpu unavailable: hardware-backed launch checks skipped\n");
     }
     kl_env_set("KLLM_PROFILES", NULL);
+    free(dir);
 
     printf("\n%s (%d failures)\n", fails ? "launch: FAILED" : "launch: passed", fails);
     return fails ? 1 : 0;

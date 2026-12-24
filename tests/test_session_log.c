@@ -51,7 +51,7 @@ int main(void) {
     snprintf(dir, sizeof dir, "%s/nested/a/sessions", td);
     SessionLog *l = slog_open(dir);
     check(l != NULL, "journal opens in a fresh nested directory");
-    if (!l) return 1;
+    if (!l) { free(td); return 1; }
 
     KlFileInfo fi;
     check(kl_file_info(slog_path(l), &fi) == 0 && fi.regular,
@@ -192,6 +192,7 @@ int main(void) {
     slog_close(l2);
 
     if (test_rmtree(td) != 0) { /* best effort */ }
+    free(td);
 
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;

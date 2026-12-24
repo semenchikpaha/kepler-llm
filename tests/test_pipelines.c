@@ -136,6 +136,7 @@ int main(void) {
     else kl_env_set("HOME", NULL);
 
     if (test_rmtree(home)) { /* best effort */ }
+    free(home);
     printf(fails ? "test_pipelines: %d failure(s)\n"
                  : "test_pipelines: all checks passed\n", fails);
     return fails ? 1 : 0;

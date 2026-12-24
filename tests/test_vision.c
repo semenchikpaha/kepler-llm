@@ -170,8 +170,10 @@ static void manifest_checks(void) {
         if (saved) { kl_env_set("HOME", saved); free(saved); }
         else kl_env_set("HOME", NULL);
         if (test_rmtree(home)) { /* best effort */ }
+        free(home);
     }
     if (test_rmtree(root)) { /* best effort */ }
+    free(root);
 }
 
 // Projector metadata peek and compatibility-aware discovery need no model
@@ -209,6 +211,7 @@ static void find_checks(const char *mmproj, int dim) {
                                 why, sizeof why) == 0 &&
           !strcmp(out, "/explicit/proj.gguf"), "find: explicit path wins");
     if (test_rmtree(root)) { /* best effort */ }
+    free(root);
 }
 
 
@@ -381,8 +384,10 @@ static void gemma4_checks(const char *mmproj) {
                           "gemma4 find: discovers a -mmproj- GGUF next to the model");
                 }
                 if (test_rmtree(ownroot)) { /* best effort */ }
+                free(ownroot);
             }
             if (test_rmtree(root)) { /* best effort */ }
+            free(root);
         }
     }
 }
@@ -463,6 +468,7 @@ int main(void) {
                   "directory manifest gives the same projector");
             vision_free(vd);
             if (test_rmtree(root)) { /* best effort */ }
+            free(root);
         }
     }
 

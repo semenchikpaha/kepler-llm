@@ -202,6 +202,7 @@ int main(void) {
             char rb[600];
             snprintf(rb, sizeof rb, "rm -rf %s", dir);
             system(rb);
+            free(dir);
         }
     }
 

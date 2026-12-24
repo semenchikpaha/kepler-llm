@@ -263,6 +263,7 @@ int main(void) {
     kl_dir_remove(cfgdir, NULL, 0);
     kl_dir_remove(desk, NULL, 0);
     kl_dir_remove(home, NULL, 0);
+    free(home);
 
     printf("\ntest_tool_policy: passed (%d failures)\n", failures);
     return failures ? 1 : 0;

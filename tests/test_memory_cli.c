@@ -1015,6 +1015,7 @@ int main(void) {
     }
 
     remove_tree(dir);
+    free(dir);
     printf("\nmemory_cli: %s (%d failures)\n", fails ? "FAILED" : "passed",
            fails);
     return fails ? 1 : 0;

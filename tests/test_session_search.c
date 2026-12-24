@@ -464,6 +464,7 @@ int main(void) {
     test_tools(td, pa, pb);
     test_scan_api(pa);
     if (test_rmtree(td) != 0) { /* best effort */ }
+    free(td);
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

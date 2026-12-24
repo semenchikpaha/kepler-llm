@@ -11,7 +11,8 @@
 #endif
 
 // Create a fresh temporary directory through the platform seam and return its
-// path as a heap string (free it when convenient; tests often just exit).
+// path as a heap string. The caller frees it; the suite dispatcher exits its
+// worker with _exit(), so explicit cleanup keeps valgrind runs clean.
 static inline char *test_mkdtemp(const char *tag) {
     char path[4096];
     char err[128] = "";

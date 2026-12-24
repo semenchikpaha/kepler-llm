@@ -241,6 +241,7 @@ int main(void) {
         kl_env_set("PATH", oldpath);
         unlink(pargs);
     }
+    free(pd);
 
     unlink(path);
     free(pcm);
@@ -337,6 +338,7 @@ int main(void) {
         kl_env_set("PATH", oldpath);
         unlink(aargs);
     }
+    free(bd);
 
     // Push-to-talk: a silence pause must not end the turn; stop_poll does.
     // The fake backend emits 0.6 s of silence, then a tone: hold mode keeps
@@ -400,6 +402,7 @@ int main(void) {
         }
         kl_env_set("PATH", oldpath2);
     }
+    free(ptd);
 
     // audio_capture_read: the timeout is a total deadline, not per read, and
     // bytes already in the pipe are drained even when the backend closes.
@@ -461,6 +464,7 @@ int main(void) {
             kl_env_set("PATH", oldpath3);
         }
     }
+    free(pd2);
 
     // Streaming capture probe: an early endpoint can stop before the energy
     // hang, and the probe receives classified blocks with the speech flag and
@@ -569,6 +573,7 @@ int main(void) {
         }
         rmdir(prd);
     }
+    free(prd);
 
     // Startup DC thump: an HDA/PipeWire input can wake with a decaying
     // full-scale offset. The capture path must not arm the VAD on that thump
@@ -656,6 +661,7 @@ int main(void) {
         unlink(abin);
         rmdir(wd);
     }
+    free(wd);
 
     printf("\n%s (%d failures)\n", fails ? "audio: FAILED" : "audio: passed", fails);
     return fails ? 1 : 0;

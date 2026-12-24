@@ -401,6 +401,7 @@ int main(void) {
     free(c3.model);
     free(c4.model);
     if (test_rmtree(root)) { /* best effort */ }
+    free(root);
     printf("\ntest_chat_async: passed (%d failures)\n", fails);
     return fails ? 1 : 0;
 }

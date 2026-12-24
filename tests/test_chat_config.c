@@ -334,6 +334,7 @@ int main(void) {
     kl_dir_remove(cook, NULL, 0);
     kl_dir_remove(cfgdir, NULL, 0);
     kl_dir_remove(dir, NULL, 0);
+    free(dir);
     printf("\nchat config: %s (%d failures)\n", failures ? "FAILED" : "all checks passed", failures);
     return failures ? 1 : 0;
 }

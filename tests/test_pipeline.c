@@ -162,6 +162,7 @@ int main(void) {
           "unknown pipeline kind is an error when opening");
 
     if (test_rmtree(td) != 0) { printf("FAIL cleanup\n"); fails++; }
+    free(td);
     printf(fails ? "test_pipeline: %d failure(s)\n"
                  : "test_pipeline: all checks passed\n", fails);
     return fails ? 1 : 0;

@@ -980,6 +980,7 @@ int main(void) {
     free(out);
 
     rm_tree(root);
+    free(root);
     if (fails) printf("test_voice_cli: %d failure(s)\n", fails);
     else printf("test_voice_cli: all checks passed\n");
     return fails ? 1 : 0;

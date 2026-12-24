@@ -122,7 +122,7 @@ int main(void) {
     // directories work without a manifest, and other subdirectories are
     // selected only by a matching kepler.json with an existing graph.
     char *home = test_mkdtemp("kepler-model-home");
-    if (!home) { printf("FAIL temp home\n"); return 1; }
+    if (!home) { printf("FAIL temp home\n"); free(root); return 1; }
     char *old_home = getenv("HOME");
     char *saved_home = old_home ? strdup(old_home) : NULL;
     kl_env_set("HOME", home);
@@ -191,6 +191,8 @@ int main(void) {
 
     if (test_rmtree(root)) { /* best effort */ }
     if (test_rmtree(home)) { /* best effort */ }
+    free(root);
+    free(home);
     printf(fails ? "test_model_dir: %d failure(s)\n"
                  : "test_model_dir: all checks passed\n", fails);
     return fails ? 1 : 0;

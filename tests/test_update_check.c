@@ -171,6 +171,7 @@ int main(void) {
     kl_file_remove(curl, NULL, 0);
     kl_dir_remove(bin, NULL, 0);
     kl_dir_remove(dir, NULL, 0);
+    free(dir);
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

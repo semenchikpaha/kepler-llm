@@ -121,6 +121,7 @@ static void wav_checks(void) {
           "missing RIFF header is rejected");
 
     if (test_rmtree(root)) { /* best effort */ }
+    free(root);
 }
 
 static void manifest_checks(void) {
@@ -190,9 +191,11 @@ static void manifest_checks(void) {
         if (saved) { kl_env_set("HOME", saved); free(saved); }
         else kl_env_set("HOME", NULL);
         if (test_rmtree(home)) { /* best effort */ }
+        free(home);
     }
 
     if (test_rmtree(root)) { /* best effort */ }
+    free(root);
 }
 
 static void gemma4_checks(const char *mmproj) {
@@ -369,6 +372,7 @@ static void gemma4_checks(const char *mmproj) {
               "directory manifest gives the same projector");
         audio_free(ad);
         if (test_rmtree(root)) { /* best effort */ }
+        free(root);
     }
 }
 
