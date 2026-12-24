@@ -906,24 +906,24 @@ int kl_path_real(const char *path, char *out, size_t cap) {
     HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
                            FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (h != INVALID_HANDLE_VALUE) {
-        DWORD n = GetFinalPathNameByHandleA(h, tmp, (DWORD)sizeof tmp,
-                                            FILE_NAME_NORMALIZED);
-        CloseHandle(h);
-        if (n > 0 && n < sizeof tmp) {
-            const char *p = tmp;
-            if (!strncmp(p, "\\\\?\\UNC\\", 8)) {
-                if (snprintf(out, cap, "\\\\%s", p + 8) >= (int)cap) return -1;
-                return 0;
-            }
-            if (!strncmp(p, "\\\\?\\", 4)) p += 4;
-            if (snprintf(out, cap, "%s", p) >= (int)cap) return -1;
-            return 0;
-        }
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    DWORD n = GetFinalPathNameByHandleA(h, tmp, (DWORD)sizeof tmp,
+                                        FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (n == 0 || n >= sizeof tmp) return -1;
+    const char *p = tmp;
+    if (!strncmp(p, "\\\\?\\UNC\\", 8)) {
+        if (snprintf(out, cap, "\\\\%s", p + 8) >= (int)cap) return -1;
+        return 0;
     }
-#endif
+    if (!strncmp(p, "\\\\?\\", 4)) p += 4;
+    if (snprintf(out, cap, "%s", p) >= (int)cap) return -1;
+    return 0;
+#else
     DWORD n = GetFullPathNameA(path, (DWORD)cap, out, NULL);
-    return n > 0 && n < (DWORD)cap ? 0 : -1;
+    if (n == 0 || n >= (DWORD)cap) return -1;
+    return GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES ? 0 : -1;
+#endif
 #else
     char tmp[PATH_MAX];
     if (!realpath(path, tmp)) return -1;
@@ -937,8 +937,10 @@ int kl_path_real(const char *path, char *out, size_t cap) {
 int kl_path_is_abs(const char *p) {
     if (!p || !*p) return 0;
 #if defined(_WIN32)
-    return (isalpha((unsigned char)p[0]) && p[1] == ':') ||
-           p[0] == '\\' || p[0] == '/';
+    if (isalpha((unsigned char)p[0]) && p[1] == ':' &&
+        (p[2] == '\\' || p[2] == '/'))
+        return 1;
+    return p[0] == '\\' || p[0] == '/';
 #else
     return p[0] == '/';
 #endif
@@ -1000,18 +1002,23 @@ static int app_dir_windows(KllmAppDir which, const char *app, char *out,
         NULL, "cache", NULL, "state"
     };
     const char *base = getenv(env_names[which]);
-    if (!base || !*base) {
-        const char *home = getenv("USERPROFILE");
-        if ((which == KLLM_APPDIR_CACHE || which == KLLM_APPDIR_STATE) &&
-            home && *home) {
-            char local[2048];
-            int n = snprintf(local, sizeof local, "%s\\AppData\\Local", home);
-            if (n <= 0 || (size_t)n >= sizeof local) return -1;
-            return join(out, cap, local, app, tails[which]);
-        }
-        return -1;
+    if (base && *base) return join(out, cap, base, app, tails[which]);
+    const char *home = getenv("USERPROFILE");
+    if (home && *home) {
+        char local[2048];
+        const char *sub = which == KLLM_APPDIR_CONFIG
+            ? "AppData\\Roaming" : "AppData\\Local";
+        int n = snprintf(local, sizeof local, "%s\\%s", home, sub);
+        if (n <= 0 || (size_t)n >= sizeof local) return -1;
+        return join(out, cap, local, app, tails[which]);
     }
-    return join(out, cap, base, app, tails[which]);
+    if (which == KLLM_APPDIR_CACHE) {
+        char tmp[512];
+        if (kl_platform_tmp_dir(tmp, sizeof tmp) != 0) return -1;
+        int n = snprintf(out, cap, "%s\\%s-%ld", tmp, app, kl_process_uid());
+        return n > 0 && (size_t)n < cap ? 0 : -1;
+    }
+    return join(out, cap, ".", app, NULL);
 }
 #endif
 
@@ -3851,32 +3858,52 @@ void kl_thread_free(KlThread *t) {
 #endif
 
 #if defined(_WIN32)
-struct KlMutex { CRITICAL_SECTION cs; };
+// Non-recursive mutexes use an SRW lock so a second trylock from the owner
+// reports busy, matching the POSIX contract. The recursive variant keeps a
+// critical section, which is reentrant by definition and still pairs with
+// conditions through SleepConditionVariableCS.
+struct KlMutex {
+    int recursive;
+    union {
+        SRWLOCK srw;
+        CRITICAL_SECTION cs;
+    } u;
+};
 struct KlCond { CONDITION_VARIABLE cv; };
 
 KlMutex *kl_mutex_new(void) {
     KlMutex *m = malloc(sizeof *m);
     if (!m) return NULL;
-    InitializeCriticalSection(&m->cs);
+    m->recursive = 0;
+    InitializeSRWLock(&m->u.srw);
     return m;
 }
 KlMutex *kl_mutex_new_recursive(void) {
-    /* Windows critical sections are reentrant by definition. */
-    return kl_mutex_new();
+    KlMutex *m = malloc(sizeof *m);
+    if (!m) return NULL;
+    m->recursive = 1;
+    InitializeCriticalSection(&m->u.cs);
+    return m;
 }
 void kl_mutex_free(KlMutex *m) {
     if (!m) return;
-    DeleteCriticalSection(&m->cs);
+    if (m->recursive) DeleteCriticalSection(&m->u.cs);
     free(m);
 }
 void kl_mutex_lock(KlMutex *m) {
-    if (m) EnterCriticalSection(&m->cs);
+    if (!m) return;
+    if (m->recursive) EnterCriticalSection(&m->u.cs);
+    else AcquireSRWLockExclusive(&m->u.srw);
 }
 int kl_mutex_trylock(KlMutex *m) {
-    return m && TryEnterCriticalSection(&m->cs) ? 1 : 0;
+    if (!m) return 0;
+    if (m->recursive) return TryEnterCriticalSection(&m->u.cs) ? 1 : 0;
+    return TryAcquireSRWLockExclusive(&m->u.srw) ? 1 : 0;
 }
 void kl_mutex_unlock(KlMutex *m) {
-    if (m) LeaveCriticalSection(&m->cs);
+    if (!m) return;
+    if (m->recursive) LeaveCriticalSection(&m->u.cs);
+    else ReleaseSRWLockExclusive(&m->u.srw);
 }
 KlCond *kl_cond_new(void) {
     KlCond *c = malloc(sizeof *c);
@@ -3886,7 +3913,9 @@ KlCond *kl_cond_new(void) {
 }
 void kl_cond_free(KlCond *c) { free(c); }
 void kl_cond_wait(KlCond *c, KlMutex *m) {
-    if (c && m) SleepConditionVariableCS(&c->cv, &m->cs, INFINITE);
+    if (!c || !m) return;
+    if (m->recursive) SleepConditionVariableCS(&c->cv, &m->u.cs, INFINITE);
+    else SleepConditionVariableSRW(&c->cv, &m->u.srw, INFINITE, 0);
 }
 int kl_cond_wait_until(KlCond *c, KlMutex *m, long long mono_deadline_ms) {
     if (!c || !m) return 0;
@@ -3899,7 +3928,9 @@ int kl_cond_wait_until(KlCond *c, KlMutex *m, long long mono_deadline_ms) {
             ms = d > 0x7fffffffULL ? 0x7fffffffUL : (DWORD)d;
         }
     }
-    BOOL ok = SleepConditionVariableCS(&c->cv, &m->cs, ms);
+    BOOL ok = m->recursive
+        ? SleepConditionVariableCS(&c->cv, &m->u.cs, ms)
+        : SleepConditionVariableSRW(&c->cv, &m->u.srw, ms, 0);
     return ok ? 1 : 0;
 }
 void kl_cond_broadcast(KlCond *c) {
@@ -4185,11 +4216,25 @@ static int proc_cmdline_append(char **buf, size_t *len, size_t *cap,
     }
     if (*len) (*buf)[(*len)++] = ' ';
     (*buf)[(*len)++] = '"';
-    for (const char *p = arg; *p; p++) {
-        if (*p == '"' || *p == '\\') (*buf)[(*len)++] = '\\';
+    size_t bs = 0;
+    for (const char *p = arg; ; p++) {
+        if (*p == '\\') { bs++; continue; }
+        if (*p == '"') {
+            for (size_t i = 0; i < bs * 2; i++) (*buf)[(*len)++] = '\\';
+            bs = 0;
+            (*buf)[(*len)++] = '\\';
+            (*buf)[(*len)++] = '"';
+            continue;
+        }
+        if (*p == 0) {
+            for (size_t i = 0; i < bs * 2; i++) (*buf)[(*len)++] = '\\';
+            (*buf)[(*len)++] = '"';
+            break;
+        }
+        for (size_t i = 0; i < bs; i++) (*buf)[(*len)++] = '\\';
+        bs = 0;
         (*buf)[(*len)++] = *p;
     }
-    (*buf)[(*len)++] = '"';
     (*buf)[*len] = 0;
     return 0;
 }
@@ -4343,9 +4388,13 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
         }
     char *envblk = (spec->env_set || spec->env_unset)
         ? build_env_block(spec->env_set, spec->env_unset) : NULL;
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
     HANDLE rd = NULL, wr = NULL, erd = NULL, erw = NULL;
-    if (!CreatePipe(&rd, &wr, NULL, 0) ||
-        (split && !CreatePipe(&erd, &erw, NULL, 0))) {
+    if (!CreatePipe(&rd, &wr, &sa, 0) ||
+        (split && !CreatePipe(&erd, &erw, &sa, 0))) {
         DWORD ce = GetLastError();
         if (err && cap) snprintf(err, cap, "CreatePipe failed: %lu",
                                  (unsigned long)ce);
@@ -4361,7 +4410,7 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     if (split) SetHandleInformation(erd, HANDLE_FLAG_INHERIT, 0);
     HANDLE nul = CreateFileA("NUL", GENERIC_READ,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     HANDLE stdinh = proc_stdin_temp(spec);
     if (spec->stdin_data && spec->stdin_len &&
@@ -4379,7 +4428,7 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     HANDLE errnul = INVALID_HANDLE_VALUE;
     if (!split && spec->discard_stderr)
         errnul = CreateFileA("NUL", GENERIC_WRITE,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
