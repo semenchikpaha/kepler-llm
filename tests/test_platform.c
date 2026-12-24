@@ -242,6 +242,24 @@ int main(void) {
           "process RSS probe reads the current process");
     check(kl_process_rss_mb(0) == 0 && kl_process_rss_mb(-1) == 0,
           "process RSS probe rejects non-positive ids");
+    KlProcessInfo *plist = NULL;
+    int pcount = 0;
+    char plerr[128] = "";
+    check(kl_process_list(&plist, &pcount, plerr, sizeof plerr) == 0 &&
+          pcount > 0 && plist != NULL,
+          "process list returns a non-empty snapshot");
+    int self_found = 0;
+    for (int i = 0; i < pcount; i++) {
+        if (plist && plist[i].pid == kl_process_id() && plist[i].comm[0]) {
+            self_found = 1;
+            break;
+        }
+    }
+    check(self_found, "process list includes the current process");
+    free(plist);
+    plerr[0] = 0;
+    check(kl_process_list(NULL, &pcount, plerr, sizeof plerr) == -1 && plerr[0],
+          "process list rejects missing output");
     kl_sleep_ms(0);
     kl_sleep_ms(-5);
     check(1, "sleep seam accepts zero and negative durations");

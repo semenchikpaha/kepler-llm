@@ -148,6 +148,16 @@ unsigned long long kl_process_start_id(long pid);
 // Resident set size of a process in MiB (rounded to the nearest MiB), or 0
 // when the process is gone or not inspectable.
 long long kl_process_rss_mb(long pid);
+// Snapshot of running processes (best effort). On success returns 0 and
+// stores a malloc()ed array in *out (free with free()) and its length in
+// *count; entries with unreadable metadata may be skipped on POSIX. Returns
+// -1 with a concrete reason in err on failure.
+typedef struct {
+    long pid;
+    unsigned long long rss_kb;
+    char comm[64];
+} KlProcessInfo;
+int kl_process_list(KlProcessInfo **out, int *count, char *err, size_t cap);
 
 // Absolute path of the running executable, or -1 when it cannot be resolved
 // (the caller may fall back to argv[0]). No shell, no PATH search.

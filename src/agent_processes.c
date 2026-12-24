@@ -20,13 +20,6 @@
 #endif
 
 typedef struct {
-    long pid;
-    unsigned long long rss_kb;
-    char comm[96];
-} ProcEntry;
-
-#if !defined(_WIN32)
-typedef struct {
     char *p;
     size_t n, cap;
 } PBuf;
@@ -61,9 +54,7 @@ static void pb_line(PBuf *b, const char *fmt, ...) {
     }
     va_end(ap);
 }
-#endif
 
-#if !defined(_WIN32)
 static void trim_tail(char *s) {
     size_t n = strlen(s);
     while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' ||
@@ -71,108 +62,27 @@ static void trim_tail(char *s) {
         s[--n] = 0;
 }
 
-static void clean_comm(const char *in, char *out, size_t cap) {
-    size_t n = 0;
-    for (const unsigned char *p = (const unsigned char *)in; *p && n + 1 < cap; p++) {
-        unsigned char c = *p;
-        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
-        else if (c < 0x20 || c == 0x7f) c = '?';
-        out[n++] = (char)c;
-    }
-    out[n] = 0;
-    trim_tail(out);
-}
-
 static int cmp_proc(const void *a, const void *b) {
-    const ProcEntry *x = a, *y = b;
+    const KlProcessInfo *x = a, *y = b;
     if (x->rss_kb != y->rss_kb)
         return x->rss_kb < y->rss_kb ? 1 : -1;
     if (x->pid != y->pid) return x->pid < y->pid ? -1 : 1;
     return 0;
 }
 
-static int read_proc_entry(const char *dir, ProcEntry *e) {
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof path, "/proc/%s/status", dir) >= (int)sizeof path)
-        return -1;
-    char *buf = NULL;
-    size_t len = 0;
-    char rerr[128] = "";
-    if (kl_file_read_all(path, 128 * 1024, 0, &buf, &len, rerr,
-                         sizeof rerr) != 0)
-        return -1;
-    char name[96] = "";
-    unsigned long long rss = 0;
-    char *p = buf;
-    char *end = buf + len;
-    while (p < end) {
-        char *nl = memchr(p, '\n', (size_t)(end - p));
-        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        char line[512];
-        size_t copy = ll < sizeof line - 1 ? ll : sizeof line - 1;
-        memcpy(line, p, copy);
-        line[copy] = 0;
-        if (!strncmp(line, "Name:", 5)) {
-            char *v = line + 5;
-            while (*v == ' ' || *v == '\t') v++;
-            trim_tail(v);
-            clean_comm(v, name, sizeof name);
-        } else if (!strncmp(line, "VmRSS:", 6)) {
-            unsigned long long v = 0;
-            if (sscanf(line + 6, "%llu", &v) == 1) rss = v;
-        }
-        if (!nl) break;
-        p = nl + 1;
-    }
-    free(buf);
-    memset(e, 0, sizeof *e);
-    e->pid = strtol(dir, NULL, 10);
-    e->rss_kb = rss;
-    if (name[0]) snprintf(e->comm, sizeof e->comm, "%s", name);
-    else snprintf(e->comm, sizeof e->comm, "[%ld]", e->pid);
-    return 0;
-}
-
-#endif
-
 int agent_list_processes(int limit, char **out) {
     if (out) *out = NULL;
     if (!out) return -1;
     if (limit <= 0) limit = 10;
     if (limit > 100) limit = 100;
-#if defined(_WIN32)
-    (void)limit;
-    *out = strdup("ERROR: process listing is not supported on Windows");
-    return -1;
-#else
-    KlDirList list;
+    KlProcessInfo *arr = NULL;
+    int n = 0;
     char derr[256] = "";
-    if (kl_dir_list("/proc", NULL, 0, &list, derr, sizeof derr) != 0) {
-        *out = kl_asprintf("ERROR: cannot read /proc: %s",
+    if (kl_process_list(&arr, &n, derr, sizeof derr) != 0) {
+        *out = kl_asprintf("ERROR: cannot list processes: %s",
                            derr[0] ? derr : "I/O error");
         return -1;
     }
-    ProcEntry *arr = NULL;
-    int n = 0, cap = 0;
-    for (size_t li = 0; li < list.count; li++) {
-        const char *name = list.names[li];
-        if (!isdigit((unsigned char)name[0])) continue;
-        int numeric = 1;
-        for (const char *p = name; *p; p++)
-            if (!isdigit((unsigned char)*p)) { numeric = 0; break; }
-        if (!numeric) continue;
-        ProcEntry e;
-        if (read_proc_entry(name, &e) != 0) continue;
-        if (n >= cap) {
-            int nc = cap ? cap * 2 : 64;
-            ProcEntry *na = realloc(arr, (size_t)nc * sizeof *na);
-            if (!na) break;
-            arr = na;
-            cap = nc;
-        }
-        arr[n++] = e;
-    }
-    kl_dir_list_free(&list);
     if (n > 1) qsort(arr, (size_t)n, sizeof *arr, cmp_proc);
     int shown = n < limit ? n : limit;
     PBuf b = {0};
@@ -188,8 +98,22 @@ int agent_list_processes(int limit, char **out) {
     trim_tail(b.p);
     *out = b.p;
     return 0;
-#endif
 }
+
+#if !defined(_WIN32)
+static void clean_comm(const char *in, char *out, size_t cap) {
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)in;
+         *p && n + 1 < cap; p++) {
+        unsigned char c = *p;
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        else if (c < 0x20 || c == 0x7f) c = '?';
+        out[n++] = (char)c;
+    }
+    out[n] = 0;
+    trim_tail(out);
+}
+#endif
 
 static int read_comm(long pid, char *out, size_t cap) {
 #if defined(_WIN32)

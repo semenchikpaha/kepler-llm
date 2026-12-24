@@ -30,6 +30,7 @@
 #include <malloc.h>
 #include <process.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #include <sys/stat.h>
 #else
 #include <arpa/inet.h>
@@ -738,6 +739,154 @@ long long kl_process_rss_mb(long pid) {
     long page = kl_platform_page_size();
     if (page <= 0) return 0;
     return (long long)((double)resident * page / (1024.0 * 1024.0) + 0.5);
+#endif
+}
+
+#if !defined(_WIN32)
+static void proc_clean_comm(const char *in, char *out, size_t cap) {
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)in;
+         p && *p && n + 1 < cap; p++) {
+        unsigned char c = *p;
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        else if (c < 0x20 || c == 0x7f) c = '?';
+        out[n++] = (char)c;
+    }
+    out[n] = 0;
+    while (n && (out[n - 1] == ' ' || out[n - 1] == '\t')) out[--n] = 0;
+}
+
+static int proc_read_entry(const char *dir, KlProcessInfo *e) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "/proc/%s/status", dir) >= (int)sizeof path)
+        return -1;
+    char *buf = NULL;
+    size_t len = 0;
+    char rerr[128] = "";
+    if (kl_file_read_all(path, 128 * 1024, 0, &buf, &len, rerr,
+                         sizeof rerr) != 0)
+        return -1;
+    char name[64] = "";
+    unsigned long long rss = 0;
+    char *p = buf;
+    char *end = buf + len;
+    while (p < end) {
+        char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        char line[512];
+        size_t copy = ll < sizeof line - 1 ? ll : sizeof line - 1;
+        memcpy(line, p, copy);
+        line[copy] = 0;
+        if (!strncmp(line, "Name:", 5)) {
+            char *v = line + 5;
+            while (*v == ' ' || *v == '\t') v++;
+            proc_clean_comm(v, name, sizeof name);
+        } else if (!strncmp(line, "VmRSS:", 6)) {
+            unsigned long long v = 0;
+            if (sscanf(line + 6, "%llu", &v) == 1) rss = v;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(buf);
+    memset(e, 0, sizeof *e);
+    e->pid = strtol(dir, NULL, 10);
+    e->rss_kb = rss;
+    if (name[0]) snprintf(e->comm, sizeof e->comm, "%s", name);
+    else snprintf(e->comm, sizeof e->comm, "[%ld]", e->pid);
+    return 0;
+}
+#else
+static unsigned long long proc_rss_kb_win(DWORD pid) {
+    HANDLE h;
+    if (pid == GetCurrentProcessId())
+        h = GetCurrentProcess();
+    else
+        h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                        FALSE, pid);
+    if (!h) return 0;
+    PROCESS_MEMORY_COUNTERS pmc;
+    memset(&pmc, 0, sizeof pmc);
+    BOOL ok = GetProcessMemoryInfo(h, &pmc, sizeof pmc);
+    if (pid != GetCurrentProcessId()) CloseHandle(h);
+    return ok ? (unsigned long long)(pmc.WorkingSetSize / 1024u) : 0;
+}
+#endif
+
+int kl_process_list(KlProcessInfo **out, int *count, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out || !count) {
+        if (err && cap) snprintf(err, cap, "invalid process-list output");
+        return -1;
+    }
+    *out = NULL;
+    *count = 0;
+#if defined(_WIN32)
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        if (err && cap)
+            snprintf(err, cap, "process snapshot failed: %lu",
+                     (unsigned long)GetLastError());
+        return -1;
+    }
+    PROCESSENTRY32 pe;
+    memset(&pe, 0, sizeof pe);
+    pe.dwSize = sizeof pe;
+    KlProcessInfo *arr = NULL;
+    int n = 0, max = 0;
+    if (Process32First(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == 0) continue;
+            if (n >= max) {
+                int nmax = max ? max * 2 : 64;
+                KlProcessInfo *na = realloc(arr, (size_t)nmax * sizeof *na);
+                if (!na) break;
+                arr = na;
+                max = nmax;
+            }
+            KlProcessInfo *e = &arr[n];
+            memset(e, 0, sizeof *e);
+            e->pid = (long)pe.th32ProcessID;
+            snprintf(e->comm, sizeof e->comm, "%s", pe.szExeFile);
+            e->rss_kb = proc_rss_kb_win(pe.th32ProcessID);
+            n++;
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    *out = arr;
+    *count = n;
+    return 0;
+#else
+    KlDirList list;
+    char derr[256] = "";
+    if (kl_dir_list("/proc", NULL, 0, &list, derr, sizeof derr) != 0) {
+        if (err && cap)
+            snprintf(err, cap, "cannot read /proc: %s",
+                     derr[0] ? derr : "I/O error");
+        return -1;
+    }
+    KlProcessInfo *arr = NULL;
+    int n = 0, max = 0;
+    for (size_t li = 0; li < list.count; li++) {
+        const char *name = list.names[li];
+        if (!isdigit((unsigned char)name[0])) continue;
+        int numeric = 1;
+        for (const char *p = name; *p; p++)
+            if (!isdigit((unsigned char)*p)) { numeric = 0; break; }
+        if (!numeric) continue;
+        if (n >= max) {
+            int nmax = max ? max * 2 : 64;
+            KlProcessInfo *na = realloc(arr, (size_t)nmax * sizeof *na);
+            if (!na) break;
+            arr = na;
+            max = nmax;
+        }
+        if (proc_read_entry(name, &arr[n]) == 0) n++;
+    }
+    kl_dir_list_free(&list);
+    *out = arr;
+    *count = n;
+    return 0;
 #endif
 }
 
