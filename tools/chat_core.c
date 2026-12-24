@@ -58,11 +58,9 @@ volatile sig_atomic_t g_winch;
 
 static void on_winch(int s) { (void)s; g_winch = 1; }
 void install_sigwinch(void) {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_winch;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGWINCH, &sa, NULL);
+#if defined(SIGWINCH)
+    signal(SIGWINCH, on_winch);
+#endif
 }
 
 int ui_on(void) { return !g_ui_failed && g_cui && cui_on(g_cui); }
@@ -149,9 +147,7 @@ int local_tool(const char *name) {
 }
 
 void install_sigint(void) {
-    struct sigaction sa; memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_sigint; sigemptyset(&sa.sa_mask); sa.sa_flags = 0;
-    sigaction(SIGINT, &sa, NULL);
+    signal(SIGINT, on_sigint);
 }
 
 const char *g_exe;

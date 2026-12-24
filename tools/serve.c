@@ -340,7 +340,7 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); return 1; }
     }
 
-    signal(SIGPIPE, SIG_IGN);
+    kl_signal_ignore_pipe();
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
 

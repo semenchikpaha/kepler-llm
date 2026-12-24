@@ -1061,13 +1061,9 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     g_chatd = &d;
     g_intr = 0;
 
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = chatd_signal;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
-    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, chatd_signal);
+    signal(SIGTERM, chatd_signal);
+    kl_signal_ignore_pipe();
 
     // Hands-free from config/--hands-free: keep the saved settings untouched
     // and enable speech for the daemon voice loop.

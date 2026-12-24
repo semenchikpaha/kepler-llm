@@ -1594,7 +1594,7 @@ int main(int argc, char **argv) {
     snprintf(g_runs, sizeof g_runs, "%s/.local/share/kepler/runs", home);
     kl_mkdir_p(g_runs);
 
-    signal(SIGPIPE, SIG_IGN);
+    kl_signal_ignore_pipe();
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
 

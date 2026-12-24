@@ -267,9 +267,7 @@ McpSet *mcp_open(const char *conf_path, char **err) {
     if (err) *err = NULL;
     // A server may die between our write and its read; never let that kill
     // the chat with SIGPIPE.
-#if !defined(_WIN32)
-    signal(SIGPIPE, SIG_IGN);
-#endif
+    kl_signal_ignore_pipe();
     FILE *f = conf_path && *conf_path ? fopen(conf_path, "rb") : NULL;
     if (!f) {
         if (err && conf_path && *conf_path)

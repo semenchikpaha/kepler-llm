@@ -966,12 +966,8 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     g_queue_stop = 0;
     g_queue_rc = 0;
     pthread_mutex_unlock(&g_queue_mu);
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = sched_stop_handler;
-    sigemptyset(&sa.sa_mask);
-    if (sigaction(SIGINT, &sa, NULL) != 0 ||
-        sigaction(SIGTERM, &sa, NULL) != 0) {
+    if (signal(SIGINT, sched_stop_handler) == SIG_ERR ||
+        signal(SIGTERM, sched_stop_handler) == SIG_ERR) {
         cli_err("cannot install signal handlers: %s", strerror(errno));
         schedule_speak_queue_free(speakq);
         free(path);
