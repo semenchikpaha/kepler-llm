@@ -8,14 +8,11 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 static void cli_err(const char *fmt, ...) {
     fputs("kepler memory: ", stderr);
@@ -108,41 +105,13 @@ static int read_limited(FILE *f, size_t max, char **out, size_t *out_len,
 }
 
 static int write_atomic(const char *path, const char *data, size_t len) {
-    char *tmpl = kl_asprintf("%s.tmp-XXXXXX", path);
-    if (!tmpl) {
-        cli_err("out of memory");
+    char err[256] = "";
+    if (kl_write_file_atomic_bytes(path, data, len, 0600, err,
+                                   sizeof err) != 0) {
+        cli_err("cannot write %s: %s", path, err[0] ? err : "write failed");
         return -1;
     }
-    int fd = mkstemp(tmpl);
-    if (fd < 0) {
-        cli_err("cannot create temporary file for %s: %s", path,
-                strerror(errno));
-        free(tmpl);
-        return -1;
-    }
-    int bad = 0, e = 0;
-    if (fchmod(fd, 0600) != 0) {
-        bad = 1;
-        e = errno;
-    }
-    if (!bad && len && kl_write_all(fd, data, len) != 0) {
-        bad = 1;
-        e = errno;
-    }
-    if (close(fd) != 0 && !bad) {
-        bad = 1;
-        e = errno;
-    }
-    if (!bad && rename(tmpl, path) != 0) {
-        bad = 1;
-        e = errno;
-    }
-    if (bad) {
-        unlink(tmpl);
-        cli_err("cannot write %s: %s", path, strerror(e ? e : EIO));
-    }
-    free(tmpl);
-    return bad ? -1 : 0;
+    return 0;
 }
 
 static int json_int_field(KlJsonCur obj, const char *name, long long def,
@@ -471,7 +440,7 @@ static int cmd_set(int argc, char **argv, int json) {
 }
 
 static int ask_yes(void) {
-    if (!isatty(STDIN_FILENO)) return 0;
+    if (!kl_term_is_tty(KL_STDIO_IN)) return 0;
     fputs("confirm? [y/N] ", stderr);
     fflush(stderr);
     char line[32];
@@ -642,7 +611,7 @@ static int cmd_import(int argc, char **argv, int json) {
     }
     if (r != 0) return 1;
     if (replace && !yes) {
-        if (strcmp(path, "-") && isatty(STDIN_FILENO)) {
+        if (strcmp(path, "-") && kl_term_is_tty(KL_STDIO_IN)) {
             fputs("replace the entire memory store? [y/N] ", stderr);
             fflush(stderr);
             char line[32];

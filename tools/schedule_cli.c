@@ -19,10 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
-#include <unistd.h>
 
 static void cli_err(const char *fmt, ...) {
     fputs("kepler schedule: ", stderr);
@@ -489,27 +486,20 @@ static int mkdir_parents(const char *path) {
     return kl_dir_create_p(dir, 0700, NULL, 0);
 }
 
-static int write_planner_file(const char *path, const char *data, size_t len) {
+static int write_planner_file(const char *path, const char *data, size_t len,
+                              char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
     if (!strcmp(path, "-")) {
         int rc = (len && fwrite(data, 1, len, stdout) != len) ? -1 : 0;
         if (fflush(stdout) != 0) rc = -1;
+        if (rc != 0 && err && cap) snprintf(err, cap, "stdout write failed");
         return rc;
     }
-    if (mkdir_parents(path) != 0) return -1;
-    char *tmpl = kl_asprintf("%s.tmp-XXXXXX", path);
-    if (!tmpl) { errno = ENOMEM; return -1; }
-    int fd = mkstemp(tmpl);
-    if (fd < 0) { free(tmpl); return -1; }
-    int bad = 0;
-    if (fchmod(fd, 0644) != 0) bad = 1;
-    if (!bad && len && kl_write_all(fd, data, len) != 0) bad = 1;
-    int e = bad ? errno : 0;
-    if (close(fd) != 0 && !bad) { bad = 1; e = errno; }
-    if (!bad && rename(tmpl, path) != 0) { bad = 1; e = errno; }
-    if (bad) unlink(tmpl);
-    free(tmpl);
-    if (bad) { errno = e ? e : EIO; return -1; }
-    return 0;
+    if (mkdir_parents(path) != 0) {
+        if (err && cap) snprintf(err, cap, "cannot create parent directory");
+        return -1;
+    }
+    return kl_write_file_atomic_bytes(path, data, len, 0644, err, cap);
 }
 
 static int open_planner_file(const char *path, char **err) {
@@ -659,8 +649,10 @@ int planner_cmd(int argc, char **argv, int json) {
         free(path);
         return 1;
     }
-    if (write_planner_file(path, html, strlen(html)) != 0) {
-        cli_err("planner: cannot write %s: %s", path, strerror(errno));
+    char werr[256] = "";
+    if (write_planner_file(path, html, strlen(html), werr, sizeof werr) != 0) {
+        cli_err("planner: cannot write %s: %s", path,
+                werr[0] ? werr : "write failed");
         free(html);
         free(path);
         return 1;
@@ -975,7 +967,7 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         kl_file_unlock(lock);
         return 1;
     }
-    long pid = (long)getpid();
+    long pid = kl_process_id();
     if (json) {
         printf("{\"format\":\"kepler-schedule-daemon\",\"version\":1,"
                "\"event\":\"started\",\"interval\":%lld,\"pid\":%ld,\"path\":",

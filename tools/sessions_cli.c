@@ -6,13 +6,9 @@
 #include "kl_util.h"
 
 #include <ctype.h>
-#include <dirent.h>
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 static int journal_dir(char *out, size_t cap) {
     return slog_default_dir(out, cap);
@@ -48,19 +44,18 @@ int sessions_scan(SessionRow **out) {
     *out = NULL;
     char dir[PATH_MAX];
     if (journal_dir(dir, sizeof dir) != 0) return 0;
-    DIR *d = opendir(dir);
-    if (!d) return 0;
+    KlDirList list;
+    if (kl_dir_list(dir, NULL, 0, &list, NULL, 0) != 0) return 0;
 
     SessionRow *v = NULL;
     int n = 0, cap = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (!slog_is_journal_name(e->d_name)) continue;
+    for (size_t li = 0; li < list.count; li++) {
+        const char *name = list.names[li];
+        if (!slog_is_journal_name(name)) continue;
         char path[PATH_MAX];
-        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >=
+        if (snprintf(path, sizeof path, "%s/%s", dir, name) >=
             (int)sizeof path) continue;
-        struct stat st;
-        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (!kl_file_regular(path)) continue;
         int msgs = 0;
         char *first = NULL;
         if (slog_peek(path, &msgs, &first) != 0 || msgs <= 0) {
@@ -77,10 +72,12 @@ int sessions_scan(SessionRow **out) {
         SessionRow *r = &v[n];
         memset(r, 0, sizeof *r);
         snprintf(r->path, sizeof r->path, "%s", path);
-        snprintf(r->id, sizeof r->id, "%s", e->d_name);
+        snprintf(r->id, sizeof r->id, "%s", name);
         size_t il = strlen(r->id);
         if (il > 6) r->id[il - 6] = 0;
-        r->mtime = st.st_mtime;
+        long long mt = 0;
+        kl_file_mtime(path, &mt);
+        r->mtime = (time_t)mt;
         r->msgs = msgs;
         make_title(r->title, sizeof r->title, first);
         free(first);
@@ -96,7 +93,7 @@ int sessions_scan(SessionRow **out) {
         }
         n++;
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     if (n > 1) qsort(v, (size_t)n, sizeof *v, row_cmp);
     *out = v;
     return n;
@@ -104,17 +101,17 @@ int sessions_scan(SessionRow **out) {
 
 // Full path for an ID, a path, or the newest session when `arg` is empty.
 static int resolve_session(const char *arg, char *out, size_t cap) {
-    if (arg && *arg && access(arg, R_OK) == 0) {
+    if (arg && *arg && kl_file_readable(arg)) {
         snprintf(out, cap, "%s", arg);
         return 0;
     }
     char dir[PATH_MAX];
     if (journal_dir(dir, sizeof dir) == 0 && arg && *arg) {
         if (snprintf(out, cap, "%s/%s", dir, arg) < (int)cap &&
-            access(out, R_OK) == 0) return 0;
+            kl_file_readable(out)) return 0;
         if (!strstr(arg, ".jsonl") &&
             snprintf(out, cap, "%s/%s.jsonl", dir, arg) < (int)cap &&
-            access(out, R_OK) == 0) return 0;
+            kl_file_readable(out)) return 0;
     }
     if (!arg || !*arg) {
         SessionRow *v = NULL;
@@ -184,7 +181,7 @@ int sessions_delete(const char *arg) {
         fprintf(stderr, "sessions: no such session: %s\n", arg ? arg : "");
         return -1;
     }
-    if (unlink(path) != 0) {
+    if (kl_file_remove(path, NULL, 0) != 0) {
         perror(path);
         return -1;
     }
@@ -192,7 +189,7 @@ int sessions_delete(const char *arg) {
     for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++) {
         char side[PATH_MAX];
         if (snprintf(side, sizeof side, "%s%s", path, ext[i]) < (int)sizeof side)
-            unlink(side);
+            kl_file_remove(side, NULL, 0);
     }
     return 0;
 }
@@ -275,7 +272,7 @@ static int cmd_export(int argc, char **argv) {
 }
 
 static int ask_yes(void) {
-    if (!isatty(STDIN_FILENO)) return 0;
+    if (!kl_term_is_tty(KL_STDIO_IN)) return 0;
     fputs("delete this session? [y/N] ", stderr);
     fflush(stderr);
     char line[32];

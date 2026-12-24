@@ -463,7 +463,7 @@ int main(void) {
 
         char *ebadout[] = { "export", "-o", "/nonexistent-kmem-dir/out.json" };
         ok(RUN(ebadout, 0, NULL, rc, out, err) == 0 && rc == 1 &&
-           has(err, "cannot create temporary file"),
+           has(err, "cannot write") && has(err, "/nonexistent-kmem-dir/out.json"),
            "export -o reports a concrete write error");
         free(out); free(err);
         out = err = NULL;
