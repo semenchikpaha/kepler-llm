@@ -1501,6 +1501,11 @@ int main(void) {
           pm.available_bytes <= pm.total_bytes,
           "platform memory info reports non-zero totals");
     check(kl_platform_memory(NULL) == -1, "platform memory rejects NULL output");
+    long long mono0 = kl_platform_mono_ms();
+    kl_sleep_ms(2);
+    long long mono1 = kl_platform_mono_ms();
+    check(mono0 >= 0 && mono1 >= mono0 && kl_platform_real_ms() > 0,
+          "platform clocks report monotonic and wall time");
     long uptime = kl_platform_uptime_sec();
     check(uptime == -1 || uptime >= 0, "platform uptime returns seconds or -1");
     double loads[3] = { -1, -1, -1 };

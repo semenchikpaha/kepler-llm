@@ -106,6 +106,13 @@ int kl_platform_battery(int *percent, char *status, size_t cap);
 // WebSocket handshakes, temporary names). Returns 0 on success or -1 when the
 // OS random source is unavailable; `out == NULL` with `n > 0` is rejected.
 int kl_random_bytes(void *out, size_t n);
+// Monotonic milliseconds from an arbitrary platform epoch (never decreases
+// during the process) and Unix-epoch wall-clock milliseconds.
+long long kl_platform_mono_ms(void);
+long long kl_platform_real_ms(void);
+// Write the whole buffer to an OS file descriptor, retrying interrupted
+// writes. Returns 0 on success or -1 on error/short write.
+int kl_fd_write_all(int fd, const void *buf, size_t n);
 // Sleep the calling thread for at least `ms` milliseconds (negative/zero is a
 // no-op). Used by cold process supervision; hot GPU loops never call this.
 void kl_sleep_ms(int ms);

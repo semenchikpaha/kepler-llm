@@ -259,6 +259,54 @@ int kl_platform_memory(KlPlatformMemory *out) {
 #endif
 }
 
+long long kl_platform_mono_ms(void) {
+#if defined(_WIN32)
+    return (long long)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+long long kl_platform_real_ms(void) {
+#if defined(_WIN32)
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return (long long)((u.QuadPart - 116444736000000000ULL) / 10000ULL);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+int kl_fd_write_all(int fd, const void *buf, size_t n) {
+    if (!buf && n) return -1;
+    const unsigned char *p = buf;
+    size_t off = 0;
+    while (off < n) {
+#if defined(_WIN32)
+        unsigned int chunk = n - off > 0x7fffffffu ? 0x7fffffffu : (unsigned int)(n - off);
+        int w = _write(fd, p + off, chunk);
+#else
+        ssize_t w = write(fd, p + off, n - off);
+#endif
+        if (w < 0) {
+#if !defined(_WIN32)
+            if (errno == EINTR) continue;
+#endif
+            return -1;
+        }
+        if (w == 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
 long kl_platform_uptime_sec(void) {
 #if defined(_WIN32)
     return (long)(GetTickCount64() / 1000ULL);
@@ -3461,9 +3509,7 @@ struct KlMutex { pthread_mutex_t mu; };
 struct KlCond { pthread_cond_t cv; };
 
 static long long platform_mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return kl_platform_mono_ms();
 }
 
 KlMutex *kl_mutex_new(void) {

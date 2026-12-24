@@ -30,8 +30,7 @@ void chat_lock(void) { pthread_mutex_lock(&g_chat_mtx); }
 void chat_unlock(void) { pthread_mutex_unlock(&g_chat_mtx); }
 
 double now_ms(void) {
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+    return (double)kl_platform_mono_ms();
 }
 
 // Interface language. Commands and config keys stay in English; only the

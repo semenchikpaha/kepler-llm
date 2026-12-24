@@ -15,7 +15,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 #include "kl_platform.h"
 
 #ifndef PATH_MAX
@@ -25,15 +24,11 @@
 // Monotonic milliseconds as an integer. Do not compare two absolute samples
 // across threads (see clocksub.h); use it for deadlines and elapsed totals.
 static inline long long kl_mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return kl_platform_mono_ms();
 }
 
 static inline long long kl_real_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return kl_platform_real_ms();
 }
 
 static inline const char *kl_home(void) {
@@ -156,18 +151,7 @@ static inline size_t kl_utf8_put(char *out, unsigned cp) {
 
 // Write the whole buffer, retrying EINTR. Returns 0 or -1.
 static inline int kl_write_all(int fd, const void *buf, size_t n) {
-    const char *p = buf;
-    while (n) {
-        ssize_t w = write(fd, p, n);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (w == 0) return -1;
-        p += w;
-        n -= (size_t)w;
-    }
-    return 0;
+    return kl_fd_write_all(fd, buf, n);
 }
 
 // Growable NUL-terminated string buffer, shared by chat/remote/agent code.
