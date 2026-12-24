@@ -102,4 +102,15 @@ jobs:
           ' sh "$WINE" \
             test_isa test_platform test_jsongram test_jstr test_chat_config \
             test_model_dir test_pipelines test_audio_gemma4 test_manifest \
-            test_families test_config
+            test_families test_config test_untied test_gemma4 test_tok_gemma4 \
+            test_think test_chat test_lineedit test_slot_pool test_host_budget \
+            test_idle_gate test_gpu_pool test_gpu_inventory test_engine_rpc \
+            test_kv_pool test_gpu_kv_pool test_paged_attn test_paged_attn_gpu \
+            test_gpu_paged_forward test_paged_batch test_formats \
+            test_manifest_schema test_device_provider test_resolved_plan \
+            test_op_registry test_gemm_f32 test_backend_ops test_chat_ui \
+            test_session_search test_tool_guard test_ngram test_vad test_front \
+            test_tts test_speak test_voice_loop test_sampler test_kl_err \
+            test_kl_queue test_gpu_driver test_kl_device test_backend \
+            test_planner_settings test_chat_engine test_session_tabs \
+            test_snapshot_api
