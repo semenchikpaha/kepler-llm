@@ -6,15 +6,10 @@
 #include "kl_platform.h"
 #include "kl_util.h"
 #include <errno.h>
-#include <fcntl.h>
-#include <glob.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -37,8 +32,8 @@ static int run_capture(char *const argv[]) {
 }
 
 static int file_ok(const char *path) {
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    KlFileInfo fi;
+    return kl_file_info(path, &fi) == 0 && fi.regular_nofollow && fi.size > 0;
 }
 
 // Nonzero if `py -c "import MODULE"` succeeds.
@@ -86,17 +81,21 @@ static int find_py(const char *mod, char *out, size_t cap) {
         if (py_has(cand[i], mod)) { snprintf(out, cap, "%s", cand[i]); return 0; }
     }
     if (h) {
-        char pat[PATH_MAX];
-        snprintf(pat, sizeof pat, "%s/*/.venv/bin/python", h);
-        glob_t g;
-        if (glob(pat, 0, NULL, &g) == 0) {
-            for (size_t i = 0; i < g.gl_pathc; i++)
-                if (py_has(g.gl_pathv[i], mod)) {
-                    snprintf(out, cap, "%s", g.gl_pathv[i]);
-                    globfree(&g);
+        KlDirList list;
+        if (kl_dir_list(h, NULL, 0, &list, NULL, 0) == 0) {
+            for (size_t i = 0; i < list.count; i++) {
+                char cand[PATH_MAX];
+                if (snprintf(cand, sizeof cand, "%s/%s/.venv/bin/python",
+                             h, list.names[i]) >= (int)sizeof cand)
+                    continue;
+                if (!kl_file_exists(cand)) continue;
+                if (py_has(cand, mod)) {
+                    snprintf(out, cap, "%s", cand);
+                    kl_dir_list_free(&list);
                     return 0;
                 }
-            globfree(&g);
+            }
+            kl_dir_list_free(&list);
         }
     }
     return -1;
@@ -104,14 +103,15 @@ static int find_py(const char *mod, char *out, size_t cap) {
 
 // Write `script` to a temp file, run `py file args...`, remove the script.
 static int run_py_script(const char *py, const char *script, const char *const *args) {
-    char path[PATH_MAX];
-    const char *dir = getenv("XDG_RUNTIME_DIR");
-    if (!dir || !*dir) dir = "/tmp";
-    snprintf(path, sizeof path, "%s/kepler-cap-%d.py", dir, (int)getpid());
-    FILE *f = fopen(path, "w");
-    if (!f) return -1;
-    int bad = fputs(script, f) < 0 || fclose(f) != 0;
-    if (bad) { unlink(path); return -1; }
+    char path[PATH_MAX], terr[256] = "";
+    if (kl_temp_file_create("kepler-cap", ".py", path, sizeof path,
+                            terr, sizeof terr) != 0)
+        return -1;
+    if (kl_write_file_atomic_bytes(path, script, strlen(script), 0600,
+                                   terr, sizeof terr) != 0) {
+        kl_file_remove(path, NULL, 0);
+        return -1;
+    }
     char *av[8];
     int n = 0;
     av[n++] = (char *)py;
@@ -119,7 +119,7 @@ static int run_py_script(const char *py, const char *script, const char *const *
     while (args && *args && n < 7) av[n++] = (char *)*args++;
     av[n] = NULL;
     int rc = run_capture(av);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     return rc;
 }
 
@@ -214,9 +214,10 @@ int agent_tool_screenshot(const char *args, char **out) {
         return -1;
     }
     if (!path[0]) {
-        const char *dir = getenv("XDG_RUNTIME_DIR");
-        if (!dir || !*dir) dir = "/tmp";
-        snprintf(path, sizeof path, "%s/kepler-shot-%d-%lld.png", dir, (int)getpid(), kllm_mono_ms());
+        char dir[PATH_MAX];
+        if (kl_platform_tmp_dir(dir, sizeof dir) != 0) dir[0] = '.';
+        snprintf(path, sizeof path, "%s/kepler-shot-%ld-%lld.png", dir,
+                 kl_process_id(), kllm_mono_ms());
     }
     if (url[0] && strncmp(url, "http", 4)) {
         *out = kl_asprintf("ERROR: screenshot url must start with http:// or https://");
