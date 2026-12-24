@@ -649,6 +649,7 @@ static int event_state_is_valid(const char *spec, const char *sig) {
     return 0;
 }
 
+#if !defined(_WIN32)
 static int event_pid_digits(const char *s) {
     if (!s || !*s) return 0;
     for (; *s; s++)
@@ -670,6 +671,7 @@ static int event_read_line(const char *path, char *out, size_t cap) {
     free(buf);
     return 0;
 }
+#endif
 
 // Read the current state of an event source. Returns 0 and stores the state
 // signature in out, or -1 with a short reason when the source is unavailable.

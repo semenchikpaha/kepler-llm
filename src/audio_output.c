@@ -30,9 +30,11 @@ static void set_err(const char *fmt, ...) {
 
 const char *audio_output_error(void) { return g_err; }
 
+#if !defined(_WIN32)
 static int have_exe(const char *name) {
     return kl_path_find_exe(name, NULL, 0) == 0;
 }
+#endif
 
 // Choose the backend argv without forking in the caller. Raw-PCM stdin is
 // used by every backend, so the engine writes the same bytes regardless of

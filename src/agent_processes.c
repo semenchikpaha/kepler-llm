@@ -25,6 +25,7 @@ typedef struct {
     char comm[96];
 } ProcEntry;
 
+#if !defined(_WIN32)
 typedef struct {
     char *p;
     size_t n, cap;
@@ -60,6 +61,7 @@ static void pb_line(PBuf *b, const char *fmt, ...) {
     }
     va_end(ap);
 }
+#endif
 
 #if !defined(_WIN32)
 static void trim_tail(char *s) {

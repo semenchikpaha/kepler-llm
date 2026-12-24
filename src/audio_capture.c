@@ -28,6 +28,7 @@ static void set_err(const char *fmt, ...) {
 
 const char *audio_error(void) { return g_err; }
 
+#if !defined(_WIN32)
 static int have_exe(const char *name) {
     return kl_path_find_exe(name, NULL, 0) == 0;
 }
@@ -62,6 +63,7 @@ static int resolve_default_sink(char *out, size_t cap) {
     kl_process_result_free(&res);
     return ok;
 }
+#endif
 
 // Choose the capture argv in the parent: no helper code runs after fork, the
 // platform seam only sets up the stdout pipe and execs the backend.

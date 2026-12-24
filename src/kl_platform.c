@@ -3912,7 +3912,8 @@ static char *build_env_block(const char *const *set, const char *const *unset) {
     LPCH env = GetEnvironmentStringsA();
     if (!env) { free(blk); return NULL; }
     for (LPCCH p = env; *p; p += strlen(p) + 1) {
-        size_t klen;
+        const char *eq = strchr(p, '=');
+        size_t klen = eq ? (size_t)(eq - p) : strlen(p);
         if (proc_env_listed(p, klen, unset) || proc_env_listed(p, klen, set))
             continue;
         size_t n = strlen(p) + 1;
