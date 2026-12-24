@@ -57,6 +57,13 @@ static void choose_backend(int rate, int channels, const char **av,
 #endif
         return;
     }
+#if defined(_WIN32)
+    (void)rs;
+    (void)cs;
+    (void)args;
+    (void)nargs;
+    av[0] = NULL;
+#else
     if (have_exe("pw-play")) {
         // --raw is not optional: pw-play delegates stdin to libsndfile and
         // refuses a bare PCM pipe with "Format not recognised". Without it
@@ -101,6 +108,7 @@ static void choose_backend(int rate, int channels, const char **av,
     (void)args;
     (void)nargs;
     av[0] = NULL;
+#endif
 }
 
 AudioOutput *audio_output_open(int rate, int channels) {
@@ -114,7 +122,11 @@ AudioOutput *audio_output_open(int rate, int channels) {
     const char *av[12];
     choose_backend(rate, channels, av, args, 4);
     if (!av[0]) {
+#if defined(_WIN32)
+        set_err("no audio output backend on Windows (set AUDIO_OUT_CMD)");
+#else
         set_err("no audio output backend (install pipewire-utils, pulseaudio-utils or alsa-utils)");
+#endif
         return NULL;
     }
     KlPipeSpec spec = { 0 };
@@ -148,7 +160,11 @@ AudioOutput *audio_output_open(int rate, int channels) {
         out->pid = 0;
         kl_pipe_close(out->fd);
         out->fd = KL_PIPE_INVALID;
+#if defined(_WIN32)
+        set_err("audio output backend exited immediately (check AUDIO_OUT_CMD)");
+#else
         set_err("no audio output backend (install pipewire-utils, pulseaudio-utils or alsa-utils)");
+#endif
         free(out);
         return NULL;
     }

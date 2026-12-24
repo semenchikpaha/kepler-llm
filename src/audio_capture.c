@@ -67,6 +67,12 @@ static int resolve_default_sink(char *out, size_t cap) {
 // platform seam only sets up the stdout pipe and execs the backend.
 static int choose_capture(int rate, const char **av, char *rbuf, size_t rcap,
                           char *dev, size_t dcap, char *mon, size_t mcap) {
+#if defined(_WIN32)
+    (void)rate; (void)av; (void)rbuf; (void)rcap; (void)dev; (void)dcap;
+    (void)mon; (void)mcap;
+    set_err("audio capture is not available on Windows");
+    return -1;
+#else
     const char *src0 = getenv("KEPLER_AUDIO_SRC");
     int have_arec = have_exe("arecord");
     int have_parec = have_exe("parec");
@@ -153,6 +159,7 @@ static int choose_capture(int rate, const char **av, char *rbuf, size_t rcap,
         return -1;
     }
     return 0;
+#endif
 }
 
 static long spawn_capture(int rate, KlPipe *out_fd) {
