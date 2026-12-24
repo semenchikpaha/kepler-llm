@@ -239,8 +239,8 @@ static int tabs_close(Chat *c, int idx) {
     SessionTabSet *s = c ? c->tabs : NULL;
     if (!c || !s || idx < 0 || idx >= s->n) return -1;
     if (idx != s->active) {
-        int lock = session_lock_try(s->tab[idx].path);
-        if (lock < 0) {
+        void *lock = session_lock_try(s->tab[idx].path);
+        if (!lock) {
             chat_log("[%s]\n", trc("tab is busy in the background",
                                    "вкладка выполняется в фоне"));
             return -1;
@@ -447,15 +447,15 @@ void chat_tabs_free(Chat *c) {
 int session_worker_run(Chat *c) {
     if (!c || !c->session_worker[0]) return 0;
     const char *journal = c->session_worker;
-    int lock = -1;
+    void *lock = NULL;
     const char *lf = getenv("KEPLER_SESSION_LOCK_FD");
     if (lf && *lf) {
-        lock = atoi(lf);
+        int fd = atoi(lf);
         unsetenv("KEPLER_SESSION_LOCK_FD");
-        if (lock < 0 || fcntl(lock, F_GETFD) < 0) lock = -1;
+        lock = kl_file_lock_adopt(fd);
     }
-    if (lock < 0) lock = session_lock_try(journal);
-    if (lock < 0) return 0;      // another worker or an attached TUI owns it
+    if (!lock) lock = session_lock_try(journal);
+    if (!lock) return 0;         // another worker or an attached TUI owns it
     c->repl = 1;
     c->park_on = 1;
     c->park_message[0] = 0;

@@ -35,7 +35,7 @@ typedef struct ChatAsync {
     int req_ctx;
     char **q;
     int qn, qcap;
-    int lock_fd;                // <journal>.run.lock held while the worker owns the tab
+    void *lock;                 // <journal>.run.lock held while the worker owns the tab
     int lock_ok;
     double load_t0, turn_t0;
 } ChatAsync;
@@ -265,12 +265,12 @@ static void *worker_fn(void *arg) {
         char jp[PATH_MAX];
         if (current_journal(c, jp, sizeof jp) != 0) {
             // No journal (persistence disabled): nothing to serialize on.
-            a->lock_fd = -1;
+            a->lock = NULL;
             a->lock_ok = 1;
             break;
         }
-        int fd = session_lock_try(jp);
-        if (fd >= 0) { a->lock_fd = fd; a->lock_ok = 1; break; }
+        void *lk = session_lock_try(jp);
+        if (lk) { a->lock = lk; a->lock_ok = 1; break; }
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += 100 * 1000000L;
@@ -401,11 +401,11 @@ static void *worker_fn(void *arg) {
     }
     a->busy = 0;
     a->started = 0;
-    int lfd = a->lock_fd;
-    a->lock_fd = -1;
+    void *lk = a->lock;
+    a->lock = NULL;
     a->lock_ok = 0;
     pthread_mutex_unlock(&a->mtx);
-    session_lock_release(lfd);
+    session_lock_release(lk);
     t_in_worker = 0;
     return NULL;
 }

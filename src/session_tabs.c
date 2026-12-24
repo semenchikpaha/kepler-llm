@@ -640,20 +640,15 @@ int session_allow_check(const char *journal, const char *tool) {
 
 // ---- per-journal lock ------------------------------------------------------
 
-int session_lock_try(const char *journal) {
+void *session_lock_try(const char *journal) {
     char path[PATH_MAX];
-    if (suffix_path(journal, ".run.lock", path, sizeof path) != 0) return -1;
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
+    if (suffix_path(journal, ".run.lock", path, sizeof path) != 0) return NULL;
+    char err[128] = "";
+    return kl_file_lock(path, 1, 1, err, sizeof err);
 }
 
-void session_lock_release(int fd) {
-    if (fd >= 0) close(fd);
+void session_lock_release(void *lock) {
+    kl_file_unlock(lock);
 }
 
 // ---- background session runtime --------------------------------------------
@@ -678,7 +673,7 @@ static char *chat_bin(void) {
 // caller acquired): the descriptor survives exec, so no window exists where
 // another process can steal the tab between the parent releasing it and the
 // worker starting. Returns 0 when the worker was started.
-static int spawn_detached(const char *journal, int lock_fd) {
+static int spawn_detached(const char *journal, void *lock) {
     char *bin = chat_bin();
     if (!bin) return -1;
     const char *argv[5];
@@ -687,6 +682,7 @@ static int spawn_detached(const char *journal, int lock_fd) {
     argv[n++] = "--session-worker";
     argv[n++] = journal;
     argv[n] = NULL;
+    int lock_fd = kl_file_lock_fd(lock);
     const char *env_set[2] = { NULL, NULL };
     char fbv[32] = "";
     if (lock_fd >= 0) {
@@ -711,8 +707,8 @@ int session_runtime_spawn(const char *journal) {
     if (!journal || !*journal) return -1;
     if (session_park_pending(journal) && !session_allow_pending(journal)) return 0;
     if (session_queue_count(journal) <= 0) return 0;
-    int lock = session_lock_try(journal);
-    if (lock < 0) return 0;      // another worker already owns this tab
+    void *lock = session_lock_try(journal);
+    if (!lock) return 0;         // another worker already owns this tab
     int rc = spawn_detached(journal, lock);
     session_lock_release(lock);
     return rc;
@@ -727,8 +723,8 @@ int session_runtime_tick(void) {
         if (session_queue_count(p) <= 0) continue;
         // Waiting for approval: only the .allow file releases the worker.
         if (session_park_pending(p) && !session_allow_pending(p)) continue;
-        int lock = session_lock_try(p);
-        if (lock < 0) continue;
+        void *lock = session_lock_try(p);
+        if (!lock) continue;
         int rc = spawn_detached(p, lock);
         session_lock_release(lock);
         if (rc == 0) ran++;

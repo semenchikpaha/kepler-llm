@@ -80,8 +80,8 @@ int  session_allow_check(const char *journal, const char *tool);
 int  session_allow_clear(const char *journal);
 
 // One worker per journal. The lock is held while a worker runs or owns a tab.
-int  session_lock_try(const char *journal);       // fd >= 0 or -1
-void session_lock_release(int fd);
+void *session_lock_try(const char *journal);      // opaque lock or NULL
+void  session_lock_release(void *lock);
 
 // Background runtime: runs queued turns for open tabs through
 // `chat --session-worker <journal>` (KEPLER_CHAT_BIN overrides the binary).

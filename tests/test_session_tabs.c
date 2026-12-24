@@ -40,8 +40,8 @@ static int read_file(const char *path, char *out, size_t cap) {
 static int env_fd_lock_held(const char *journal) {
     // The lock is held while the worker is alive; try from a child? A
     // same-process flock on a second open conflicts on Linux, which is enough.
-    int fd = session_lock_try(journal);
-    if (fd >= 0) { session_lock_release(fd); return 0; }
+    void *lock = session_lock_try(journal);
+    if (lock) { session_lock_release(lock); return 0; }
     return 1;
 }
 
