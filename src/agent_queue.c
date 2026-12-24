@@ -1259,90 +1259,28 @@ static QueueTask *find_task(TaskList *l, long long id) {
 
 // ---- command execution -----------------------------------------------------
 
-// Sanitize captured output bytes: keep printable ASCII, UTF-8 high bytes,
-// newlines and tabs; map other controls (including CR) to spaces.
-
-typedef struct {
-    char *buf;
-    long long cap;
-    size_t len, head;
-    long long total;
-} CatchRing;
-
-static int ring_init(CatchRing *r, long long cap) {
-    memset(r, 0, sizeof *r);
-    if (cap < 1) cap = 1;
-    r->buf = malloc((size_t)cap);
-    if (!r->buf) return -1;
-    r->cap = cap;
-    return 0;
-}
-
-static void ring_free(CatchRing *r) {
-    free(r->buf);
-    memset(r, 0, sizeof *r);
-}
-
-static void ring_push(CatchRing *r, unsigned char c) {
-    if (c == '\r' || c < 0x20) {
-        if (c != '\n' && c != '\t') c = ' ';
-    } else if (c == 0x7f) {
-        c = ' ';
+// Prefix the truncation marker when the captured tail overflowed its cap.
+static char *q_tail_text(const char *s, size_t n, int truncated) {
+    if (!truncated) {
+        char *out = malloc(n + 1);
+        if (!out) return NULL;
+        if (n) memcpy(out, s, n);
+        out[n] = 0;
+        return out;
     }
-    size_t cap = (size_t)r->cap;
-    if (r->len < cap) {
-        r->buf[(r->head + r->len) % cap] = (char)c;
-        r->len++;
-    } else {
-        r->buf[r->head] = (char)c;
-        r->head = (r->head + 1) % cap;
-    }
-    r->total++;
+    char *out = malloc(Q_MARKER_LEN + n + 1);
+    if (!out) return NULL;
+    memcpy(out, Q_MARKER, Q_MARKER_LEN);
+    if (n) memcpy(out + Q_MARKER_LEN, s, n);
+    out[Q_MARKER_LEN + n] = 0;
+    return out;
 }
 
-static char *ring_build(const CatchRing *r) {
-    KlBuf b = {0};
-    if (r->total > r->cap && kl_buf_s(&b, Q_MARKER) != 0) goto oom;
-    size_t cap = (size_t)r->cap;
-    for (size_t i = 0; i < r->len; i++) {
-        if (kl_buf_c(&b, r->buf[(r->head + i) % cap]) != 0) goto oom;
-    }
-    if (!b.p) return strdup("");
-    return b.p;
-oom:
-    kl_buf_free(&b);
-    return NULL;
-}
-
-// Read everything currently available from *fdp into r. Closes *fdp on EOF.
-// Non-blocking fds return once EAGAIN is reached; returns 1 on EOF/closed.
-static int drain_fd(int *fdp, CatchRing *r) {
-    if (*fdp < 0) return 1;
-    for (;;) {
-        char chunk[4096];
-        ssize_t n = read(*fdp, chunk, sizeof chunk);
-        if (n > 0) {
-            for (ssize_t i = 0; i < n; i++)
-                ring_push(r, (unsigned char)chunk[i]);
-            continue;
-        }
-        if (n == 0) {
-            close(*fdp);
-            *fdp = -1;
-            return 1;
-        }
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-        close(*fdp);
-        *fdp = -1;
-        return 1;
-    }
-}
-
-// Execute argv without a shell. When split is set, stderr is captured into a
-// separate ring and returned via stderr_out instead of being merged with
-// stdout. Returns 0 with *exit_code and *output/*error allocated, or -1 with
-// *error (and possibly *output) set for an internal setup failure.
+// Execute argv without a shell through the platform process seam. When split
+// is set, stderr is captured into a separate tail and returned via stderr_out
+// instead of being merged with stdout. Returns 0 with *exit_code and
+// *output/*error allocated, or -1 with *error set for an internal setup
+// failure.
 static int q_exec_impl(char *const *argv, long long timeout_s, int split,
                        long long out_cap, long long err_cap, int *exit_code,
                        char **output, char **stderr_out, char **error,
@@ -1352,168 +1290,73 @@ static int q_exec_impl(char *const *argv, long long timeout_s, int split,
     *error = NULL;
     *exit_code = 127;
     if (interrupted) *interrupted = 0;
-    int outp[2] = { -1, -1 }, errp[2] = { -1, -1 },
-        datap[2] = { -1, -1 };
-    CatchRing ro = {0}, re = {0};
-    int rings = 0;
-    if (ring_init(&ro, out_cap) != 0)
-        goto oom;
-    rings = 1;
-    if (split) {
-        if (ring_init(&re, err_cap) != 0) goto oom;
+    size_t oc = out_cap > 0 ? (size_t)out_cap : 1;
+    size_t ec = err_cap > 0 ? (size_t)err_cap : oc;
+    KlProcessSpec spec = { 0 };
+    spec.argv = (const char *const *)argv;
+    if (timeout_s > 0)
+        spec.timeout_ms = timeout_s > INT_MAX / 1000
+            ? INT_MAX : (int)(timeout_s * 1000);
+    spec.max_output = oc;
+    spec.max_stderr = ec;
+    spec.process_group = 1;
+    spec.cancel = g_q_cancel_flag;
+    spec.tail_output = 1;
+    spec.sanitize_output = 1;
+    spec.capture_stderr = split;
+    KlProcessResult res = { 0 };
+    char perr[160] = "";
+    if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) {
+        *error = kl_asprintf("ERROR: %s", perr[0] ? perr : "cannot run command");
+        return *error ? 0 : -1;
     }
-    if (pipe(outp) != 0) {
-        *error = kl_asprintf("pipe failed: %s", strerror(errno));
-        goto fail;
-    }
-    if (pipe(errp) != 0) {
-        *error = kl_asprintf("pipe failed: %s", strerror(errno));
-        goto fail;
-    }
-    if (split && pipe(datap) != 0) {
-        *error = kl_asprintf("pipe failed: %s", strerror(errno));
-        goto fail;
-    }
-    for (int i = 0; i < 2; i++) {
-        fcntl(outp[i], F_SETFD, FD_CLOEXEC);
-        fcntl(errp[i], F_SETFD, FD_CLOEXEC);
-        if (split) fcntl(datap[i], F_SETFD, FD_CLOEXEC);
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        *error = kl_asprintf("fork failed: %s", strerror(errno));
-        goto fail;
-    }
-    if (pid == 0) {
-        setpgid(0, 0);
-        int dn = open("/dev/null", O_RDONLY);
-        if (dn >= 0) {
-            dup2(dn, STDIN_FILENO);
-            if (dn > STDERR_FILENO) close(dn);
-        }
-        dup2(outp[1], STDOUT_FILENO);
-        if (split) dup2(datap[1], STDERR_FILENO);
-        else dup2(outp[1], STDERR_FILENO);
-        close(outp[0]);
-        close(outp[1]);
-        close(errp[0]);
-        if (split) {
-            close(datap[0]);
-            close(datap[1]);
-        }
-        execvp(argv[0], argv);
-        int e = errno;
-        ssize_t w = write(errp[1], &e, sizeof e);
-        (void)w;
-        _exit(127);
-    }
-    setpgid(pid, pid);
-    close(outp[1]);
-    close(errp[1]);
-    if (split) close(datap[1]);
-    int outfd = outp[0], errfd = split ? datap[0] : -1;
-    int fl = fcntl(outfd, F_GETFL, 0);
-    if (fl >= 0) fcntl(outfd, F_SETFL, fl | O_NONBLOCK);
-    if (errfd >= 0) {
-        fl = fcntl(errfd, F_GETFL, 0);
-        if (fl >= 0) fcntl(errfd, F_SETFL, fl | O_NONBLOCK);
-    }
-
-    long long deadline = kl_mono_ms() + timeout_s * 1000;
-    int status = 0, done = 0, timed_out = 0, cancelled = 0;
-    for (;;) {
-        drain_fd(&outfd, &ro);
-        if (errfd >= 0) drain_fd(&errfd, &re);
-        pid_t w = waitpid(pid, &status, WNOHANG);
-        if (w == pid) { done = 1; break; }
-        if (w < 0 && errno != EINTR) { done = 1; break; }
-        if (g_q_cancel_flag && *g_q_cancel_flag) { cancelled = 1; break; }
-        if (kl_mono_ms() >= deadline) { timed_out = 1; break; }
-        long long rem = deadline - kl_mono_ms();
-        if (rem > 50) rem = 50;
-        if (rem < 1) rem = 1;
-        struct pollfd pfds[2];
-        int nf = 0;
-        if (outfd >= 0) {
-            pfds[nf].fd = outfd;
-            pfds[nf].events = POLLIN;
-            pfds[nf].revents = 0;
-            nf++;
-        }
-        if (errfd >= 0) {
-            pfds[nf].fd = errfd;
-            pfds[nf].events = POLLIN;
-            pfds[nf].revents = 0;
-            nf++;
-        }
-        poll(nf ? pfds : NULL, (nfds_t)nf, (int)rem);
-    }
-    if (!done) {
-        kill(-pid, SIGTERM);
-        kill(pid, SIGTERM);
-        long long grace = kl_mono_ms() + 200;
-        while (kl_mono_ms() < grace) {
-            pid_t w = waitpid(pid, &status, WNOHANG);
-            if (w == pid) { done = 1; break; }
-            poll(NULL, 0, 10);
-        }
-        if (!done) {
-            kill(-pid, SIGKILL);
-            kill(pid, SIGKILL);
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        }
-    }
-    // Drain whatever the child wrote between our last read and exit.
-    drain_fd(&outfd, &ro);
-    if (errfd >= 0) drain_fd(&errfd, &re);
-    int exec_errno = 0;
-    ssize_t en;
-    do en = read(errp[0], &exec_errno, sizeof exec_errno);
-    while (en < 0 && errno == EINTR);
-    if (en != (ssize_t)sizeof exec_errno) exec_errno = 0;
-    if (outfd >= 0) close(outfd);
-    if (errfd >= 0) close(errfd);
-    close(errp[0]);
-
-    char *ob = ring_build(&ro);
-    char *eb = split ? ring_build(&re) : NULL;
+    char *ob = q_tail_text(res.out, res.out_len, res.truncated);
+    char *eb = split ? q_tail_text(res.err_out, res.err_out_len,
+                                   res.err_truncated) : NULL;
+    int cancelled = res.cancelled;
+    int timed_out = res.timed_out;
+    int exec_errno = res.exec_errno;
+    int term_signal = res.term_signal;
+    int rc = res.exit_code;
+    kl_process_result_free(&res);
     if (!ob || (split && !eb)) {
         free(ob);
         free(eb);
-        goto oom;
+        free(*output);
+        *output = NULL;
+        if (stderr_out) { free(*stderr_out); *stderr_out = NULL; }
+        *error = strdup("ERROR: out of memory.");
+        return -1;
     }
-    if (split && stderr_out && eb) {
+    if (split && stderr_out) {
         *stderr_out = eb;
         eb = NULL;
     }
     free(eb);
     *output = ob;
-
     if (interrupted) *interrupted = cancelled;
     if (exec_errno > 0) {
         *exit_code = 127;
         *error = kl_asprintf("exec failed: %s", strerror(exec_errno));
     } else if (cancelled) {
-        if (WIFSIGNALED(status)) *exit_code = -WTERMSIG(status);
-        else *exit_code = 143;
+        *exit_code = term_signal ? -term_signal : 143;
         *error = strdup("interrupted");
     } else if (timed_out) {
-        if (WIFSIGNALED(status)) *exit_code = -WTERMSIG(status);
-        else *exit_code = 124;
+        *exit_code = term_signal ? -term_signal : 124;
         *error = kl_asprintf("timed out after %llds", timeout_s);
-    } else if (WIFEXITED(status)) {
-        *exit_code = WEXITSTATUS(status);
-        if (*exit_code == 0) *error = strdup("");
-        else *error = kl_asprintf("exited with status %d", *exit_code);
-    } else if (WIFSIGNALED(status)) {
-        *exit_code = -WTERMSIG(status);
-        *error = kl_asprintf("killed by signal %d", WTERMSIG(status));
+    } else if (rc == 0) {
+        *exit_code = 0;
+        *error = strdup("");
+    } else if (term_signal) {
+        *exit_code = -term_signal;
+        *error = kl_asprintf("killed by signal %d", term_signal);
+    } else if (rc > 0) {
+        *exit_code = rc;
+        *error = kl_asprintf("exited with status %d", rc);
     } else {
         *exit_code = 127;
         *error = strdup("unexpected wait status");
     }
-    if (rings) ring_free(&ro);
-    if (split) ring_free(&re);
     if (!*error) {
         free(*output);
         *output = NULL;
@@ -1521,34 +1364,6 @@ static int q_exec_impl(char *const *argv, long long timeout_s, int split,
         return -1;
     }
     return 0;
-oom:
-    if (rings) ring_free(&ro);
-    if (split) ring_free(&re);
-    if (outp[0] >= 0) close(outp[0]);
-    if (outp[1] >= 0) close(outp[1]);
-    if (errp[0] >= 0) close(errp[0]);
-    if (errp[1] >= 0) close(errp[1]);
-    if (datap[0] >= 0) close(datap[0]);
-    if (datap[1] >= 0) close(datap[1]);
-    free(*output);
-    *output = NULL;
-    if (stderr_out) { free(*stderr_out); *stderr_out = NULL; }
-    free(*error);
-    *error = strdup("ERROR: out of memory.");
-    return -1;
-fail:
-    if (rings) ring_free(&ro);
-    if (split) ring_free(&re);
-    if (outp[0] >= 0) close(outp[0]);
-    if (outp[1] >= 0) close(outp[1]);
-    if (errp[0] >= 0) close(errp[0]);
-    if (errp[1] >= 0) close(errp[1]);
-    if (datap[0] >= 0) close(datap[0]);
-    if (datap[1] >= 0) close(datap[1]);
-    free(*output);
-    *output = NULL;
-    if (stderr_out) { free(*stderr_out); *stderr_out = NULL; }
-    return *error ? 0 : -1;
 }
 
 static int q_exec(char *const *argv, long long timeout_s, int *exit_code,

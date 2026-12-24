@@ -326,8 +326,8 @@ int main(void) {
         const char *av_missing[] = { "definitely-no-such-kepler-exe", NULL };
         ps.argv = av_missing;
         rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
-        check(rc == 0 && pr.exit_code == 127,
-              "missing executable reports exit code 127");
+        check(rc == 0 && pr.exit_code == 127 && pr.exec_errno != 0,
+              "missing executable reports exit code 127 and errno");
         kl_process_result_free(&pr);
 
         const char *av_sleep[] = { "/bin/sh", "-c", "sleep 5", NULL };
@@ -412,7 +412,41 @@ int main(void) {
               pr.exit_code == 0,
               "process output cap sets truncated and keeps exit status");
         kl_process_result_free(&pr);
+
+        const char *av_tail[] = {
+            "/bin/sh", "-c",
+            "printf 'a\\rbOUT-END'; printf 'ERR-1\\nerr-tail' >&2", NULL
+        };
+        ps.argv = av_tail;
+        ps.timeout_ms = 3000;
+        ps.max_output = 4;
+        ps.max_stderr = 4;
+        ps.tail_output = 1;
+        ps.sanitize_output = 1;
+        ps.capture_stderr = 1;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.exit_code == 0 && pr.truncated == 1 &&
+              pr.out && !strcmp(pr.out, "-END") &&
+              pr.err_truncated == 1 && pr.err_out &&
+              !strcmp(pr.err_out, "tail"),
+              "process capture keeps shaped output and stderr tails");
+        kl_process_result_free(&pr);
         ps.max_output = 0;
+        ps.max_stderr = 0;
+        ps.tail_output = 0;
+        ps.sanitize_output = 0;
+        ps.capture_stderr = 0;
+
+        const char *av_cr[] = {
+            "/bin/sh", "-c", "printf 'x\\ry'", NULL
+        };
+        ps.argv = av_cr;
+        ps.sanitize_output = 1;
+        rc = kl_process_run_capture(&ps, &pr, perr, sizeof perr);
+        check(rc == 0 && pr.out && !strcmp(pr.out, "x y"),
+              "process capture sanitizes control bytes");
+        kl_process_result_free(&pr);
+        ps.sanitize_output = 0;
 
 #if !defined(_WIN32)
         volatile sig_atomic_t cancel = 1;
@@ -451,7 +485,7 @@ int main(void) {
             nanosleep(&ts, NULL);
         }
         check(rc == 0 && pr.timed_out == 1 && pr.exit_code == 124 &&
-              child_pid > 0 && gone,
+              pr.term_signal == 9 && child_pid > 0 && gone,
               "process timeout kills the whole process group");
         kl_process_result_free(&pr);
         ps.process_group = 0;

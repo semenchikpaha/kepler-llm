@@ -122,6 +122,14 @@ typedef struct {
     int inherit_stdio;
     const void *stdin_data;
     size_t stdin_len;
+    // Capture shaping: `tail_output` keeps the last max_output bytes instead
+    // of the first; `sanitize_output` maps control bytes to spaces like a
+    // terminal capture; `capture_stderr` sends stderr to res->err_out (up to
+    // max_stderr, defaulting to max_output) instead of merging it into `out`.
+    int tail_output;
+    int sanitize_output;
+    int capture_stderr;
+    size_t max_stderr;
 } KlProcessSpec;
 
 typedef struct {
@@ -132,6 +140,10 @@ typedef struct {
     int cancelled;      // stopped via spec->cancel
     int term_signal;    // POSIX signal that killed the child, or 0
     int truncated;      // output exceeded max_output and was capped
+    char *err_out;      // separate stderr when spec->capture_stderr is set
+    size_t err_out_len;
+    int err_truncated;
+    int exec_errno;     // POSIX errno when exec failed (exit_code 127), else 0
 } KlProcessResult;
 
 int  kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
