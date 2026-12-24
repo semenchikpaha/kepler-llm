@@ -1,8 +1,8 @@
 // agent_sysinfo.c — read-only native system facts for the local agent.
 //
-// Everything comes through the platform seam plus read-only /proc and sysfs
-// facts where the host exposes them; no external helpers are involved. Values are best-effort: a section that is
-// unavailable on this host is omitted instead of guessed.
+// Everything comes through the platform seam; no external helpers are
+// involved. Values are best-effort: a section that is unavailable on this
+// host is omitted instead of guessed.
 #include "agent_tools_internal.h"
 #include "kl_platform.h"
 #include "kl_util.h"
@@ -58,28 +58,6 @@ static void trim_tail(char *s) {
         s[--n] = 0;
 }
 
-static void trim_head(char **s) {
-    while (**s == ' ' || **s == '\t') (*s)++;
-}
-
-static int read_first_line(const char *path, char *out, size_t cap) {
-    if (!out || cap == 0) return -1;
-    out[0] = 0;
-    char *buf = NULL, rerr[128] = "";
-    size_t len = 0;
-    if (kl_file_read_all(path, 1024 * 1024, 0, &buf, &len, rerr,
-                         sizeof rerr) != 0)
-        return -1;
-    char *nl = memchr(buf, '\n', len);
-    size_t n = nl ? (size_t)(nl - buf) : len;
-    if (n >= cap) n = cap - 1;
-    memcpy(out, buf, n);
-    out[n] = 0;
-    free(buf);
-    trim_tail(out);
-    return 0;
-}
-
 static void fmt_size(unsigned long long bytes, char *out, size_t cap) {
     const double gib = 1024.0 * 1024.0 * 1024.0;
     const double tib = gib * 1024.0;
@@ -89,61 +67,6 @@ static void fmt_size(unsigned long long bytes, char *out, size_t cap) {
         snprintf(out, cap, "%.1f GiB", (double)bytes / gib);
     else
         snprintf(out, cap, "%.0f MiB", (double)bytes / (1024.0 * 1024.0));
-}
-
-static int read_uptime(long *secs) {
-    char buf[128];
-    if (read_first_line("/proc/uptime", buf, sizeof buf) != 0) return -1;
-    char *end = NULL;
-    double v = strtod(buf, &end);
-    if (end == buf || v < 0) return -1;
-    *secs = (long)v;
-    return 0;
-}
-
-static int read_load(double *a, double *b, double *c) {
-    char buf[128];
-    if (read_first_line("/proc/loadavg", buf, sizeof buf) != 0) return -1;
-    return sscanf(buf, "%lf %lf %lf", a, b, c) == 3 ? 0 : -1;
-}
-
-static int read_cpu_model(char *out, size_t cap) {
-    out[0] = 0;
-    char *buf = NULL, rerr[128] = "";
-    size_t len = 0;
-    if (kl_file_read_all("/proc/cpuinfo", 8 * 1024 * 1024, 0, &buf, &len,
-                         rerr, sizeof rerr) != 0)
-        return -1;
-    char *p = buf, *end = buf + len;
-    while (p < end) {
-        char *nl = memchr(p, '\n', (size_t)(end - p));
-        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        char line[512];
-        size_t copy = ll < sizeof line - 1 ? ll : sizeof line - 1;
-        memcpy(line, p, copy);
-        line[copy] = 0;
-        const char *keys[] = { "model name", "Processor", "Hardware" };
-        for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
-            size_t kl = strlen(keys[i]);
-            if (!strncmp(line, keys[i], kl)) {
-                char *colon = strchr(line, ':');
-                if (colon) {
-                    char *v = colon + 1;
-                    trim_head(&v);
-                    trim_tail(v);
-                    if (*v) {
-                        snprintf(out, cap, "%s", v);
-                        free(buf);
-                        return 0;
-                    }
-                }
-            }
-        }
-        if (!nl) break;
-        p = nl + 1;
-    }
-    free(buf);
-    return -1;
 }
 
 static void add_memory(SBuf *b) {
@@ -199,19 +122,20 @@ int agent_system_info(char **out) {
     sb_line(&b, "host: %s\n", ps.host);
     sb_line(&b, "os: %s %s\n", ps.os, ps.machine);
     sb_line(&b, "kernel: %s\n", ps.kernel);
-    long up = 0;
-    if (read_uptime(&up) == 0) {
+    long up = kl_platform_uptime_sec();
+    if (up >= 0) {
         long days = up / 86400, hours = (up % 86400) / 3600;
         long mins = (up % 3600) / 60, secs = up % 60;
         if (days > 0) sb_line(&b, "uptime: %ldd %ldh %ldm\n", days, hours, mins);
         else if (hours > 0) sb_line(&b, "uptime: %ldh %ldm\n", hours, mins);
         else sb_line(&b, "uptime: %ldm %lds\n", mins, secs);
     }
-    double l1 = 0, l2 = 0, l3 = 0;
-    if (read_load(&l1, &l2, &l3) == 0)
-        sb_line(&b, "load: %.2f %.2f %.2f\n", l1, l2, l3);
+    double load[3];
+    if (kl_platform_load_average(load) == 0)
+        sb_line(&b, "load: %.2f %.2f %.2f\n", load[0], load[1], load[2]);
     char cpu[256];
-    if (read_cpu_model(cpu, sizeof cpu) == 0) sb_line(&b, "cpu: %s\n", cpu);
+    if (kl_platform_cpu_model(cpu, sizeof cpu) == 0)
+        sb_line(&b, "cpu: %s\n", cpu);
     add_memory(&b);
     add_disk(&b);
     add_battery(&b);

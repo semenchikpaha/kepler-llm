@@ -1501,6 +1501,20 @@ int main(void) {
           pm.available_bytes <= pm.total_bytes,
           "platform memory info reports non-zero totals");
     check(kl_platform_memory(NULL) == -1, "platform memory rejects NULL output");
+    long uptime = kl_platform_uptime_sec();
+    check(uptime == -1 || uptime >= 0, "platform uptime returns seconds or -1");
+    double loads[3] = { -1, -1, -1 };
+    int lrc = kl_platform_load_average(loads);
+    check((lrc == 0 && loads[0] >= 0 && loads[1] >= 0 && loads[2] >= 0) ||
+          (lrc == -1 && kl_platform_load_average(NULL) == -1),
+          "platform load average returns three readings or is unavailable");
+    char cpumodel[256] = "x";
+    int crc = kl_platform_cpu_model(cpumodel, sizeof cpumodel);
+    check((crc == 0 && cpumodel[0]) || (crc == -1 && !cpumodel[0]),
+          "platform cpu model reports a description or is unavailable");
+    check(kl_platform_cpu_model(NULL, 0) == -1 &&
+          kl_platform_cpu_model(cpumodel, 1) == -1 && !cpumodel[0],
+          "platform cpu model rejects missing output or tiny buffers");
     unsigned long long dt = 0, dfree = 0;
     check(kl_platform_disk(".", &dt, &dfree) == 0 && dt > 0 && dfree <= dt &&
           kl_platform_disk("", &dt, &dfree) == -1 &&

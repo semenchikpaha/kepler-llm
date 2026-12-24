@@ -259,6 +259,98 @@ int kl_platform_memory(KlPlatformMemory *out) {
 #endif
 }
 
+long kl_platform_uptime_sec(void) {
+#if defined(_WIN32)
+    return (long)(GetTickCount64() / 1000ULL);
+#else
+    char *buf = NULL, rerr[128] = "";
+    size_t len = 0;
+    if (kl_file_read_all("/proc/uptime", 4096, 0, &buf, &len, rerr,
+                         sizeof rerr) != 0)
+        return -1;
+    char *end = NULL;
+    double v = strtod(buf, &end);
+    int ok = end != buf && v >= 0;
+    free(buf);
+    return ok ? (long)v : -1;
+#endif
+}
+
+int kl_platform_load_average(double out[3]) {
+    if (!out) return -1;
+#if defined(_WIN32)
+    out[0] = out[1] = out[2] = 0.0;
+    return -1;
+#else
+    char *buf = NULL, rerr[128] = "";
+    size_t len = 0;
+    if (kl_file_read_all("/proc/loadavg", 4096, 0, &buf, &len, rerr,
+                         sizeof rerr) != 0)
+        return -1;
+    double a = 0, b = 0, c = 0;
+    int ok = sscanf(buf, "%lf %lf %lf", &a, &b, &c) == 3;
+    free(buf);
+    if (!ok) return -1;
+    out[0] = a;
+    out[1] = b;
+    out[2] = c;
+    return 0;
+#endif
+}
+
+int kl_platform_cpu_model(char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    out[0] = 0;
+#if defined(_WIN32)
+    const char *v = getenv("PROCESSOR_IDENTIFIER");
+    if (!v || !*v) return -1;
+    int n = snprintf(out, cap, "%s", v);
+    if (n <= 0 || (size_t)n >= cap) { out[0] = 0; return -1; }
+    return 0;
+#else
+    char *buf = NULL, rerr[128] = "";
+    size_t len = 0;
+    if (kl_file_read_all("/proc/cpuinfo", 8 * 1024 * 1024, 0, &buf, &len,
+                         rerr, sizeof rerr) != 0)
+        return -1;
+    static const char *keys[] = { "model name", "Processor", "Hardware" };
+    int found = 0;
+    char *p = buf, *end = buf + len;
+    while (p < end) {
+        char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        char line[512];
+        size_t copy = ll < sizeof line - 1 ? ll : sizeof line - 1;
+        memcpy(line, p, copy);
+        line[copy] = 0;
+        for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+            size_t kl = strlen(keys[i]);
+            if (strncmp(line, keys[i], kl) == 0) {
+                char *colon = strchr(line, ':');
+                if (colon) {
+                    char *v = colon + 1;
+                    while (*v == ' ' || *v == '\t') v++;
+                    size_t vn = strlen(v);
+                    while (vn && (v[vn - 1] == ' ' || v[vn - 1] == '\t' ||
+                                  v[vn - 1] == '\r' || v[vn - 1] == '\n'))
+                        v[--vn] = 0;
+                    if (*v) {
+                        int n = snprintf(out, cap, "%s", v);
+                        if (n > 0 && (size_t)n < cap) found = 1;
+                    }
+                }
+                if (found) break;
+            }
+        }
+        if (found || !nl) break;
+        p = nl + 1;
+    }
+    free(buf);
+    if (!found) out[0] = 0;
+    return found ? 0 : -1;
+#endif
+}
+
 int kl_platform_disk(const char *path, unsigned long long *total_bytes,
                      unsigned long long *free_bytes) {
     if (!path || !*path) return -1;

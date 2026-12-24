@@ -86,6 +86,13 @@ typedef struct {
     unsigned long long swap_free_bytes;
 } KlPlatformMemory;
 int kl_platform_memory(KlPlatformMemory *out);
+// Best-effort host activity facts. Uptime returns seconds since boot or -1
+// when unavailable; load average fills three 1/5/15-minute values and returns
+// 0 (or -1 where the host does not expose it); cpu_model fills a NUL-terminated
+// description or returns -1.
+long kl_platform_uptime_sec(void);
+int  kl_platform_load_average(double out[3]);
+int  kl_platform_cpu_model(char *out, size_t cap);
 
 // Total and free bytes on the filesystem containing `path`.
 int kl_platform_disk(const char *path, unsigned long long *total_bytes,
