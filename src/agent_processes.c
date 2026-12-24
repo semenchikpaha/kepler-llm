@@ -4,18 +4,16 @@
 // signals use kill(2) with a positive PID, never a shell. PID 1 and the
 // assistant's own process are refused.
 #include "agent_tools_internal.h"
+#include "kl_platform.h"
 #include "kl_util.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -91,25 +89,39 @@ static int cmp_proc(const void *a, const void *b) {
 }
 
 static int read_proc_entry(const char *dir, ProcEntry *e) {
-    char path[PATH_MAX], line[512];
+    char path[PATH_MAX];
     if (snprintf(path, sizeof path, "/proc/%s/status", dir) >= (int)sizeof path)
         return -1;
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
+    char *buf = NULL;
+    size_t len = 0;
+    char rerr[128] = "";
+    if (kl_file_read_all(path, 128 * 1024, 0, &buf, &len, rerr,
+                         sizeof rerr) != 0)
+        return -1;
     char name[96] = "";
     unsigned long long rss = 0;
-    while (fgets(line, sizeof line, f)) {
+    char *p = buf;
+    char *end = buf + len;
+    while (p < end) {
+        char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        char line[512];
+        size_t copy = ll < sizeof line - 1 ? ll : sizeof line - 1;
+        memcpy(line, p, copy);
+        line[copy] = 0;
         if (!strncmp(line, "Name:", 5)) {
-            char *p = line + 5;
-            while (*p == ' ' || *p == '\t') p++;
-            trim_tail(p);
-            clean_comm(p, name, sizeof name);
+            char *v = line + 5;
+            while (*v == ' ' || *v == '\t') v++;
+            trim_tail(v);
+            clean_comm(v, name, sizeof name);
         } else if (!strncmp(line, "VmRSS:", 6)) {
             unsigned long long v = 0;
             if (sscanf(line + 6, "%llu", &v) == 1) rss = v;
         }
+        if (!nl) break;
+        p = nl + 1;
     }
-    fclose(f);
+    free(buf);
     memset(e, 0, sizeof *e);
     e->pid = strtol(dir, NULL, 10);
     e->rss_kb = rss;
@@ -123,22 +135,24 @@ int agent_list_processes(int limit, char **out) {
     if (!out) return -1;
     if (limit <= 0) limit = 10;
     if (limit > 100) limit = 100;
-    DIR *d = opendir("/proc");
-    if (!d) {
-        *out = kl_asprintf("ERROR: cannot read /proc: %s", strerror(errno));
+    KlDirList list;
+    char derr[256] = "";
+    if (kl_dir_list("/proc", NULL, 0, &list, derr, sizeof derr) != 0) {
+        *out = kl_asprintf("ERROR: cannot read /proc: %s",
+                           derr[0] ? derr : "I/O error");
         return -1;
     }
     ProcEntry *arr = NULL;
     int n = 0, cap = 0;
-    struct dirent *de;
-    while ((de = readdir(d))) {
-        if (!isdigit((unsigned char)de->d_name[0])) continue;
+    for (size_t li = 0; li < list.count; li++) {
+        const char *name = list.names[li];
+        if (!isdigit((unsigned char)name[0])) continue;
         int numeric = 1;
-        for (const char *p = de->d_name; *p; p++)
+        for (const char *p = name; *p; p++)
             if (!isdigit((unsigned char)*p)) { numeric = 0; break; }
         if (!numeric) continue;
         ProcEntry e;
-        if (read_proc_entry(de->d_name, &e) != 0) continue;
+        if (read_proc_entry(name, &e) != 0) continue;
         if (n >= cap) {
             int nc = cap ? cap * 2 : 64;
             ProcEntry *na = realloc(arr, (size_t)nc * sizeof *na);
@@ -148,7 +162,7 @@ int agent_list_processes(int limit, char **out) {
         }
         arr[n++] = e;
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     if (n > 1) qsort(arr, (size_t)n, sizeof *arr, cmp_proc);
     int shown = n < limit ? n : limit;
     PBuf b = {0};
@@ -167,17 +181,21 @@ int agent_list_processes(int limit, char **out) {
 }
 
 static int read_comm(long pid, char *out, size_t cap) {
-    char path[64], line[256];
+    char path[64];
     out[0] = 0;
     if (snprintf(path, sizeof path, "/proc/%ld/comm", pid) >= (int)sizeof path)
         return -1;
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
-    if (fgets(line, sizeof line, f)) {
-        trim_tail(line);
-        clean_comm(line, out, cap);
-    }
-    fclose(f);
+    char *buf = NULL;
+    size_t len = 0;
+    char rerr[128] = "";
+    if (kl_file_read_all(path, 255, 0, &buf, &len, rerr,
+                         sizeof rerr) != 0)
+        return -1;
+    if (memchr(buf, 0, len)) { free(buf); return -1; }
+    buf[len] = 0;
+    trim_tail(buf);
+    clean_comm(buf, out, cap);
+    free(buf);
     return out[0] ? 0 : -1;
 }
 
@@ -188,7 +206,7 @@ int agent_kill_process(long pid, const char *signal_name, char **out, char **err
         if (err) *err = strdup("kill_process needs a pid greater than 1");
         return -1;
     }
-    if (pid == (long)getpid()) {
+    if (pid == kl_process_id()) {
         if (err) *err = strdup("refusing to kill the assistant process itself");
         return -1;
     }
