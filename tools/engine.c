@@ -23,14 +23,10 @@
 #include "net_util.h"
 #include "config.h"
 #include "model_dir.h"
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -38,17 +34,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 static KeplerConfig g_kc;
-static int g_srv = -1;
+static KlSocket g_srv = KL_SOCKET_INVALID;
 static volatile sig_atomic_t g_done;
 
 // g_ctl_mtx serialises model lifecycle (load/unload/idle stop). The status
@@ -185,17 +179,16 @@ static void bprintf(char *b, size_t cap, size_t *n, const char *fmt, ...) {
     }
 }
 
-static int send_all(int fd, const char *p, size_t n) {
+static int send_all(KlSocket fd, const char *p, size_t n) {
     while (n) {
-        ssize_t w = write(fd, p, n);
-        if (w < 0) { if (errno == EINTR) continue; return -1; }
-        if (!w) return -1;
+        long w = kl_socket_write(fd, p, n, NULL, 0);
+        if (w <= 0) return -1;
         p += w; n -= (size_t)w;
     }
     return 0;
 }
 
-static int http_reply(int fd, int code, const char *status, const char *body) {
+static int http_reply(KlSocket fd, int code, const char *status, const char *body) {
     char head[256];
     int n = snprintf(head, sizeof head,
         "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
@@ -223,43 +216,39 @@ static void jstr(char *dst, size_t cap, const char *s) {
     snprintf(dst, cap, "\"%s\"", e);
 }
 
-static void reply_error_json(int fd, int code, const char *status, const char *msg) {
+static void reply_error_json(KlSocket fd, int code, const char *status, const char *msg) {
     char e[1200], b[1400];
     json_esc(e, sizeof e, msg);
     snprintf(b, sizeof b, "{\"error\":\"%s\"}\n", e);
     http_reply(fd, code, status, b);
 }
 
-static int wait_readable(int fd, long long deadline) {
+static int wait_readable(KlSocket fd, long long deadline) {
     for (;;) {
         long long left = deadline - (long long)now_ms();
         if (left <= 0) return 0;
-        struct pollfd p = { fd, POLLIN, 0 };
+        KlSocketPoll p = { fd, KL_SOCKET_POLL_READ, 0 };
         int wait = left > 1000 ? 1000 : (int)left;
-        int pr = poll(&p, 1, wait);
-        if (pr < 0) {
-            if (errno == EINTR) {
-                if (g_done) return -1;
-                continue;
-            }
-            return -1;
-        }
+        int pr = kl_socket_poll(&p, 1, wait, NULL, 0);
+        if (pr < 0) return -1;
         if (pr == 0) {
             if (g_done) return -1;
             continue;
         }
-        if (p.revents & POLLNVAL) return -1;
-        if (p.revents & (POLLIN | POLLHUP | POLLERR)) return 1;
+        if (p.revents & KL_SOCKET_POLL_ERR) {
+            if (p.revents & KL_SOCKET_POLL_READ) return 1;
+            return -1;
+        }
+        if (p.revents & (KL_SOCKET_POLL_READ | KL_SOCKET_POLL_HUP)) return 1;
     }
 }
 
-static int read_header(int fd, char *buf, int cap) {
+static int read_header(KlSocket fd, char *buf, int cap) {
     int n = 0;
     long long deadline = (long long)now_ms() + 30 * 1000;
     while (n < cap - 1) {
         if (wait_readable(fd, deadline) <= 0) return -1;
-        ssize_t r;
-        do { r = read(fd, buf + n, 1); } while (r < 0 && errno == EINTR && !g_done);
+        long r = kl_socket_read(fd, buf + n, 1, NULL, 0);
         if (r <= 0) return -1;
         n++;
         if (n >= 4 && !memcmp(buf + n - 4, "\r\n\r\n", 4)) { buf[n] = 0; return n; }
@@ -308,7 +297,7 @@ static long content_length(const char *head) {
     return atol(v);
 }
 
-static int read_body(int fd, char **out, size_t *outlen, long len) {
+static int read_body(KlSocket fd, char **out, size_t *outlen, long len) {
     if (len <= 0) { *out = NULL; *outlen = 0; return 0; }
     if (len > (64 << 20)) return -1;
     char *b = malloc((size_t)len + 1);
@@ -317,13 +306,8 @@ static int read_body(int fd, char **out, size_t *outlen, long len) {
     long long deadline = (long long)now_ms() + 120 * 1000;
     while (got < (size_t)len) {
         if (wait_readable(fd, deadline) <= 0) { free(b); return -1; }
-        ssize_t r = read(fd, b + got, (size_t)len - got);
-        if (r < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            free(b);
-            return -1;
-        }
-        if (r == 0) { free(b); return -1; }
+        long r = kl_socket_read(fd, b + got, (size_t)len - got, NULL, 0);
+        if (r <= 0) { free(b); return -1; }
         got += (size_t)r;
     }
     b[len] = 0;
@@ -331,14 +315,10 @@ static int read_body(int fd, char **out, size_t *outlen, long len) {
     return 0;
 }
 
-static int connect_local(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    struct sockaddr_in a; memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons((unsigned short)port);
-    if (connect(fd, (struct sockaddr *)&a, sizeof a)) { close(fd); return -1; }
+static KlSocket connect_local(int port) {
+    KlSocket fd = KL_SOCKET_INVALID;
+    if (kl_socket_tcp_connect(&fd, "127.0.0.1", port, 2000, NULL, 0) != 0)
+        return KL_SOCKET_INVALID;
     return fd;
 }
 
@@ -671,9 +651,9 @@ static int evict_oldest_idle(void) {
 }
 
 static int child_ready(int port) {
-    int fd = connect_local(port);
-    if (fd < 0) return 0;
-    close(fd);
+    KlSocket fd = connect_local(port);
+    if (fd == KL_SOCKET_INVALID) return 0;
+    kl_socket_close(fd);
     return 1;
 }
 
@@ -992,42 +972,48 @@ static void set_expire_for(const char *path, int have_ka, long ka) {
 
 // --------------------------------------------------------------- proxying
 
-static int proxy(int cfd, int method, const char *target, const char *body,
+static int proxy(KlSocket cfd, int method, const char *target, const char *body,
                  size_t blen, int bport) {
-    int bfd = connect_local(bport);
-    if (bfd < 0) return http_reply(cfd, 502, "Bad Gateway", "{\"error\":\"backend down\"}\n");
+    KlSocket bfd = connect_local(bport);
+    if (bfd == KL_SOCKET_INVALID)
+        return http_reply(cfd, 502, "Bad Gateway", "{\"error\":\"backend down\"}\n");
     char head[4096];
     int n = snprintf(head, sizeof head,
         "%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
         "Content-Length: %zu\r\nConnection: close\r\n\r\n",
         method ? "POST" : "GET", target, blen);
     if (send_all(bfd, head, (size_t)n) || (blen && send_all(bfd, body, blen))) {
-        close(bfd);
+        kl_socket_close(bfd);
         return http_reply(cfd, 502, "Bad Gateway", "{\"error\":\"backend write failed\"}\n");
     }
 
     int rc = 0;
     char buf[16384];
     for (;;) {
-        struct pollfd p[2] = { { bfd, POLLIN, 0 }, { cfd, POLLIN, 0 } };
-        int pr = poll(p, 2, 500);
-        if (pr < 0) { if (errno == EINTR) { if (g_done) { rc = -1; break; } continue; } rc = -1; break; }
+        KlSocketPoll p[2] = {
+            { bfd, KL_SOCKET_POLL_READ, 0 },
+            { cfd, KL_SOCKET_POLL_READ, 0 },
+        };
+        int pr = kl_socket_poll(p, 2, 500, NULL, 0);
+        if (pr < 0) { rc = -1; break; }
         if (g_done) { rc = -1; break; }
-        if (p[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-            ssize_t r = read(bfd, buf, sizeof buf);
-            if (r < 0) { if (errno == EINTR) continue; rc = -1; break; }
-            if (!r) break;
+        if (p[0].revents & (KL_SOCKET_POLL_READ | KL_SOCKET_POLL_HUP |
+                            KL_SOCKET_POLL_ERR)) {
+            long r = kl_socket_read(bfd, buf, sizeof buf, NULL, 0);
+            if (r <= 0) { if (r < 0) rc = -1; break; }
             if (send_all(cfd, buf, (size_t)r)) { rc = -1; break; }
         }
-        if (p[1].revents & (POLLHUP | POLLERR)) { /* client gone */ rc = -1; break; }
+        if (p[1].revents & (KL_SOCKET_POLL_HUP | KL_SOCKET_POLL_ERR)) {
+            rc = -1; break;
+        }
     }
-    close(bfd);
+    kl_socket_close(bfd);
     return rc;
 }
 
 // --------------------------------------------------------------- control API
 
-static void tags_json(int fd) {
+static void tags_json(KlSocket fd) {
     pthread_mutex_lock(&g_models_mtx);
     scan_models();
     size_t cap = 256 + (size_t)g_nent * 512, n = 0;
@@ -1050,7 +1036,7 @@ static void tags_json(int fd) {
     free(b);
 }
 
-static void ps_json(int fd) {
+static void ps_json(KlSocket fd) {
     ResRow rows[ENG_MAX_MODELS];
     int nr = res_snapshot(rows, ENG_MAX_MODELS);
     size_t cap = 512 + (size_t)ENG_MAX_MODELS * 1600, n = 0;
@@ -1081,7 +1067,7 @@ static void ps_json(int fd) {
     free(b);
 }
 
-static void status_json(int fd) {
+static void status_json(KlSocket fd) {
     EngSnap s;
     snap_get(&s);
     const char *st = s.state == ENG_LOADING ? "loading" :
@@ -1155,7 +1141,7 @@ static void status_json(int fd) {
 }
 
 // POST /api/kepler/load — load a model now (switching from the current one).
-static void handle_kepler_load(int c, const char *body, size_t blen) {
+static void handle_kepler_load(KlSocket c, const char *body, size_t blen) {
     char want[512] = "", resolved[1024] = "";
     if (!json_model(body, blen, want, sizeof want)) {
         reply_error_json(c, 400, "Bad Request", "model is required");
@@ -1200,7 +1186,7 @@ static void handle_kepler_load(int c, const char *body, size_t blen) {
 
 // POST /api/kepler/unload — drop one resident model (or all when no model is
 // named) but keep the engine up.
-static void handle_kepler_unload(int c, const char *body, size_t blen) {
+static void handle_kepler_unload(KlSocket c, const char *body, size_t blen) {
     char want[512] = "", resolved[1024] = "";
     if (json_model(body, blen, want, sizeof want) &&
         resolve_model(want, resolved, sizeof resolved)) {
@@ -1269,7 +1255,7 @@ static void handle_kepler_unload(int c, const char *body, size_t blen) {
 }
 
 // POST /api/kepler/default — switch what an empty model field resolves to.
-static void handle_kepler_default(int c, const char *body, size_t blen) {
+static void handle_kepler_default(KlSocket c, const char *body, size_t blen) {
     char want[512] = "", resolved[1024] = "";
     if (!json_model(body, blen, want, sizeof want)) {
         reply_error_json(c, 400, "Bad Request", "model is required");
@@ -1305,7 +1291,7 @@ static void write_registry(void) {
 
 // --------------------------------------------------------------- compat API
 
-static void props_json(int fd) {
+static void props_json(KlSocket fd) {
     EngSnap s;
     snap_get(&s);
     const char *path = NULL;
@@ -1342,7 +1328,7 @@ static void backend_stop_all(void) {
 
 // Resolve and load the model for one proxied request, then stream the reply.
 // Caller has already parsed the request body.
-static void proxy_with_model(int c, int method, const char *target,
+static void proxy_with_model(KlSocket c, int method, const char *target,
                              const char *body, size_t blen, const char *want,
                              int update_keepalive) {
     char resolved[1024] = "";
@@ -1371,21 +1357,24 @@ static void proxy_with_model(int c, int method, const char *target,
 
 // --------------------------------------------------------------- clients
 
-typedef struct { int fd; } ClientArg;
+typedef struct { KlSocket fd; } ClientArg;
 
 static void *client_thread(void *arg) {
     ClientArg *ca = arg;
-    int c = ca->fd;
+    KlSocket c = ca->fd;
     free(ca);
     ku_sock_timeouts(c);
 
     char head[8192], target[1024];
-    if (read_header(c, head, sizeof head) < 0) { close(c); return NULL; }
+    if (read_header(c, head, sizeof head) < 0) { kl_socket_close(c); return NULL; }
     int method;
-    if (parse_req_line(head, &method, target, sizeof target) < 0) { close(c); return NULL; }
+    if (parse_req_line(head, &method, target, sizeof target) < 0) {
+        kl_socket_close(c);
+        return NULL;
+    }
     long cl = content_length(head);
     char *body = NULL; size_t blen = 0;
-    if (read_body(c, &body, &blen, cl) < 0) { close(c); return NULL; }
+    if (read_body(c, &body, &blen, cl) < 0) { kl_socket_close(c); return NULL; }
 
     char *q = strchr(target, '?');
     char path[1024];
@@ -1449,23 +1438,18 @@ static void *client_thread(void *arg) {
         http_reply(c, 404, "Not Found", "{\"error\":\"not found\"}\n");
     }
     free(body);
-    close(c);
+    kl_socket_close(c);
     return NULL;
 }
 
 // --------------------------------------------------------------- main
 
-static int listen_on(const char *host, int port) {
-    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (s < 0) return -1;
-    int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in a; memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_port = htons((unsigned short)port);
-    if (!strcmp(host, "0.0.0.0")) a.sin_addr.s_addr = htonl(INADDR_ANY);
-    else a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) { close(s); return -1; }
+static KlSocket listen_on(const char *host, int port) {
+    const char *bindhost = (host && !strcmp(host, "0.0.0.0"))
+                               ? "0.0.0.0" : "127.0.0.1";
+    KlSocket s = KL_SOCKET_INVALID;
+    if (kl_socket_tcp_listen(&s, bindhost, port, 16, NULL, NULL, 0) != 0)
+        return KL_SOCKET_INVALID;
     return s;
 }
 
@@ -1614,7 +1598,10 @@ int main(int argc, char **argv) {
     signal(SIGTERM, handle_signal);
 
     g_srv = listen_on(g_host, g_kc.port);
-    if (g_srv < 0) { fprintf(stderr, "engine: cannot listen on %s:%d\n", g_host, g_kc.port); return 1; }
+    if (g_srv == KL_SOCKET_INVALID) {
+        fprintf(stderr, "engine: cannot listen on %s:%d\n", g_host, g_kc.port);
+        return 1;
+    }
     write_registry();
     fprintf(stderr, "engine: listening on %s:%d, model dir %s, idle %ds, workers %d, max models %d\n",
             g_host, g_kc.port, g_kc.model_dir, g_idle, g_want_workers, g_max_models);
@@ -1626,22 +1613,21 @@ int main(int argc, char **argv) {
     }
 
     while (!g_done) {
-        struct pollfd pfd = { g_srv, POLLIN, 0 };
-        int pr = poll(&pfd, 1, 500);
-        if (pr < 0 && errno != EINTR) break;
+        KlSocketPoll pfd = { g_srv, KL_SOCKET_POLL_READ, 0 };
+        int pr = kl_socket_poll(&pfd, 1, 500, NULL, 0);
+        if (pr < 0) break;
         if (g_done) break;
         if (pr == 0) { try_idle_unload(); continue; }
-        if (!(pfd.revents & POLLIN)) continue;
-        int c = accept(g_srv, NULL, NULL);
-        if (c < 0) continue;
-        fcntl(c, F_SETFD, FD_CLOEXEC);
+        if (!(pfd.revents & KL_SOCKET_POLL_READ)) continue;
+        KlSocket c = KL_SOCKET_INVALID;
+        if (kl_socket_accept(g_srv, &c, NULL, 0) != 0) continue;
         ClientArg *ca = malloc(sizeof *ca);
-        if (!ca) { close(c); continue; }
+        if (!ca) { kl_socket_close(c); continue; }
         ca->fd = c;
         pthread_t th;
         if (pthread_create(&th, NULL, client_thread, ca)) {
             free(ca);
-            close(c);
+            kl_socket_close(c);
             continue;
         }
         pthread_detach(th);
@@ -1649,7 +1635,7 @@ int main(int argc, char **argv) {
 
     sd_notify_send("STOPPING=1", NULL, 0);
     if (g_reg[0]) unlink(g_reg);
-    close(g_srv);
+    kl_socket_close(g_srv);
     __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_ctl_mtx);
     backend_stop_all();
