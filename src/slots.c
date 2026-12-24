@@ -9,13 +9,11 @@
 #include "kl_util.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -32,12 +30,19 @@ int slot_dir(char *out, size_t cap) {
         int n = snprintf(out, cap, "%s/kepler/slots", cache);
         return n > 0 && (size_t)n < cap ? 0 : -1;
     }
-    const char *home = getenv("HOME");
-    if (home && *home) {
+    char home[SLOT_PATH_MAX];
+    if (kl_platform_home_dir(home, sizeof home) == 0) {
         int n = snprintf(out, cap, "%s/.cache/kepler/slots", home);
         return n > 0 && (size_t)n < cap ? 0 : -1;
     }
-    int n = snprintf(out, cap, "/tmp/kepler-%ld/slots", (long)getuid());
+    char tmp[SLOT_PATH_MAX];
+    if (kl_platform_tmp_dir(tmp, sizeof tmp) != 0) snprintf(tmp, sizeof tmp, "/tmp");
+#if defined(_WIN32)
+    long uid = 0;
+#else
+    long uid = (long)getuid();
+#endif
+    int n = snprintf(out, cap, "%s/kepler-%ld/slots", tmp, uid);
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
 
@@ -142,8 +147,7 @@ int slot_register(Slot *s, char *err, size_t errcap) {
         return -1;
     }
     kl_mkdir_p(dir);
-    struct stat st;
-    if (stat(dir, &st) || !S_ISDIR(st.st_mode)) {
+    if (!kl_file_directory(dir)) {
         if (err) snprintf(err, errcap, "slot: cannot create %s", dir);
         return -1;
     }
@@ -151,7 +155,7 @@ int slot_register(Slot *s, char *err, size_t errcap) {
     char mod[16];
     clean_tag(s->modality[0] ? s->modality : "slot", mod, sizeof mod);
     snprintf(s->modality, sizeof s->modality, "%s", mod);
-    s->pid = (int)getpid();
+    s->pid = (int)kl_process_id();
     s->proc_start = proc_start_of(s->pid);
     s->started_ms = kl_real_ms();
     int n = __sync_fetch_and_add(&seq, 1);
@@ -185,12 +189,12 @@ int slot_register(Slot *s, char *err, size_t errcap) {
     if (fflush(f) || ferror(f)) bad = 1;
     if (fclose(f)) bad = 1;
     if (bad) {
-        unlink(tmp);
+        kl_file_remove(tmp, NULL, 0);
         if (err) snprintf(err, errcap, "slot: cannot write %s", tmp);
         return -1;
     }
-    if (rename(tmp, path)) {
-        unlink(tmp);
+    if (kl_file_rename(tmp, path)) {
+        kl_file_remove(tmp, NULL, 0);
         if (err) snprintf(err, errcap, "slot: cannot publish %s: %s", path, strerror(errno));
         return -1;
     }
@@ -201,7 +205,7 @@ void slot_unregister(const char *id) {
     if (!id || !*id) return;
     char dir[SLOT_PATH_MAX], path[SLOT_PATH_MAX + 32];
     if (slot_dir(dir, sizeof dir) || slot_path_of(dir, id, path, sizeof path)) return;
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
 }
 
 int slot_list(Slot *out, int max, int clean, char *err, size_t errcap) {
@@ -212,32 +216,38 @@ int slot_list(Slot *out, int max, int clean, char *err, size_t errcap) {
         if (err) snprintf(err, errcap, "slot: no state directory");
         return -1;
     }
-    DIR *d = opendir(dir);
-    if (!d) {
-        if (errno == ENOENT) return 0;
+    if (!kl_file_directory(dir)) {
+        if (!kl_file_exists(dir)) return 0;
         if (err) snprintf(err, errcap, "slot: %s: %s", dir, strerror(errno));
         return -1;
     }
+    KlDirList list;
+    char lerr[256] = "";
+    if (kl_dir_list(dir, ".slot", 0, &list, lerr, sizeof lerr) != 0) {
+        if (err) snprintf(err, errcap, "slot: %s: %s", dir,
+                          lerr[0] ? lerr : strerror(errno));
+        return -1;
+    }
     int n = 0;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        size_t l = strlen(e->d_name);
-        if (l <= 5 || strcmp(e->d_name + l - 5, ".slot")) continue;
+    for (size_t i = 0; i < list.count; i++) {
+        const char *name = list.names[i];
+        size_t l = strlen(name);
+        if (l <= 5 || strcmp(name + l - 5, ".slot")) continue;
         char path[SLOT_PATH_MAX + 64];
-        snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+        snprintf(path, sizeof path, "%s/%s", dir, name);
         Slot s;
         if (slot_read(path, &s)) {
-            if (clean) unlink(path);       // unreadable: not a slot we can trust
+            if (clean) kl_file_remove(path, NULL, 0); // unreadable: not a slot we can trust
             continue;
         }
         if (clean && !slot_alive(&s)) {
-            unlink(path);
+            kl_file_remove(path, NULL, 0);
             continue;
         }
         if (out && n < max) out[n] = s;
         n++;
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     return n > max ? max : n;
 }
 
@@ -258,22 +268,22 @@ long long slot_rss_mb(int pid) {
 
 long long slot_file_mb(const char *path) {
     if (!path || !*path) return 0;
-    struct stat st;
-    if (stat(path, &st)) return 0;
-    if (S_ISREG(st.st_mode))
-        return (long long)((st.st_size + (1 << 20) - 1) >> 20);
-    if (!S_ISDIR(st.st_mode)) return 0;
-    DIR *d = opendir(path);
-    if (!d) return 0;
+    KlFileInfo fi;
+    if (kl_file_info(path, &fi) != 0) return 0;
+    if (fi.regular)
+        return (long long)((fi.size + (1 << 20) - 1) >> 20);
+    if (!fi.directory) return 0;
+    KlDirList list;
+    if (kl_dir_list(path, NULL, 0, &list, NULL, 0) != 0) return 0;
     unsigned long long bytes = 0;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (e->d_name[0] == '.') continue;
+    for (size_t i = 0; i < list.count; i++) {
+        const char *name = list.names[i];
+        if (name[0] == '.') continue;
         char p[SLOT_PATH_MAX];
-        if (snprintf(p, sizeof p, "%s/%s", path, e->d_name) >= (int)sizeof p) continue;
-        struct stat fs;
-        if (!stat(p, &fs) && S_ISREG(fs.st_mode)) bytes += (unsigned long long)fs.st_size;
+        if (snprintf(p, sizeof p, "%s/%s", path, name) >= (int)sizeof p) continue;
+        KlFileInfo fs;
+        if (kl_file_info(p, &fs) == 0 && fs.regular) bytes += fs.size;
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     return (long long)((bytes + (1 << 20) - 1) >> 20);
 }
