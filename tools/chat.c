@@ -33,17 +33,6 @@
 #include <string.h>
 #include <limits.h>
 #include <time.h>
-#include <unistd.h>
-#include <signal.h>
-#include <errno.h>
-#include <termios.h>
-#include <poll.h>
-#include <dirent.h>
-#include <sys/ioctl.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <fcntl.h>
-#include <pthread.h>
 
 static void usage(const char *a0) {
     fprintf(stderr,
@@ -132,7 +121,7 @@ static int voice_prompt_path(char *out, size_t cap) {
 
 static int voice_prompt_seen(void) {
     char path[1024];
-    return voice_prompt_path(path, sizeof path) == 0 && access(path, F_OK) == 0;
+    return voice_prompt_path(path, sizeof path) == 0 && kl_file_exists(path);
 }
 
 static void voice_prompt_mark(void) {
@@ -142,13 +131,7 @@ static void voice_prompt_mark(void) {
     snprintf(dir, sizeof dir, "%s", path);
     char *slash = strrchr(dir, '/');
     if (slash) *slash = 0;
-    for (char *q = dir + 1; *q; q++) {
-        if (*q != '/') continue;
-        *q = 0;
-        mkdir(dir, 0755);
-        *q = '/';
-    }
-    mkdir(dir, 0755);
+    kl_dir_create_p(dir, 0755, NULL, 0);
     FILE *f = fopen(path, "wb");
     if (f) fclose(f);
 }
@@ -426,15 +409,15 @@ int main(int argc, char **argv) {
     if (!daemon_mode) {
         char cp[1024] = "";
         int have_cfg = 0;
-        if (chatc_user_path(cp, sizeof cp) == 0 && access(cp, F_OK) == 0)
+        if (chatc_user_path(cp, sizeof cp) == 0 && kl_file_exists(cp))
             have_cfg = 1;
-        if (!have_cfg && chatc_sys_path(cp, sizeof cp) == 0 && access(cp, F_OK) == 0)
+        if (!have_cfg && chatc_sys_path(cp, sizeof cp) == 0 && kl_file_exists(cp))
             have_cfg = 1;
         if (!have_cfg && !settings_only && !want_json && !want_quiet &&
-            isatty(STDOUT_FILENO)) {
+            kl_term_is_tty(KL_STDIO_OUT)) {
             int have_asr = asr_default_model() != NULL;
             int have_tts = tts_default_model() != NULL;
-            int can_offer = isatty(STDIN_FILENO) && !prompt && !mic_on &&
+            int can_offer = kl_term_is_tty(KL_STDIO_IN) && !prompt && !mic_on &&
                             !image_path && !n_attach && !asr_list && !asr_pull;
             if (can_offer && (!have_asr || !have_tts) && !voice_prompt_seen()) {
                 int ru = !strcmp(c.cfg.lang, "ru");
@@ -540,8 +523,8 @@ int main(int argc, char **argv) {
     if (!daemon_mode && !hands_free_cli && c.cfg.hands_free) {
         int can_hf = !prompt && !mic_on && !image_path && !n_attach &&
                      !want_json && !want_quiet &&
-                     !settings_only && isatty(STDIN_FILENO) &&
-                     isatty(STDOUT_FILENO);
+                     !settings_only && kl_term_is_tty(KL_STDIO_IN) &&
+                     kl_term_is_tty(KL_STDIO_OUT);
         if (!can_hf) c.cfg.hands_free = 0;
     }
     if (c.cfg.hands_free && (mic_on || prompt || image_path || n_attach > 0)) {
@@ -553,7 +536,7 @@ int main(int argc, char **argv) {
     int interactive = daemon_mode ? 0
                     : (session_worker ? 0
                     : (c.cfg.hands_free ? 1
-                    : (mic_on ? 0 : (repl_forced || (!prompt && isatty(fileno(stdin)))))));
+                    : (mic_on ? 0 : (repl_forced || (!prompt && kl_term_is_tty(KL_STDIO_IN))))));
     if (c.session_journal[0] && (interactive || session_worker)) {
         fprintf(stderr, "chat: --session-journal works only with a headless prompt\n");
         return 1;
@@ -564,7 +547,7 @@ int main(int argc, char **argv) {
     // keyboard and settings stay live while the microphone listens.
     int async_tui = interactive && !session_worker && !mic_on &&
                     !image_path && !want_json && !want_quiet &&
-                    isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+                    kl_term_is_tty(KL_STDIO_IN) && kl_term_is_tty(KL_STDIO_OUT);
     c.kc = kc;
     c.ctx = ctx;
     c.async_tui = async_tui;
@@ -730,7 +713,7 @@ int main(int argc, char **argv) {
             if (!text) return 1;
             // Anything piped on stdin while -p is given is extra context:
             // a file, a diff, a log. Keep the question last.
-            if (prompt && !isatty(fileno(stdin))) {
+            if (prompt && !kl_term_is_tty(KL_STDIO_IN)) {
                 char *extra = read_all_stdin();
                 char *merged = oneshot_prepend(extra, text);
                 if (merged) { free(text); text = merged; }

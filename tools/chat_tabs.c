@@ -11,14 +11,10 @@
 #include "config.h"
 #include "session_log.h"
 #include "session_tabs.h"
-#include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 static Chat *g_tabs_chat;
 
@@ -60,8 +56,7 @@ void chat_tabs_prestart(Chat *c) {
     // in order with the saved active tab selected.
     int pruned = 0;
     for (int i = 0; i < c->tabs->n; ) {
-        struct stat st;
-        if (stat(c->tabs->tab[i].path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (!kl_file_regular(c->tabs->tab[i].path)) {
             session_tabs_close(c->tabs, i);
             pruned = 1;
             continue;
@@ -382,8 +377,7 @@ int chat_tabs_resume(Chat *c, const char *arg) {
                  trc("no session", "нет сессии"), arg, trc("lists", "показывает"));
         return 0;
     }
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (!kl_file_regular(path)) {
         chat_log("[resume: %s %s]\n", trc("cannot open", "не удалось открыть"), path);
         return 0;
     }

@@ -11,13 +11,11 @@
 #include "config.h"
 #include "kl_util.h"
 #include "remote.h"
-#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 typedef struct ChatAsync {
     pthread_mutex_t mtx;
@@ -125,14 +123,14 @@ static void queue_save(Chat *c) {
     char path[PATH_MAX + 16];
     queue_path(c, path, sizeof path);
     if (!path[0]) return;
-    if (a->qn == 0) { remove(path); return; }
+    if (a->qn == 0) { kl_file_remove(path, NULL, 0); return; }
     char tmp[PATH_MAX + 24];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     for (int i = 0; i < a->qn; i++) q_escape(f, a->q[i]);
-    if (fclose(f) == 0) rename(tmp, path);
-    else remove(tmp);
+    if (fclose(f) == 0) kl_file_rename(tmp, path);
+    else kl_file_remove(tmp, NULL, 0);
 }
 
 static void queue_load(Chat *c) {

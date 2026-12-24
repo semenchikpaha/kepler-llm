@@ -17,7 +17,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 // Status lines follow the configured interface language, like the rest of
 // chat's chrome. Commands and environment variables stay English.
@@ -830,7 +829,7 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
     const char *dir = getenv("XDG_RUNTIME_DIR");
     if (!dir || !*dir) dir = "/tmp";
     char wav[PATH_MAX];
-    snprintf(wav, sizeof wav, "%s/kepler-voice-%d.wav", dir, (int)getpid());
+    snprintf(wav, sizeof wav, "%s/kepler-voice-%d.wav", dir, (int)kl_process_id());
     if (audio_write_wav(wav, clip.pcm, clip.n, 16000)) {
         chat_log(ru ? "[voice: не удалось сохранить запись: %s]\n"
                     : "[voice: cannot save recording: %s]\n", audio_error());
@@ -840,7 +839,7 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
     }
     audio_clip_free(&clip);
     char *text = chat_voice_transcribe(wav, cfg);
-    unlink(wav);
+    kl_file_remove(wav, NULL, 0);
     return text;
 }
 

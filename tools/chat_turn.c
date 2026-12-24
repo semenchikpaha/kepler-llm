@@ -12,9 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <limits.h>
-#include <signal.h>
 #include <time.h>
 
 #ifndef KEPLER_VERSION
@@ -848,7 +846,7 @@ static void repl_idle_hook(void) {
 static int repl_tabs_ui(const Chat *c) {
     if (!c || !c->cfg.log) return 0;
     if (c->async_tui) return 1;
-    return c->cfg.hands_free && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+    return c->cfg.hands_free && kl_term_is_tty(KL_STDIO_IN) && kl_term_is_tty(KL_STDIO_OUT);
 }
 
 void repl(Chat *c) {

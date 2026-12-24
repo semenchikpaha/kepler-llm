@@ -8,9 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <limits.h>
-#include <signal.h>
 
 static void mode_bind(Chat *c) {
     free(c->tools_owned);
@@ -63,7 +61,7 @@ static void mcp_start(Chat *c) {
     if (c->mcp || !c->cfg.mcp) return;
     char path[1024];
     char *err = NULL;
-    if (mcp_config_path(path, sizeof path) == 0 && access(path, F_OK) == 0)
+    if (mcp_config_path(path, sizeof path) == 0 && kl_file_exists(path))
         c->mcp = mcp_open(path, &err);
     if (err) { chat_log("[mcp: %s]\n", err); free(err); }
 }
@@ -89,11 +87,11 @@ static void mcp_status(Chat *c) {
     char path[1024];
     int have = mcp_config_path(path, sizeof path) == 0;
     if (have)
-        chat_log("[mcp: %s%s]\n", path, access(path, F_OK) == 0 ? "" : " (missing)");
+        chat_log("[mcp: %s%s]\n", path, kl_file_exists(path) ? "" : " (missing)");
     if (!c->cfg.mcp)
         chat_log("[mcp: %s]\n", trc("disabled", "выключен"));
     if (!c->mcp) {
-        if (c->cfg.mcp && have && access(path, F_OK) == 0) {
+        if (c->cfg.mcp && have && kl_file_exists(path)) {
             /* the file exists but has no usable servers */
             chat_log("[mcp: %s]\n", trc("no servers started", "серверы не запущены"));
         } else if (c->cfg.mcp && mcp_have_program("engram")) {
@@ -137,7 +135,7 @@ static void mcp_list_tools(Chat *c) {
 void mcp_offer(Chat *c) {
     if (!c->cfg.mcp || c->mcp || !mcp_have_program("engram")) return;
     char path[1024];
-    if (mcp_config_path(path, sizeof path) || access(path, F_OK) == 0) return;
+    if (mcp_config_path(path, sizeof path) || kl_file_exists(path)) return;
     chat_log("[mcp: %s]\n",
              trc("engram is installed; `/mcp add engram` enables its tools "
                  "(off by default)",

@@ -13,10 +13,6 @@
 #include <string.h>
 #include <time.h>
 #include <limits.h>
-#include <unistd.h>
-#include <errno.h>
-#include <dirent.h>
-#include <sys/stat.h>
 
 #ifndef KEPLER_VERSION
 #define KEPLER_VERSION "0.5.0"
@@ -99,7 +95,7 @@ void history_open(Chat *c) {
     // was given instead of creating a fresh one.
     int is_new = 1;
     if (c->initial_journal[0]) {
-        is_new = access(c->initial_journal, F_OK) != 0;
+        is_new = !kl_file_exists(c->initial_journal);
         c->log = slog_open_path(c->initial_journal);
     }
     if (!c->log) { c->log = slog_open(NULL); is_new = 1; }
@@ -119,7 +115,7 @@ void history_open(Chat *c) {
 void history_open_journal(Chat *c, const char *path) {
     if (!c || c->log || !path || !*path) return;
     chat_lock();
-    int is_new = access(path, F_OK) != 0;
+    int is_new = !kl_file_exists(path);
     c->log = slog_open_path_create(path);
     if (c->log) {
         c->paged = 0;
