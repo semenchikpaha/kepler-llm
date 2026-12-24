@@ -380,6 +380,12 @@ const char *kl_dl_suffix(void);
 void *kl_file_lock(const char *path, int exclusive, int nonblock,
                    char *err, size_t cap);
 void kl_file_unlock(void *lock);
+// Underlying descriptor of a held lock (POSIX) or -1 where locks cannot be
+// inherited by a child (Windows). `kl_file_lock_adopt` wraps a descriptor
+// already inherited with its lock held; unlocking releases and closes it.
+// Both are used when a detached worker takes over a journal lock.
+int  kl_file_lock_fd(const void *lock);
+void *kl_file_lock_adopt(int fd);
 
 // ---- atomic file replacement ----------------------------------------------
 // Writes a sibling temporary file, flushes/fsyncs it and renames it over

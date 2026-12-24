@@ -504,6 +504,30 @@ void kl_file_unlock(void *lock) {
 #endif
 }
 
+int kl_file_lock_fd(const void *lock) {
+#if defined(_WIN32)
+    (void)lock;
+    return -1;
+#else
+    if (!lock) return -1;
+    const int *tok = lock;
+    return *tok;
+#endif
+}
+
+void *kl_file_lock_adopt(int fd) {
+#if defined(_WIN32)
+    (void)fd;
+    return NULL;
+#else
+    if (fd < 0 || fcntl(fd, F_GETFD) < 0) return NULL;
+    int *tok = malloc(sizeof *tok);
+    if (!tok) return NULL;
+    *tok = fd;
+    return tok;
+#endif
+}
+
 int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
                          char *err, size_t cap) {
     if (err && cap) err[0] = 0;
