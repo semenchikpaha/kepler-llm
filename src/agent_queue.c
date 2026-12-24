@@ -18,7 +18,6 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
@@ -27,10 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
-#include <unistd.h>
 
 #define Q_MAX_TASKS      AGENT_QUEUE_MAX_TASKS
 #define Q_MAX_ARGS       AGENT_QUEUE_MAX_ARGS
@@ -342,13 +338,12 @@ static char *make_child_journal(long long id, long long now) {
     char dir[PATH_MAX];
     if (slog_default_dir(dir, sizeof dir) != 0) return NULL;
     char path[Q_MAX_JOURNAL + 1];
-    struct stat st;
     snprintf(path, sizeof path, "%s/task-%lld.jsonl", dir, id);
-    if (stat(path, &st) == 0) {
+    if (kl_file_exists(path)) {
         snprintf(path, sizeof path, "%s/task-%lld-%lld.jsonl", dir, id, now);
-        if (stat(path, &st) == 0)
+        if (kl_file_exists(path))
             snprintf(path, sizeof path, "%s/task-%lld-%lld-%ld.jsonl", dir,
-                     id, now, (long)getpid());
+                     id, now, kl_process_id());
     }
     if (strlen(path) > Q_MAX_JOURNAL) return NULL;
     return strdup(path);
@@ -460,66 +455,45 @@ static int q_read_file(const char *dir, const char *name, size_t max,
     *out_len = 0;
     char *path = kl_asprintf("%s/%s", dir, name);
     if (!path) return q_err(err, "ERROR: out of memory.");
-    struct stat lst;
-    if (lstat(path, &lst) != 0) {
-        if (errno == ENOENT) { free(path); return 0; }
-        int e = errno;
-        free(path);
-        return q_err(err, "ERROR: cannot stat %s: %s.", label, strerror(e));
-    }
-    if (!S_ISREG(lst.st_mode)) {
+    KlFileInfo fi;
+    if (kl_file_info(path, &fi) != 0) {
+        if (!kl_file_exists_nofollow(path) && !kl_file_exists(path)) {
+            free(path);
+            return 0;
+        }
         free(path);
         return q_err(err, "ERROR: %s is not a regular file.", label);
     }
-    if (lst.st_size < 0 || (unsigned long long)lst.st_size > max) {
+    if (!fi.regular_nofollow) {
+        free(path);
+        return q_err(err, "ERROR: %s is not a regular file.", label);
+    }
+    if (fi.size > max) {
         free(path);
         return q_err(err, "ERROR: %s is too large (limit %zu MiB).",
                      label, max / (1024u * 1024u));
     }
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) {
-        int e = errno;
-        free(path);
-        return q_err(err, "ERROR: cannot open %s: %s.", label, strerror(e));
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        (unsigned long long)st.st_size > max) {
-        close(fd);
-        free(path);
-        return q_err(err, "ERROR: %s is invalid or too large.", label);
-    }
-    size_t size = (size_t)st.st_size;
-    char *buf = malloc(size + 1);
-    if (!buf) {
-        close(fd);
-        free(path);
-        return q_err(err, "ERROR: out of memory.");
-    }
-    size_t got = 0;
-    int rerr = 0;
-    while (got < size) {
-        ssize_t r = read(fd, buf + got, size - got);
-        if (r > 0) got += (size_t)r;
-        else if (r < 0 && errno == EINTR) continue;
-        else {
-            if (r < 0) rerr = errno;
-            break;
-        }
-    }
-    close(fd);
+    char rerr[256] = "";
+    size_t size = 0;
+    int rc = kl_file_read_all(path, max, 1, out, &size, rerr, sizeof rerr);
     free(path);
-    if (got != size) {
-        free(buf);
+    if (rc == -2) return 0;
+    if (rc != 0) {
+        if (strstr(rerr, "not a regular file"))
+            return q_err(err, "ERROR: %s is not a regular file.", label);
+        if (strstr(rerr, "too large"))
+            return q_err(err, "ERROR: %s is too large (limit %zu MiB).",
+                         label, max / (1024u * 1024u));
+        if (strstr(rerr, "out of memory"))
+            return q_err(err, "ERROR: out of memory.");
         return q_err(err, "ERROR: cannot read %s: %s.", label,
-                     strerror(rerr ? rerr : EIO));
+                     rerr[0] ? rerr : "I/O error");
     }
-    buf[size] = 0;
-    if (memchr(buf, 0, size)) {
-        free(buf);
+    if (memchr(*out, 0, size)) {
+        free(*out);
+        *out = NULL;
         return q_err(err, "ERROR: %s contains a NUL byte.", label);
     }
-    *out = buf;
     *out_len = size;
     return 0;
 }
@@ -527,46 +501,24 @@ static int q_read_file(const char *dir, const char *name, size_t max,
 static int q_write_file(const char *dir, const char *name,
                         const char *tmp_prefix, const char *label,
                         const char *data, size_t len, char **err) {
+    (void)tmp_prefix;
     if (q_mkdir_p(dir) != 0) {
         int e = errno;
         return q_err(err, "ERROR: cannot create queue directory: %s.",
                      strerror(e));
     }
     char *path = kl_asprintf("%s/%s", dir, name);
-    char *tmpl = kl_asprintf("%s/.%s-XXXXXX", dir, tmp_prefix);
-    if (!path || !tmpl) {
-        free(path); free(tmpl);
-        return q_err(err, "ERROR: out of memory.");
-    }
-    int fd = mkstemp(tmpl);
-    if (fd < 0) {
-        int e = errno;
-        free(path); free(tmpl);
-        return q_err(err, "ERROR: cannot create temporary %s: %s.", label,
-                     strerror(e));
-    }
-    int bad = 0, werr = 0;
-    if (fchmod(fd, 0600) != 0) {
-        bad = 1;
-        werr = errno;
-    }
-    if (!bad && len && kl_write_all(fd, data, len) != 0) {
-        bad = 1;
-        werr = errno;
-    }
-    if (close(fd) != 0) {
-        if (!bad) werr = errno;
-        bad = 1;
-    }
-    if (bad || rename(tmpl, path) != 0) {
-        if (!bad) werr = errno;
-        unlink(tmpl);
-        free(path); free(tmpl);
-        return q_err(err, "ERROR: cannot write %s: %s.", label,
-                     strerror(werr ? werr : EIO));
-    }
+    if (!path) return q_err(err, "ERROR: out of memory.");
+    char werr[256] = "";
+    int rc = kl_write_file_atomic_bytes(path, data, len, 0600, werr,
+                                        sizeof werr);
     free(path);
-    free(tmpl);
+    if (rc != 0) {
+        if (strstr(werr, "out of memory"))
+            return q_err(err, "ERROR: out of memory.");
+        return q_err(err, "ERROR: cannot write %s: %s.", label,
+                     werr[0] ? werr : "I/O error");
+    }
     return 0;
 }
 
