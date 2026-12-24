@@ -13,8 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 // ---- frontend stubs --------------------------------------------------------
 // All test sources share one binary, so every frontend symbol is renamed to

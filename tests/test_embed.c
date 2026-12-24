@@ -10,7 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <unistd.h>
 
 static double cosine(const float *a, const float *b, int n, double *na, double *nb) {
     double dot = 0, aa = 0, bb = 0;

@@ -14,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <unistd.h>
 
 static const struct { const char *tensor; qfmt_t fmt; const char *file; } CASES[] = {
     { "blk.0.ffn_gate.weight",      QF_Q4K, "gemv_q4k" },

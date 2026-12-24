@@ -14,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <unistd.h>
 
 static int compare(const float *a, const float *b, int n, double *cos_out) {
     double dot = 0, na = 0, nb = 0;

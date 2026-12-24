@@ -16,7 +16,6 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
-#include <unistd.h>
 #include <sys/stat.h>
 
 static int compare(const float *a, const float *b, int n, double *cos_out) {

@@ -23,7 +23,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <unistd.h>
 
 static double cos2(const float *a, const float *b, int n) {
     double d = 0, na = 0, nb = 0;

@@ -23,7 +23,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <unistd.h>
 
 static double cosine(const float *a, const float *b, int n, int *ta, int *tb) {
     double dot = 0, na = 0, nb = 0;
