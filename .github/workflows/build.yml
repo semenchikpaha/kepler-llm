@@ -76,3 +76,14 @@ jobs:
         run: make mingw-build
       - name: MinGW test suite link
         run: make mingw-test-build
+      - name: Install Wine
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends wine64
+      - name: MinGW test suite smoke (Wine)
+        run: |
+          export WINEDEBUG=-all
+          export WINEPREFIX="$RUNNER_TEMP/wine"
+          WINE="$(command -v wine64 || command -v wine)"
+          "$WINE" build/mingw/tests/testsuite.exe --list >/dev/null
+          "$WINE" build/mingw/tests/testsuite.exe test_isa
