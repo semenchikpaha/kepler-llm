@@ -181,6 +181,23 @@ int main(void) {
                   kl_temp_file_create("tag", ".tmp", NULL, 0, terr,
                                       sizeof terr) == -1,
                   "temp-file seam rejects invalid arguments");
+            char tdir[768] = "", tdir2[768] = "";
+            int drc = kl_temp_dir_create("kepler-test-dir", tdir,
+                                         sizeof tdir, terr, sizeof terr);
+            check(drc == 0 && tdir[0] && kl_file_directory(tdir) &&
+                  kl_temp_dir_create("kepler-test-dir", tdir2,
+                                     sizeof tdir2, terr, sizeof terr) == 0 &&
+                  strcmp(tdir, tdir2) != 0,
+                  "temp-dir seam creates distinct private directories");
+            check(kl_dir_remove(tdir, terr, sizeof terr) == 0 &&
+                  kl_dir_remove(tdir, terr, sizeof terr) == 0 &&
+                  !kl_file_exists(tdir) &&
+                  kl_dir_remove("", terr, sizeof terr) == -1,
+                  "directory removal seam removes empty dirs idempotently");
+            if (tdir2[0]) kl_dir_remove(tdir2, NULL, 0);
+            check(kl_temp_dir_create("", tdir, sizeof tdir, terr,
+                                     sizeof terr) == -1 && terr[0],
+                  "temp-dir seam rejects empty tags");
         }
     }
     check(kl_process_exists(kl_process_id()) == 1,

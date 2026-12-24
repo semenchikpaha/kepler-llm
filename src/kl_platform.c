@@ -1522,6 +1522,57 @@ int kl_temp_file_create(const char *tag, const char *suffix,
     return -1;
 }
 
+int kl_temp_dir_create(const char *tag, char *path, size_t path_cap,
+                       char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!tag || !*tag || !path || path_cap < 2) {
+        if (err && err_cap) snprintf(err, err_cap, "%s", "invalid temp-dir argument");
+        return -1;
+    }
+    char dir[PATH_MAX];
+    if (kl_platform_tmp_dir(dir, sizeof dir) != 0) {
+        if (err && err_cap) snprintf(err, err_cap, "%s", "no temp directory");
+        return -1;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        unsigned char rnd[12];
+        if (kl_random_bytes(rnd, sizeof rnd) != 0) {
+            if (err && err_cap) snprintf(err, err_cap, "%s", "random bytes failed");
+            return -1;
+        }
+        static const char hex[] = "0123456789abcdef";
+        char token[sizeof rnd * 2 + 1];
+        for (size_t i = 0; i < sizeof rnd; i++) {
+            token[i * 2] = hex[rnd[i] >> 4];
+            token[i * 2 + 1] = hex[rnd[i] & 15];
+        }
+        token[sizeof rnd * 2] = 0;
+        int n = snprintf(path, path_cap, "%s/%s-%s", dir, tag, token);
+        if (n < 0 || (size_t)n >= path_cap) {
+            if (err && err_cap) snprintf(err, err_cap, "%s", "temp path too long");
+            return -1;
+        }
+#if defined(_WIN32)
+        if (CreateDirectoryA(path, NULL)) return 0;
+        DWORD e = GetLastError();
+        if (e != ERROR_ALREADY_EXISTS) {
+            if (err && err_cap) snprintf(err, err_cap, "mkdir %s failed: %lu",
+                                         path, (unsigned long)e);
+            return -1;
+        }
+#else
+        if (mkdir(path, 0700) == 0) return 0;
+        if (errno != EEXIST) {
+            if (err && err_cap) snprintf(err, err_cap, "mkdir %s failed: %s",
+                                         path, strerror(errno));
+            return -1;
+        }
+#endif
+    }
+    if (err && err_cap) snprintf(err, err_cap, "%s", "temp directory name collision");
+    return -1;
+}
+
 int kl_file_truncate(const char *path, unsigned long long size) {
     if (!path || !*path) return -1;
 #if defined(_WIN32)
@@ -4940,6 +4991,28 @@ void kl_process_result_free(KlProcessResult *res) {
 
 static int dir_name_cmp(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+int kl_dir_remove(const char *path, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path) {
+        if (err && cap) snprintf(err, cap, "%s", "empty directory path");
+        return -1;
+    }
+#if defined(_WIN32)
+    if (RemoveDirectoryA(path)) return 0;
+    DWORD e = GetLastError();
+    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
+    if (err && cap) snprintf(err, cap, "remove %s failed: %lu", path,
+                             (unsigned long)e);
+    return -1;
+#else
+    if (rmdir(path) == 0) return 0;
+    if (errno == ENOENT) return 0;
+    if (err && cap) snprintf(err, cap, "remove %s failed: %s", path,
+                             strerror(errno));
+    return -1;
+#endif
 }
 
 int kl_dir_list(const char *path, const char *suffix, int regular_only,

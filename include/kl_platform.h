@@ -177,12 +177,19 @@ int  kl_file_truncate(const char *path, unsigned long long size);
 int  kl_temp_file_create(const char *tag, const char *suffix,
                          char *path, size_t path_cap,
                          char *err, size_t err_cap);
+// Create a new uniquely named private directory under the platform temp
+// directory. `tag` is the stable basename prefix. Fills `path` on success.
+int  kl_temp_dir_create(const char *tag, char *path, size_t path_cap,
+                        char *err, size_t err_cap);
 
 // Create `path` and any missing parents (mkdir -p). `mode` is the POSIX mode
 // (e.g. 0755 or 0700); it is ignored on Windows. Returns 0 on success or -1
 // with a concrete reason in err (also when a component exists but is not a
 // directory).
 int kl_dir_create_p(const char *path, int mode, char *err, size_t cap);
+// Remove an empty directory (non-recursive). Returns 0 when removed or
+// already missing, -1 with a concrete reason on failure.
+int kl_dir_remove(const char *path, char *err, size_t cap);
 
 // ---- directory listing ----------------------------------------------------
 // List entry names of `path`, optionally filtered by a required suffix (e.g.
