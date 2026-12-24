@@ -1102,6 +1102,59 @@ int kl_socket_shutdown_write(KlSocket s) {
     return shutdown((SOCKET)s, SD_SEND) == 0 ? 0 : -1;
 }
 
+long kl_socket_drain(KlSocket s, size_t max_bytes) {
+    if (s == KL_SOCKET_INVALID) return -1;
+    char tmp[512];
+    size_t total = 0;
+    while (total < max_bytes) {
+        u_long avail = 0;
+        if (ioctlsocket((SOCKET)s, FIONREAD, &avail) != 0) return -1;
+        if (!avail) break;
+        size_t want = max_bytes - total;
+        if (want > sizeof tmp) want = sizeof tmp;
+        if (want > avail) want = avail;
+        int r = recv((SOCKET)s, tmp, (int)want, 0);
+        if (r > 0) { total += (size_t)r; continue; }
+        if (r == 0) break;
+        int e = WSAGetLastError();
+        if (e == WSAEINTR) continue;
+        if (e == WSAEWOULDBLOCK) break;
+        return -1;
+    }
+    return (long)total;
+}
+
+int kl_socket_peer_closed(KlSocket s, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket endpoint");
+        return -1;
+    }
+    for (;;) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET((SOCKET)s, &rfds);
+        struct timeval tv = { 0, 0 };
+        int sel = select(0, &rfds, NULL, NULL, &tv);
+        if (sel < 0) {
+            int e = WSAGetLastError();
+            if (e == WSAEINTR) continue;
+            if (err && cap) snprintf(err, cap, "socket peek select failed: %d", e);
+            return -1;
+        }
+        if (sel == 0) return 0;
+        char c = 0;
+        int r = recv((SOCKET)s, &c, 1, MSG_PEEK);
+        if (r > 0) return 0;
+        if (r == 0) return 1;
+        int e = WSAGetLastError();
+        if (e == WSAEINTR) continue;
+        if (e == WSAEWOULDBLOCK) return 0;
+        if (err && cap) snprintf(err, cap, "socket peek failed: %d", e);
+        return -1;
+    }
+}
+
 int kl_socket_set_timeouts(KlSocket s, int recv_ms, int send_ms,
                            char *err, size_t cap) {
     if (err && cap) err[0] = 0;
@@ -1525,6 +1578,42 @@ int kl_socket_shutdown(KlSocket s) {
 int kl_socket_shutdown_write(KlSocket s) {
     if (s == KL_SOCKET_INVALID) return -1;
     return shutdown((int)s, SHUT_WR) == 0 ? 0 : -1;
+}
+
+long kl_socket_drain(KlSocket s, size_t max_bytes) {
+    if (s == KL_SOCKET_INVALID) return -1;
+    char tmp[512];
+    size_t total = 0;
+    while (total < max_bytes) {
+        size_t want = max_bytes - total;
+        if (want > sizeof tmp) want = sizeof tmp;
+        ssize_t r = recv((int)s, tmp, want, MSG_DONTWAIT);
+        if (r > 0) { total += (size_t)r; continue; }
+        if (r == 0) break;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        return -1;
+    }
+    return (long)total;
+}
+
+int kl_socket_peer_closed(KlSocket s, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (s == KL_SOCKET_INVALID) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid socket endpoint");
+        return -1;
+    }
+    for (;;) {
+        char c = 0;
+        ssize_t r = recv((int)s, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (r > 0) return 0;
+        if (r == 0) return 1;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        if (err && cap) snprintf(err, cap, "socket peek failed: %s",
+                                 strerror(errno));
+        return -1;
+    }
 }
 
 int kl_socket_set_timeouts(KlSocket s, int recv_ms, int send_ms,

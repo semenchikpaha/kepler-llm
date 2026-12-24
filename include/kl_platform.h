@@ -317,6 +317,14 @@ int  kl_socket_shutdown(KlSocket s);
 // Half-close the sending direction (POSIX SHUT_WR / Windows SD_SEND) while
 // keeping the receive side usable for a final response.
 int  kl_socket_shutdown_write(KlSocket s);
+// Discard up to max_bytes of immediately readable data without blocking.
+// Returns the discarded byte count (0 when nothing is queued or the peer has
+// closed) or -1 on a transport error. Used to drain a rejected request before
+// close so the peer can still read the response.
+long kl_socket_drain(KlSocket s, size_t max_bytes);
+// Non-blocking EOF probe: 1 when the peer closed its sending side, 0 while it
+// is open or nothing is queued, -1 on a transport error.
+int  kl_socket_peer_closed(KlSocket s, char *err, size_t cap);
 // Bound blocking reads/writes on a stream endpoint; timeout_ms <= 0 clears
 // the bound (wait forever). Returns 0 or -1 with a concrete reason in err.
 int  kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap);

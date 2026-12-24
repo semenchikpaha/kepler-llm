@@ -987,9 +987,21 @@ int main(void) {
             check(kl_socket_read(sp[1], wbuf, sizeof wbuf, serr, sizeof serr) == 4 &&
                   !memcmp(wbuf, "wake", 4),
                   "local socket pair read receives the wake byte");
+            check(kl_socket_peer_closed(sp[1], serr, sizeof serr) == 0,
+                  "socket peer probe reports an open endpoint");
+            check(kl_socket_write(sp[0], "drain", 5, serr, sizeof serr) == 5 &&
+                  kl_socket_drain(sp[1], 16) == 5,
+                  "socket drain discards queued bytes without blocking");
+            check(kl_socket_drain(sp[1], 16) == 0,
+                  "socket drain returns zero when nothing is queued");
             kl_socket_close(sp[0]);
+            check(kl_socket_peer_closed(sp[1], serr, sizeof serr) == 1,
+                  "socket peer probe detects a closed peer");
             kl_socket_close(sp[1]);
         }
+        check(kl_socket_drain(KL_SOCKET_INVALID, 1) == -1 &&
+              kl_socket_peer_closed(KL_SOCKET_INVALID, NULL, 0) == -1,
+              "socket drain/probe reject an invalid endpoint");
         serr[0] = 0;
         check(kl_socket_pair_local(NULL, serr, sizeof serr) == -1 && serr[0],
               "local socket pair rejects a missing output");
