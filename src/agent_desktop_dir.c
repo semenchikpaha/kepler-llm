@@ -1,9 +1,9 @@
 // agent_desktop_dir.c — XDG desktop directory lookup shared by tools and policy.
 #include "agent_tools.h"
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -54,8 +54,7 @@ int agent_desktop_dir(char *out, size_t cap) {
     snprintf(b, sizeof b, "%s/Рабочий стол", home);
     cands[0] = a; cands[1] = b;
     for (int i = 0; i < 2; i++) {
-        struct stat st;
-        if (stat(cands[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (kl_file_directory(cands[i])) {
             snprintf(out, cap, "%s", cands[i]);
             return 0;
         }
