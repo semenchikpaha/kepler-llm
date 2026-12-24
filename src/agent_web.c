@@ -15,21 +15,17 @@
 #include "clocksub.h"
 #include "kl_util.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <netdb.h>
-#include <netinet/in.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
@@ -271,8 +267,9 @@ static int web_parse_url(const char *in, WebUrl *u, char **err) {
                 return -1;
             }
         }
+        int fam = 0;
         unsigned char tmp[16];
-        if (inet_pton(AF_INET6, host, tmp) != 1) {
+        if (kl_ip_parse(host, &fam, tmp) != 0 || fam != KL_ADDR_IPV6) {
             if (err) *err = strdup("ERROR: fetch_url: invalid IPv6 address in URL.");
             return -1;
         }
@@ -362,15 +359,12 @@ static int web_parse_url(const char *in, WebUrl *u, char **err) {
 
 static int host_literal_ip(const char *host, char *txt, size_t cap, int *out_family) {
     unsigned char buf[16];
-    if (inet_pton(AF_INET, host, buf) == 1) {
-        if (inet_ntop(AF_INET, buf, txt, (socklen_t)cap)) *out_family = AF_INET;
-        return ipv4_is_public(buf) ? 1 : 0;
-    }
-    if (inet_pton(AF_INET6, host, buf) == 1) {
-        if (inet_ntop(AF_INET6, buf, txt, (socklen_t)cap)) *out_family = AF_INET6;
-        return ipv6_is_public(buf) ? 1 : 0;
-    }
-    return -1;
+    int fam = 0;
+    if (kl_ip_parse(host, &fam, buf) != 0) return -1;
+    if (kl_ip_format(fam, buf, txt, cap) != 0) return -1;
+    if (out_family) *out_family = fam;
+    if (fam == KL_ADDR_IPV4) return ipv4_is_public(buf) ? 1 : 0;
+    return ipv6_is_public(buf) ? 1 : 0;
 }
 
 // Resolve a URL host and pin a public numeric address for curl. Every address
@@ -411,39 +405,29 @@ static int web_resolve_host(WebUrl *u, char **err) {
         return 0;
     }
 
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo *res = NULL;
-    int g = getaddrinfo(h, NULL, &hints, &res);
-    if (g != 0) {
-        if (err) *err = kl_asprintf("ERROR: fetch_url cannot resolve host \"%s\": %s", h, gai_strerror(g));
+    KlHostAddr addrs[64];
+    int naddrs = 0;
+    char rerr[256] = "";
+    if (kl_host_resolve(h, addrs, 64, &naddrs, rerr, sizeof rerr) != 0) {
+        if (err) *err = kl_asprintf("ERROR: fetch_url cannot resolve host \"%s\": %s",
+                                    h, rerr[0] ? rerr : "resolve failed");
         return -1;
     }
     int bad = 0, found4 = 0, found6 = 0;
     char ip4[64] = "", ip6[64] = "";
-    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-        if (ai->ai_family == AF_INET && ai->ai_addrlen >= sizeof(struct sockaddr_in)) {
-            const struct sockaddr_in *sin = (const struct sockaddr_in *)ai->ai_addr;
-            unsigned char b[4];
-            memcpy(b, &sin->sin_addr.s_addr, 4);
-            if (!ipv4_is_public(b)) bad = 1;
-            else if (!found4) {
-                inet_ntop(AF_INET, b, ip4, sizeof ip4);
+    for (int i = 0; i < naddrs; i++) {
+        if (addrs[i].family == KL_ADDR_IPV4) {
+            if (!ipv4_is_public(addrs[i].bytes)) bad = 1;
+            else if (!found4 &&
+                     kl_ip_format(KL_ADDR_IPV4, addrs[i].bytes, ip4, sizeof ip4) == 0)
                 found4 = 1;
-            }
-        } else if (ai->ai_family == AF_INET6 && ai->ai_addrlen >= sizeof(struct sockaddr_in6)) {
-            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ai->ai_addr;
-            const unsigned char *b = sin6->sin6_addr.s6_addr;
-            if (!ipv6_is_public(b)) bad = 1;
-            else if (!found6) {
-                inet_ntop(AF_INET6, b, ip6, sizeof ip6);
+        } else if (addrs[i].family == KL_ADDR_IPV6) {
+            if (!ipv6_is_public(addrs[i].bytes)) bad = 1;
+            else if (!found6 &&
+                     kl_ip_format(KL_ADDR_IPV6, addrs[i].bytes, ip6, sizeof ip6) == 0)
                 found6 = 1;
-            }
         }
     }
-    freeaddrinfo(res);
     if (bad) {
         if (err) *err = kl_asprintf("ERROR: fetch_url blocked host \"%s\": resolves to a private/local address.", h);
         return -1;
