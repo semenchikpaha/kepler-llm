@@ -6,13 +6,10 @@
 #include "kl_util.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 struct SessionLog {
     FILE *fp;            // append handle, NULL after a write failure or close
@@ -63,19 +60,22 @@ int slog_meta_write(const char *journal, const char *model, int ctx,
                     const char *version) {
     char *p = meta_path_for(journal);
     if (!p) return -1;
-    // 0600 from the first byte: the model path can name a private checkpoint.
-    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    free(p);
-    if (fd < 0) return -1;
-    FILE *f = fdopen(fd, "w");
-    if (!f) { close(fd); return -1; }
     char vm[PATH_MAX], vv[sizeof ((SlogMeta*)0)->version];
     snprintf(vm, sizeof vm, "%s", model ? model : "");
     snprintf(vv, sizeof vv, "%s", version ? version : "");
     for (char *q = vm; *q; q++) if (*q == '\n' || *q == '\r') *q = ' ';
     for (char *q = vv; *q; q++) if (*q == '\n' || *q == '\r') *q = ' ';
-    fprintf(f, "version=%s\nmodel=%s\nctx=%d\n", vv, vm, ctx);
-    return fclose(f) == 0 ? 0 : -1;
+    KlBuf b = {0};
+    if (kl_buf_addf(&b, "version=%s\nmodel=%s\nctx=%d\n", vv, vm, ctx) != 0) {
+        kl_buf_free(&b);
+        free(p);
+        return -1;
+    }
+    // 0600 from the first byte: the model path can name a private checkpoint.
+    int rc = kl_write_file_atomic_bytes(p, b.p, b.n, 0600, NULL, 0);
+    kl_buf_free(&b);
+    free(p);
+    return rc;
 }
 
 int slog_default_dir(char *out, size_t cap) {
@@ -90,8 +90,8 @@ int slog_default_dir(char *out, size_t cap) {
         if (snprintf(out, cap, "%s/kepler/sessions", xdg) >= (int)cap) return -1;
         return 0;
     }
-    const char *home = getenv("HOME");
-    if (!home || !*home) return -1;
+    char home[PATH_MAX];
+    if (kl_platform_home_dir(home, sizeof home) != 0) return -1;
     if (snprintf(out, cap, "%s/.local/share/kepler/sessions", home) >= (int)cap)
         return -1;
     return 0;
@@ -105,16 +105,7 @@ static const char *default_dir(void) {
 // mkdir -p with private permissions; every component is attempted and an
 // existing one is fine, so the data dir's parents do not have to exist yet.
 static int make_dirs(const char *dir) {
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof tmp, "%s", dir);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
-        *p = '/';
-    }
-    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
-    return 0;
+    return kl_dir_create_p(dir, 0700, NULL, 0);
 }
 
 SessionLog *slog_open(const char *dir) {
@@ -133,10 +124,14 @@ SessionLog *slog_open(const char *dir) {
 
     l->path = strdup(path);
     if (!l->path) { free(l); return NULL; }
-    int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0600);
-    if (fd < 0) { free(l->path); free(l); return NULL; }
-    l->fp = fdopen(fd, "a");
-    if (!l->fp) { close(fd); unlink(path); free(l->path); free(l); return NULL; }
+    char oerr[128] = "";
+    l->fp = kl_file_open_append(path, 0600, 1, oerr, sizeof oerr);
+    if (!l->fp) {
+        kl_file_remove(path, NULL, 0);
+        free(l->path);
+        free(l);
+        return NULL;
+    }
     if (ftello(l->fp) < 0) l->broken = 1;
     return l;
 }
@@ -203,20 +198,21 @@ SessionLog *slog_open_path(const char *path) {
         return NULL;
     }
     fclose(rf);
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) { free(off); return NULL; }
-    if ((off_t)st.st_size > complete && truncate(path, complete) != 0) {
+    KlFileInfo fi;
+    if (kl_file_info(path, &fi) != 0 || !fi.regular) { free(off); return NULL; }
+    if (fi.size > (unsigned long long)complete &&
+        kl_file_truncate(path, (unsigned long long)complete) != 0) {
         free(off);
         return NULL;
     }
-    int fd = open(path, O_WRONLY | O_APPEND);
-    if (fd < 0) { free(off); return NULL; }
     SessionLog *l = calloc(1, sizeof *l);
-    if (!l) { close(fd); free(off); return NULL; }
+    if (!l) { free(off); return NULL; }
     l->path = strdup(path);
-    l->fp = l->path ? fdopen(fd, "a") : NULL;
+    char oerr[128] = "";
+    l->fp = l->path ? kl_file_open_append(path, 0600, 0, oerr, sizeof oerr)
+                    : NULL;
     if (!l->fp) {
-        if (l->path) { close(fd); free(l->path); } else close(fd);
+        free(l->path);
         free(off);
         free(l);
         return NULL;
@@ -242,11 +238,10 @@ SessionLog *slog_open_path_create(const char *path) {
         dir[n] = 0;
         if (make_dirs(dir) != 0) return NULL;
     }
-    if (access(path, F_OK) != 0) {
-        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
-        if (fd < 0) return NULL;
-        close(fd);
-    }
+    char oerr[128] = "";
+    FILE *create = kl_file_open_append(path, 0600, 1, oerr, sizeof oerr);
+    if (!create) return NULL;
+    fclose(create);
     return slog_open_path(path);
 }
 
@@ -284,10 +279,10 @@ int slog_append_path(const char *path, const char *role, const char *text) {
         kl_json_quote(&b, text) != 0 ||
         kl_buf_addf(&b, ",\"ts\":%lld}\n", (long long)time(NULL)) != 0)
         goto done;
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
-    if (fd < 0) goto done;
-    if (kl_write_all(fd, b.p, b.n) == 0) rc = 0;
-    if (close(fd) != 0) rc = -1;
+    char oerr[128] = "";
+    FILE *af = kl_file_open_append(path, 0600, 1, oerr, sizeof oerr);
+    if (!af) goto done;
+    if (fwrite(b.p, 1, b.n, af) == b.n && fclose(af) == 0) rc = 0;
 done:
     kl_buf_free(&b);
     return rc;
