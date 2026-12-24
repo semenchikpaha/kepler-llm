@@ -348,6 +348,26 @@ int  kl_socket_set_timeouts(KlSocket s, int recv_ms, int send_ms,
                             char *err, size_t cap);
 void kl_socket_close(KlSocket s);
 
+// ---- terminal / stdio -----------------------------------------------------
+// Minimal terminal primitives for the interactive chat UI. The seam hides
+// termios/poll on POSIX and console modes on Windows so the frontend does not
+// include platform headers. raw_enter fails (0) when stdin/stdout is not a TTY
+// or raw mode cannot be set; raw_leave restores the saved mode.
+#define KL_STDIO_IN  0
+#define KL_STDIO_OUT 1
+int  kl_term_is_tty(int which);
+int  kl_term_raw_enter(char *err, size_t cap);
+void kl_term_raw_leave(void);
+// Query terminal size; fills cols/rows (0 when unknown) and returns 0 on
+// success, -1 when no terminal size is available.
+int  kl_term_size(int *cols, int *rows);
+// Wait for stdin readiness: 1 readable, 0 timeout, -2 interrupted, -1 error.
+int  kl_stdin_poll(int timeout_ms);
+// Read stdin: >0 bytes, 0 EOF, -1 error (with *interrupted set on EINTR).
+long kl_stdin_read(void *buf, size_t n, int *interrupted);
+// Write all bytes to stdout; returns total bytes written or -1 on error.
+long kl_stdout_write(const void *buf, size_t n);
+
 // ---- network addresses ----------------------------------------------------
 // IP literals and hostname resolution without exposing POSIX socket types.
 // Families are KL_ADDR_IPV4 / KL_ADDR_IPV6; bytes are network byte order.

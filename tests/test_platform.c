@@ -261,6 +261,22 @@ int main(void) {
     check(kl_platform_tmp_dir(NULL, 0) == -1 && kl_platform_self_exe(NULL, 0) == -1,
           "bad temp/exe arguments are rejected");
 
+    // Terminal seam: non-TTY safety and argument validation.
+    {
+        int tty_in = kl_term_is_tty(KL_STDIO_IN);
+        int tty_out = kl_term_is_tty(KL_STDIO_OUT);
+        check((tty_in == 0 || tty_in == 1) && (tty_out == 0 || tty_out == 1),
+              "terminal seam reports TTY state as boolean");
+        kl_term_raw_leave();
+        int cols = -1, rows = -1;
+        int sz = kl_term_size(&cols, &rows);
+        check((sz == 0 || sz == -1) && cols >= 0 && rows >= 0,
+              "terminal seam size query fills non-negative dimensions");
+        check(kl_stdout_write(NULL, 1) == -1 && kl_stdout_write("", 0) == 0 &&
+              kl_stdin_read(NULL, 1, NULL) == -1,
+              "terminal seam rejects invalid I/O arguments");
+    }
+
     // Address seam: literal parse/format and hostname resolution.
     {
         int fam = 0;

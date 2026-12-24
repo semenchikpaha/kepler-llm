@@ -28,9 +28,11 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <limits.h>
@@ -1818,6 +1820,169 @@ void kl_socket_close(KlSocket s) {
     if (s != KL_SOCKET_INVALID) close((int)s);
 }
 #endif
+
+// ---- terminal / stdio -----------------------------------------------------
+#if defined(_WIN32)
+static DWORD g_term_saved_mode;
+static int g_term_saved_valid;
+#else
+static struct termios g_term_saved;
+static int g_term_saved_valid;
+#endif
+
+int kl_term_is_tty(int which) {
+#if defined(_WIN32)
+    return _isatty(which == KL_STDIO_IN ? 0 : 1);
+#else
+    return isatty(which == KL_STDIO_IN ? STDIN_FILENO : STDOUT_FILENO);
+#endif
+}
+
+int kl_term_raw_enter(char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+#if defined(_WIN32)
+    if (!kl_term_is_tty(KL_STDIO_IN) || !kl_term_is_tty(KL_STDIO_OUT)) return 0;
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &g_term_saved_mode)) {
+        if (err && cap) snprintf(err, cap, "%s", "cannot read console mode");
+        return 0;
+    }
+    DWORD mode = g_term_saved_mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+    if (!SetConsoleMode(h, mode)) {
+        if (err && cap) snprintf(err, cap, "cannot set console mode: %lu",
+                                 (unsigned long)GetLastError());
+        return 0;
+    }
+    g_term_saved_valid = 1;
+    return 1;
+#else
+    if (!kl_term_is_tty(KL_STDIO_IN) || !kl_term_is_tty(KL_STDIO_OUT)) return 0;
+    if (tcgetattr(STDIN_FILENO, &g_term_saved) < 0) {
+        if (err && cap) snprintf(err, cap, "tcgetattr failed: %s", strerror(errno));
+        return 0;
+    }
+    struct termios t = g_term_saved;
+    t.c_lflag &= ~(ICANON | ECHO | IEXTEN);
+    t.c_iflag &= ~(IXON | ICRNL);
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &t) < 0) {
+        if (err && cap) snprintf(err, cap, "tcsetattr failed: %s", strerror(errno));
+        return 0;
+    }
+    g_term_saved_valid = 1;
+    return 1;
+#endif
+}
+
+void kl_term_raw_leave(void) {
+    if (!g_term_saved_valid) return;
+#if defined(_WIN32)
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (h != INVALID_HANDLE_VALUE) SetConsoleMode(h, g_term_saved_mode);
+#else
+    tcsetattr(STDIN_FILENO, TCSANOW, &g_term_saved);
+#endif
+    g_term_saved_valid = 0;
+}
+
+int kl_term_size(int *cols, int *rows) {
+    if (cols) *cols = 0;
+    if (rows) *rows = 0;
+#if defined(_WIN32)
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (h == INVALID_HANDLE_VALUE || !GetConsoleScreenBufferInfo(h, &info))
+        return -1;
+    if (cols) *cols = info.srWindow.Right - info.srWindow.Left + 1;
+    if (rows) *rows = info.srWindow.Bottom - info.srWindow.Top + 1;
+    return 0;
+#else
+    struct winsize ws;
+    memset(&ws, 0, sizeof ws);
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0) return -1;
+    if (cols) *cols = ws.ws_col;
+    if (rows) *rows = ws.ws_row;
+    return 0;
+#endif
+}
+
+int kl_stdin_poll(int timeout_ms) {
+#if defined(_WIN32)
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (!kl_term_is_tty(KL_STDIO_IN)) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) return -1;
+        if (avail > 0) return 1;
+        if (timeout_ms <= 0) return 0;
+        unsigned long long start = GetTickCount64();
+        while ((unsigned long long)timeout_ms > GetTickCount64() - start) {
+            Sleep(10);
+            if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) return -1;
+            if (avail > 0) return 1;
+        }
+        return 0;
+    }
+    DWORD ms = timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms;
+    DWORD w = WaitForSingleObject(h, ms);
+    if (w == WAIT_OBJECT_0) return 1;
+    if (w == WAIT_TIMEOUT) return 0;
+    return -1;
+#else
+    struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
+    int pr = poll(&p, 1, timeout_ms);
+    if (pr < 0) return errno == EINTR ? -2 : -1;
+    if (pr == 0) return 0;
+    return 1;
+#endif
+}
+
+long kl_stdin_read(void *buf, size_t n, int *interrupted) {
+    if (interrupted) *interrupted = 0;
+    if (!buf && n) return -1;
+#if defined(_WIN32)
+    unsigned int chunk = n > 0x7fffffffu ? 0x7fffffffu : (unsigned int)n;
+    int r = _read(0, buf, chunk);
+    if (r < 0) {
+        if (interrupted && errno == EINTR) *interrupted = 1;
+        return -1;
+    }
+    return (long)r;
+#else
+    for (;;) {
+        ssize_t r = read(STDIN_FILENO, buf, n);
+        if (r < 0 && errno == EINTR) {
+            if (interrupted) *interrupted = 1;
+            return -1;
+        }
+        return (long)r;
+    }
+#endif
+}
+
+long kl_stdout_write(const void *buf, size_t n) {
+    if (!buf && n) return -1;
+    const unsigned char *p = buf;
+    size_t off = 0;
+    while (off < n) {
+#if defined(_WIN32)
+        size_t chunk = n - off > 0x7fffffffu ? 0x7fffffffu : n - off;
+        int w = _write(1, p + off, (unsigned int)chunk);
+#else
+        ssize_t w = write(STDOUT_FILENO, p + off, n - off);
+#endif
+        if (w < 0) {
+#if !defined(_WIN32)
+            if (errno == EINTR) continue;
+#endif
+            return -1;
+        }
+        if (w == 0) return -1;
+        off += (size_t)w;
+    }
+    return (long)off;
+}
 
 // ---- network addresses ----------------------------------------------------
 
