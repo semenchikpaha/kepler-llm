@@ -4,9 +4,9 @@
 
 #include "session_search.h"
 #include "session_log.h"
+#include "kl_platform.h"
 #include "kl_util.h"
 
-#include <dirent.h>
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
@@ -14,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/stat.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -255,21 +254,20 @@ static int get_dir(const char *override, char *out, size_t cap) {
 }
 
 static int list_journals(const char *dir, PathList *pl) {
-    DIR *d = opendir(dir);
-    if (!d) return 0;
-    struct dirent *e;
+    KlDirList list;
+    if (kl_dir_list(dir, NULL, 0, &list, NULL, 0) != 0) return 0;
     int rc = 0;
-    while ((e = readdir(d))) {
-        if (!slog_is_journal_name(e->d_name)) continue;
+    for (size_t i = 0; i < list.count; i++) {
+        const char *name = list.names[i];
+        if (!slog_is_journal_name(name)) continue;
         char path[PATH_MAX];
-        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >=
+        if (snprintf(path, sizeof path, "%s/%s", dir, name) >=
             (int)sizeof path)
             continue;
-        struct stat st;
-        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (!kl_file_regular(path)) continue;
         if (pl_add(pl, path) != 0) { rc = -1; break; }
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     if (rc == 0 && pl->n > 1)
         qsort(pl->v, (size_t)pl->n, sizeof *pl->v, cmp_strp);
     return rc;
@@ -288,8 +286,8 @@ static int resolve_journal(const char *session, const char *current,
         char expanded[PATH_MAX];
         const char *use = session;
         if (session[0] == '~' && (session[1] == '/' || session[1] == 0)) {
-            const char *home = getenv("HOME");
-            if (!home || !*home)
+            char home[PATH_MAX];
+            if (kl_platform_home_dir(home, sizeof home) != 0)
                 return ss_err(err, "ERROR: HOME is unset; cannot expand ~.");
             if (snprintf(expanded, sizeof expanded, "%s%s", home,
                          session + 1) >= (int)sizeof expanded)
@@ -301,8 +299,7 @@ static int resolve_journal(const char *session, const char *current,
         if (!slog_is_journal_name(base))
             return ss_err(err, "ERROR: session journal must be a .jsonl "
                                "file: %s.", session);
-        struct stat st;
-        if (stat(use, &st) != 0 || !S_ISREG(st.st_mode))
+        if (!kl_file_regular(use))
             return ss_err(err, "ERROR: session journal not found: %s.",
                           session);
         if (snprintf(out, cap, "%s", use) >= (int)cap)
@@ -318,14 +315,12 @@ static int resolve_journal(const char *session, const char *current,
         return ss_err(err, "ERROR: session id is empty.");
     if (snprintf(out, cap, "%s/%s.jsonl", dir, id) >= (int)cap)
         return ss_err(err, "ERROR: session path is too long.");
-    struct stat st;
-    if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) return 0;
+    if (kl_file_regular(out)) return 0;
     // An explicit current journal may live outside the default directory.
     if (current && *current) {
         char cid[512];
         id_from_path(current, cid, sizeof cid);
-        if (!strcmp(cid, id) && stat(current, &st) == 0 &&
-            S_ISREG(st.st_mode)) {
+        if (!strcmp(cid, id) && kl_file_regular(current)) {
             if (snprintf(out, cap, "%s", current) >= (int)cap)
                 return ss_err(err, "ERROR: session path is too long.");
             return 0;
@@ -712,8 +707,7 @@ int session_search_run(const SessionSearchQuery *q_in,
                     inside = 1;
             }
             if (!inside) {
-                struct stat st;
-                if (stat(q.current, &st) == 0 && S_ISREG(st.st_mode)) {
+                if (kl_file_regular(q.current)) {
                     int dup = 0;
                     for (int i = 0; i < pl.n; i++)
                         if (!strcmp(pl.v[i], q.current)) dup = 1;
