@@ -79,11 +79,18 @@ jobs:
       - name: Install Wine
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends wine64
+          sudo apt-get install -y --no-install-recommends wine64 xvfb
       - name: MinGW test suite smoke (Wine)
         run: |
           export WINEDEBUG=-all
           export WINEPREFIX="$RUNNER_TEMP/wine"
-          WINE="$(command -v wine64 || command -v wine)"
-          "$WINE" build/mingw/tests/testsuite.exe --list >/dev/null
-          "$WINE" build/mingw/tests/testsuite.exe test_isa
+          export WINEDLLOVERRIDES="mscoree,mshtml="
+          # The wine64 package only ships the loader under /usr/lib/wine;
+          # there is no /usr/bin/wine64 wrapper without the "wine" package.
+          WINE=/usr/lib/wine/wine64
+          xvfb-run -a sh -c '
+            set -e
+            "$1" wineboot -u
+            "$1" build/mingw/tests/testsuite.exe --list >/dev/null
+            "$1" build/mingw/tests/testsuite.exe test_isa
+          ' sh "$WINE"
