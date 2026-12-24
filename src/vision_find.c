@@ -3,12 +3,11 @@
 #include "vision.h"
 #include "gguf.h"
 #include "pipelines.h"
+#include "kl_platform.h"
 
-#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -17,8 +16,8 @@
 static int peek_model_arch(const char *model_path, char *out, size_t cap) {
     if (out && cap) out[0] = 0;
     if (!model_path || !*model_path) return 0;
-    struct stat st;
-    if (stat(model_path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    KlFileInfo st;
+    if (kl_file_info(model_path, &st) != 0 || !st.regular) return 0;
     GgufFile g;
     if (gguf_open(&g, model_path)) return 0;
     const char *arch = gguf_str(&g, "general.architecture");
@@ -30,8 +29,8 @@ static int peek_model_arch(const char *model_path, char *out, size_t cap) {
 
 int vision_peek_model_dim(const char *model_path) {
     if (!model_path || !*model_path) return -1;
-    struct stat st;
-    if (stat(model_path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    KlFileInfo st;
+    if (kl_file_info(model_path, &st) != 0 || !st.regular) return -1;
     GgufFile g;
     if (gguf_open(&g, model_path)) return -1;
     int dim = -1;
@@ -95,75 +94,38 @@ static int is_mmproj_name(const char *name) {
 }
 
 static void collect_dir(const char *dir, StrList *out) {
-    DIR *d = opendir(dir);
-    if (!d) return;
-    char **names = NULL;
-    int n = 0, cap = 0;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (is_mmproj_name(e->d_name)) {
-            if (n == cap) {
-                int nc = cap ? cap * 2 : 8;
-                char **p = realloc(names, sizeof *p * (size_t)nc);
-                if (!p) break;
-                names = p; cap = nc;
-            }
-            names[n] = strdup(e->d_name);
-            if (names[n]) n++;
-        }
-    }
-    closedir(d);
-    if (n > 1) qsort(names, (size_t)n, sizeof *names, cmp_str);
-    for (int i = 0; i < n; i++) {
+    KlDirList list;
+    if (kl_dir_list(dir, NULL, 0, &list, NULL, 0) != 0) return;
+    for (size_t i = 0; i < list.count; i++) {
+        if (!is_mmproj_name(list.names[i])) continue;
         char full[PATH_MAX];
-        if (snprintf(full, sizeof full, "%s/%s", dir, names[i]) < (int)sizeof full)
+        if (snprintf(full, sizeof full, "%s/%s", dir, list.names[i]) <
+            (int)sizeof full)
             sl_add(out, full);
-        free(names[i]);
     }
-    free(names);
+    kl_dir_list_free(&list);
 }
 
 // Directories under `dir` (for models stored as ~/models/<name>/mmproj*.gguf).
 static void collect_subdirs(const char *dir, StrList *out) {
-    DIR *d = opendir(dir);
-    if (!d) return;
-    char **names = NULL;
-    int n = 0, cap = 0;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    KlDirList list;
+    if (kl_dir_list(dir, NULL, 0, &list, NULL, 0) != 0) return;
+    for (size_t i = 0; i < list.count; i++) {
+        const char *name = list.names[i];
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
         char full[PATH_MAX];
-        if (snprintf(full, sizeof full, "%s/%s", dir, e->d_name) >= (int)sizeof full)
+        if (snprintf(full, sizeof full, "%s/%s", dir, name) >= (int)sizeof full)
             continue;
-        struct stat st;
-        if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
-            if (n == cap) {
-                int nc = cap ? cap * 2 : 8;
-                char **p = realloc(names, sizeof *p * (size_t)nc);
-                if (!p) break;
-                names = p; cap = nc;
-            }
-            names[n] = strdup(e->d_name);
-            if (names[n]) n++;
-        }
+        if (!kl_file_directory(full)) continue;
+        // A manifest directory participates through its kepler.json; a
+        // plain VL folder participates through its mmproj*.gguf files.
+        char mf[PATH_MAX];
+        if (snprintf(mf, sizeof mf, "%s/kepler.json", full) < (int)sizeof mf &&
+            kl_file_regular(mf))
+            sl_add(out, full);
+        collect_dir(full, out);
     }
-    closedir(d);
-    if (n > 1) qsort(names, (size_t)n, sizeof *names, cmp_str);
-    for (int i = 0; i < n; i++) {
-        char full[PATH_MAX];
-        if (snprintf(full, sizeof full, "%s/%s", dir, names[i]) < (int)sizeof full) {
-            // A manifest directory participates through its kepler.json; a
-            // plain VL folder participates through its mmproj*.gguf files.
-            char mf[PATH_MAX];
-            if (snprintf(mf, sizeof mf, "%s/kepler.json", full) < (int)sizeof mf) {
-                struct stat st;
-                if (stat(mf, &st) == 0 && S_ISREG(st.st_mode)) sl_add(out, full);
-            }
-            collect_dir(full, out);
-        }
-        free(names[i]);
-    }
-    free(names);
+    kl_dir_list_free(&list);
 }
 
 // Find a likely matching LM file name in the model's directory (used only for
@@ -182,30 +144,28 @@ static void suggest_model(const char *model_path, int want_dim,
         memcpy(dir, model_path, n);
         dir[n] = 0;
     } else snprintf(dir, sizeof dir, ".");
-    DIR *d = opendir(dir);
-    if (!d) return;
+    KlDirList list;
+    if (kl_dir_list(dir, ".gguf", 0, &list, NULL, 0) != 0) return;
     char best[256] = "";
     int best_score = -1;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        size_t n = strlen(e->d_name);
-        if (n < 6 || strcmp(e->d_name + n - 5, ".gguf") != 0) continue;
-        if (strstr(e->d_name, "mmproj")) continue;
+    for (size_t i = 0; i < list.count; i++) {
+        const char *name = list.names[i];
+        if (strstr(name, "mmproj")) continue;
         char full[PATH_MAX];
-        if (snprintf(full, sizeof full, "%s/%s", dir, e->d_name) >= (int)sizeof full)
+        if (snprintf(full, sizeof full, "%s/%s", dir, name) >= (int)sizeof full)
             continue;
         if (vision_peek_model_dim(full) != want_dim) continue;
         int score = 0;
         // Same size token as the model whose file we are resolving is a good
         // signal; keep it simple: prefer names with "VL" or a shorter name.
-        if (strstr(e->d_name, "VL") || strstr(e->d_name, "vl")) score++;
+        if (strstr(name, "VL") || strstr(name, "vl")) score++;
         if (best_score < 0 || score > best_score ||
-            (score == best_score && strcmp(e->d_name, best) < 0)) {
+            (score == best_score && strcmp(name, best) < 0)) {
             best_score = score;
-            snprintf(best, sizeof best, "%s", e->d_name);
+            snprintf(best, sizeof best, "%s", name);
         }
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     if (best[0]) {
         char *dot = strrchr(best, '.');
         if (dot) *dot = 0;
@@ -227,8 +187,7 @@ int vision_find_for_model(const char *model_path, int model_dim,
 
     char dir[PATH_MAX];
     if (model_path && *model_path) {
-        struct stat st;
-        if (stat(model_path, &st) == 0 && S_ISDIR(st.st_mode))
+        if (kl_file_directory(model_path))
             snprintf(dir, sizeof dir, "%s", model_path);
         else {
             const char *slash = strrchr(model_path, '/');
