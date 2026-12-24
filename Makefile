@@ -126,7 +126,7 @@ TEST_PROGS := $(patsubst tests/%.c,tests/%,$(wildcard tests/test_*.c)) \
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
 
-.PHONY: all tests test-fast test kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test install-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx mingw-check mingw-build
+.PHONY: all tests test-fast test kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test install-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx mingw-check mingw-build mingw-test-build
 
 all: kernels $(TOOLS) $(PLUGINS)
 
@@ -831,3 +831,38 @@ $(MINGW_DIR)/engine_worker.exe: tools/engine_worker.c \
 mingw-build: $(MINGW_DIR)/kepler.exe $(MINGW_DIR)/chat.exe \
              $(MINGW_DIR)/serve.exe $(MINGW_DIR)/engine_worker.exe
 	@echo "mingw-build: production binaries OK"
+
+# Cross-link the combined C test binary. Running it on Windows/Wine is still
+# tracked in docs/open-issues.md, but linking already catches Windows-only
+# missing symbols that -fsyntax-only cannot see.
+MINGW_AR        ?= x86_64-w64-mingw32-ar
+MINGW_TEST_LIB  := $(MINGW_DIR)/libkepler-tests.a
+MINGW_TEST_LIB_OBJ := $(addprefix $(MINGW_DIR)/,$(TEST_LIB_OBJ))
+MINGW_TEST_OBJ  := $(patsubst tests/%.c,$(MINGW_DIR)/tests/%.o,$(wildcard tests/test_*.c))
+
+$(MINGW_TEST_LIB): $(MINGW_TEST_LIB_OBJ)
+	@mkdir -p $(dir $@)
+	rm -f $@
+	$(MINGW_AR) rcs $@ $(MINGW_TEST_LIB_OBJ)
+
+$(MINGW_DIR)/tests/%.o: tests/%.c $(wildcard include/*.h tools/*.h) Makefile
+	@mkdir -p $(dir $@)
+	$(MINGW_CC) $(MINGW_CFLAGS) -Itests -Wno-unused-function \
+	    -Wno-unused-variable -Wno-unused-but-set-variable \
+	    -Dmain=kl_test_$*_main -c -o $@ $<
+
+$(MINGW_DIR)/tests/dispatch.c: tests/gen_suite.py $(wildcard tests/test_*.c) Makefile
+	@mkdir -p $(dir $@)
+	$(PY) tests/gen_suite.py $@
+
+$(MINGW_DIR)/tests/dispatch.o: $(MINGW_DIR)/tests/dispatch.c
+	$(MINGW_CC) $(MINGW_CFLAGS) -c -o $@ $<
+
+$(MINGW_DIR)/tests/testsuite.exe: $(MINGW_TEST_OBJ) $(MINGW_DIR)/tests/dispatch.o \
+                                  $(MINGW_TEST_LIB)
+	@mkdir -p $(dir $@)
+	$(MINGW_CC) $(MINGW_CFLAGS) -o $@ $(MINGW_TEST_OBJ) \
+	    $(MINGW_DIR)/tests/dispatch.o $(MINGW_TEST_LIB) $(MINGW_LDLIBS)
+
+mingw-test-build: $(MINGW_DIR)/tests/testsuite.exe
+	@echo "mingw-test-build: test suite linked"

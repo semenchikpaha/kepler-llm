@@ -113,7 +113,9 @@
   как явный `SKIP`. `make mingw-check` (джоба `windows-mingw` в CI)
   проверяет `-fsyntax-only -Werror` всех `src/`, `tools/` и
   `tests/test_*.c` через MinGW-w64; `make mingw-build` тем же компилятором
-  собирает и линкует `build/mingw/{kepler,chat,serve,engine_worker}.exe`.
+  собирает и линкует `build/mingw/{kepler,chat,serve,engine_worker}.exe`,
+  а `make mingw-test-build` — объединённый `build/mingw/tests/testsuite.exe`
+  (запуск под Windows/Wine пока не настроен).
   Остаются Linux-only инструменты: рабочий стол, голосовой ввод и
   системные уведомления без Windows-бэкенда возвращают ошибку, а не падают.
 
