@@ -273,7 +273,7 @@ int main(void) {
             FILE *f = fopen(exe, "w");
             if (f) { fputs("#!/bin/sh\nexit 0\n", f); fclose(f); }
             chmod(exe, 0755);
-            setenv("PATH", tmp, 1);
+            kl_env_set("PATH", tmp);
             check(kl_path_find_exe("kepler-test-tool", found, sizeof found) == 0 &&
                   !strcmp(found, exe),
                   "path lookup finds an executable in PATH");
@@ -295,7 +295,7 @@ int main(void) {
             check(kl_process_terminate(0, 0) == -1 &&
                   kl_process_terminate(-5, 1) == -1,
                   "process terminate rejects invalid pids");
-            if (oldp[0]) setenv("PATH", oldp, 1); else unsetenv("PATH");
+            if (oldp[0]) kl_env_set("PATH", oldp); else kl_env_set("PATH", NULL);
             unlink(exe);
             rmdir(tmp);
         }
@@ -309,11 +309,11 @@ int main(void) {
     if (home) snprintf(old_home, sizeof old_home, "%s", home);
 
     char out[512];
-    setenv("HOME", "/home/tester", 1);
-    unsetenv("XDG_DATA_HOME");
-    unsetenv("XDG_CONFIG_HOME");
-    unsetenv("XDG_CACHE_HOME");
-    unsetenv("XDG_STATE_HOME");
+    kl_env_set("HOME", "/home/tester");
+    kl_env_set("XDG_DATA_HOME", NULL);
+    kl_env_set("XDG_CONFIG_HOME", NULL);
+    kl_env_set("XDG_CACHE_HOME", NULL);
+    kl_env_set("XDG_STATE_HOME", NULL);
 #if !defined(_WIN32)
     check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
           !strcmp(out, "/home/tester/.local/share/kepler"),
@@ -328,10 +328,10 @@ int main(void) {
           !strcmp(out, "/home/tester/.local/state/kepler"),
           "state dir: HOME/.local/state/kepler");
 
-    setenv("XDG_DATA_HOME", "/xdg/data", 1);
-    setenv("XDG_CACHE_HOME", "/xdg/cache", 1);
-    setenv("XDG_CONFIG_HOME", "/xdg/config", 1);
-    setenv("XDG_STATE_HOME", "/xdg/state", 1);
+    kl_env_set("XDG_DATA_HOME", "/xdg/data");
+    kl_env_set("XDG_CACHE_HOME", "/xdg/cache");
+    kl_env_set("XDG_CONFIG_HOME", "/xdg/config");
+    kl_env_set("XDG_STATE_HOME", "/xdg/state");
     check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
           !strcmp(out, "/xdg/data/kepler") &&
           kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", out, sizeof out) == 0 &&
@@ -341,12 +341,12 @@ int main(void) {
           kl_platform_app_dir(KLLM_APPDIR_STATE, "kepler", out, sizeof out) == 0 &&
           !strcmp(out, "/xdg/state/kepler"),
           "XDG overrides win for every app dir");
-    unsetenv("XDG_DATA_HOME");
-    unsetenv("XDG_CACHE_HOME");
-    unsetenv("XDG_CONFIG_HOME");
-    unsetenv("XDG_STATE_HOME");
+    kl_env_set("XDG_DATA_HOME", NULL);
+    kl_env_set("XDG_CACHE_HOME", NULL);
+    kl_env_set("XDG_CONFIG_HOME", NULL);
+    kl_env_set("XDG_STATE_HOME", NULL);
 
-    unsetenv("HOME");
+    kl_env_set("HOME", NULL);
     check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
           !strcmp(out, "./kepler"),
           "without HOME, non-cache dirs fall back to the current directory");
@@ -364,11 +364,11 @@ int main(void) {
     check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, 4) == -1,
           "truncating app dir returns -1");
 
-    setenv("TMPDIR", "/var/tmp/test-tmp", 1);
+    kl_env_set("TMPDIR", "/var/tmp/test-tmp");
     check(kl_platform_tmp_dir(out, sizeof out) == 0 &&
           !strcmp(out, "/var/tmp/test-tmp"),
           "TMPDIR overrides the temp directory");
-    unsetenv("TMPDIR");
+    kl_env_set("TMPDIR", NULL);
 #if !defined(_WIN32)
     check(kl_platform_tmp_dir(out, sizeof out) == 0 && !strcmp(out, "/tmp"),
           "temp dir falls back to /tmp");
@@ -603,7 +603,7 @@ int main(void) {
               "process capture returns output and exit status");
         kl_process_result_free(&pr);
 
-        setenv("KEPLER_PROC_TEST", "leak", 1);
+        kl_env_set("KEPLER_PROC_TEST", "leak");
         const char *av_env[] = {
             "/bin/sh", "-c",
             "printf '%s/%s/%s' \"$FOO\" \"${BAR-}\" \"${KEPLER_PROC_TEST-}\"",
@@ -620,7 +620,7 @@ int main(void) {
               !strcmp(pr.out, "bar//kept"),
               "process capture applies env overrides and unsets");
         kl_process_result_free(&pr);
-        unsetenv("KEPLER_PROC_TEST");
+        kl_env_set("KEPLER_PROC_TEST", NULL);
         ps.env_set = NULL;
         ps.env_unset = NULL;
 
@@ -1019,7 +1019,7 @@ int main(void) {
         };
         const char *env_set[] = { "KLLM_CHILD_ENV=hello", NULL };
         const char *env_unset[] = { "KLLM_CHILD_UNSET", NULL };
-        setenv("KLLM_CHILD_UNSET", "leak", 1);
+        kl_env_set("KLLM_CHILD_UNSET", "leak");
         KlChildSpec cs = { 0 };
         cs.argv = av_child;
         cs.socket_arg = "--ignored";
@@ -1041,7 +1041,7 @@ int main(void) {
             check(kl_child_wait(ch, 0) == 1, "child wait is idempotent");
             kl_socket_close(ps);
         }
-        unsetenv("KLLM_CHILD_UNSET");
+        kl_env_set("KLLM_CHILD_UNSET", NULL);
         kl_child_free(ch);
 
         const char *av_sl[] = { "/bin/sleep", "5", NULL };
@@ -1419,7 +1419,7 @@ int main(void) {
 
     // Environment seam: set, observe and unset without leaking POSIX calls.
     {
-        unsetenv("KEPLER_PLATFORM_TEST_ENV");
+        kl_env_set("KEPLER_PLATFORM_TEST_ENV", NULL);
         check(kl_env_set("KEPLER_PLATFORM_TEST_ENV", "yes") == 0 &&
               getenv("KEPLER_PLATFORM_TEST_ENV") &&
               !strcmp(getenv("KEPLER_PLATFORM_TEST_ENV"), "yes"),
@@ -1660,8 +1660,8 @@ int main(void) {
     int hrc = kl_platform_home_dir(hbig, sizeof hbig);
     check(hrc == 0 || hrc == -1, "platform home lookup is safe");
 
-    if (old_xdg[0]) setenv("XDG_DATA_HOME", old_xdg, 1);
-    if (old_home[0]) setenv("HOME", old_home, 1);
+    if (old_xdg[0]) kl_env_set("XDG_DATA_HOME", old_xdg);
+    if (old_home[0]) kl_env_set("HOME", old_home);
 
     printf(fails ? "test_platform: %d failure(s)\n" : "test_platform: all checks passed\n",
            fails);

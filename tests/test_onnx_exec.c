@@ -5,6 +5,7 @@
 // with the CPU values, so a GPU kernel that only looks plausible (or falls
 // back for a shape it claims to support) is caught here, not in the audio.
 #include "onnx.h"
+#include "kl_platform.h"
 #include "onnx_exec.h"
 
 #include <math.h>
@@ -1632,12 +1633,12 @@ static void check_mi_fast(void) {
             char saved[64] = {0};
             int had = old && strlen(old) < sizeof saved;
             if (had) strcpy(saved, old);
-            setenv("KEPLER_MI_CACHE", "0", 1);
+            kl_env_set("KEPLER_MI_CACHE", "0");
             check(ox_run(ex, err, sizeof err) == 0, "mi fast: cache off run");
             check(mif_check(ox_get(ex, "fo"), &mif_a2[0][0], &mif_b[0][0]),
                   "mi fast: uncached values");
-            if (had) setenv("KEPLER_MI_CACHE", saved, 1);
-            else unsetenv("KEPLER_MI_CACHE");
+            if (had) kl_env_set("KEPLER_MI_CACHE", saved);
+            else kl_env_set("KEPLER_MI_CACHE", NULL);
             ox_free(ex);
         }
         if (g) onnx_free(g);

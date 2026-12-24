@@ -146,8 +146,8 @@ static void manifest_checks(void) {
     if (mkdtemp(home)) {
         char *old_home = getenv("HOME");
         char *saved = old_home ? strdup(old_home) : NULL;
-        setenv("HOME", home, 1);
-        unsetenv("KEPLER_VISION_MMPROJ");
+        kl_env_set("HOME", home);
+        kl_env_set("KEPLER_VISION_MMPROJ", NULL);
         check(vision_default_mmproj() == NULL, "no installed vision -> no default");
         char vd[512], vp[512], want[512];
         snprintf(vd, sizeof vd, "%s/.local/share/kepler/vision/custom", home);
@@ -163,13 +163,13 @@ static void manifest_checks(void) {
         const char *def = vision_default_mmproj();
         check(def && !strcmp(def, want),
               "installed vision directory is discovered by default");
-        setenv("KEPLER_VISION_MMPROJ", "/explicit/proj.gguf", 1);
+        kl_env_set("KEPLER_VISION_MMPROJ", "/explicit/proj.gguf");
         def = vision_default_mmproj();
         check(def && !strcmp(def, "/explicit/proj.gguf"),
               "KEPLER_VISION_MMPROJ overrides installed discovery");
-        unsetenv("KEPLER_VISION_MMPROJ");
-        if (saved) { setenv("HOME", saved, 1); free(saved); }
-        else unsetenv("HOME");
+        kl_env_set("KEPLER_VISION_MMPROJ", NULL);
+        if (saved) { kl_env_set("HOME", saved); free(saved); }
+        else kl_env_set("HOME", NULL);
         char hcmd[600];
         snprintf(hcmd, sizeof hcmd, "rm -rf '%s'", home);
         if (system(hcmd)) { /* best effort */ }
@@ -255,7 +255,7 @@ static void gemma4_checks(const char *mmproj) {
     char envsave[16] = "";
     const char *ge = getenv("KEPLER_VISION_GPU");
     if (ge) snprintf(envsave, sizeof envsave, "%s", ge);
-    setenv("KEPLER_VISION_GPU", "0", 1);
+    kl_env_set("KEPLER_VISION_GPU", "0");
     int pd = -1, pa = -1;
     char err[256] = "";
     check(vision_peek_dim(mmproj, &pd, err, sizeof err) == 0 && pd == 1536,
@@ -311,7 +311,7 @@ static void gemma4_checks(const char *mmproj) {
               all_finite(e96, (size_t)n96 * 1536),
               "gemma4 96x96 gives a 2x2 grid of merged tokens");
         if (og_init() == 0) {
-            setenv("KEPLER_VISION_GPU", "1", 1);
+            kl_env_set("KEPLER_VISION_GPU", "1");
             float *g0 = NULL, *g96 = NULL;
             int gn0 = 0, gn96 = 0;
             check(vision_encode(v, p48a, 48, 48, &g0, &gn0) == 0 &&
@@ -328,7 +328,7 @@ static void gemma4_checks(const char *mmproj) {
             if (r0 >= 1e-4 || r96 >= 1e-4)
                 printf("  gpu rel L2: 48x48 %.3e, 96x96 %.3e\n", r0, r96);
             free(g0); free(g96);
-            setenv("KEPLER_VISION_GPU", "0", 1);
+            kl_env_set("KEPLER_VISION_GPU", "0");
         }
         float *bad = NULL;
         int nbad = 0;
@@ -339,8 +339,8 @@ static void gemma4_checks(const char *mmproj) {
     }
     free(p48a); free(p48b); free(p96);
     vision_free(v);
-    if (ge) setenv("KEPLER_VISION_GPU", envsave, 1);
-    else unsetenv("KEPLER_VISION_GPU");
+    if (ge) kl_env_set("KEPLER_VISION_GPU", envsave);
+    else kl_env_set("KEPLER_VISION_GPU", NULL);
 
     // Discovery matches the projector architecture, not just the output
     // width: a Gemma 4 model must skip a qwen3vl_merger projector even when

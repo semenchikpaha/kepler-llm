@@ -1,6 +1,7 @@
 // Every tensor of a GGUF, repacked whole (KLLM_REPACK_BAND=0) and in small
 // bands: the two results must be byte-identical.
 #include <stdio.h>
+#include "kl_platform.h"
 #include <stdlib.h>
 #include <string.h>
 #include "gguf.h"
@@ -30,12 +31,12 @@ int main(int argc, char **argv) {
         // it has consumed, and this test reads them again for the second pass.
         size_t bytes = (size_t)M * qf_ggml_block_bytes(t->type) * (K / (int)qf_ggml_block_vals(t->type));
         uint8_t *src = malloc(bytes);
-        if (!src || bytes != bytes) { fprintf(stderr, "oom %s\n", t->name); bad++; continue; }
+        if (!src) { fprintf(stderr, "oom %s\n", t->name); bad++; continue; }
         memcpy(src, gguf_tensor_data(&g, t), bytes);
-        setenv("KLLM_REPACK_BAND", "0", 1);
+        kl_env_set("KLLM_REPACK_BAND", "0");
         QTensor a = {0}, b = {0};
         if (qf_repack(&a, t->type, src, M, K)) { fprintf(stderr, "whole failed %s\n", t->name); bad++; free(src); continue; }
-        setenv("KLLM_REPACK_BAND", band, 1);
+        kl_env_set("KLLM_REPACK_BAND", band);
         if (qf_repack(&b, t->type, src, M, K)) { fprintf(stderr, "band failed %s\n", t->name); bad++; qf_free(&a); free(src); continue; }
         int diff = a.fmt != b.fmt || a.M != b.M || a.K != b.K || a.Mp != b.Mp || a.nb != b.nb ||
                    (a.mn != NULL) != (b.mn != NULL);

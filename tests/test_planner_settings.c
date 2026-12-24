@@ -2,6 +2,7 @@
 // POSIX-only integration harness (fork/exec/shell/sockets); the
 // Windows port tracks this test under docs/open-issues.md.
 #include <stdio.h>
+#include "kl_platform.h"
 int main(void) {
     printf("SKIP test_planner_settings: POSIX integration harness\n");
     return 0;
@@ -159,12 +160,12 @@ int main(void) {
     char *old_chatcfg = getenv("KLLM_CHAT_CONFIG") ? strdup(getenv("KLLM_CHAT_CONFIG")) : NULL;
     char *old_ep = getenv("KEPLER_ENGINE_PORT") ? strdup(getenv("KEPLER_ENGINE_PORT")) : NULL;
     char *old_sys = getenv("KLLM_CHAT_SYS_CONFIG") ? strdup(getenv("KLLM_CHAT_SYS_CONFIG")) : NULL;
-    setenv("HOME", dir, 1);
-    setenv("XDG_CONFIG_HOME", cfgdir, 1);
-    setenv("KEPLER_CONFIG", kconf, 1);
-    setenv("KLLM_CHAT_CONFIG", user, 1);
-    setenv("KLLM_CHAT_SYS_CONFIG", "/nonexistent/kepler-chat-sys.conf", 1);
-    unsetenv("KEPLER_ENGINE_PORT");
+    kl_env_set("HOME", dir);
+    kl_env_set("XDG_CONFIG_HOME", cfgdir);
+    kl_env_set("KEPLER_CONFIG", kconf);
+    kl_env_set("KLLM_CHAT_CONFIG", user);
+    kl_env_set("KLLM_CHAT_SYS_CONFIG", "/nonexistent/kepler-chat-sys.conf");
+    kl_env_set("KEPLER_ENGINE_PORT", NULL);
 
     const char *csrf = "0123456789abcdef0123456789abcdef";
     int rc = 0;
@@ -339,12 +340,12 @@ int main(void) {
         free(resp);
     }
 
-    if (old_home) { setenv("HOME", old_home, 1); free(old_home); } else unsetenv("HOME");
-    if (old_xdg) { setenv("XDG_CONFIG_HOME", old_xdg, 1); free(old_xdg); } else unsetenv("XDG_CONFIG_HOME");
-    if (old_cfg) { setenv("KEPLER_CONFIG", old_cfg, 1); free(old_cfg); } else unsetenv("KEPLER_CONFIG");
-    if (old_chatcfg) { setenv("KLLM_CHAT_CONFIG", old_chatcfg, 1); free(old_chatcfg); } else unsetenv("KLLM_CHAT_CONFIG");
-    if (old_ep) { setenv("KEPLER_ENGINE_PORT", old_ep, 1); free(old_ep); } else unsetenv("KEPLER_ENGINE_PORT");
-    if (old_sys) { setenv("KLLM_CHAT_SYS_CONFIG", old_sys, 1); free(old_sys); } else unsetenv("KLLM_CHAT_SYS_CONFIG");
+    if (old_home) { kl_env_set("HOME", old_home); free(old_home); } else kl_env_set("HOME", NULL);
+    if (old_xdg) { kl_env_set("XDG_CONFIG_HOME", old_xdg); free(old_xdg); } else kl_env_set("XDG_CONFIG_HOME", NULL);
+    if (old_cfg) { kl_env_set("KEPLER_CONFIG", old_cfg); free(old_cfg); } else kl_env_set("KEPLER_CONFIG", NULL);
+    if (old_chatcfg) { kl_env_set("KLLM_CHAT_CONFIG", old_chatcfg); free(old_chatcfg); } else kl_env_set("KLLM_CHAT_CONFIG", NULL);
+    if (old_ep) { kl_env_set("KEPLER_ENGINE_PORT", old_ep); free(old_ep); } else kl_env_set("KEPLER_ENGINE_PORT", NULL);
+    if (old_sys) { kl_env_set("KLLM_CHAT_SYS_CONFIG", old_sys); free(old_sys); } else kl_env_set("KLLM_CHAT_SYS_CONFIG", NULL);
     if (oldcwd[0]) { if (chdir(oldcwd) != 0) {} }
     char cmd[PATH_MAX + 32];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);

@@ -2,6 +2,7 @@
 // POSIX-only integration harness (fork/exec/shell/sockets); the
 // Windows port tracks this test under docs/open-issues.md.
 #include <stdio.h>
+#include "kl_platform.h"
 int main(void) {
     printf("SKIP test_agent_tools: POSIX integration harness\n");
     return 0;
@@ -100,8 +101,8 @@ static char *save_env(const char *name) {
 }
 
 static void restore_env(const char *name, char *v) {
-    if (v) setenv(name, v, 1);
-    else unsetenv(name);
+    if (v) kl_env_set(name, v);
+    else kl_env_set(name, NULL);
     free(v);
 }
 
@@ -1262,8 +1263,8 @@ int main(void) {
             snprintf(clog, sizeof clog, "%s/log", ctmp);
             const char *oldp = getenv("PATH");
             char *savedp = oldp ? strdup(oldp) : NULL;
-            setenv("PATH", cbin, 1);
-            setenv("CHECK_LOG", clog, 1);
+            kl_env_set("PATH", cbin);
+            kl_env_set("CHECK_LOG", clog);
             snprintf(gp, sizeof gp, "%s/git", cbin);
             const char *gitsh =
                 "#!/bin/sh\n"
@@ -1411,14 +1412,14 @@ int main(void) {
             agent_tools_set_interrupt(NULL);
             free(res); res = NULL;
 
-            setenv("PATH", empty, 1);
+            kl_env_set("PATH", empty);
             check(run_check_cmd("pwd", &res) == -1 &&
                   has(res, "cannot run pwd"),
                   "check_command: missing program reports an error");
             free(res); res = NULL;
-            if (savedp) setenv("PATH", savedp, 1); else unsetenv("PATH");
+            if (savedp) kl_env_set("PATH", savedp); else kl_env_set("PATH", NULL);
             free(savedp);
-            unsetenv("CHECK_LOG");
+            kl_env_set("CHECK_LOG", NULL);
             unlink(gp); unlink(lp); unlink(up); unlink(dp); unlink(clog);
             rmdir(empty); rmdir(cbin); rmdir(ctmp);
         }
@@ -1445,7 +1446,7 @@ int main(void) {
         mkdir(desk, 0755);
         const char *old_home = getenv("HOME");
         char *saved_home = old_home ? strdup(old_home) : NULL;
-        setenv("HOME", home, 1);
+        kl_env_set("HOME", home);
         char dout[512] = "";
         check(agent_desktop_dir(dout, sizeof dout) == 0 && !strcmp(dout, desk),
               "desktop: reads XDG user-dirs.dirs");
@@ -1466,8 +1467,8 @@ int main(void) {
         check(agent_tool_run("write_file", args, &res) == 0 && has(res, tilde),
               "write_file: ~/ expands to HOME");
         free(res); res = NULL;
-        if (saved_home) { setenv("HOME", saved_home, 1); free(saved_home); }
-        else unsetenv("HOME");
+        if (saved_home) { kl_env_set("HOME", saved_home); free(saved_home); }
+        else kl_env_set("HOME", NULL);
         unlink(alias); unlink(ru_alias); unlink(tilde);
         unlink(cfgdir);   // ~/.config/user-dirs.dirs
         rmdir(desk);
@@ -1512,9 +1513,9 @@ int main(void) {
 
         char pathbuf[768];
         snprintf(pathbuf, sizeof pathbuf, "%s", db);
-        setenv("PATH", pathbuf, 1);
-        unsetenv("WAYLAND_DISPLAY");
-        setenv("DISPLAY", ":99", 1);
+        kl_env_set("PATH", pathbuf);
+        kl_env_set("WAYLAND_DISPLAY", NULL);
+        kl_env_set("DISPLAY", ":99");
 
         check(agent_tool_run("active_window", "{}", &res) == -1 &&
               has(res, "cannot detect the active window"),
@@ -1665,10 +1666,10 @@ int main(void) {
         f = fopen(hyp, "w");
         if (f) { fputs(hp, f); fclose(f); chmod(hyp, 0755); }
 
-        setenv("KEPLER_DESK_LOG", logf, 1);
+        kl_env_set("KEPLER_DESK_LOG", logf);
         char clipf[512];
         snprintf(clipf, sizeof clipf, "%s/clip", dtmp);
-        setenv("KEPLER_DESK_CLIP", clipf, 1);
+        kl_env_set("KEPLER_DESK_CLIP", clipf);
 
         check(agent_tool_run("active_window", "{}", &res) == 0 &&
               has(res, "Fake Editor") && has(res, "geometry: x=10 y=20 800x600") &&
@@ -1793,7 +1794,7 @@ int main(void) {
         free(res); res = NULL;
 
         // Hyprland backend (JSON clients + dispatch) under a Wayland session.
-        setenv("WAYLAND_DISPLAY", "wayland-test", 1);
+        kl_env_set("WAYLAND_DISPLAY", "wayland-test");
         check(agent_tool_run("list_windows", "{}", &res) == 0 &&
               has(res, "- Docs - Firefox [firefox] (0xabc)") &&
               has(res, "- shell [kitty] (0xdef)"),
@@ -1813,7 +1814,7 @@ int main(void) {
         check(agent_tool_run("window", "{\"action\":\"prev\"}", &res) == 0,
               "desktop: hyprctl cycles to the previous window");
         free(res); res = NULL;
-        unsetenv("WAYLAND_DISPLAY");
+        kl_env_set("WAYLAND_DISPLAY", NULL);
 
         f = fopen(logf, "rb");
         char lg[4096] = "";
@@ -1997,9 +1998,9 @@ int main(void) {
               has(res, "target must be"), "desktop: screenshot validates target");
         free(res); res = NULL;
 
-        if (old_path) setenv("PATH", old_path, 1); else unsetenv("PATH");
-        if (old_disp) setenv("DISPLAY", old_disp, 1); else unsetenv("DISPLAY");
-        if (old_way) setenv("WAYLAND_DISPLAY", old_way, 1); else unsetenv("WAYLAND_DISPLAY");
+        if (old_path) kl_env_set("PATH", old_path); else kl_env_set("PATH", NULL);
+        if (old_disp) kl_env_set("DISPLAY", old_disp); else kl_env_set("DISPLAY", NULL);
+        if (old_way) kl_env_set("WAYLAND_DISPLAY", old_way); else kl_env_set("WAYLAND_DISPLAY", NULL);
         unlink(logf); unlink(clipf);
         snprintf(pth, sizeof pth, "%s/xdotool", db); unlink(pth);
         snprintf(pth, sizeof pth, "%s/xclip", db); unlink(pth);
@@ -2037,12 +2038,12 @@ int main(void) {
         char *saved_wxdg = old_wxdg ? strdup(old_wxdg) : NULL;
         const char *old_wdisable = getenv("KEPLER_WEB_CACHE");
         char *saved_wdisable = old_wdisable ? strdup(old_wdisable) : NULL;
-        setenv("KEPLER_WEB_LOG", wlog, 1);
-        setenv("XDG_CACHE_HOME", wcachedir, 1);
-        unsetenv("KEPLER_WEB_CACHE");
-        setenv("PATH", wbin, 1);
+        kl_env_set("KEPLER_WEB_LOG", wlog);
+        kl_env_set("XDG_CACHE_HOME", wcachedir);
+        kl_env_set("KEPLER_WEB_CACHE", NULL);
+        kl_env_set("PATH", wbin);
 
-        setenv("PATH", wempty, 1);
+        kl_env_set("PATH", wempty);
         check(agent_tool_run("web_search",
                              "{\"query\":\"nothing\",\"offline\":true}", &res) == 0 &&
               res && !strcmp(res, "search: 0 cached results for \"nothing\""),
@@ -2053,7 +2054,7 @@ int main(void) {
               has(res, "no cached copy"),
               "web: offline fetch without cache reports a miss");
         free(res); res = NULL;
-        setenv("PATH", wbin, 1);
+        kl_env_set("PATH", wbin);
 
         const char *fake_curl =
             "#!/bin/sh\n"
@@ -2289,7 +2290,7 @@ int main(void) {
               has(res, "invalid port"), "web: fetch_url validates the port");
         free(res); res = NULL;
 
-        setenv("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/search?q={query}", 1);
+        kl_env_set("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/search?q={query}");
         char *s_sum = agent_tool_summary("web_search",
                                          "{\"query\":\"  kepler   llm  \"}");
         check(s_sum && !strcmp(s_sum, "web_search(\"kepler llm\")"),
@@ -2331,7 +2332,7 @@ int main(void) {
         check(has(wlg, "search?q=a%2Bb%26c%3Dd%2F%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82"),
               "web: web_search encodes reserved bytes and UTF-8");
 
-        setenv("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/json?q={query}", 1);
+        kl_env_set("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/json?q={query}");
         check(agent_tool_run("web_search",
                              "{\"query\":\"json test\",\"limit\":5}", &res) == 0 &&
               has(res, "search: 2 results for \"json test\"") &&
@@ -2345,14 +2346,14 @@ int main(void) {
               "web: web_search parses JSON results and filters local URLs");
         free(res); res = NULL;
 
-        setenv("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/none?q={query}", 1);
+        kl_env_set("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/none?q={query}");
         check(agent_tool_run("web_search",
                              "{\"query\":\"nothing\",\"limit\":3}", &res) == 0 &&
               res && !strcmp(res, "search: 0 results for \"nothing\""),
               "web: web_search reports zero results");
         free(res); res = NULL;
 
-        setenv("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/badjson?q={query}", 1);
+        kl_env_set("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/badjson?q={query}");
         check(agent_tool_run("web_search",
                              "{\"query\":\"bad\",\"limit\":3}", &res) == -1 &&
               has(res, "malformed JSON"),
@@ -2372,14 +2373,14 @@ int main(void) {
               "web: web_search rejects overly long queries");
         free(res); res = NULL;
 
-        setenv("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/search", 1);
+        kl_env_set("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/search");
         check(agent_tool_run("web_search",
                              "{\"query\":\"bare\",\"limit\":1}", &res) == 0 &&
               has(res, "search: 1 result for \"bare\""),
               "web: web_search appends q= when the template lacks {query}");
         free(res); res = NULL;
 
-        setenv("KEPLER_WEB_SEARCH_URL", "http://127.0.0.1/search?q={query}", 1);
+        kl_env_set("KEPLER_WEB_SEARCH_URL", "http://127.0.0.1/search?q={query}");
         check(agent_tool_run("web_search",
                              "{\"query\":\"local\",\"limit\":3}", &res) == -1 &&
               has(res, "web_search blocked private/local address 127.0.0.1") &&
@@ -2387,13 +2388,13 @@ int main(void) {
               "web: web_search applies SSRF guards and labels errors");
         free(res); res = NULL;
 
-        setenv("PATH", wempty, 1);
+        kl_env_set("PATH", wempty);
         check(agent_tool_run("fetch_url",
                              "{\"url\":\"http://93.184.216.34/page\"}", &res) == -1 &&
               has(res, "requires curl"),
               "web: fetch_url reports a missing curl helper");
         free(res); res = NULL;
-        setenv("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/search?q={query}", 1);
+        kl_env_set("KEPLER_WEB_SEARCH_URL", "http://93.184.216.34/search?q={query}");
         check(agent_tool_run("web_search",
                              "{\"query\":\"offline\",\"limit\":1}", &res) == -1 &&
               has(res, "web_search requires curl"),
@@ -2478,7 +2479,7 @@ int main(void) {
             free(res); res = NULL;
         }
 
-        setenv("KEPLER_WEB_CACHE", "0", 1);
+        kl_env_set("KEPLER_WEB_CACHE", "0");
         check(agent_tool_run("fetch_url",
                              "{\"url\":\"http://93.184.216.34/page\",\"offline\":true}",
                              &res) == -1 && has(res, "offline cache is disabled"),
@@ -2494,17 +2495,17 @@ int main(void) {
               has(res, "requires curl"),
               "web: disabled cache is not used by online fetch");
         free(res); res = NULL;
-        unsetenv("KEPLER_WEB_CACHE");
+        kl_env_set("KEPLER_WEB_CACHE", NULL);
 
-        if (saved_wpath) setenv("PATH", saved_wpath, 1); else unsetenv("PATH");
-        if (saved_wlog) setenv("KEPLER_WEB_LOG", saved_wlog, 1);
-        else unsetenv("KEPLER_WEB_LOG");
-        if (saved_wsearch) setenv("KEPLER_WEB_SEARCH_URL", saved_wsearch, 1);
-        else unsetenv("KEPLER_WEB_SEARCH_URL");
-        if (saved_wxdg) setenv("XDG_CACHE_HOME", saved_wxdg, 1);
-        else unsetenv("XDG_CACHE_HOME");
-        if (saved_wdisable) setenv("KEPLER_WEB_CACHE", saved_wdisable, 1);
-        else unsetenv("KEPLER_WEB_CACHE");
+        if (saved_wpath) kl_env_set("PATH", saved_wpath); else kl_env_set("PATH", NULL);
+        if (saved_wlog) kl_env_set("KEPLER_WEB_LOG", saved_wlog);
+        else kl_env_set("KEPLER_WEB_LOG", NULL);
+        if (saved_wsearch) kl_env_set("KEPLER_WEB_SEARCH_URL", saved_wsearch);
+        else kl_env_set("KEPLER_WEB_SEARCH_URL", NULL);
+        if (saved_wxdg) kl_env_set("XDG_CACHE_HOME", saved_wxdg);
+        else kl_env_set("XDG_CACHE_HOME", NULL);
+        if (saved_wdisable) kl_env_set("KEPLER_WEB_CACHE", saved_wdisable);
+        else kl_env_set("KEPLER_WEB_CACHE", NULL);
         free(saved_wpath);
         free(saved_wlog);
         free(saved_wsearch);
@@ -2549,7 +2550,7 @@ int main(void) {
                 snprintf(url, sizeof url, "http://127.0.0.1:%d", port);
                 const char *old_cdp = getenv("KEPLER_CDP_URL");
                 char *saved_cdp = old_cdp ? strdup(old_cdp) : NULL;
-                setenv("KEPLER_CDP_URL", url, 1);
+                kl_env_set("KEPLER_CDP_URL", url);
                 char *rp = agent_tool_resource("read_page", "{\"tab\":2}");
                 check(rp && !strcmp(rp, "tab:2"),
                       "read_page: policy resource is tab index");
@@ -2714,7 +2715,7 @@ int main(void) {
                       has(res, "out of range (1..4)"),
                       "read_page: rejects out-of-range tab");
                 free(res); res = NULL;
-                setenv("KEPLER_CDP_URL", "http://93.184.216.34:9222", 1);
+                kl_env_set("KEPLER_CDP_URL", "http://93.184.216.34:9222");
                 check(agent_tool_run("read_page", "{}", &res) == -1 &&
                       has(res, "invalid KEPLER_CDP_URL"),
                       "read_page: rejects non-loopback CDP endpoint config");
@@ -2735,14 +2736,14 @@ int main(void) {
                     char deadurl[128];
                     snprintf(deadurl, sizeof deadurl, "http://127.0.0.1:%d",
                              deadport ? deadport : 9);
-                    setenv("KEPLER_CDP_URL", deadurl, 1);
+                    kl_env_set("KEPLER_CDP_URL", deadurl);
                     check(agent_tool_run("read_page", "{}", &res) == -1 &&
                           has(res, "cannot connect to CDP endpoint"),
                           "read_page: reports unreachable CDP endpoint");
                     free(res); res = NULL;
                 }
-                if (saved_cdp) setenv("KEPLER_CDP_URL", saved_cdp, 1);
-                else unsetenv("KEPLER_CDP_URL");
+                if (saved_cdp) kl_env_set("KEPLER_CDP_URL", saved_cdp);
+                else kl_env_set("KEPLER_CDP_URL", NULL);
                 free(saved_cdp);
             }
             if (srv > 0) {
@@ -2968,13 +2969,13 @@ int main(void) {
         // PDF: embedded TrueType, ToUnicode, xref, title and multi-page flow.
         const char *old_font = getenv("KEPLER_PDF_FONT");
         char *saved_font = old_font ? strdup(old_font) : NULL;
-        setenv("KEPLER_PDF_FONT", "/nonexistent/kepler-no-font.ttf", 1);
+        kl_env_set("KEPLER_PDF_FONT", "/nonexistent/kepler-no-font.ttf");
         check(doc_tool(p_pdf, NULL, "Отчёт", md, &res2) == -1 &&
               has(res2, "cannot open font"),
               "write_doc: PDF reports a missing KEPLER_PDF_FONT");
         free(res2); res2 = NULL;
-        if (saved_font) setenv("KEPLER_PDF_FONT", saved_font, 1);
-        else unsetenv("KEPLER_PDF_FONT");
+        if (saved_font) kl_env_set("KEPLER_PDF_FONT", saved_font);
+        else kl_env_set("KEPLER_PDF_FONT", NULL);
         free(saved_font);
 
         if (pdf_font_available()) {
@@ -3116,7 +3117,7 @@ int main(void) {
             char *saved_ocrl = old_ocrl ? strdup(old_ocrl) : NULL;
             const char *old_ocrlog = getenv("KEPLER_OCR_LOG");
             char *saved_ocrlog = old_ocrlog ? strdup(old_ocrlog) : NULL;
-            setenv("KEPLER_PDF_RENDER", "0", 1);
+            kl_env_set("KEPLER_PDF_RENDER", "0");
             check(agent_tool_run("read_file", rargs, &rr) == -1 &&
                   has(rr, "no extractable text"),
                   "read_file: reports PDFs without selectable text when rendering is off");
@@ -3142,10 +3143,10 @@ int main(void) {
                 fclose(fp);
                 chmod(fpdftoppm, 0755);
             }
-            unsetenv("KEPLER_PDF_RENDER");
-            setenv("KEPLER_PDFTOPPM", fpdftoppm, 1);
-            setenv("XDG_CACHE_HOME", pcache, 1);
-            setenv("KEPLER_PDF_OCR", "0", 1);
+            kl_env_set("KEPLER_PDF_RENDER", NULL);
+            kl_env_set("KEPLER_PDFTOPPM", fpdftoppm);
+            kl_env_set("XDG_CACHE_HOME", pcache);
+            kl_env_set("KEPLER_PDF_OCR", "0");
             snprintf(rargs, sizeof rargs,
                      "{\"path\":\"%s\",\"offset\":2,\"limit\":2}", p_scan);
             int rrc = agent_tool_run("read_file", rargs, &rr);
@@ -3207,10 +3208,10 @@ int main(void) {
                 fclose(fo);
                 chmod(focr, 0755);
             }
-            setenv("KEPLER_PDF_OCR", "1", 1);
-            setenv("KEPLER_OCR_HELPER", focr, 1);
-            setenv("KEPLER_OCR_LANG", "rus+eng", 1);
-            setenv("KEPLER_OCR_LOG", ocrlog, 1);
+            kl_env_set("KEPLER_PDF_OCR", "1");
+            kl_env_set("KEPLER_OCR_HELPER", focr);
+            kl_env_set("KEPLER_OCR_LANG", "rus+eng");
+            kl_env_set("KEPLER_OCR_LOG", ocrlog);
             snprintf(rargs, sizeof rargs,
                      "{\"path\":\"%s\",\"offset\":2,\"limit\":2}", p_scan);
             check(agent_tool_run("read_file", rargs, &rr) == 0 && rr &&
@@ -3275,7 +3276,7 @@ int main(void) {
                   "read_file: corrupt OCR cache is ignored and rebuilt");
             free(rr); rr = NULL;
 
-            setenv("KEPLER_OCR_LANG", "eng", 1);
+            kl_env_set("KEPLER_OCR_LANG", "eng");
             snprintf(rargs, sizeof rargs,
                      "{\"path\":\"%s\",\"offset\":2,\"limit\":1}", p_scan);
             check(agent_tool_run("read_file", rargs, &rr) == 0 && rr &&
@@ -3283,7 +3284,7 @@ int main(void) {
                   count_lines(ocrlog) == calls_before + 2,
                   "read_file: OCR cache is keyed by language configuration");
             free(rr); rr = NULL;
-            setenv("KEPLER_OCR_LANG", "rus+eng", 1);
+            kl_env_set("KEPLER_OCR_LANG", "rus+eng");
 
             snprintf(rargs, sizeof rargs,
                      "{\"path\":\"%s\",\"offset\":1,\"limit\":2}", p_scan);
@@ -3295,7 +3296,7 @@ int main(void) {
                   "read_file: partial OCR keeps images for unreadable pages");
             free(rr); rr = NULL;
 
-            setenv("KEPLER_PDF_OCR", "0", 1);
+            kl_env_set("KEPLER_PDF_OCR", "0");
             calls_before = count_lines(ocrlog);
             snprintf(rargs, sizeof rargs,
                      "{\"path\":\"%s\",\"offset\":2,\"limit\":2}", p_scan);
@@ -3306,15 +3307,15 @@ int main(void) {
                   "read_file: KEPLER_PDF_OCR=0 keeps page images for vision");
             free(rr); rr = NULL;
 
-            setenv("KEPLER_PDF_OCR", "1", 1);
-            setenv("KEPLER_OCR_HELPER", "/nonexistent/kepler-ocr", 1);
+            kl_env_set("KEPLER_PDF_OCR", "1");
+            kl_env_set("KEPLER_OCR_HELPER", "/nonexistent/kepler-ocr");
             check(agent_tool_run("read_file", rargs, &rr) == 0 && rr &&
                   has(rr, "rendered 2 page(s)") &&
                   has(rr, "\x01IMG:") && !has(rr, "OCR extracted"),
                   "read_file: failed OCR helper falls back to page images");
             free(rr); rr = NULL;
 
-            setenv("KEPLER_PDFTOPPM", "/nonexistent/kepler-pdftoppm", 1);
+            kl_env_set("KEPLER_PDFTOPPM", "/nonexistent/kepler-pdftoppm");
             snprintf(rargs, sizeof rargs, "{\"path\":\"%s\"}", p_scan);
             check(agent_tool_run("read_file", rargs, &rr) == -1 &&
                   has(rr, "no extractable text"),
@@ -3323,20 +3324,20 @@ int main(void) {
             unlink(fpdftoppm);
             unlink(focr);
             remove_tree(pcache);
-            if (saved_render) setenv("KEPLER_PDF_RENDER", saved_render, 1);
-            else unsetenv("KEPLER_PDF_RENDER");
-            if (saved_ptop) setenv("KEPLER_PDFTOPPM", saved_ptop, 1);
-            else unsetenv("KEPLER_PDFTOPPM");
-            if (saved_xcache) setenv("XDG_CACHE_HOME", saved_xcache, 1);
-            else unsetenv("XDG_CACHE_HOME");
-            if (saved_ocr) setenv("KEPLER_PDF_OCR", saved_ocr, 1);
-            else unsetenv("KEPLER_PDF_OCR");
-            if (saved_ocrh) setenv("KEPLER_OCR_HELPER", saved_ocrh, 1);
-            else unsetenv("KEPLER_OCR_HELPER");
-            if (saved_ocrl) setenv("KEPLER_OCR_LANG", saved_ocrl, 1);
-            else unsetenv("KEPLER_OCR_LANG");
-            if (saved_ocrlog) setenv("KEPLER_OCR_LOG", saved_ocrlog, 1);
-            else unsetenv("KEPLER_OCR_LOG");
+            if (saved_render) kl_env_set("KEPLER_PDF_RENDER", saved_render);
+            else kl_env_set("KEPLER_PDF_RENDER", NULL);
+            if (saved_ptop) kl_env_set("KEPLER_PDFTOPPM", saved_ptop);
+            else kl_env_set("KEPLER_PDFTOPPM", NULL);
+            if (saved_xcache) kl_env_set("XDG_CACHE_HOME", saved_xcache);
+            else kl_env_set("XDG_CACHE_HOME", NULL);
+            if (saved_ocr) kl_env_set("KEPLER_PDF_OCR", saved_ocr);
+            else kl_env_set("KEPLER_PDF_OCR", NULL);
+            if (saved_ocrh) kl_env_set("KEPLER_OCR_HELPER", saved_ocrh);
+            else kl_env_set("KEPLER_OCR_HELPER", NULL);
+            if (saved_ocrl) kl_env_set("KEPLER_OCR_LANG", saved_ocrl);
+            else kl_env_set("KEPLER_OCR_LANG", NULL);
+            if (saved_ocrlog) kl_env_set("KEPLER_OCR_LOG", saved_ocrlog);
+            else kl_env_set("KEPLER_OCR_LOG", NULL);
             unlink(ocrlog);
             free(saved_render); free(saved_ptop); free(saved_xcache);
             free(saved_ocr); free(saved_ocrh); free(saved_ocrl);
@@ -3708,8 +3709,8 @@ int main(void) {
         char *saved_copy = saved_mem ? strdup(saved_mem) : NULL;
         char *saved_embed = getenv("KEPLER_MEMORY_EMBED");
         char *saved_embed_copy = saved_embed ? strdup(saved_embed) : NULL;
-        setenv("KEPLER_MEMORY_DIR", memdir, 1);
-        setenv("KEPLER_MEMORY_EMBED", "0", 1);
+        kl_env_set("KEPLER_MEMORY_DIR", memdir);
+        kl_env_set("KEPLER_MEMORY_EMBED", "0");
         char *mres = NULL;
 
         check(agent_tool_run("memory_recall", "{}", &mres) == 0 &&
@@ -4010,11 +4011,11 @@ int main(void) {
               "memory: forget-all policy resource is wildcard");
         free(mr);
 
-        if (saved_copy) setenv("KEPLER_MEMORY_DIR", saved_copy, 1);
-        else unsetenv("KEPLER_MEMORY_DIR");
+        if (saved_copy) kl_env_set("KEPLER_MEMORY_DIR", saved_copy);
+        else kl_env_set("KEPLER_MEMORY_DIR", NULL);
         free(saved_copy);
-        if (saved_embed_copy) setenv("KEPLER_MEMORY_EMBED", saved_embed_copy, 1);
-        else unsetenv("KEPLER_MEMORY_EMBED");
+        if (saved_embed_copy) kl_env_set("KEPLER_MEMORY_EMBED", saved_embed_copy);
+        else kl_env_set("KEPLER_MEMORY_EMBED", NULL);
         free(saved_embed_copy);
         remove_tree(memdir);
     }
@@ -4134,18 +4135,18 @@ int main(void) {
             char *sv_bad = save_env("KEPLER_FAKE_EMBED_BAD");
             char *sv_port = save_env("KEPLER_ENGINE_PORT");
 
-            setenv("PATH", hbin, 1);
-            setenv("KEPLER_MEMORY_DIR", hmem, 1);
-            setenv("KEPLER_MEMORY_EMBED", "1", 1);
-            setenv("KEPLER_EMBED_URL", "http://127.0.0.1:9/v1/embeddings", 1);
-            setenv("KEPLER_EMBED_MODEL", "test-embed", 1);
-            setenv("KEPLER_EMBED_PREFIXES", "1", 1);
-            setenv("KEPLER_EMBED_API_KEY", "secret-token", 1);
-            setenv("KEPLER_EMBED_MIN_SIM", "0.75", 1);
-            setenv("KEPLER_EMBED_LOG", hlog, 1);
-            unsetenv("KEPLER_FAKE_EMBED_FAIL");
-            unsetenv("KEPLER_FAKE_EMBED_BAD");
-            unsetenv("KEPLER_ENGINE_PORT");
+            kl_env_set("PATH", hbin);
+            kl_env_set("KEPLER_MEMORY_DIR", hmem);
+            kl_env_set("KEPLER_MEMORY_EMBED", "1");
+            kl_env_set("KEPLER_EMBED_URL", "http://127.0.0.1:9/v1/embeddings");
+            kl_env_set("KEPLER_EMBED_MODEL", "test-embed");
+            kl_env_set("KEPLER_EMBED_PREFIXES", "1");
+            kl_env_set("KEPLER_EMBED_API_KEY", "secret-token");
+            kl_env_set("KEPLER_EMBED_MIN_SIM", "0.75");
+            kl_env_set("KEPLER_EMBED_LOG", hlog);
+            kl_env_set("KEPLER_FAKE_EMBED_FAIL", NULL);
+            kl_env_set("KEPLER_FAKE_EMBED_BAD", NULL);
+            kl_env_set("KEPLER_ENGINE_PORT", NULL);
 
             char *hres = NULL;
             check(agent_tool_run("memory_save",
@@ -4212,14 +4213,14 @@ int main(void) {
                   "memory hybrid: cached passage vectors are reused");
             free(hdata); hdata = NULL;
 
-            setenv("KEPLER_EMBED_MIN_SIM", "0.4", 1);
+            kl_env_set("KEPLER_EMBED_MIN_SIM", "0.4");
             check(agent_tool_run("memory_recall",
                   "{\"query\":\"погода\",\"limit\":2}", &hres) == 0 &&
                   has(hres, "2 of 3 matching memories shown") &&
                   has(hres, "sim 0.50"),
                   "memory hybrid: configurable similarity threshold includes weaker hits");
             free(hres); hres = NULL;
-            setenv("KEPLER_EMBED_MIN_SIM", "0.75", 1);
+            kl_env_set("KEPLER_EMBED_MIN_SIM", "0.75");
             check(agent_tool_run("memory_recall",
                   "{\"query\":\"погода\"}", &hres) == 0 &&
                   has(hres, "(no matching memories)"),
@@ -4279,7 +4280,7 @@ int main(void) {
                   "memory hybrid: save food for fallback tests");
             free(hres); hres = NULL;
 
-            setenv("KEPLER_FAKE_EMBED_FAIL", "1", 1);
+            kl_env_set("KEPLER_FAKE_EMBED_FAIL", "1");
             check(agent_tool_run("memory_recall",
                   "{\"query\":\"Казани\"}", &hres) == 0 &&
                   has(hres, "[global] city") && !has(hres, "sim "),
@@ -4287,26 +4288,26 @@ int main(void) {
             free(hres); hres = NULL;
             check(stat(hvec, &hst) != 0,
                   "memory hybrid: failed embedding does not write cache");
-            unsetenv("KEPLER_FAKE_EMBED_FAIL");
+            kl_env_set("KEPLER_FAKE_EMBED_FAIL", NULL);
 
-            setenv("KEPLER_FAKE_EMBED_BAD", "1", 1);
+            kl_env_set("KEPLER_FAKE_EMBED_BAD", "1");
             check(agent_tool_run("memory_recall",
                   "{\"query\":\"Казани\"}", &hres) == 0 &&
                   has(hres, "[global] city") && !has(hres, "sim "),
                   "memory hybrid: malformed embedding response falls back cleanly");
             free(hres); hres = NULL;
-            unsetenv("KEPLER_FAKE_EMBED_BAD");
+            kl_env_set("KEPLER_FAKE_EMBED_BAD", NULL);
 
-            setenv("PATH", hempty, 1);
+            kl_env_set("PATH", hempty);
             check(agent_tool_run("memory_recall",
                   "{\"query\":\"Казани\"}", &hres) == 0 &&
                   has(hres, "[global] city") && !has(hres, "sim "),
                   "memory hybrid: missing curl falls back to lexical recall");
             free(hres); hres = NULL;
-            setenv("PATH", hbin, 1);
+            kl_env_set("PATH", hbin);
 
             unlink(hlog);
-            setenv("KEPLER_MEMORY_EMBED", "0", 1);
+            kl_env_set("KEPLER_MEMORY_EMBED", "0");
             check(agent_tool_run("memory_recall",
                   "{\"query\":\"место жительства\"}", &hres) == 0 &&
                   has(hres, "(no matching memories)"),
@@ -4314,11 +4315,11 @@ int main(void) {
             free(hres); hres = NULL;
             check(lstat(hlog, &hst) != 0,
                   "memory hybrid: disabled embeddings make no network requests");
-            setenv("KEPLER_MEMORY_EMBED", "1", 1);
+            kl_env_set("KEPLER_MEMORY_EMBED", "1");
 
-            unsetenv("KEPLER_EMBED_URL");
-            unsetenv("KEPLER_EMBED_API_KEY");
-            setenv("KEPLER_ENGINE_PORT", "12345", 1);
+            kl_env_set("KEPLER_EMBED_URL", NULL);
+            kl_env_set("KEPLER_EMBED_API_KEY", NULL);
+            kl_env_set("KEPLER_ENGINE_PORT", "12345");
             unlink(hlog);
             check(agent_tool_run("memory_recall",
                   "{\"query\":\"место жительства\"}", &hres) == 0 &&
@@ -4414,7 +4415,7 @@ int main(void) {
         snprintf(schedfile, sizeof schedfile, "%s/schedule.jsonl", scheddir);
         char *saved_sch = getenv("KEPLER_SCHEDULE_DIR");
         char *saved_sch_copy = saved_sch ? strdup(saved_sch) : NULL;
-        setenv("KEPLER_SCHEDULE_DIR", scheddir, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", scheddir);
         char *sres = NULL;
         char sargs[512];
 
@@ -4682,12 +4683,12 @@ int main(void) {
             const char *old_wfail = getenv("KEPLER_WEB_FAIL");
             char *saved_wfail = old_wfail ? strdup(old_wfail) : NULL;
             const char *weburl = "http://93.184.216.34/feed";
-            setenv("KEPLER_WEB_CACHE", "0", 1);
-            setenv("KEPLER_WEB_CONTENT",
-                   "<html><head><title>Feed</title></head>"
-                   "<body>one</body></html>", 1);
-            unsetenv("KEPLER_WEB_FAIL");
-            setenv("PATH", webbin, 1);
+            kl_env_set("KEPLER_WEB_CACHE", "0");
+            kl_env_set("KEPLER_WEB_CONTENT",
+                       "<html><head><title>Feed</title></head>"
+                       "<body>one</body></html>");
+            kl_env_set("KEPLER_WEB_FAIL", NULL);
+            kl_env_set("PATH", webbin);
 
             snprintf(sargs, sizeof sargs,
                      "{\"message\":\"x\",\"web\":\"%s\",\"in\":5}", weburl);
@@ -4734,7 +4735,7 @@ int main(void) {
                   has(sres, "valid http:// or https:// URL"),
                   "schedule: add rejects a web URL without a scheme");
             free(sres); sres = NULL;
-            setenv("KEPLER_WEB_FAIL", "1", 1);
+            kl_env_set("KEPLER_WEB_FAIL", "1");
             snprintf(sargs, sizeof sargs,
                      "{\"message\":\"x\",\"web\":\"%s\"}", weburl);
             check(agent_tool_run("schedule_add", sargs, &sres) == -1 &&
@@ -4742,7 +4743,7 @@ int main(void) {
                   has(sres, "Failed to connect"),
                   "schedule: add reports a failed initial web fetch");
             free(sres); sres = NULL;
-            unsetenv("KEPLER_WEB_FAIL");
+            kl_env_set("KEPLER_WEB_FAIL", NULL);
 
             snprintf(sargs, sizeof sargs,
                      "{\"message\":\"watch page\",\"title\":\"Site\","
@@ -4762,14 +4763,14 @@ int main(void) {
                   "schedule: cancel removes the web reminder");
             free(sres); sres = NULL;
 
-            if (saved_path) setenv("PATH", saved_path, 1);
-            else unsetenv("PATH");
-            if (saved_wcont) setenv("KEPLER_WEB_CONTENT", saved_wcont, 1);
-            else unsetenv("KEPLER_WEB_CONTENT");
-            if (saved_wcache) setenv("KEPLER_WEB_CACHE", saved_wcache, 1);
-            else unsetenv("KEPLER_WEB_CACHE");
-            if (saved_wfail) setenv("KEPLER_WEB_FAIL", saved_wfail, 1);
-            else unsetenv("KEPLER_WEB_FAIL");
+            if (saved_path) kl_env_set("PATH", saved_path);
+            else kl_env_set("PATH", NULL);
+            if (saved_wcont) kl_env_set("KEPLER_WEB_CONTENT", saved_wcont);
+            else kl_env_set("KEPLER_WEB_CONTENT", NULL);
+            if (saved_wcache) kl_env_set("KEPLER_WEB_CACHE", saved_wcache);
+            else kl_env_set("KEPLER_WEB_CACHE", NULL);
+            if (saved_wfail) kl_env_set("KEPLER_WEB_FAIL", saved_wfail);
+            else kl_env_set("KEPLER_WEB_FAIL", NULL);
             free(saved_path); free(saved_wcont);
             free(saved_wcache); free(saved_wfail);
         }
@@ -4793,7 +4794,7 @@ int main(void) {
             if (ef) { fputs("1\n", ef); fclose(ef); }
             const char *old_sysfs = getenv("KEPLER_SYSFS_ROOT");
             char *saved_sysfs = old_sysfs ? strdup(old_sysfs) : NULL;
-            setenv("KEPLER_SYSFS_ROOT", evsys, 1);
+            kl_env_set("KEPLER_SYSFS_ROOT", evsys);
 
             check(agent_tool_run("schedule_add",
                   "{\"message\":\"x\",\"event\":\"power:ac\",\"in\":5}",
@@ -4855,8 +4856,8 @@ int main(void) {
                   "schedule: cancel removes the event reminder");
             free(sres); sres = NULL;
 
-            if (saved_sysfs) setenv("KEPLER_SYSFS_ROOT", saved_sysfs, 1);
-            else unsetenv("KEPLER_SYSFS_ROOT");
+            if (saved_sysfs) kl_env_set("KEPLER_SYSFS_ROOT", saved_sysfs);
+            else kl_env_set("KEPLER_SYSFS_ROOT", NULL);
             free(saved_sysfs);
         }
 
@@ -4948,8 +4949,8 @@ int main(void) {
               "schedule: cancel policy resource is id:N");
         free(sr);
 
-        if (saved_sch_copy) setenv("KEPLER_SCHEDULE_DIR", saved_sch_copy, 1);
-        else unsetenv("KEPLER_SCHEDULE_DIR");
+        if (saved_sch_copy) kl_env_set("KEPLER_SCHEDULE_DIR", saved_sch_copy);
+        else kl_env_set("KEPLER_SCHEDULE_DIR", NULL);
         free(saved_sch_copy);
         remove_tree(scheddir);
     }
@@ -4959,7 +4960,7 @@ int main(void) {
         snprintf(qdir, sizeof qdir, "%s/queue", dir);
         char *saved_q = getenv("KEPLER_QUEUE_DIR");
         saved_q = saved_q ? strdup(saved_q) : NULL;
-        setenv("KEPLER_QUEUE_DIR", qdir, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", qdir);
         char *qres = NULL;
 
         check(agent_tool_run("queue_list", "{}", &qres) == 0 && qres &&
@@ -5126,8 +5127,8 @@ int main(void) {
               "queue: cancel policy resource is id:N");
         free(qr);
 
-        if (saved_q) setenv("KEPLER_QUEUE_DIR", saved_q, 1);
-        else unsetenv("KEPLER_QUEUE_DIR");
+        if (saved_q) kl_env_set("KEPLER_QUEUE_DIR", saved_q);
+        else kl_env_set("KEPLER_QUEUE_DIR", NULL);
         free(saved_q);
         remove_tree(qdir);
     }

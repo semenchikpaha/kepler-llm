@@ -67,10 +67,10 @@ int main(void) {
     model_manifest_path("m.onnx", NULL, out, sizeof out);
     check(!strcmp(out, "./kepler.json"), "bare file manifest is in the cwd");
 
-    setenv("KLLM_TEST_MANIFEST", "/tmp/custom.json", 1);
+    kl_env_set("KLLM_TEST_MANIFEST", "/tmp/custom.json");
     model_manifest_path(p, "KLLM_TEST_MANIFEST", out, sizeof out);
     check(!strcmp(out, "/tmp/custom.json"), "env override wins");
-    unsetenv("KLLM_TEST_MANIFEST");
+    kl_env_set("KLLM_TEST_MANIFEST", NULL);
 
     model_root_dir(root, out, sizeof out);
     check(!strcmp(out, root), "a directory is its own root");
@@ -126,7 +126,7 @@ int main(void) {
     if (!mkdtemp(home)) { printf("FAIL temp home\n"); return 1; }
     char *old_home = getenv("HOME");
     char *saved_home = old_home ? strdup(old_home) : NULL;
-    setenv("HOME", home, 1);
+    kl_env_set("HOME", home);
     char base[1024], d1[1024], d2[1024], d3[1024];
     snprintf(base, sizeof base, "%s/.local/share/kepler/tts", home);
     mkdirs(base);
@@ -187,8 +187,8 @@ int main(void) {
     check(model_find_installed("vision", NULL, "mmproj", "mmproj.gguf", out, sizeof out) == 1 &&
           !strcmp(out, base), "discovery: kind directory itself can be the model");
 
-    if (saved_home) { setenv("HOME", saved_home, 1); free(saved_home); }
-    else unsetenv("HOME");
+    if (saved_home) { kl_env_set("HOME", saved_home); free(saved_home); }
+    else kl_env_set("HOME", NULL);
 
     char cmd[1100];
     snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s'", root, home);

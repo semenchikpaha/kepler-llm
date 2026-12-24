@@ -10,6 +10,7 @@
 // shared prompt is forked into diverging tails; each fork is compared with a
 // fresh full-prompt reference, including after an intermediate fork is freed.
 #include "gpu.h"
+#include "kl_platform.h"
 #include "gpu_ops.h"
 #include "gpu_model.h"
 #include "gpu_batch.h"
@@ -97,7 +98,7 @@ static void clear_env(void) {
         "KLLM_SPLIT", "KLLM_CPU", "KLLM_NO_STREAM", "KLLM_NOGRAPH",
     };
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
-        unsetenv(names[i]);
+        kl_env_set(names[i], NULL);
 }
 
 // ---- model-free shared-state fork / reserve / CoW -------------------------
@@ -115,8 +116,8 @@ static int get_bytes(unsigned long long addr, unsigned char *dst, size_t bytes) 
 }
 
 static void state_fork_tests(void) {
-    setenv("KLLM_PAGED", "1", 1);
-    unsetenv("KLLM_PAGED_F32");
+    kl_env_set("KLLM_PAGED", "1");
+    kl_env_set("KLLM_PAGED_F32", NULL);
     QwModel *m = calloc(1, sizeof *m);
     QwGpu *w = calloc(1, sizeof *w);
     if (!m || !w) { free(m); free(w); check(0, "synthetic model alloc"); return; }
@@ -234,7 +235,7 @@ done:
     qw_gpu_paged_share_free(sh);
     free(m);
     free(w);
-    unsetenv("KLLM_PAGED");
+    kl_env_set("KLLM_PAGED", NULL);
 }
 
 // ---- live model helpers ---------------------------------------------------
@@ -326,7 +327,7 @@ static void live_batch_tests(const char *model) {
     make_long_prompt(p2, sizeof p2, 5, " Paris is a city.");
 
     clear_env();
-    setenv("KLLM_PAGED", "1", 1);
+    kl_env_set("KLLM_PAGED", "1");
     RtModel *m = rt_model_load(model, 256);
     if (!m) { check(0, "paged batch model load"); return; }
     Runtime *rt[3] = {0};
@@ -345,7 +346,7 @@ static void live_batch_tests(const char *model) {
     if (!built) {
         for (int j = 0; j < B; j++) { free(ids[j]); rt_session_free(rt[j]); }
         rt_model_free(m);
-        unsetenv("KLLM_PAGED");
+        kl_env_set("KLLM_PAGED", NULL);
         return;
     }
     int V = rt_n_vocab(rt[0]);
@@ -450,7 +451,7 @@ static void live_batch_tests(const char *model) {
 // compared with fresh full-prompt sessions.
 static void live_fork_tests(const char *model) {
     clear_env();
-    setenv("KLLM_PAGED", "1", 1);
+    kl_env_set("KLLM_PAGED", "1");
     RtModel *m = rt_model_load(model, 256);
     if (!m) { check(0, "paged fork model load"); return; }
     Runtime *parent = rt_session_new_ctx(m, 256);
@@ -467,7 +468,7 @@ static void live_fork_tests(const char *model) {
            rt_last_error());
     if (!ok) {
         free(ids); rt_session_free(parent); rt_model_free(m);
-        unsetenv("KLLM_PAGED");
+        kl_env_set("KLLM_PAGED", NULL);
         return;
     }
     int P = rt_pos(parent);
@@ -581,7 +582,7 @@ static void live_fork_tests(const char *model) {
     rt_session_free(parent); rt_session_free(ra); rt_session_free(rb);
     rt_session_free(rc);
     rt_model_free(m);
-    unsetenv("KLLM_PAGED");
+    kl_env_set("KLLM_PAGED", NULL);
 }
 
 int main(int argc, char **argv) {

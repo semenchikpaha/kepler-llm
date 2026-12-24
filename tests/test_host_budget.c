@@ -5,6 +5,7 @@
 // every boundary (VRAM slack, pinned host total, slot count, host reserve)
 // can be checked without a GPU or a GGUF file.
 #include "host_budget.h"
+#include "kl_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -157,28 +158,28 @@ static void plan_policy_case(void) {
           "policy: KLLM_NO_STREAM does not cancel explicit KLLM_STREAM");
 
     // The wrapper reads the real environment variables.
-    unsetenv("KLLM_CPU");
-    unsetenv("KLLM_DEVICES");
-    unsetenv("KLLM_NO_STREAM");
-    setenv("KLLM_GPU_LAYERS", "5", 1);
-    setenv("KLLM_STREAM", "7", 1);
+    kl_env_set("KLLM_CPU", NULL);
+    kl_env_set("KLLM_DEVICES", NULL);
+    kl_env_set("KLLM_NO_STREAM", NULL);
+    kl_env_set("KLLM_GPU_LAYERS", "5");
+    kl_env_set("KLLM_STREAM", "7");
     host_plan_from_env(1, 32, &p);
     check(p.kind == HOST_PLAN_STREAM && p.layers == 7,
           "policy: from_env reads KLLM_STREAM before KLLM_GPU_LAYERS");
-    unsetenv("KLLM_GPU_LAYERS");
-    unsetenv("KLLM_STREAM");
-    setenv("KLLM_NO_STREAM", "1", 1);
+    kl_env_set("KLLM_GPU_LAYERS", NULL);
+    kl_env_set("KLLM_STREAM", NULL);
+    kl_env_set("KLLM_NO_STREAM", "1");
     host_plan_from_env(1, 32, &p);
     check(p.kind == HOST_PLAN_AUTO && !p.auto_stream,
           "policy: from_env reads KLLM_NO_STREAM");
-    unsetenv("KLLM_NO_STREAM");
+    kl_env_set("KLLM_NO_STREAM", NULL);
 }
 
 int main(void) {
     // Without KLLM_MEMINFO the host reading comes from the platform seam.
-    unsetenv("KLLM_MEMINFO");
-    unsetenv("KLLM_HOST_BUDGET_MB");
-    unsetenv("KLLM_HOST_RESERVE_MB");
+    kl_env_set("KLLM_MEMINFO", NULL);
+    kl_env_set("KLLM_HOST_BUDGET_MB", NULL);
+    kl_env_set("KLLM_HOST_RESERVE_MB", NULL);
     {
         HostBudget sysb;
         int sysrc = host_budget_from_system(&sysb);
@@ -206,24 +207,24 @@ int main(void) {
         FILE *f = fdopen(fd, "w");
         fputs(sample, f);
         fclose(f);
-        unsetenv("KLLM_HOST_BUDGET_MB");
-        unsetenv("KLLM_HOST_RESERVE_MB");
-        setenv("KLLM_MEMINFO", path, 1);
+        kl_env_set("KLLM_HOST_BUDGET_MB", NULL);
+        kl_env_set("KLLM_HOST_RESERVE_MB", NULL);
+        kl_env_set("KLLM_MEMINFO", path);
         HostBudget b;
         check(host_budget_from_system(&b) == 0, "system reading from KLLM_MEMINFO");
         check(b.total_mb == 8008696 / 1024 && b.available_mb == 3691256 / 1024 &&
               b.reserve_mb == 128, "system reading uses default 128 MB reserve");
-        setenv("KLLM_HOST_RESERVE_MB", "512", 1);
-        setenv("KLLM_HOST_BUDGET_MB", "1000", 1);
+        kl_env_set("KLLM_HOST_RESERVE_MB", "512");
+        kl_env_set("KLLM_HOST_BUDGET_MB", "1000");
         check(host_budget_from_system(&b) == 0 && b.available_mb == 1000 &&
               b.reserve_mb == 512, "env overrides apply to the reading");
-        unsetenv("KLLM_HOST_BUDGET_MB");
-        unsetenv("KLLM_HOST_RESERVE_MB");
-        setenv("KLLM_MEMINFO", "/nonexistent/meminfo", 1);
+        kl_env_set("KLLM_HOST_BUDGET_MB", NULL);
+        kl_env_set("KLLM_HOST_RESERVE_MB", NULL);
+        kl_env_set("KLLM_MEMINFO", "/nonexistent/meminfo");
         check(host_budget_from_system(&b) == -1 && b.available_mb < 0 &&
               host_budget_can_pin(&b, 100000),
               "unreadable meminfo degrades to unlimited");
-        unsetenv("KLLM_MEMINFO");
+        kl_env_set("KLLM_MEMINFO", NULL);
         unlink(path);
     }
 

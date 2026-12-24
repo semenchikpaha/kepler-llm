@@ -10,6 +10,7 @@
 // dense f16 reference model on a shorter continuation. Without a model path or
 // KLLM_MODEL only the model-free prep kernel checks run (for make test-fast).
 #include "gpu.h"
+#include "kl_platform.h"
 #include "gpu_ops.h"
 #include "gpu_model.h"
 #include "kv_pool.h"
@@ -91,13 +92,13 @@ static int paged_accounting_tests(void) {
     w->kv_vtype = KV_Q8;
 
     const int ctx = 65;   // crosses a 64-token page boundary on purpose
-    unsetenv("KLLM_KV_DCHUNK");   // exercise the default decode chunk (32)
-    setenv("KLLM_PAGED", "1", 1);
-    unsetenv("KLLM_PAGED_F32");
+    kl_env_set("KLLM_KV_DCHUNK", NULL);   // exercise the default decode chunk (32)
+    kl_env_set("KLLM_PAGED", "1");
+    kl_env_set("KLLM_PAGED_F32", NULL);
     size_t paged = qw_gpu_state_plan_bytes(m, w, 0, 2, ctx);
-    unsetenv("KLLM_PAGED");
+    kl_env_set("KLLM_PAGED", NULL);
     size_t dense = qw_gpu_state_plan_bytes(m, w, 0, 2, ctx);
-    setenv("KLLM_PAGED", "1", 1);
+    kl_env_set("KLLM_PAGED", "1");
     check(paged != dense, "paged and dense state accounting differ for q8/q8");
     const size_t nkv = (size_t)m->hp.n_head_kv, hd = (size_t)m->hp.head_dim;
     const size_t rows = (size_t)ctx * nkv;
@@ -127,30 +128,30 @@ static int paged_accounting_tests(void) {
     int il0 = w->il0, il1 = w->il1;
     w->il0 = 1;
     w->il1 = 2;
-    unsetenv("KLLM_PAGED");
+    kl_env_set("KLLM_PAGED", NULL);
     size_t partial_dense = qw_gpu_state_plan_bytes(m, w, 1, 2, ctx);
-    setenv("KLLM_PAGED", "1", 1);
+    kl_env_set("KLLM_PAGED", "1");
     check(qw_gpu_state_plan_bytes(m, w, 1, 2, ctx) == partial_dense,
           "partial-range handle accounting stays dense");
     w->il0 = il0;
     w->il1 = il1;
 
     w->kv_ktype = KV_Q6;   // q6 K + q8 V must stay on the dense cache
-    unsetenv("KLLM_PAGED");
+    kl_env_set("KLLM_PAGED", NULL);
     size_t q6_dense = qw_gpu_state_plan_bytes(m, w, 0, 2, ctx);
-    setenv("KLLM_PAGED", "1", 1);
+    kl_env_set("KLLM_PAGED", "1");
     check(qw_gpu_state_plan_bytes(m, w, 0, 2, ctx) == q6_dense,
           "q6/q8 handle accounting stays dense despite KLLM_PAGED=1");
 
     w->kv_ktype = KV_Q8;
     w->kv_vtype = KV_F16;
-    unsetenv("KLLM_PAGED");
+    kl_env_set("KLLM_PAGED", NULL);
     size_t f16_dense = qw_gpu_state_plan_bytes(m, w, 0, 2, ctx);
-    setenv("KLLM_PAGED", "1", 1);
+    kl_env_set("KLLM_PAGED", "1");
     check(qw_gpu_state_plan_bytes(m, w, 0, 2, ctx) == f16_dense,
           "q8/f16 handle accounting stays dense despite KLLM_PAGED=1");
 
-    unsetenv("KLLM_PAGED");
+    kl_env_set("KLLM_PAGED", NULL);
     free(m);
     free(w);
     return 0;
@@ -451,8 +452,8 @@ static int live_tests(const char *model) {
     const int steps = 64;
 
     // Dense q8 session.
-    unsetenv("KLLM_PAGED"); unsetenv("KLLM_PAGED_F32");
-    unsetenv("KLLM_KV_K"); unsetenv("KLLM_KV_V");
+    kl_env_set("KLLM_PAGED", NULL); kl_env_set("KLLM_PAGED_F32", NULL);
+    kl_env_set("KLLM_KV_K", NULL); kl_env_set("KLLM_KV_V", NULL);
     int *tok_d = calloc((size_t)steps, sizeof(int));
     int *tok_p = calloc((size_t)steps, sizeof(int));
     float *lg_d = NULL, *lg_p = NULL;
@@ -461,10 +462,10 @@ static int live_tests(const char *model) {
     if (rd) { fails++; free(tok_d); free(tok_p); return -1; }
 
     // Paged q8 session (same weights/config, paged KV).
-    setenv("KLLM_PAGED", "1", 1);
-    unsetenv("KLLM_PAGED_F32");
+    kl_env_set("KLLM_PAGED", "1");
+    kl_env_set("KLLM_PAGED_F32", NULL);
     int rp = run_session(model, prompt, steps, tok_p, &lg_p, &Vp);
-    unsetenv("KLLM_PAGED");
+    kl_env_set("KLLM_PAGED", NULL);
     if (rp) { fails++; free(tok_d); free(tok_p); free(lg_d); return -1; }
 
     check(Vd == Vp, "dense and paged sessions have the same vocabulary");
@@ -493,21 +494,21 @@ static int live_tests(const char *model) {
     int *tok_f32 = calloc((size_t)fsteps, sizeof(int));
     float *lg_f16 = NULL, *lg_f32 = NULL;
     int V16 = 0, V32 = 0;
-    setenv("KLLM_KV_K", "0", 1); setenv("KLLM_KV_V", "0", 1);
-    unsetenv("KLLM_PAGED"); unsetenv("KLLM_PAGED_F32");
+    kl_env_set("KLLM_KV_K", "0"); kl_env_set("KLLM_KV_V", "0");
+    kl_env_set("KLLM_PAGED", NULL); kl_env_set("KLLM_PAGED_F32", NULL);
     if (run_session(model, prompt, fsteps, tok_f16, &lg_f16, &V16)) {
-        unsetenv("KLLM_KV_K"); unsetenv("KLLM_KV_V");
+        kl_env_set("KLLM_KV_K", NULL); kl_env_set("KLLM_KV_V", NULL);
         fails++; free(tok_f16); free(tok_f32);
         return -1;
     }
-    unsetenv("KLLM_KV_K"); unsetenv("KLLM_KV_V");
-    setenv("KLLM_PAGED", "1", 1); setenv("KLLM_PAGED_F32", "1", 1);
+    kl_env_set("KLLM_KV_K", NULL); kl_env_set("KLLM_KV_V", NULL);
+    kl_env_set("KLLM_PAGED", "1"); kl_env_set("KLLM_PAGED_F32", "1");
     if (run_session(model, prompt, fsteps, tok_f32, &lg_f32, &V32)) {
-        unsetenv("KLLM_PAGED"); unsetenv("KLLM_PAGED_F32");
+        kl_env_set("KLLM_PAGED", NULL); kl_env_set("KLLM_PAGED_F32", NULL);
         fails++; free(tok_f16); free(tok_f32); free(lg_f16);
         return -1;
     }
-    unsetenv("KLLM_PAGED"); unsetenv("KLLM_PAGED_F32");
+    kl_env_set("KLLM_PAGED", NULL); kl_env_set("KLLM_PAGED_F32", NULL);
     int same32 = V16 == V32;
     for (int i = 0; i < fsteps && same32; i++)
         if (tok_f16[i] != tok_f32[i]) same32 = 0;

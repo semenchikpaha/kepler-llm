@@ -7,6 +7,7 @@
 // matching prefix, roll the rejected tail back and continue identically to
 // the reference, and a wrong first token must leave the state untouched.
 #include "runtime.h"
+#include "kl_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -162,7 +163,7 @@ int main(int argc, char **argv) {
         if (m) { gpu = rt_model_gpu_active(m); rt_model_free(m); }
     }
     if (gpu) {
-        setenv("KLLM_CPU", "1", 1);
+        kl_env_set("KLLM_CPU", "1");
         int refcpu[12];
         if (ref_tokens(model, prompt, 12, refcpu)) {
             printf("FAIL CPU reference generation\n");
@@ -170,7 +171,7 @@ int main(int argc, char **argv) {
         } else {
             one_phase("cpu", model, prompt, refcpu);
         }
-        unsetenv("KLLM_CPU");
+        kl_env_set("KLLM_CPU", NULL);
     }
     printf(fails ? "test_specdecode: %d FAILED\n"
                  : "test_specdecode: all checks passed\n", fails);

@@ -11,6 +11,7 @@ int main(void) {
 // request against a tiny mock HTTP server (no model weights needed).
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
+#include "kl_platform.h"
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
@@ -194,8 +195,8 @@ int main(void) {
     snprintf(f2, sizeof f2, "%s/a.gguf", sub);
     FILE *f = fopen(f1, "w"); if (f) { fputs("x", f); fclose(f); }
     f = fopen(f2, "w"); if (f) { fputs("x", f); fclose(f); }
-    setenv("HOME", home, 1);
-    unsetenv("KEPLER_ENGINE_PORT");
+    kl_env_set("HOME", home);
+    kl_env_set("KEPLER_ENGINE_PORT", NULL);
 
     char md[1024] = "x";
     ok(chat_engine_running(md, sizeof md) == 0 && !md[0],
@@ -278,10 +279,10 @@ int main(void) {
                                sizeof err) != 0 && strstr(err, "required"),
        "default request requires a model name");
 
-    setenv("KEPLER_ENGINE_PORT", "1", 1);
+    kl_env_set("KEPLER_ENGINE_PORT", "1");
     ok(chat_engine_running(md, sizeof md) == 0,
        "KEPLER_ENGINE_PORT overrides the registry");
-    unsetenv("KEPLER_ENGINE_PORT");
+    kl_env_set("KEPLER_ENGINE_PORT", NULL);
 
     int status = 0, killed = 0;
     if (fails > before_rpc) { kill(pid, SIGTERM); killed = 1; }

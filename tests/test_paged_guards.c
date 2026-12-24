@@ -6,6 +6,7 @@
 // explicitly rejects speculative drafts, snapshots/restores and keeps two
 // sessions on one shared RtModel isolated.
 #include "runtime.h"
+#include "kl_platform.h"
 #include "gpu_batch.h"
 
 #include <stdio.h>
@@ -26,7 +27,7 @@ static void clear_env(void) {
         "KLLM_SPLIT", "KLLM_CPU", "KLLM_NO_STREAM", "KLLM_NOGRAPH",
     };
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
-        unsetenv(names[i]);
+        kl_env_set(names[i], NULL);
 }
 
 typedef struct {
@@ -93,8 +94,8 @@ static void default_guards(const char *model) {
 
     // Paged session with KLLM_SPEC requested: the index must stay off and
     // draft verification must be refused without touching position/history.
-    setenv("KLLM_PAGED", "1", 1);
-    setenv("KLLM_SPEC", "ngram", 1);
+    kl_env_set("KLLM_PAGED", "1");
+    kl_env_set("KLLM_SPEC", "ngram");
     Runtime *p = rt_session_new_ctx(m, 512);
     check(p != NULL, "paged session created on shared model");
     if (p) {
@@ -165,8 +166,8 @@ static void default_guards(const char *model) {
         check(same, "interleaved dense/paged sessions on one model agree");
         rt_session_free(p);
     }
-    unsetenv("KLLM_SPEC");
-    unsetenv("KLLM_PAGED");
+    kl_env_set("KLLM_SPEC", NULL);
+    kl_env_set("KLLM_PAGED", NULL);
     rt_snapshot_free(dsnap);
     rt_session_free(d);
     rt_model_free(m);
@@ -175,52 +176,52 @@ static void default_guards(const char *model) {
 static void fallback_cases(const char *model) {
     // q6 K + q8 V: paged must be off and output must match the same dense plan.
     clear_env();
-    setenv("KLLM_KV_K", "3", 1);
-    setenv("KLLM_KV_V", "1", 1);
-    setenv("KLLM_PAGED", "1", 1);
+    kl_env_set("KLLM_KV_K", "3");
+    kl_env_set("KLLM_KV_V", "1");
+    kl_env_set("KLLM_PAGED", "1");
     Run q6p = run_case(model, 4);
     check(q6p.rc == 0 && !q6p.paged, "KLLM_PAGED is ignored with q6/q8 KV");
-    unsetenv("KLLM_PAGED");
+    kl_env_set("KLLM_PAGED", NULL);
     Run q6d = run_case(model, 4);
     check(tokens_equal(&q6p, &q6d, 4),
           "q6/q8 paged-request fallback matches the dense q6/q8 tokens");
 
     // f16 (even with PAGED_F32) and q4 V stay dense and match dense refs.
     clear_env();
-    setenv("KLLM_KV_K", "0", 1);
-    setenv("KLLM_KV_V", "0", 1);
-    setenv("KLLM_PAGED", "1", 1);
-    setenv("KLLM_PAGED_F32", "1", 1);
+    kl_env_set("KLLM_KV_K", "0");
+    kl_env_set("KLLM_KV_V", "0");
+    kl_env_set("KLLM_PAGED", "1");
+    kl_env_set("KLLM_PAGED_F32", "1");
     Run f16p = run_case(model, 2);
     check(f16p.rc == 0 && !f16p.paged,
           "KLLM_PAGED_F32 does not enable paged KV for f16");
     clear_env();
-    setenv("KLLM_KV_K", "0", 1);
-    setenv("KLLM_KV_V", "0", 1);
+    kl_env_set("KLLM_KV_K", "0");
+    kl_env_set("KLLM_KV_V", "0");
     Run f16d = run_case(model, 2);
     check(tokens_equal(&f16p, &f16d, 2),
           "f16 paged-request fallback matches the dense f16 tokens");
 
     clear_env();
-    setenv("KLLM_KV_K", "1", 1);
-    setenv("KLLM_KV_V", "2", 1);
-    setenv("KLLM_PAGED", "1", 1);
+    kl_env_set("KLLM_KV_K", "1");
+    kl_env_set("KLLM_KV_V", "2");
+    kl_env_set("KLLM_PAGED", "1");
     Run q4p = run_case(model, 2);
     check(q4p.rc == 0 && !q4p.paged, "KLLM_PAGED is ignored with q4 V KV");
     clear_env();
-    setenv("KLLM_KV_K", "1", 1);
-    setenv("KLLM_KV_V", "2", 1);
+    kl_env_set("KLLM_KV_K", "1");
+    kl_env_set("KLLM_KV_V", "2");
     Run q4d = run_case(model, 2);
     check(tokens_equal(&q4p, &q4d, 2),
           "q4 V paged-request fallback matches the dense q4 tokens");
 
     // Streamed plan: fallback tokens and state accounting match dense stream.
     clear_env();
-    setenv("KLLM_STREAM", "12", 1);
-    setenv("KLLM_PAGED", "1", 1);
+    kl_env_set("KLLM_STREAM", "12");
+    kl_env_set("KLLM_PAGED", "1");
     Run sp = run_case(model, 4);
     check(sp.rc == 0 && !sp.paged, "KLLM_PAGED is ignored on a streamed plan");
-    unsetenv("KLLM_PAGED");
+    kl_env_set("KLLM_PAGED", NULL);
     Run sd = run_case(model, 4);
     check(tokens_equal(&sp, &sd, 4),
           "streamed paged-request fallback matches the dense stream tokens");
@@ -230,25 +231,25 @@ static void fallback_cases(const char *model) {
     // Partial offload and layer split reject paged in every stage and still
     // match the same dense plan without KLLM_PAGED.
     clear_env();
-    setenv("KLLM_GPU_LAYERS", "8", 1);
-    setenv("KLLM_PAGED", "1", 1);
+    kl_env_set("KLLM_GPU_LAYERS", "8");
+    kl_env_set("KLLM_PAGED", "1");
     Run part = run_case(model, 2);
     check(part.rc == 0 && !part.paged, "KLLM_PAGED is ignored with partial offload");
     clear_env();
-    setenv("KLLM_GPU_LAYERS", "8", 1);
+    kl_env_set("KLLM_GPU_LAYERS", "8");
     Run partd = run_case(model, 2);
     check(tokens_equal(&part, &partd, 2),
           "partial offload paged-request fallback matches dense tokens");
 
     clear_env();
-    setenv("KLLM_DEVICES", "0,0", 1);
-    setenv("KLLM_SPLIT", "12", 1);
-    setenv("KLLM_PAGED", "1", 1);
+    kl_env_set("KLLM_DEVICES", "0,0");
+    kl_env_set("KLLM_SPLIT", "12");
+    kl_env_set("KLLM_PAGED", "1");
     Run split = run_case(model, 2);
     check(split.rc == 0 && !split.paged, "KLLM_PAGED is ignored with layer split");
     clear_env();
-    setenv("KLLM_DEVICES", "0,0", 1);
-    setenv("KLLM_SPLIT", "12", 1);
+    kl_env_set("KLLM_DEVICES", "0,0");
+    kl_env_set("KLLM_SPLIT", "12");
     Run splitd = run_case(model, 2);
     check(tokens_equal(&split, &splitd, 2),
           "layer split paged-request fallback matches dense tokens");

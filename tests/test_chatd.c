@@ -277,15 +277,15 @@ static pid_t start_gateway(const char *root, int *port_out) {
 static void test_protocol_helpers(void) {
     char buf[PATH_MAX];
 
-    setenv("KEPLER_CHATD_SOCKET", "/from/env.sock", 1);
-    setenv("XDG_RUNTIME_DIR", "/run/user/123", 1);
+    kl_env_set("KEPLER_CHATD_SOCKET", "/from/env.sock");
+    kl_env_set("XDG_RUNTIME_DIR", "/run/user/123");
     ok(chatd_default_socket("/explicit.sock", buf, sizeof buf) == 0 &&
        !strcmp(buf, "/explicit.sock"), "default socket: explicit path wins");
-    unsetenv("KEPLER_CHATD_SOCKET");
+    kl_env_set("KEPLER_CHATD_SOCKET", NULL);
     ok(chatd_default_socket(NULL, buf, sizeof buf) == 0 &&
        !strcmp(buf, "/run/user/123/kepler/chatd.sock"),
        "default socket: XDG_RUNTIME_DIR/kepler/chatd.sock");
-    unsetenv("XDG_RUNTIME_DIR");
+    kl_env_set("XDG_RUNTIME_DIR", NULL);
     char expect[PATH_MAX];
     snprintf(expect, sizeof expect, "/tmp/kepler-chatd-%lu.sock",
              (unsigned long)getuid());
@@ -554,7 +554,7 @@ static void test_protocol_errors(const char *sock) {
 }
 
 int main(void) {
-    setenv("LC_ALL", "C", 1);
+    kl_env_set("LC_ALL", "C");
     const char *chat = getenv("KLLM_CHAT_BIN");
     if (!chat) chat = "./tools/chat";
     const char *kepler = getenv("KLLM_KEPLER_BIN");
@@ -585,21 +585,21 @@ int main(void) {
     mkdir(data, 0700);
     mkdir(rt, 0700);
 
-    setenv("HOME", root, 1);
-    setenv("XDG_CONFIG_HOME", cfg, 1);
-    setenv("XDG_DATA_HOME", data, 1);
-    setenv("XDG_RUNTIME_DIR", rt, 1);
-    setenv("OFM_DATA", data, 1);
-    setenv("KLLM_CHAT_CONFIG", chatconf, 1);
-    setenv("KLLM_CHAT_SYS_CONFIG", sysconf, 1);
-    setenv("KEPLER_CONFIG", chatconf, 1);
-    setenv("KEPLER_CLOUD_KEY", "test", 1);
-    unsetenv("KEPLER_CHATD_SOCKET");
-    unsetenv("KLLM_MODEL");
-    unsetenv("KLLM_TEST_MODEL");
-    unsetenv("NOTIFY_SOCKET");
-    unsetenv("WATCHDOG_USEC");
-    unsetenv("KEPLER_SCHEDULE_SPEAK");
+    kl_env_set("HOME", root);
+    kl_env_set("XDG_CONFIG_HOME", cfg);
+    kl_env_set("XDG_DATA_HOME", data);
+    kl_env_set("XDG_RUNTIME_DIR", rt);
+    kl_env_set("OFM_DATA", data);
+    kl_env_set("KLLM_CHAT_CONFIG", chatconf);
+    kl_env_set("KLLM_CHAT_SYS_CONFIG", sysconf);
+    kl_env_set("KEPLER_CONFIG", chatconf);
+    kl_env_set("KEPLER_CLOUD_KEY", "test");
+    kl_env_set("KEPLER_CHATD_SOCKET", NULL);
+    kl_env_set("KLLM_MODEL", NULL);
+    kl_env_set("KLLM_TEST_MODEL", NULL);
+    kl_env_set("NOTIFY_SOCKET", NULL);
+    kl_env_set("WATCHDOG_USEC", NULL);
+    kl_env_set("KEPLER_SCHEDULE_SPEAK", NULL);
 
     test_chat_flags(chat);
     test_cli_errors(kepler, nosock);
@@ -609,7 +609,7 @@ int main(void) {
     ok(gw > 0 && port > 0, "fake SSE cloud gateway starts");
     char cloud_url[256];
     snprintf(cloud_url, sizeof cloud_url, "http://127.0.0.1:%d/v1", port);
-    setenv("KEPLER_CLOUD_URL", cloud_url, 1);
+    kl_env_set("KEPLER_CLOUD_URL", cloud_url);
 
     // One headless cloud agent turn: the fake gateway records the request so
     // we can check the compact Qwen prompt, current-time placement and that
@@ -948,8 +948,8 @@ int main(void) {
         snprintf(na.sun_path, sizeof na.sun_path, "%s", nsock);
         int bound = nfd >= 0 && bind(nfd, (struct sockaddr *)&na, sizeof na) == 0;
         if (bound) {
-            setenv("NOTIFY_SOCKET", nsock, 1);
-            setenv("WATCHDOG_USEC", "400000", 1);
+            kl_env_set("NOTIFY_SOCKET", nsock);
+            kl_env_set("WATCHDOG_USEC", "400000");
         }
         pid_t sdpid = bound ? spawn_child(chat, (char *const[]){
             (char *)chat, "--daemon", "--socket", sdsock,
@@ -996,8 +996,8 @@ int main(void) {
         }
         if (nfd >= 0) close(nfd);
         unlink(nsock);
-        unsetenv("NOTIFY_SOCKET");
-        unsetenv("WATCHDOG_USEC");
+        kl_env_set("NOTIFY_SOCKET", NULL);
+        kl_env_set("WATCHDOG_USEC", NULL);
     }
 
     // Make sure nothing is left behind even if an assertion above failed.

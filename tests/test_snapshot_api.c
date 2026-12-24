@@ -12,6 +12,7 @@ int main(void) {
 // against a tiny mock HTTP server (no model weights needed).
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
+#include "kl_platform.h"
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
@@ -164,9 +165,9 @@ int main(void) {
     char cmd[1200];
     snprintf(cmd, sizeof cmd, "mkdir -p '%s/.local/share/kepler/sessions' '%s/other'", home, root);
     if (system(cmd)) return 1;
-    setenv("HOME", home, 1);
-    unsetenv("KLLM_CHAT_LOG_DIR");
-    unsetenv("XDG_DATA_HOME");
+    kl_env_set("HOME", home);
+    kl_env_set("KLLM_CHAT_LOG_DIR", NULL);
+    kl_env_set("XDG_DATA_HOME", NULL);
     snprintf(sess, sizeof sess, "%s/.local/share/kepler/sessions", home);
 
     char p[1400];
@@ -193,10 +194,10 @@ int main(void) {
 
     snprintf(other, sizeof other, "%s/custom-logs", root);
     if (mkdir(other, 0700)) return 1;
-    setenv("KLLM_CHAT_LOG_DIR", other, 1);
+    kl_env_set("KLLM_CHAT_LOG_DIR", other);
     snprintf(p, sizeof p, "%s/chat-2.jsonl.kv", other);
     ok(http_snapshot_path_ok(p), "KLLM_CHAT_LOG_DIR snapshot path is allowed");
-    unsetenv("KLLM_CHAT_LOG_DIR");
+    kl_env_set("KLLM_CHAT_LOG_DIR", NULL);
 
     int port = 0;
     int ls = listen_loopback(&port);

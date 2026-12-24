@@ -159,16 +159,16 @@ int main(void) {
     snprintf(oldpath, sizeof oldpath, "%s", getenv("PATH") ? getenv("PATH") : "");
     char newpath[PATH_MAX + 4096];
     snprintf(newpath, sizeof newpath, "%s:%s", bin, oldpath);
-    setenv("PATH", newpath, 1);
-    setenv("FAKE_PCM", pcm, 1);
-    setenv("FAKE_ASR_QUEUE", queue, 1);
-    setenv("XDG_RUNTIME_DIR", dir, 1);
-    unsetenv("KEPLER_AUDIO_SRC");
-    unsetenv("KEPLER_ASR_CMD");
-    unsetenv("KEPLER_ASR_NATIVE");
-    unsetenv("KEPLER_VAD_ONNX");
-    unsetenv("KEPLER_VAD_MANIFEST");
-    setenv("KEPLER_VAD", "0", 1);   // deterministic energy fallback
+    kl_env_set("PATH", newpath);
+    kl_env_set("FAKE_PCM", pcm);
+    kl_env_set("FAKE_ASR_QUEUE", queue);
+    kl_env_set("XDG_RUNTIME_DIR", dir);
+    kl_env_set("KEPLER_AUDIO_SRC", NULL);
+    kl_env_set("KEPLER_ASR_CMD", NULL);
+    kl_env_set("KEPLER_ASR_NATIVE", NULL);
+    kl_env_set("KEPLER_VAD_ONNX", NULL);
+    kl_env_set("KEPLER_VAD_MANIFEST", NULL);
+    kl_env_set("KEPLER_VAD", "0");   // deterministic energy fallback
 
     hf_chime_fn = fake_chime;   // never touch the sound device in tests
 
@@ -176,9 +176,9 @@ int main(void) {
     chatc_defaults(&cfg);
     snprintf(cfg.asr_cmd, sizeof cfg.asr_cmd, "%s", asr);
     snprintf(cfg.speak_model, sizeof cfg.speak_model, "%s/no-voice-model", dir);
-    unsetenv("KEPLER_TTS_ONNX");
-    unsetenv("KEPLER_TTS_VOCAB");
-    unsetenv("KEPLER_TTS_CONFIG");
+    kl_env_set("KEPLER_TTS_ONNX", NULL);
+    kl_env_set("KEPLER_TTS_VOCAB", NULL);
+    kl_env_set("KEPLER_TTS_CONFIG", NULL);
 
     // Direct listen: one silence-terminated turn reaches ASR and comes back.
     put_text(queue, "Кеплер, открой браузер\n");
@@ -203,12 +203,12 @@ int main(void) {
     cfg.wake_word[0] = 0;
 
     // Missing microphone: listening reports failure so the loop can stop.
-    setenv("PATH", empty, 1);
+    kl_env_set("PATH", empty);
     failed = 0;
     heard = chat_voice_listen(2000, &cfg, NULL, NULL, &failed);
     check(!heard && failed == 1, "listen: unavailable microphone sets failed");
     free(heard);
-    setenv("PATH", newpath, 1);
+    kl_env_set("PATH", newpath);
 
     // Loop: ignored wake word, repeat, request, spoken stop (keeps listening),
     // spoken goodbye (does not exit), spoken enable confirmation, then Ctrl+C.
@@ -305,14 +305,14 @@ int main(void) {
     run_turn_calls = 0;
     run_turn_stop_after = 0;
     g_intr = 0;
-    setenv("PATH", empty, 1);
+    kl_env_set("PATH", empty);
     memset(&c, 0, sizeof c);
     c.cfg = cfg;
     c.cfg.hands_free = 1;
     ex = chat_hands_free_loop(&c);
     check(ex == 0 && run_turn_calls == 0 && !c.cfg.hands_free,
           "loop: capture failure disables hands-free instead of looping");
-    setenv("PATH", newpath, 1);
+    kl_env_set("PATH", newpath);
 
     // Responsive async TUI path: the background voice thread must pause on
     // turn/model/settings busy and abort cleanly on stop without reporting a
@@ -329,7 +329,7 @@ int main(void) {
           "async hands-free: slow fake capture written");
     char slowpath[PATH_MAX + 4096];
     snprintf(slowpath, sizeof slowpath, "%s:%s", slowbin, newpath);
-    setenv("PATH", slowpath, 1);
+    kl_env_set("PATH", slowpath);
     ChatConfig bgcfg = cfg;
     bgcfg.wake_word[0] = 0;
     snprintf(bgcfg.lang, sizeof bgcfg.lang, "en");
@@ -377,7 +377,7 @@ int main(void) {
     g_hfbg_stop = 0;
     g_hfbg_failed = 0;
     kl_mutex_unlock(g_hfbg_m);
-    setenv("PATH", newpath, 1);
+    kl_env_set("PATH", newpath);
     unlink(slowarec);
     rmdir(slowbin);
 
@@ -386,8 +386,8 @@ int main(void) {
     char scheddir[PATH_MAX];
     snprintf(scheddir, sizeof scheddir, "%s/schedule", dir);
     check(kl_dir_create_p(scheddir, 0700, NULL, 0) == 0, "schedule: temporary store created");
-    setenv("KEPLER_SCHEDULE_DIR", scheddir, 1);
-    setenv("TZ", "UTC", 1);
+    kl_env_set("KEPLER_SCHEDULE_DIR", scheddir);
+    kl_env_set("TZ", "UTC");
     tzset();
 
     Chat sc;
@@ -514,7 +514,7 @@ int main(void) {
     free(serr); serr = NULL;
 
     // Cleanup.
-    unsetenv("KEPLER_SCHEDULE_DIR");
+    kl_env_set("KEPLER_SCHEDULE_DIR", NULL);
     const char *sched_files[] = { "schedule.jsonl", "history.jsonl",
                                   "schedule.lock" };
     for (size_t i = 0; i < sizeof sched_files / sizeof sched_files[0]; i++) {
@@ -534,7 +534,7 @@ int main(void) {
     rmdir(bin);
     rmdir(empty);
     rmdir(dir);
-    setenv("PATH", oldpath, 1);
+    kl_env_set("PATH", oldpath);
 
     printf("test_voice_loop: %s (%d failures)\n", fails ? "FAILED" : "passed", fails);
     return fails ? 1 : 0;

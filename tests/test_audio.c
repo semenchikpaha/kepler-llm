@@ -1,5 +1,6 @@
 // test_audio — VAD bounds and WAV round-trip without a microphone.
 #include "audio_capture.h"
+#include "kl_platform.h"
 #include "audio_output.h"
 
 #include <math.h>
@@ -175,7 +176,7 @@ int main(void) {
     if (ofd >= 0) close(ofd);
     char cmd[256];
     snprintf(cmd, sizeof cmd, "cat > %s", outpath);
-    setenv("AUDIO_OUT_CMD", cmd, 1);
+    kl_env_set("AUDIO_OUT_CMD", cmd);
     AudioOutput *ao = audio_output_open(rate, 1);
     check(ao != NULL, "out: open");
     if (ao) {
@@ -200,7 +201,7 @@ int main(void) {
             fclose(of);
         }
     }
-    unsetenv("AUDIO_OUT_CMD");
+    kl_env_set("AUDIO_OUT_CMD", NULL);
     unlink(outpath);
 
     // pw-play must be told the pipe is raw PCM. Without --raw it hands stdin
@@ -216,7 +217,7 @@ int main(void) {
         char oldpath[4096];
         snprintf(oldpath, sizeof oldpath, "%s",
                  getenv("PATH") ? getenv("PATH") : "");
-        setenv("PATH", pd, 1);
+        kl_env_set("PATH", pd);
         AudioOutput *pw = audio_output_open(rate, 1);
         check(pw != NULL, "play: pw-play backend opens");
         if (pw) {
@@ -229,7 +230,7 @@ int main(void) {
                   "play: pw-play gets --rate");
             audio_output_close(pw);
         }
-        setenv("PATH", oldpath, 1);
+        kl_env_set("PATH", oldpath);
         unlink(pargs);
     }
 
@@ -248,8 +249,8 @@ int main(void) {
         check(write_fake(bd, "arecord", aargs) == 0, "capture: fake arecord");
         char oldpath[4096];
         snprintf(oldpath, sizeof oldpath, "%s", getenv("PATH") ? getenv("PATH") : "");
-        setenv("PATH", bd, 1);
-        setenv("KEPLER_AUDIO_SRC", "hw:9,9", 1);
+        kl_env_set("PATH", bd);
+        kl_env_set("KEPLER_AUDIO_SRC", "hw:9,9");
 
         AudioCapture *cap = audio_capture_open(16000);
         check(cap != NULL, "capture: open with a source");
@@ -278,7 +279,7 @@ int main(void) {
         unlink(pargs);
 
         // The loopback sentinel goes through parec when it exists.
-        setenv("KEPLER_AUDIO_SRC", "@DEFAULT_MONITOR@", 1);
+        kl_env_set("KEPLER_AUDIO_SRC", "@DEFAULT_MONITOR@");
         cap = audio_capture_open(16000);
         check(cap != NULL, "capture: open loopback");
         if (cap) {
@@ -292,7 +293,7 @@ int main(void) {
 
         // Explicit prefixes bypass backend detection.
         check(write_fake(bd, "pw-record", pargs) == 0, "capture: fake pw-record");
-        setenv("KEPLER_AUDIO_SRC", "pw:52", 1);
+        kl_env_set("KEPLER_AUDIO_SRC", "pw:52");
         cap = audio_capture_open(16000);
         check(cap != NULL, "capture: open pw: target");
         if (cap) {
@@ -304,7 +305,7 @@ int main(void) {
         }
         unlink(pargs);
 
-        setenv("KEPLER_AUDIO_SRC", "alsa:hw:1,0", 1);
+        kl_env_set("KEPLER_AUDIO_SRC", "alsa:hw:1,0");
         cap = audio_capture_open(16000);
         check(cap != NULL, "capture: open alsa: device");
         if (cap) {
@@ -317,7 +318,7 @@ int main(void) {
         unlink(aargs);
 
         // No source: the historical arecord-first behaviour is unchanged.
-        unsetenv("KEPLER_AUDIO_SRC");
+        kl_env_set("KEPLER_AUDIO_SRC", NULL);
         cap = audio_capture_open(16000);
         check(cap != NULL, "capture: open without a source");
         if (cap) {
@@ -326,7 +327,7 @@ int main(void) {
             check(strstr(got, "-D") == NULL, "capture: no -D by default");
             audio_capture_close(cap);
         }
-        setenv("PATH", oldpath, 1);
+        kl_env_set("PATH", oldpath);
         unlink(aargs);
     }
 
@@ -358,8 +359,8 @@ int main(void) {
         }
         char oldpath2[4096];
         snprintf(oldpath2, sizeof oldpath2, "%s", getenv("PATH") ? getenv("PATH") : "");
-        setenv("PATH", ptd, 1);
-        unsetenv("KEPLER_AUDIO_SRC");
+        kl_env_set("PATH", ptd);
+        kl_env_set("KEPLER_AUDIO_SRC", NULL);
         AudioCapture *pcap = audio_capture_open(rate);
         check(pcap != NULL, "ptt: capture opens");
         if (pcap) {
@@ -391,7 +392,7 @@ int main(void) {
             audio_clip_free(&clip);
             audio_capture_close(pcap);
         }
-        setenv("PATH", oldpath2, 1);
+        kl_env_set("PATH", oldpath2);
     }
 
     // audio_capture_read: the timeout is a total deadline, not per read, and
@@ -415,8 +416,8 @@ int main(void) {
             chmod(spath, 0755);
             char oldpath3[4096];
             snprintf(oldpath3, sizeof oldpath3, "%s", getenv("PATH") ? getenv("PATH") : "");
-            setenv("PATH", pd2, 1);
-            unsetenv("KEPLER_AUDIO_SRC");
+            kl_env_set("PATH", pd2);
+            kl_env_set("KEPLER_AUDIO_SRC", NULL);
             AudioCapture *scap = audio_capture_open(rate);
             check(scap != NULL, "poll: streaming capture opens");
             if (scap) {
@@ -452,7 +453,7 @@ int main(void) {
                     audio_capture_close(qcap);
                 }
             }
-            setenv("PATH", oldpath3, 1);
+            kl_env_set("PATH", oldpath3);
         }
     }
 
@@ -487,9 +488,9 @@ int main(void) {
             char oldp[4096];
             snprintf(oldp, sizeof oldp, "%s",
                      getenv("PATH") ? getenv("PATH") : "");
-            setenv("PATH", prd, 1);
-            setenv("FAKE_RAW", rawpath, 1);
-            unsetenv("KEPLER_AUDIO_SRC");
+            kl_env_set("PATH", prd);
+            kl_env_set("FAKE_RAW", rawpath);
+            kl_env_set("KEPLER_AUDIO_SRC", NULL);
 
             // Early endpoint after 160 ms of classified silence.
             AudioCapture *pc = audio_capture_open(rate);
@@ -556,8 +557,8 @@ int main(void) {
                 audio_capture_close(pc);
             }
 
-            setenv("PATH", oldp, 1);
-            unsetenv("FAKE_RAW");
+            kl_env_set("PATH", oldp);
+            kl_env_set("FAKE_RAW", NULL);
             free(ppcm);
             unlink(rawpath);
             unlink(abin);
@@ -583,9 +584,9 @@ int main(void) {
         }
         char oldp[4096];
         snprintf(oldp, sizeof oldp, "%s", getenv("PATH") ? getenv("PATH") : "");
-        setenv("PATH", wd, 1);
-        setenv("FAKE_RAW", rawpath, 1);
-        unsetenv("KEPLER_AUDIO_SRC");
+        kl_env_set("PATH", wd);
+        kl_env_set("FAKE_RAW", rawpath);
+        kl_env_set("KEPLER_AUDIO_SRC", NULL);
 
         int tn = rate * 3, settle = rate * 6 / 5;
         short *tpcm = calloc((size_t)tn, sizeof(short));
@@ -646,8 +647,8 @@ int main(void) {
             }
             free(tpcm);
         }
-        setenv("PATH", oldp, 1);
-        unsetenv("FAKE_RAW");
+        kl_env_set("PATH", oldp);
+        kl_env_set("FAKE_RAW", NULL);
         unlink(rawpath);
         unlink(abin);
         rmdir(wd);

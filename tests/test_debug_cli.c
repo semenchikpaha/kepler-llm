@@ -11,6 +11,7 @@ int main(void) {
 // against the built manager binary. No model is loaded; only headers are read.
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
+#include "kl_platform.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -55,11 +56,11 @@ int main(void) {
     // test only checks the output shape for an empty model directory.
     char home[] = "/tmp/kdbg-home-XXXXXX";
     if (mkdtemp(home)) {
-        setenv("HOME", home, 1);
-        unsetenv("XDG_CONFIG_HOME");
-        unsetenv("XDG_DATA_HOME");
-        unsetenv("XDG_CACHE_HOME");
-        unsetenv("XDG_STATE_HOME");
+        kl_env_set("HOME", home);
+        kl_env_set("XDG_CONFIG_HOME", NULL);
+        kl_env_set("XDG_DATA_HOME", NULL);
+        kl_env_set("XDG_CACHE_HOME", NULL);
+        kl_env_set("XDG_STATE_HOME", NULL);
     }
     char cmd[1024];
     int rc = 0;

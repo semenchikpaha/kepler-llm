@@ -4,6 +4,7 @@
 // the same mean-pooled direction. The vector is also checked to be finite and
 // L2-normalised.
 #include "runtime.h"
+#include "kl_platform.h"
 #include "test_model.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,8 +24,8 @@ typedef struct { float *v; int dim; int gpu; int ok; } Emb;
 static Emb run(const char *path, const char *env_cpu, const char *env_gl,
                const int *ids, int n) {
     Emb e = {0};
-    if (env_cpu) setenv("KLLM_CPU", env_cpu, 1); else unsetenv("KLLM_CPU");
-    if (env_gl) setenv("KLLM_GPU_LAYERS", env_gl, 1); else unsetenv("KLLM_GPU_LAYERS");
+    if (env_cpu) kl_env_set("KLLM_CPU", env_cpu); else kl_env_set("KLLM_CPU", NULL);
+    if (env_gl) kl_env_set("KLLM_GPU_LAYERS", env_gl); else kl_env_set("KLLM_GPU_LAYERS", NULL);
     Runtime *rt = rt_new(path, 1024);
     if (!rt) return e;
     e.gpu = rt_gpu_active(rt);
@@ -40,8 +41,8 @@ int main(int argc, char **argv) {
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     // Encode once with a throwaway CPU runtime.
-    setenv("KLLM_CPU", "1", 1);
-    unsetenv("KLLM_GPU_LAYERS");
+    kl_env_set("KLLM_CPU", "1");
+    kl_env_set("KLLM_GPU_LAYERS", NULL);
     Runtime *rt = rt_new(path, 1024);
     if (!rt) { printf("  SKIP (load failed)\n"); return 0; }
     const char *text = "The quick brown fox jumps over the lazy dog.";

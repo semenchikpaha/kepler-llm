@@ -7,6 +7,7 @@
 // pending batch: stopping after one confirmed token, taking a snapshot, and
 // feeding a token different from the committed draft continuation.
 #include "runtime.h"
+#include "kl_platform.h"
 #include "sampler.h"
 
 #include <stdio.h>
@@ -67,9 +68,9 @@ static int one_backend(const char *label, const char *model, const char *prompt,
     printf("     [%s] backend: %s, base_pos=%d, prompt+gen=%d tokens\n",
            label, is_gpu ? "gpu/hybrid" : "cpu", base_pos, n);
 
-    setenv("KLLM_SPEC", "ngram", 1);
+    kl_env_set("KLLM_SPEC", "ngram");
     Runtime *rt = rt_session_new(m);
-    unsetenv("KLLM_SPEC");
+    kl_env_set("KLLM_SPEC", NULL);
     if (!rt) { printf("FAIL %s: spec session\n", label); free(ref); rt_model_free(m); return -1; }
     check(rt_spec_active(rt), "KLLM_SPEC=ngram activates the draft index");
 
@@ -115,7 +116,7 @@ static int one_backend(const char *label, const char *model, const char *prompt,
     {
         Runtime *r2 = rt_session_new(m);
         if (r2) {
-            unsetenv("KLLM_SPEC");
+            kl_env_set("KLLM_SPEC", NULL);
             int nids2 = rt_encode(r2, prompt, ids, 256);
             if (nids2 > 0 && rt_prefill(r2, ids, nids2) == 0) {
                 for (int i = 0; i < n; i++) { next_ref = rt_greedy(r2); rt_feed(r2, next_ref); }
@@ -132,9 +133,9 @@ static int one_backend(const char *label, const char *model, const char *prompt,
 
     // Early stop after one confirmed token, then continue: lazy rollback must
     // leave the state exactly one token past the prompt and reproduce ref[1..].
-    setenv("KLLM_SPEC", "ngram", 1);
+    kl_env_set("KLLM_SPEC", "ngram");
     Runtime *rt2 = rt_session_new(m);
-    unsetenv("KLLM_SPEC");
+    kl_env_set("KLLM_SPEC", NULL);
     if (rt2 && rt_prefill(rt2, ids, nids) == 0) {
         int t0tok = rt_greedy(rt2);
         check(t0tok == ref[0] && rt_feed(rt2, t0tok) == 0, "first speculative token confirmed");
@@ -168,9 +169,9 @@ static int one_backend(const char *label, const char *model, const char *prompt,
         }
         if (r3) rt_free(r3);
     }
-    setenv("KLLM_SPEC", "ngram", 1);
+    kl_env_set("KLLM_SPEC", "ngram");
     Runtime *rt3 = rt_session_new(m);
-    unsetenv("KLLM_SPEC");
+    kl_env_set("KLLM_SPEC", NULL);
     if (rt3 && rt_prefill(rt3, ids, nids) == 0) {
         int peek = rt_greedy(rt3);
         check(peek == ref[0], "peeked greedy token matches before replacing it");
@@ -189,9 +190,9 @@ static int one_backend(const char *label, const char *model, const char *prompt,
 
     // rt_sample with a plain deterministic SampleParams routes through the same
     // greedy speculative path (worker/serve temp=0 requests).
-    setenv("KLLM_SPEC", "ngram", 1);
+    kl_env_set("KLLM_SPEC", "ngram");
     Runtime *rt4 = rt_session_new(m);
-    unsetenv("KLLM_SPEC");
+    kl_env_set("KLLM_SPEC", NULL);
     if (rt4 && rt_prefill(rt4, ids, nids) == 0) {
         SampleParams sp;
         sp_defaults(&sp);
@@ -219,7 +220,7 @@ static int one_backend(const char *label, const char *model, const char *prompt,
 int main(int argc, char **argv) {
     const char *model = argc > 1 ? argv[1] : getenv("KLLM_TEST_MODEL");
     if (!model || !*model) return 2;
-    unsetenv("KLLM_SPEC");
+    kl_env_set("KLLM_SPEC", NULL);
     const char *prompt =
         "one two three four one two three four one two three four one two three four";
     int n = 24;
@@ -231,9 +232,9 @@ int main(int argc, char **argv) {
         if (m) { gpu = rt_model_gpu_active(m); rt_model_free(m); }
     }
     if (gpu) {
-        setenv("KLLM_CPU", "1", 1);
+        kl_env_set("KLLM_CPU", "1");
         one_backend("cpu", model, prompt, 12);
-        unsetenv("KLLM_CPU");
+        kl_env_set("KLLM_CPU", NULL);
     }
     printf(fails ? "test_specloop: %d FAILED\n" : "test_specloop: all checks passed\n", fails);
     return fails ? 1 : 0;

@@ -1,6 +1,7 @@
 // test_memory_cli.c — `kepler memory` editing/export/import and core limits.
 #define _POSIX_C_SOURCE 200809L
 #include "../tools/memory_cli.h"
+#include "kl_platform.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
 
@@ -167,8 +168,8 @@ int main(void) {
     char memdir[PATH_MAX], memfile[PATH_MAX], fpath[PATH_MAX];
     snprintf(memdir, sizeof memdir, "%s/store", dir);
     snprintf(memfile, sizeof memfile, "%s/memory.jsonl", memdir);
-    setenv("KEPLER_MEMORY_DIR", memdir, 1);
-    setenv("KEPLER_MEMORY_EMBED", "0", 1);
+    kl_env_set("KEPLER_MEMORY_DIR", memdir);
+    kl_env_set("KEPLER_MEMORY_EMBED", "0");
 
     char *out = NULL, *err = NULL;
     int rc = 1;
@@ -873,19 +874,19 @@ int main(void) {
         char sqldir[PATH_MAX], plugdir[PATH_MAX];
         snprintf(sqldir, sizeof sqldir, "%s/sql", dir);
         snprintf(plugdir, sizeof plugdir, "%s/plug", dir);
-        setenv("KEPLER_MEMORY_DIR", sqldir, 1);
-        setenv("KEPLER_MEMORY_BACKEND", "build/plugins/memory_sqlite.so", 1);
+        kl_env_set("KEPLER_MEMORY_DIR", sqldir);
+        kl_env_set("KEPLER_MEMORY_BACKEND", "build/plugins/memory_sqlite.so");
 
         // The short name `sqlite` maps to the optional memory_sqlite plugin in
         // KEPLER_MEMORY_PLUGIN_DIR (or ~/.local/lib/kepler-llm/plugins).
-        setenv("KEPLER_MEMORY_BACKEND", "sqlite", 1);
-        setenv("KEPLER_MEMORY_PLUGIN_DIR", "build/plugins", 1);
+        kl_env_set("KEPLER_MEMORY_BACKEND", "sqlite");
+        kl_env_set("KEPLER_MEMORY_PLUGIN_DIR", "build/plugins");
         char *p0[] = { "path", "--json" };
         ok(RUN(p0, 0, NULL, rc, out, err) == 0 && rc == 0 &&
            has(out, "memory.sqlite3"),
            "sqlite backend plugin reports its database path");
-        unsetenv("KEPLER_MEMORY_PLUGIN_DIR");
-        setenv("KEPLER_MEMORY_BACKEND", "build/plugins/memory_sqlite.so", 1);
+        kl_env_set("KEPLER_MEMORY_PLUGIN_DIR", NULL);
+        kl_env_set("KEPLER_MEMORY_BACKEND", "build/plugins/memory_sqlite.so");
         free(out); free(err);
         out = err = NULL;
 
@@ -926,7 +927,7 @@ int main(void) {
         free(out); free(err);
         out = err = NULL;
 
-        setenv("KEPLER_MEMORY_BACKEND", "build/plugins/no-such-backend.so", 1);
+        kl_env_set("KEPLER_MEMORY_BACKEND", "build/plugins/no-such-backend.so");
         char *l2[] = { "list" };
         ok(RUN(l2, 0, NULL, rc, out, err) == 0 && rc == 1 &&
            has(err, "cannot load memory backend plugin"),
@@ -934,8 +935,7 @@ int main(void) {
         free(out); free(err);
         out = err = NULL;
 
-        setenv("KEPLER_MEMORY_BACKEND",
-               "build/tests/memory_backend_nosym.so", 1);
+        kl_env_set("KEPLER_MEMORY_BACKEND", "build/tests/memory_backend_nosym.so");
         ok(RUN(l2, 0, NULL, rc, out, err) == 0 && rc == 1 &&
            has(err, "kepler_memory_backend_init"),
            "plugin missing the ABI symbol is rejected");
@@ -943,24 +943,24 @@ int main(void) {
         out = err = NULL;
 
         // Fixture plugin resolved by bare name from KEPLER_MEMORY_PLUGIN_DIR.
-        setenv("KEPLER_MEMORY_DIR", plugdir, 1);
-        setenv("KEPLER_MEMORY_BACKEND", "memory_backend_plugin", 1);
-        setenv("KEPLER_MEMORY_PLUGIN_DIR", "build/tests", 1);
-        setenv("KEPLER_TEST_PLUGIN_INIT_FAIL", "1", 1);
+        kl_env_set("KEPLER_MEMORY_DIR", plugdir);
+        kl_env_set("KEPLER_MEMORY_BACKEND", "memory_backend_plugin");
+        kl_env_set("KEPLER_MEMORY_PLUGIN_DIR", "build/tests");
+        kl_env_set("KEPLER_TEST_PLUGIN_INIT_FAIL", "1");
         ok(RUN(l2, 0, NULL, rc, out, err) == 0 && rc == 1 &&
            has(err, "refused to initialise"),
            "plugin init failure message is surfaced");
         free(out); free(err);
         out = err = NULL;
-        unsetenv("KEPLER_TEST_PLUGIN_INIT_FAIL");
+        kl_env_set("KEPLER_TEST_PLUGIN_INIT_FAIL", NULL);
 
-        setenv("KEPLER_TEST_PLUGIN_BAD_ABI", "1", 1);
+        kl_env_set("KEPLER_TEST_PLUGIN_BAD_ABI", "1");
         ok(RUN(l2, 0, NULL, rc, out, err) == 0 && rc == 1 &&
            has(err, "incompatible ABI"),
            "plugin ABI version mismatch is rejected");
         free(out); free(err);
         out = err = NULL;
-        unsetenv("KEPLER_TEST_PLUGIN_BAD_ABI");
+        kl_env_set("KEPLER_TEST_PLUGIN_BAD_ABI", NULL);
 
         char *s1[] = { "set", "pk", "fixture value", "--json" };
         ok(RUN(s1, 0, NULL, rc, out, err) == 0 && rc == 0 &&
@@ -976,24 +976,24 @@ int main(void) {
         free(out); free(err);
         out = err = NULL;
 
-        setenv("KEPLER_TEST_PLUGIN_SAVE_FAIL", "1", 1);
+        kl_env_set("KEPLER_TEST_PLUGIN_SAVE_FAIL", "1");
         char *s2[] = { "set", "pk2", "should fail", "--json" };
         ok(RUN(s2, 0, NULL, rc, out, err) == 0 && rc == 1 &&
            has(err, "test plugin save failed"),
            "plugin save failure message is surfaced");
         free(out); free(err);
         out = err = NULL;
-        unsetenv("KEPLER_TEST_PLUGIN_SAVE_FAIL");
+        kl_env_set("KEPLER_TEST_PLUGIN_SAVE_FAIL", NULL);
 
-        setenv("KEPLER_TEST_PLUGIN_LOAD_FAIL", "1", 1);
+        kl_env_set("KEPLER_TEST_PLUGIN_LOAD_FAIL", "1");
         ok(RUN(l2, 0, NULL, rc, out, err) == 0 && rc == 1 &&
            has(err, "test plugin load failed"),
            "plugin load failure message is surfaced");
         free(out); free(err);
         out = err = NULL;
-        unsetenv("KEPLER_TEST_PLUGIN_LOAD_FAIL");
+        kl_env_set("KEPLER_TEST_PLUGIN_LOAD_FAIL", NULL);
 
-        setenv("KEPLER_MEMORY_BACKEND", "jsonl", 1);
+        kl_env_set("KEPLER_MEMORY_BACKEND", "jsonl");
         char *l3[] = { "list" };
         ok(RUN(l3, 0, NULL, rc, out, err) == 0 && rc == 0 &&
            !strcmp(out, "(memory is empty)\n"),
@@ -1001,9 +1001,9 @@ int main(void) {
         free(out); free(err);
         out = err = NULL;
 
-        unsetenv("KEPLER_MEMORY_BACKEND");
-        unsetenv("KEPLER_MEMORY_PLUGIN_DIR");
-        setenv("KEPLER_MEMORY_DIR", memdir, 1);
+        kl_env_set("KEPLER_MEMORY_BACKEND", NULL);
+        kl_env_set("KEPLER_MEMORY_PLUGIN_DIR", NULL);
+        kl_env_set("KEPLER_MEMORY_DIR", memdir);
     }
 
     remove_tree(dir);

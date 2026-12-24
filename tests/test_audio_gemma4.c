@@ -167,8 +167,8 @@ static void manifest_checks(void) {
     if (mkdtemp(home)) {
         char *old_home = getenv("HOME");
         char *saved = old_home ? strdup(old_home) : NULL;
-        setenv("HOME", home, 1);
-        unsetenv("KEPLER_AUDIO_MMPROJ");
+        kl_env_set("HOME", home);
+        kl_env_set("KEPLER_AUDIO_MMPROJ", NULL);
         check(audio_default_mmproj() == NULL, "no installed audio -> no default");
         char vd[512], vp[512], want[512];
         snprintf(vd, sizeof vd, "%s/.local/share/kepler/audio/custom", home);
@@ -184,13 +184,13 @@ static void manifest_checks(void) {
         const char *def = audio_default_mmproj();
         check(def && !strcmp(def, want),
               "installed audio directory is discovered by default");
-        setenv("KEPLER_AUDIO_MMPROJ", "/explicit/proj.gguf", 1);
+        kl_env_set("KEPLER_AUDIO_MMPROJ", "/explicit/proj.gguf");
         def = audio_default_mmproj();
         check(def && !strcmp(def, "/explicit/proj.gguf"),
               "KEPLER_AUDIO_MMPROJ overrides installed discovery");
-        unsetenv("KEPLER_AUDIO_MMPROJ");
-        if (saved) { setenv("HOME", saved, 1); free(saved); }
-        else unsetenv("HOME");
+        kl_env_set("KEPLER_AUDIO_MMPROJ", NULL);
+        if (saved) { kl_env_set("HOME", saved); free(saved); }
+        else kl_env_set("HOME", NULL);
         char hcmd[600];
         snprintf(hcmd, sizeof hcmd, "rm -rf '%s'", home);
         if (system(hcmd)) { /* best effort */ }

@@ -97,8 +97,8 @@ int main(void) {
     char desk[PATH_MAX], dpath[PATH_MAX];
     snprintf(desk, sizeof desk, "%s/Desktop", home);
     kl_dir_create_p(desk, 0755, NULL, 0);
-    setenv("HOME", home, 1);
-    unsetenv("XDG_CONFIG_HOME");
+    kl_env_set("HOME", home);
+    kl_env_set("XDG_CONFIG_HOME", NULL);
 
     ToolPolicy hp;
     tool_policy_init(&hp);
@@ -215,9 +215,9 @@ int main(void) {
     snprintf(mk2, sizeof mk2, "%s", cfgdir);
     kl_dir_create_p(mk2, 0755, NULL, 0);
     kl_dir_create_p(mk, 0755, NULL, 0);
-    setenv("XDG_CONFIG_HOME", cfgdir, 1);
-    unsetenv("KLLM_CHAT_CONFIG");
-    unsetenv("KLLM_CHAT_SYS_CONFIG");
+    kl_env_set("XDG_CONFIG_HOME", cfgdir);
+    kl_env_set("KLLM_CHAT_CONFIG", NULL);
+    kl_env_set("KLLM_CHAT_SYS_CONFIG", NULL);
 
     ChatConfig c;
     chatc_defaults(&c);

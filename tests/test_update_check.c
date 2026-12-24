@@ -64,7 +64,7 @@ int main(void) {
           "parse: rejects a body with no release");
 
     // Disabled by env: start succeeds without launching a checker.
-    setenv("KLLM_UPDATE_CHECK", "0", 1);
+    kl_env_set("KLLM_UPDATE_CHECK", "0");
     UpdateCheck uc;
     Cb cb = {0};
     check(update_check_start(&uc, "0.1.5", on_found, &cb) == 1,
@@ -115,9 +115,9 @@ int main(void) {
     snprintf(oldpath, sizeof oldpath, "%s", getenv("PATH") ? getenv("PATH") : "");
     char newpath[2600];
     snprintf(newpath, sizeof newpath, "%s:%s", bin, oldpath);
-    setenv("PATH", newpath, 1);
-    setenv("KEPLER_UPDATE_URL", "https://example.invalid/releases.atom", 1);
-    unsetenv("KLLM_UPDATE_CHECK");
+    kl_env_set("PATH", newpath);
+    kl_env_set("KEPLER_UPDATE_URL", "https://example.invalid/releases.atom");
+    kl_env_set("KLLM_UPDATE_CHECK", NULL);
     memset(&cb, 0, sizeof cb);
     check(update_check_start(&uc, "0.1.5", on_found, &cb) == 0,
           "start: background check launches");
@@ -145,9 +145,9 @@ int main(void) {
     // target tag and detected prefix; no network touches this stub.
     char pfx[560];
     snprintf(pfx, sizeof pfx, "%s/prefix", dir);
-    setenv("KEPLER_PREFIX", pfx, 1);
-    setenv("KEPLER_TEST_PREFIX", pfx, 1);
-    setenv("KEPLER_TARBALL", "/should/not/leak", 1);
+    kl_env_set("KEPLER_PREFIX", pfx);
+    kl_env_set("KEPLER_TEST_PREFIX", pfx);
+    kl_env_set("KEPLER_TARBALL", "/should/not/leak");
     char ierr[256] = "";
     check(update_install("v9.9.9", ierr, sizeof ierr) == 0,
           "install: runs the repository installer with the target tag");
@@ -165,9 +165,9 @@ int main(void) {
           "install: reports the installer's last error line");
     unlink(marker);
     rmdir(pfx);
-    unsetenv("KEPLER_PREFIX");
-    unsetenv("KEPLER_TEST_PREFIX");
-    unsetenv("KEPLER_TARBALL");
+    kl_env_set("KEPLER_PREFIX", NULL);
+    kl_env_set("KEPLER_TEST_PREFIX", NULL);
+    kl_env_set("KEPLER_TARBALL", NULL);
 
     unlink(curl);
     rmdir(bin);

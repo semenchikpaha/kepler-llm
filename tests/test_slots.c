@@ -1,6 +1,7 @@
 // test_slots — the model-slot registry: write, list, stale cleanup, dirs.
 // No model and no GPU: the descriptors are plain files.
 #include "slots.h"
+#include "kl_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,8 +38,8 @@ int main(void) {
     check(dir != NULL, "temp dir");
     if (!dir) return 1;
 
-    setenv("XDG_RUNTIME_DIR", dir, 1);
-    unsetenv("XDG_CACHE_HOME");
+    kl_env_set("XDG_RUNTIME_DIR", dir);
+    kl_env_set("XDG_CACHE_HOME", NULL);
 
     char sd[SLOT_PATH_MAX];
     char want[SLOT_PATH_MAX];
@@ -141,14 +142,14 @@ int main(void) {
     check(1, "unregister tolerates an empty id");
 
     // $XDG_CACHE_HOME is the fallback when the runtime dir is unavailable.
-    setenv("XDG_RUNTIME_DIR", "", 1);
-    setenv("XDG_CACHE_HOME", dir, 1);
+    kl_env_set("XDG_RUNTIME_DIR", "");
+    kl_env_set("XDG_CACHE_HOME", dir);
     snprintf(want, sizeof want, "%s/kepler/slots", dir);
     check(slot_dir(sd, sizeof sd) == 0 && !strcmp(sd, want),
           "slot dir: XDG_CACHE_HOME fallback");
-    unsetenv("XDG_RUNTIME_DIR");
-    unsetenv("XDG_CACHE_HOME");
-    unsetenv("HOME");
+    kl_env_set("XDG_RUNTIME_DIR", NULL);
+    kl_env_set("XDG_CACHE_HOME", NULL);
+    kl_env_set("HOME", NULL);
     check(slot_dir(sd, sizeof sd) == 0 && strstr(sd, "/tmp/kepler-") == sd,
           "slot dir: last-resort /tmp path without HOME");
 

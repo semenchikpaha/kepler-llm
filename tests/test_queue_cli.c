@@ -10,6 +10,7 @@ int main(void) {
 // test_queue_cli.c — persistent task queue: store, retries, timeout, recovery, CLI.
 #define _POSIX_C_SOURCE 200809L
 #include "../tools/queue_cli.h"
+#include "kl_platform.h"
 #include "../tools/schedule_cli.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
@@ -276,7 +277,7 @@ int main(void) {
     long long id = 0;
 
     {   // core API: add/list/show/cancel/clear, validation, file modes
-        setenv("KEPLER_QUEUE_DIR", coredir, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", coredir);
         long long now = 1800000000LL;
         char *echoargv[] = { "/bin/echo", "hello", "world" };
         ok(queue_add1(echoargv, 3, now + 60, 3, 30, now, &id, 0, &out,
@@ -419,7 +420,7 @@ int main(void) {
     }
 
     {   // execution, output tail, status, clear
-        setenv("KEPLER_QUEUE_DIR", rundir, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", rundir);
         char okpath[PATH_MAX], failpath[PATH_MAX], tailpath[PATH_MAX];
         char payload[PATH_MAX];
         snprintf(okpath, sizeof okpath, "%s/ok.sh", root);
@@ -515,7 +516,7 @@ int main(void) {
     }
 
     {   // retries, exponential backoff, next_due
-        setenv("KEPLER_QUEUE_DIR", retrydir, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", retrydir);
         char flaky[PATH_MAX], always[PATH_MAX], counter[PATH_MAX];
         snprintf(flaky, sizeof flaky, "%s/flaky.sh", root);
         snprintf(always, sizeof always, "%s/always.sh", root);
@@ -616,7 +617,7 @@ int main(void) {
     }
 
     {   // timeouts, signals, stdin /dev/null, exec failure
-        setenv("KEPLER_QUEUE_DIR", timedir, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", timedir);
         char hang[PATH_MAX], killed[PATH_MAX], readin[PATH_MAX];
         snprintf(hang, sizeof hang, "%s/hang.sh", root);
         snprintf(killed, sizeof killed, "%s/killed.sh", root);
@@ -672,7 +673,7 @@ int main(void) {
     }
 
     {   // crash recovery, worker lock, cancellation of running task
-        setenv("KEPLER_QUEUE_DIR", recdir, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", recdir);
         long long now = 1800000000LL;
         char *trueargv[] = { "/bin/true" };
         char *falseargv[] = { "/bin/false" };
@@ -746,7 +747,7 @@ int main(void) {
     }
 
     {   // corrupt stores, size cap, full queue limit, new id after cancel
-        setenv("KEPLER_QUEUE_DIR", limitdir, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", limitdir);
         mkdir(limitdir, 0700);
         char qpath[PATH_MAX];
         snprintf(qpath, sizeof qpath, "%s/queue.jsonl", limitdir);
@@ -837,7 +838,7 @@ int main(void) {
     }
 
     {   // CLI surface
-        setenv("KEPLER_QUEUE_DIR", clidir, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", clidir);
         char argdump[PATH_MAX];
         snprintf(argdump, sizeof argdump, "%s/argdump.sh", root);
         ok(make_script(argdump,
@@ -1043,8 +1044,8 @@ int main(void) {
     }
 
     {   // daemon integration: worker lock + queue run in the daemon loop
-        setenv("KEPLER_QUEUE_DIR", daemonq, 1);
-        setenv("KEPLER_SCHEDULE_DIR", daemons, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", daemonq);
+        kl_env_set("KEPLER_SCHEDULE_DIR", daemons);
         char dscript[PATH_MAX], dmarker[PATH_MAX];
         snprintf(dscript, sizeof dscript, "%s/daemon-task.sh", root);
         snprintf(dmarker, sizeof dmarker, "%s/daemon-marker", root);
@@ -1144,8 +1145,8 @@ int main(void) {
     }
 
     {   // daemon: a long queued task does not block reminders or shutdown
-        setenv("KEPLER_QUEUE_DIR", daemonq3, 1);
-        setenv("KEPLER_SCHEDULE_DIR", daemons3, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", daemonq3);
+        kl_env_set("KEPLER_SCHEDULE_DIR", daemons3);
         const char *old_path = getenv("PATH");
         char *saved_path = old_path ? strdup(old_path) : NULL;
         char notifybin[PATH_MAX], notifypath[PATH_MAX];
@@ -1154,7 +1155,7 @@ int main(void) {
         mkdir(notifybin, 0700);
         ok(make_script(notifypath, "#!/bin/sh\nexit 0\n") == 0,
            "daemon-long: create fake notify-send");
-        setenv("PATH", notifybin, 1);
+        kl_env_set("PATH", notifybin);
 
         char lscript[PATH_MAX], lstarted[PATH_MAX], lfinished[PATH_MAX];
         snprintf(lscript, sizeof lscript, "%s/long-task.sh", root);
@@ -1251,13 +1252,13 @@ int main(void) {
                "daemon-long: interrupted task stays pending without attempt");
             unlink(dout);
         }
-        if (saved_path) { setenv("PATH", saved_path, 1); free(saved_path); }
-        else unsetenv("PATH");
+        if (saved_path) { kl_env_set("PATH", saved_path); free(saved_path); }
+        else kl_env_set("PATH", NULL);
     }
 
     {   // daemon degrades gracefully when another queue worker holds the lock
-        setenv("KEPLER_QUEUE_DIR", daemonq2, 1);
-        setenv("KEPLER_SCHEDULE_DIR", daemons2, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", daemonq2);
+        kl_env_set("KEPLER_SCHEDULE_DIR", daemons2);
         char *lerr = NULL;
         void *lfd = agent_queue_worker_lock(&lerr);
         ok(lfd != NULL && !lerr, "daemon-busy: parent acquires queue worker lock");
@@ -1334,8 +1335,8 @@ int main(void) {
         char agentsess[PATH_MAX];
         snprintf(agentdir, sizeof agentdir, "%s/agent-cli", root);
         snprintf(agentsess, sizeof agentsess, "%s/agent-cli-sessions", root);
-        setenv("KEPLER_QUEUE_DIR", agentdir, 1);
-        setenv("KLLM_CHAT_LOG_DIR", agentsess, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", agentdir);
+        kl_env_set("KLLM_CHAT_LOG_DIR", agentsess);
         snprintf(argdump, sizeof argdump, "%s/argdump.txt", root);
         snprintf(chatbin, sizeof chatbin, "%s/fake-chat.sh", root);
         char script[4096];
@@ -1484,8 +1485,8 @@ int main(void) {
         // Execution through fake chat, verifying argv and JSON parsing
         char sendir[PATH_MAX];
         snprintf(sendir, sizeof sendir, "%s/agent-run", root);
-        setenv("KEPLER_QUEUE_DIR", sendir, 1);
-        setenv("KEPLER_CHAT_BIN", chatbin, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", sendir);
+        kl_env_set("KEPLER_CHAT_BIN", chatbin);
         unlink(argdump);
         char *runadd[] = { "add", "--agent", "--plan", "-p",
                             "Inspect workspace\nand plan", "--max-steps", "7",
@@ -1554,8 +1555,8 @@ int main(void) {
                        "\"ptok\":1,\"gtok\":1,\"error\":\"boom failure\","
                        "\"exit_code\":1}'\n") == 0,
            "agent fail: create JSON error fake chat");
-        setenv("KEPLER_QUEUE_DIR", jerdir, 1);
-        setenv("KEPLER_CHAT_BIN", jsonerrbin, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", jerdir);
+        kl_env_set("KEPLER_CHAT_BIN", jsonerrbin);
         {
             AgentQueueAgentSpec spec;
             memset(&spec, 0, sizeof spec);
@@ -1589,8 +1590,8 @@ int main(void) {
         ok(make_script(badjsonbin,
                        "#!/bin/sh\nprintf '%s\\n' 'not json at all'\n") == 0,
            "agent fail: create invalid JSON fake chat");
-        setenv("KEPLER_QUEUE_DIR", bjdir, 1);
-        setenv("KEPLER_CHAT_BIN", badjsonbin, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", bjdir);
+        kl_env_set("KEPLER_CHAT_BIN", badjsonbin);
         {
             AgentQueueAgentSpec spec;
             memset(&spec, 0, sizeof spec);
@@ -1623,8 +1624,8 @@ int main(void) {
                        "'{\"type\":\"response\",\"answer\":\"x\",\"ptok\":0,"
                        "\"gtok\":0,\"error\":null,\"exit_code\":2}'\n") == 0,
            "agent fail: create JSON exit_code=2 fake chat");
-        setenv("KEPLER_QUEUE_DIR", e2dir, 1);
-        setenv("KEPLER_CHAT_BIN", exit2bin, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", e2dir);
+        kl_env_set("KEPLER_CHAT_BIN", exit2bin);
         {
             AgentQueueAgentSpec spec;
             memset(&spec, 0, sizeof spec);
@@ -1654,8 +1655,8 @@ int main(void) {
         ok(make_script(stderrbin,
                        "#!/bin/sh\nprintf 'oops-stderr\\n' >&2\nexit 3\n") == 0,
            "agent fail: create stderr/exit 3 fake chat");
-        setenv("KEPLER_QUEUE_DIR", sedir, 1);
-        setenv("KEPLER_CHAT_BIN", stderrbin, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", sedir);
+        kl_env_set("KEPLER_CHAT_BIN", stderrbin);
         {
             AgentQueueAgentSpec spec;
             memset(&spec, 0, sizeof spec);
@@ -1700,8 +1701,8 @@ int main(void) {
                  counter, counter);
         ok(make_script(retrybin, script) == 0,
            "agent retry: create fail-then-succeed fake chat");
-        setenv("KEPLER_QUEUE_DIR", rtdir, 1);
-        setenv("KEPLER_CHAT_BIN", retrybin, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", rtdir);
+        kl_env_set("KEPLER_CHAT_BIN", retrybin);
         {
             AgentQueueAgentSpec spec;
             memset(&spec, 0, sizeof spec);
@@ -1776,9 +1777,9 @@ int main(void) {
             "\"exit_code\":0}\\n'\n";
         ok(make_script(lchildbin, lineage_script) == 0,
            "lineage: create fake child chat with journal and envelope");
-        setenv("KEPLER_QUEUE_DIR", lqdir, 1);
-        setenv("KEPLER_CHAT_BIN", lchildbin, 1);
-        setenv("KLLM_CHAT_LOG_DIR", lsess, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", lqdir);
+        kl_env_set("KEPLER_CHAT_BIN", lchildbin);
+        kl_env_set("KLLM_CHAT_LOG_DIR", lsess);
         char *ladd[] = { "add", "--agent", "--task-id", "research-1",
                          "--parent-session", "parent", "-p", "research task" };
         ok(RUN(ladd, 0, rc, out, err) == 0 && rc == 0 && out &&
@@ -1866,8 +1867,8 @@ int main(void) {
         snprintf(slpdir, sizeof slpdir, "%s/agent-sleep", root);
         ok(make_script(sleepbin, "#!/bin/sh\nsleep 5\n") == 0,
            "agent timeout: create sleeping fake chat");
-        setenv("KEPLER_QUEUE_DIR", slpdir, 1);
-        setenv("KEPLER_CHAT_BIN", sleepbin, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", slpdir);
+        kl_env_set("KEPLER_CHAT_BIN", sleepbin);
         {
             AgentQueueAgentSpec spec;
             memset(&spec, 0, sizeof spec);
@@ -1888,13 +1889,13 @@ int main(void) {
                "agent timeout: error records per-attempt timeout");
             free(out); free(err); out = err = NULL;
         }
-        unsetenv("KEPLER_CHAT_BIN");
+        kl_env_set("KEPLER_CHAT_BIN", NULL);
     }
 
     {   // read-only snapshot used by the planner
         char snapdir[PATH_MAX];
         snprintf(snapdir, sizeof snapdir, "%s/snapshot", root);
-        setenv("KEPLER_QUEUE_DIR", snapdir, 1);
+        kl_env_set("KEPLER_QUEUE_DIR", snapdir);
         long long now = 1800000000LL, id1 = 0, id2 = 0, id3 = 0;
         char *a1[] = { "/bin/echo", "one" };
         char *a2[] = { "/bin/true" };

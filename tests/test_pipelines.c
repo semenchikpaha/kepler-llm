@@ -114,7 +114,7 @@ int main(void) {
     if (!mkdtemp(home)) { printf("FAIL temp home\n"); return 1; }
     char *old_home = getenv("HOME");
     char *saved = old_home ? strdup(old_home) : NULL;
-    setenv("HOME", home, 1);
+    kl_env_set("HOME", home);
 
     char base[1024], d[1024], p[1024], out[1024];
     snprintf(base, sizeof base, "%s/.local/share/kepler/vision", home);
@@ -133,8 +133,8 @@ int main(void) {
     check(kllm_pipeline_find_installed(NULL, out, sizeof out) == 0 &&
           out[0] == 0, "discovery: NULL record finds nothing");
 
-    if (saved) { setenv("HOME", saved, 1); free(saved); }
-    else unsetenv("HOME");
+    if (saved) { kl_env_set("HOME", saved); free(saved); }
+    else kl_env_set("HOME", NULL);
 
     char cmd[1100];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", home);

@@ -10,6 +10,7 @@ int main(void) {
 // test_schedule_cli.c — local reminders: store, catch-up, CLI, daemon lock.
 #define _POSIX_C_SOURCE 200809L
 #include "../tools/schedule_cli.h"
+#include "kl_platform.h"
 #include "../tools/schedule_speak.h"
 #include "../tools/planner_serve.h"
 #include "../include/gpu.h"
@@ -367,7 +368,7 @@ int main(void) {
                         ? strdup(getenv("XDG_DATA_HOME")) : NULL;
     char *old_qdir = getenv("KEPLER_QUEUE_DIR")
                         ? strdup(getenv("KEPLER_QUEUE_DIR")) : NULL;
-    unsetenv("NOTIFY_LOG");
+    kl_env_set("NOTIFY_LOG", NULL);
 
     char nspath[PATH_MAX], failpath[PATH_MAX];
     snprintf(nspath, sizeof nspath, "%s/notify-send", db);
@@ -379,7 +380,7 @@ int main(void) {
     ok(make_script(failpath,
            "#!/bin/sh\nexit 2\n") == 0, "fixture: failing notify-send installed");
 
-    setenv("KEPLER_SCHEDULE_DIR", coredir, 1);
+    kl_env_set("KEPLER_SCHEDULE_DIR", coredir);
     const long long now = 1800000000LL;
     char *out = NULL, *err = NULL;
     int rc = 1;
@@ -395,19 +396,19 @@ int main(void) {
         char homedir[PATH_MAX], xdgdir[PATH_MAX];
         snprintf(homedir, sizeof homedir, "%s/home", dir);
         snprintf(xdgdir, sizeof xdgdir, "%s/xdg", dir);
-        unsetenv("KEPLER_SCHEDULE_DIR");
-        setenv("HOME", homedir, 1);
-        setenv("XDG_DATA_HOME", xdgdir, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", NULL);
+        kl_env_set("HOME", homedir);
+        kl_env_set("XDG_DATA_HOME", xdgdir);
         ok(agent_schedule_path(&path, &err) == 0 && path && has(path, xdgdir) &&
            has(path, "kepler/schedule/schedule.jsonl"),
            "core: path uses an absolute XDG_DATA_HOME");
         free(path); free(err); path = NULL; err = NULL;
-        setenv("XDG_DATA_HOME", "relative-data", 1);
+        kl_env_set("XDG_DATA_HOME", "relative-data");
         ok(agent_schedule_path(&path, &err) == 0 && path && has(path, homedir) &&
            has(path, ".local/share/kepler/schedule/schedule.jsonl"),
            "core: relative XDG_DATA_HOME falls back to HOME");
         free(path); free(err); path = NULL; err = NULL;
-        setenv("KEPLER_SCHEDULE_DIR", coredir, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", coredir);
 
         ok(agent_schedule_list(now, 0, 0, 0, &out, &err) == 0 && out &&
            !strcmp(out, "(no scheduled reminders)\n"),
@@ -672,9 +673,9 @@ int main(void) {
         snprintf(cronclidir, sizeof cronclidir, "%s/croncli", dir);
         snprintf(cronfile, sizeof cronfile, "%s/schedule.jsonl", crondir);
         char *saved_tz = getenv("TZ") ? strdup(getenv("TZ")) : NULL;
-        setenv("TZ", "UTC", 1);
+        kl_env_set("TZ", "UTC");
         tzset();
-        setenv("KEPLER_SCHEDULE_DIR", crondir, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", crondir);
 
         ok(add_cron_fails("", "cron expression is empty", now) &&
            add_cron_fails("   ", "cron expression is empty", now),
@@ -753,11 +754,11 @@ int main(void) {
         ok(cron_due_only("0 0 * * *", now, &cd) && cd == 1800057600,
            "cron: midnight evaluates in the UTC test timezone");
 
-        setenv("TZ", "UTC-3", 1);
+        kl_env_set("TZ", "UTC-3");
         tzset();
         ok(cron_due_only("0 9 * * *", now, &cd) && cd == 1800079200,
            "cron: expressions are evaluated in the local timezone");
-        setenv("TZ", "UTC", 1);
+        kl_env_set("TZ", "UTC");
         tzset();
 
         // malformed stored cron fixtures
@@ -765,7 +766,7 @@ int main(void) {
         char cronbadfile[PATH_MAX];
         snprintf(cronbadfile, sizeof cronbadfile, "%s/schedule.jsonl",
                  cronbaddir);
-        setenv("KEPLER_SCHEDULE_DIR", cronbaddir, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", cronbaddir);
         ok(put_text(cronbadfile,
             "{\"id\":1,\"title\":\"T\",\"message\":\"m\","
             "\"due\":1800000000,\"every\":0,\"cron\":\"bad\","
@@ -786,9 +787,9 @@ int main(void) {
         free(cerr); cerr = NULL;
 
         // firing cron reminders and collapsing missed occurrences
-        setenv("KEPLER_SCHEDULE_DIR", cronrundir, 1);
-        setenv("PATH", db, 1);
-        setenv("NOTIFY_LOG", logfile, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", cronrundir);
+        kl_env_set("PATH", db);
+        kl_env_set("NOTIFY_LOG", logfile);
         if (logfile[0]) unlink(logfile);
         AgentScheduleRunStats cst;
         ok(agent_schedule_add_cron("Ping", "stand up", "*/15 * * * *", now,
@@ -834,7 +835,7 @@ int main(void) {
         free(cout); free(cerr); cout = cerr = NULL;
 
         // cron through the CLI
-        setenv("KEPLER_SCHEDULE_DIR", cronclidir, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", cronclidir);
         char *h[] = { "help" };
         ok(RUN(h, 0, rc, out, err) == 0 && rc == 0 &&
            has(out, "--cron EXPR") && has(out, "5-field expression"),
@@ -887,8 +888,8 @@ int main(void) {
            "cli: list shows cron expressions");
         free(out); free(err); out = err = NULL;
 
-        if (saved_tz) { setenv("TZ", saved_tz, 1); free(saved_tz); }
-        else unsetenv("TZ");
+        if (saved_tz) { kl_env_set("TZ", saved_tz); free(saved_tz); }
+        else kl_env_set("TZ", NULL);
         tzset();
     }
 
@@ -905,7 +906,7 @@ int main(void) {
            "watch: fixture file exists");
         char *wout = NULL, *werr = NULL;
         long long wid = 0;
-        setenv("KEPLER_SCHEDULE_DIR", watchstore, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", watchstore);
         ok(agent_schedule_add_watch("T", "m", "", now, &wid, 0, &wout,
                                     &werr) == -1 &&
            has(werr, "needs a non-empty \"watch\" path"),
@@ -924,8 +925,8 @@ int main(void) {
            "watch: add rejects control characters in the path");
         free(wout); free(werr); wout = werr = NULL;
 
-        setenv("PATH", db, 1);
-        setenv("NOTIFY_LOG", logfile, 1);
+        kl_env_set("PATH", db);
+        kl_env_set("NOTIFY_LOG", logfile);
         if (logfile[0]) unlink(logfile);
         ok(agent_schedule_add_watch("Change", "note", wfile, now, &wid, 0,
                                     &wout, &werr) == 0 && wid == 1 &&
@@ -1015,7 +1016,7 @@ int main(void) {
         free(wout); free(werr); wout = werr = NULL;
 
         // HOME and ~/ expansion resolves to an absolute watched path
-        setenv("HOME", dir, 1);
+        kl_env_set("HOME", dir);
         ok(agent_schedule_add_watch("Home", "m", "~/watched.txt", now, &wid,
                                     1, &wout, &werr) == 0 && wid == 1 &&
            wout && has(wout, wfile),
@@ -1024,13 +1025,13 @@ int main(void) {
         ok(agent_schedule_cancel(1, 0, &wout, &werr) == 0,
            "watch: cancel the HOME-expanded reminder");
         free(wout); free(werr); wout = werr = NULL;
-        if (old_home) setenv("HOME", old_home, 1);
-        else unsetenv("HOME");
+        if (old_home) kl_env_set("HOME", old_home);
+        else kl_env_set("HOME", NULL);
 
         // malformed stored watch fixtures
         ok(mkdir(badwatch, 0700) == 0,
            "watch: malformed fixture directory created");
-        setenv("KEPLER_SCHEDULE_DIR", badwatch, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", badwatch);
         ok(put_text(badwatchfile,
             "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
             "\"every\":0,\"watch\":\"relative.txt\","
@@ -1183,12 +1184,12 @@ int main(void) {
                          "<body>two changed</body></html>";
         const char *v3 = "<html><head><title>Feed</title></head>"
                          "<body>three final</body></html>";
-        setenv("KEPLER_WEB_CACHE", "0", 1);
-        setenv("KEPLER_WEB_CONTENT", v1, 1);
-        unsetenv("KEPLER_WEB_FAIL");
+        kl_env_set("KEPLER_WEB_CACHE", "0");
+        kl_env_set("KEPLER_WEB_CONTENT", v1);
+        kl_env_set("KEPLER_WEB_FAIL", NULL);
         snprintf(wpath, sizeof wpath, "%s:%s", db, webbin);
-        setenv("PATH", wpath, 1);
-        setenv("KEPLER_SCHEDULE_DIR", webstore, 1);
+        kl_env_set("PATH", wpath);
+        kl_env_set("KEPLER_SCHEDULE_DIR", webstore);
 
         ok(agent_schedule_add_web("T", "m", "", now, &wid, 0, &wout,
                                   &werr) == -1 &&
@@ -1210,13 +1211,13 @@ int main(void) {
            has(werr, "control characters"),
            "web: add rejects control characters in the URL");
         free(wout); free(werr); wout = werr = NULL;
-        setenv("KEPLER_WEB_FAIL", "1", 1);
+        kl_env_set("KEPLER_WEB_FAIL", "1");
         ok(agent_schedule_add_web("T", "m", weburl, now, &wid, 0, &wout,
                                   &werr) == -1 &&
            has(werr, "cannot watch URL") && has(werr, "Failed to connect"),
            "web: add reports an initial fetch failure");
         free(wout); free(werr); wout = werr = NULL;
-        unsetenv("KEPLER_WEB_FAIL");
+        kl_env_set("KEPLER_WEB_FAIL", NULL);
 
         ok(agent_schedule_add_web("Site", "watch page", weburl, now, &wid, 0,
                                   &wout, &werr) == 0 && wid == 1 && wout &&
@@ -1253,7 +1254,7 @@ int main(void) {
            wst.fired == 0 && wst.next_due == 0 && wout && !*wout,
            "web: unchanged page fires nothing");
         free(wout); free(werr); wout = werr = NULL;
-        setenv("KEPLER_WEB_CONTENT", v2, 1);
+        kl_env_set("KEPLER_WEB_CONTENT", v2);
         ok(agent_schedule_run(now + 10, &wst, 0, &wout, &werr) == 0 &&
            wst.fired == 1 && wst.notified == 1 && wst.missed == 0 &&
            wst.next_due == 0 && wout &&
@@ -1277,13 +1278,13 @@ int main(void) {
            wst.fired == 0,
            "web: unchanged page does not fire again");
         free(wout); free(werr); wout = werr = NULL;
-        setenv("KEPLER_WEB_FAIL", "1", 1);
-        setenv("KEPLER_WEB_CONTENT", v3, 1);
+        kl_env_set("KEPLER_WEB_FAIL", "1");
+        kl_env_set("KEPLER_WEB_CONTENT", v3);
         ok(agent_schedule_run(now + 25, &wst, 0, &wout, &werr) == 0 &&
            wst.fired == 0 && wout && !*wout,
            "web: fetch failure does not fire or update the signature");
         free(wout); free(werr); wout = werr = NULL;
-        unsetenv("KEPLER_WEB_FAIL");
+        kl_env_set("KEPLER_WEB_FAIL", NULL);
         ok(agent_schedule_run(now + 30, &wst, 0, &wout, &werr) == 0 &&
            wst.fired == 1 && wout &&
            has(wout, "reminder #1 \"Site\""),
@@ -1294,7 +1295,7 @@ int main(void) {
         free(wout); free(werr); wout = werr = NULL;
 
         // web through the CLI
-        setenv("KEPLER_SCHEDULE_DIR", webcli, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", webcli);
         char *wh2[] = { "help" };
         ok(RUN(wh2, 0, rc, out, err) == 0 && rc == 0 &&
            has(out, "--web URL") && has(out, "readable text"),
@@ -1352,18 +1353,18 @@ int main(void) {
            has(err, "valid http:// or https:// URL"),
            "cli: add rejects an invalid --web URL");
         free(out); free(err); out = err = NULL;
-        setenv("KEPLER_WEB_FAIL", "1", 1);
+        kl_env_set("KEPLER_WEB_FAIL", "1");
         char *wcb8[] = { "add", "x", "--web", weburl };
         ok(RUN(wcb8, 0, rc, out, err) == 0 && rc == 1 &&
            has(err, "cannot watch URL"),
            "cli: add reports a failed initial web fetch");
         free(out); free(err); out = err = NULL;
-        unsetenv("KEPLER_WEB_FAIL");
-        unsetenv("KEPLER_WEB_CONTENT");
-        unsetenv("KEPLER_WEB_CACHE");
-        setenv("PATH", db, 1);
+        kl_env_set("KEPLER_WEB_FAIL", NULL);
+        kl_env_set("KEPLER_WEB_CONTENT", NULL);
+        kl_env_set("KEPLER_WEB_CACHE", NULL);
+        kl_env_set("PATH", db);
         // watch through the CLI
-        setenv("KEPLER_SCHEDULE_DIR", watchcli, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", watchcli);
         char *wh[] = { "help" };
         ok(RUN(wh, 0, rc, out, err) == 0 && rc == 0 &&
            has(out, "--watch PATH") && has(out, "file metadata changes"),
@@ -1461,10 +1462,10 @@ int main(void) {
         ok(make_script(evscript, "#!/bin/sh\nsleep 20\n") == 0,
            "event: create named helper process script");
 
-        setenv("KEPLER_SYSFS_ROOT", evsys, 1);
-        setenv("KEPLER_SCHEDULE_DIR", evstore, 1);
-        setenv("PATH", db, 1);
-        setenv("NOTIFY_LOG", evlog, 1);
+        kl_env_set("KEPLER_SYSFS_ROOT", evsys);
+        kl_env_set("KEPLER_SCHEDULE_DIR", evstore);
+        kl_env_set("PATH", db);
+        kl_env_set("NOTIFY_LOG", evlog);
         if (evlog[0]) unlink(evlog);
         const char *old_ss = getenv("KEPLER_SYSFS_ROOT");
         char *saved_ss = old_ss ? strdup(old_ss) : NULL;
@@ -1513,14 +1514,14 @@ int main(void) {
            has(eerr, "unavailable"),
            "event: add reports a missing network interface");
         free(eout); free(eerr); eout = eerr = NULL;
-        setenv("KEPLER_SYSFS_ROOT", evsysempty, 1);
+        kl_env_set("KEPLER_SYSFS_ROOT", evsysempty);
         ok(agent_schedule_add_event("T", "m", "power:ac", now, &eid, 0,
                                     &eout, &eerr) == -1 &&
            has(eerr, "cannot watch event power:ac") &&
            has(eerr, "no power-supply information"),
            "event: add reports missing power-supply information");
         free(eout); free(eerr); eout = eerr = NULL;
-        setenv("KEPLER_SYSFS_ROOT", evsys, 1);
+        kl_env_set("KEPLER_SYSFS_ROOT", evsys);
 
         ok(agent_schedule_add_event("Proc Off", "proc note", spec, now, &eid,
                                     0, &eout, &eerr) == 0 && eid == 1 &&
@@ -1669,7 +1670,7 @@ int main(void) {
 
         // malformed stored event fixtures
         ok(mkdir(evbad, 0700) == 0, "event: malformed fixture directory");
-        setenv("KEPLER_SCHEDULE_DIR", evbad, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", evbad);
         ok(put_text(evbadfile,
             "{\"id\":1,\"title\":\"T\",\"message\":\"m\",\"due\":0,"
             "\"every\":0,\"event\":\"bogus:x\",\"event_sig\":\"running\","
@@ -1709,9 +1710,9 @@ int main(void) {
         free(eout); free(eerr); eout = eerr = NULL;
 
         // CLI --event
-        setenv("KEPLER_SCHEDULE_DIR", evcli, 1);
-        setenv("KEPLER_SYSFS_ROOT", evsys, 1);
-        setenv("PATH", db, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", evcli);
+        kl_env_set("KEPLER_SYSFS_ROOT", evsys);
+        kl_env_set("PATH", db);
         char *eh[] = { "help" };
         ok(RUN(eh, 0, rc, out, err) == 0 && rc == 0 &&
            has(out, "--event SPEC") && has(out, "proc:NAME"),
@@ -1777,25 +1778,25 @@ int main(void) {
            has(err, "expected proc:NAME, power:ac or net:IFACE"),
            "cli: add rejects an invalid --event source");
         free(out); free(err); out = err = NULL;
-        setenv("KEPLER_SYSFS_ROOT", evsysempty, 1);
+        kl_env_set("KEPLER_SYSFS_ROOT", evsysempty);
         char *ec9[] = { "add", "x", "--event", "power:ac" };
         ok(RUN(ec9, 0, rc, out, err) == 0 && rc == 1 &&
            has(err, "cannot watch event power:ac"),
            "cli: add reports a missing event source");
         free(out); free(err); out = err = NULL;
-        setenv("KEPLER_SYSFS_ROOT", evsys, 1);
+        kl_env_set("KEPLER_SYSFS_ROOT", evsys);
         if (saved_ss) {
-            setenv("KEPLER_SYSFS_ROOT", old_ss, 1);
+            kl_env_set("KEPLER_SYSFS_ROOT", old_ss);
             free(saved_ss);
         } else {
-            unsetenv("KEPLER_SYSFS_ROOT");
+            kl_env_set("KEPLER_SYSFS_ROOT", NULL);
         }
     }
 
     {   // run: notify, repeat catch-up collapsing and history log
-        setenv("KEPLER_SCHEDULE_DIR", rundir, 1);
-        setenv("PATH", db, 1);
-        setenv("NOTIFY_LOG", logfile, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", rundir);
+        kl_env_set("PATH", db);
+        kl_env_set("NOTIFY_LOG", logfile);
         if (logfile[0]) unlink(logfile);
 
         ok(agent_schedule_add("Tea", "drink tea", now + 10, 0, now, &id, 0,
@@ -1893,7 +1894,7 @@ int main(void) {
     {   // extreme timestamps saturate rather than overflow
         char edgedir[PATH_MAX];
         snprintf(edgedir, sizeof edgedir, "%s/edge", dir);
-        setenv("KEPLER_SCHEDULE_DIR", edgedir, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", edgedir);
         ok(agent_schedule_add("Far", "future edge", LLONG_MAX, 1, LLONG_MAX,
                               &id, 0, &out, &err) == 0 && id == 1,
            "edge: add accepts a reminder at LLONG_MAX");
@@ -1907,8 +1908,8 @@ int main(void) {
     }
 
     {   // notify unavailable and notify failure still log the reminder
-        setenv("KEPLER_SCHEDULE_DIR", rundir2, 1);
-        setenv("PATH", emptybin, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", rundir2);
+        kl_env_set("PATH", emptybin);
         ok(agent_schedule_add("Offline", "no notifier", now + 5, 0, now, &id,
                               0, &out, &err) == 0 && id == 1,
            "notify: schedule reminder with no notify-send");
@@ -1933,8 +1934,8 @@ int main(void) {
            "notify: human history shows the unavailable reason");
         free(out); free(err); out = err = NULL;
 
-        setenv("KEPLER_SCHEDULE_DIR", rundir3, 1);
-        setenv("PATH", faildb, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", rundir3);
+        kl_env_set("PATH", faildb);
         ok(agent_schedule_add("Broken", "notifier exits 2", now + 5, 0, now,
                               &id, 0, &out, &err) == 0 && id == 1,
            "notify: schedule reminder with failing notify-send");
@@ -1953,9 +1954,9 @@ int main(void) {
     }
 
     {   // CLI commands and human/JSON output
-        setenv("KEPLER_SCHEDULE_DIR", clidir, 1);
-        setenv("PATH", db, 1);
-        setenv("NOTIFY_LOG", logfile, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", clidir);
+        kl_env_set("PATH", db);
+        kl_env_set("NOTIFY_LOG", logfile);
 
         char *a[] = { "list" };
         ok(RUN(a, 0, rc, out, err) == 0 && rc == 0 &&
@@ -2201,7 +2202,7 @@ int main(void) {
     }
 
     {   // daemon lock and foreground loop
-        setenv("KEPLER_SCHEDULE_DIR", daemondir, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", daemondir);
         char *lerr = NULL;
         void *fd1 = agent_schedule_daemon_lock(&lerr);
         ok(fd1 && !lerr, "daemon: first lock acquisition succeeds");
@@ -2232,9 +2233,9 @@ int main(void) {
         if (fd1) kl_file_unlock(fd1);
         free(lerr); lerr = NULL;
 
-        setenv("KEPLER_SCHEDULE_DIR", daemon2, 1);
-        setenv("PATH", db, 1);
-        setenv("NOTIFY_LOG", logfile, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", daemon2);
+        kl_env_set("PATH", db);
+        kl_env_set("NOTIFY_LOG", logfile);
         long long realnow = (long long)time(NULL);
         ok(agent_schedule_add("Daemon", "wake up", realnow, 0, realnow, &id, 0,
                               &out, &err) == 0 && id == 1,
@@ -2327,9 +2328,9 @@ int main(void) {
         ok(bound, "daemon: bind fake systemd NOTIFY_SOCKET");
         if (bound) {
             chmod(spath, 0600);
-            setenv("KEPLER_SCHEDULE_DIR", sddir, 1);
-            setenv("NOTIFY_SOCKET", spath, 1);
-            setenv("WATCHDOG_USEC", "200000", 1);
+            kl_env_set("KEPLER_SCHEDULE_DIR", sddir);
+            kl_env_set("NOTIFY_SOCKET", spath);
+            kl_env_set("WATCHDOG_USEC", "200000");
             pid_t pid = fork();
             if (pid == 0) {
                 int dn = open("/dev/null", O_WRONLY);
@@ -2375,10 +2376,10 @@ int main(void) {
         }
         if (sfd >= 0) close(sfd);
         unlink(spath);
-        if (saved_ns) setenv("NOTIFY_SOCKET", saved_ns, 1);
-        else unsetenv("NOTIFY_SOCKET");
-        if (saved_wd) setenv("WATCHDOG_USEC", saved_wd, 1);
-        else unsetenv("WATCHDOG_USEC");
+        if (saved_ns) kl_env_set("NOTIFY_SOCKET", saved_ns);
+        else kl_env_set("NOTIFY_SOCKET", NULL);
+        if (saved_wd) kl_env_set("WATCHDOG_USEC", saved_wd);
+        else kl_env_set("WATCHDOG_USEC", NULL);
         free(saved_ns);
         free(saved_wd);
     }
@@ -2392,10 +2393,10 @@ int main(void) {
         snprintf(htmlpath, sizeof htmlpath, "%s/out/planner.html", plandir);
         snprintf(xdgroot, sizeof xdgroot, "%s/xdg", dir);
         snprintf(xdgout, sizeof xdgout, "%s/kepler/planner.html", xdgroot);
-        setenv("PATH", db, 1);
+        kl_env_set("PATH", db);
 
         // snapshot: fixed-time store with a fired repeating job and an event job
-        setenv("KEPLER_SCHEDULE_DIR", snapdir, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", snapdir);
         long long sp_id = 0, se_id = 0;
         ok(agent_schedule_add("Повтор", "тело", now + 10, 60, now, &sp_id, 0,
                               &out, &err) == 0 && sp_id == 1,
@@ -2459,8 +2460,8 @@ int main(void) {
         free(err); err = NULL;
 
         // planner: escape markup, include upcoming/event/queue/history panels
-        setenv("KEPLER_SCHEDULE_DIR", plandir, 1);
-        setenv("KEPLER_QUEUE_DIR", pqueue, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", plandir);
+        kl_env_set("KEPLER_QUEUE_DIR", pqueue);
         long long rnow = (long long)time(NULL);
         long long pid1 = 0, pid2 = 0;
         ok(agent_schedule_add("<b>&\"План", "Текст <script>alert(1)</script>",
@@ -2562,7 +2563,7 @@ int main(void) {
            rc == 1 && has(err, "cannot be combined with --month"),
            "planner: --serve rejects --month");
         free(out); free(err); out = err = NULL;
-        setenv("XDG_DATA_HOME", xdgroot, 1);
+        kl_env_set("XDG_DATA_HOME", xdgroot);
         char *pdef[] = { };
         ok(run_fn(planner_cmd, 0, pdef, 0, &out, &err, &rc) == 0 && rc == 0 &&
            out && has(out, "planner: ") && has(out, xdgout),
@@ -2831,11 +2832,11 @@ int main(void) {
     {   // speech hook on fired reminders: statuses, errors, non-fatal delivery
         char spdir[PATH_MAX];
         snprintf(spdir, sizeof spdir, "%s/speak-run1", dir);
-        setenv("KEPLER_SCHEDULE_DIR", spdir, 1);
-        setenv("PATH", db, 1);
-        setenv("NOTIFY_LOG", logfile, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", spdir);
+        kl_env_set("PATH", db);
+        kl_env_set("NOTIFY_LOG", logfile);
         if (logfile[0]) unlink(logfile);
-        unsetenv("KEPLER_SCHEDULE_SPEAK");
+        kl_env_set("KEPLER_SCHEDULE_SPEAK", NULL);
 
         long long said = 0;
         ok(agent_schedule_add("Tea voice", "drink tea", now + 10, 0, now,
@@ -2867,7 +2868,7 @@ int main(void) {
         free(out); free(err); out = err = NULL;
 
         snprintf(spdir, sizeof spdir, "%s/speak-run2", dir);
-        setenv("KEPLER_SCHEDULE_DIR", spdir, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", spdir);
         ok(agent_schedule_add("Call", "ring mom", now + 10, 0, now, &said, 0,
                               &out, &err) == 0 && said == 1,
            "speak: schedule reminder with unavailable voice");
@@ -2886,7 +2887,7 @@ int main(void) {
         free(out); free(err); out = err = NULL;
 
         snprintf(spdir, sizeof spdir, "%s/speak-run3", dir);
-        setenv("KEPLER_SCHEDULE_DIR", spdir, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", spdir);
         ok(agent_schedule_add("Alarm", "wake up", now + 10, 0, now, &said, 0,
                               &out, &err) == 0 && said == 1,
            "speak: schedule reminder with failing voice");
@@ -2940,8 +2941,8 @@ int main(void) {
                              ? strdup(getenv("KEPLER_LANG")) : NULL;
         char *old_gpu = getenv("KEPLER_TTS_GPU")
                              ? strdup(getenv("KEPLER_TTS_GPU")) : NULL;
-        setenv("KEPLER_LANG", "ru", 1);
-        setenv("KEPLER_TTS_ONNX", "/nonexistent/kepler-no-tts-model.onnx", 1);
+        kl_env_set("KEPLER_LANG", "ru");
+        kl_env_set("KEPLER_TTS_ONNX", "/nonexistent/kepler-no-tts-model.onnx");
         char serr[256] = "";
         ok(schedule_speak_announce("", "", serr, sizeof serr, NULL, NULL) == 2 &&
            has(serr, "empty reminder"),
@@ -2970,17 +2971,17 @@ int main(void) {
         ok(drained, "speak-tts: background worker drops a failed reminder");
         schedule_speak_queue_free(dq);
 
-        unsetenv("KEPLER_TTS_ONNX");
+        kl_env_set("KEPLER_TTS_ONNX", NULL);
         const char *dm = tts_default_model();
         // The CPU fallback executes VITS convolutions very slowly; only run
         // the real-speech smoke when a CUDA device can drive the graph.
         if (dm && access(dm, R_OK) == 0 && gpu_device_count() > 0) {
-            setenv("KEPLER_TTS_GPU", "1", 1);
+            kl_env_set("KEPLER_TTS_GPU", "1");
             char pcm[PATH_MAX], cmd[PATH_MAX + 64];
             snprintf(pcm, sizeof pcm, "%s/speak.pcm", dir);
             unlink(pcm);
             snprintf(cmd, sizeof cmd, "/bin/cat > '%s'", pcm);
-            setenv("AUDIO_OUT_CMD", cmd, 1);
+            kl_env_set("AUDIO_OUT_CMD", cmd);
             serr[0] = 0;
             int rc = schedule_speak_announce("Чай", "пора пить чай", serr,
                                              sizeof serr, NULL, NULL);
@@ -2988,7 +2989,7 @@ int main(void) {
             struct stat pst;
             ok(stat(pcm, &pst) == 0 && pst.st_size > 320,
                "speak-tts: playback backend receives PCM samples");
-            setenv("AUDIO_OUT_CMD", "/bin/false", 1);
+            kl_env_set("AUDIO_OUT_CMD", "/bin/false");
             serr[0] = 0;
             int arc = schedule_speak_announce("Чай", "пора пить чай", serr,
                                               sizeof serr, NULL, NULL);
@@ -2997,14 +2998,14 @@ int main(void) {
         } else {
             printf("%-68s SKIP\n", "speak-tts: installed model smoke");
         }
-        if (old_gpu) { setenv("KEPLER_TTS_GPU", old_gpu, 1); free(old_gpu); }
-        else unsetenv("KEPLER_TTS_GPU");
-        if (old_tts) { setenv("KEPLER_TTS_ONNX", old_tts, 1); free(old_tts); }
-        else unsetenv("KEPLER_TTS_ONNX");
-        if (old_out) { setenv("AUDIO_OUT_CMD", old_out, 1); free(old_out); }
-        else unsetenv("AUDIO_OUT_CMD");
-        if (old_lang) { setenv("KEPLER_LANG", old_lang, 1); free(old_lang); }
-        else unsetenv("KEPLER_LANG");
+        if (old_gpu) { kl_env_set("KEPLER_TTS_GPU", old_gpu); free(old_gpu); }
+        else kl_env_set("KEPLER_TTS_GPU", NULL);
+        if (old_tts) { kl_env_set("KEPLER_TTS_ONNX", old_tts); free(old_tts); }
+        else kl_env_set("KEPLER_TTS_ONNX", NULL);
+        if (old_out) { kl_env_set("AUDIO_OUT_CMD", old_out); free(old_out); }
+        else kl_env_set("AUDIO_OUT_CMD", NULL);
+        if (old_lang) { kl_env_set("KEPLER_LANG", old_lang); free(old_lang); }
+        else kl_env_set("KEPLER_LANG", NULL);
     }
 
     {   // background speech queue: ordering, bounded capacity, cancellation
@@ -3075,13 +3076,13 @@ int main(void) {
                             ? strdup(getenv("KEPLER_TTS_ONNX")) : NULL;
         char *old_env = getenv("KEPLER_SCHEDULE_SPEAK")
                             ? strdup(getenv("KEPLER_SCHEDULE_SPEAK")) : NULL;
-        setenv("KEPLER_TTS_ONNX", "/nonexistent/kepler-no-tts-model.onnx", 1);
-        unsetenv("KEPLER_SCHEDULE_SPEAK");
-        setenv("PATH", db, 1);
-        setenv("NOTIFY_LOG", logfile, 1);
+        kl_env_set("KEPLER_TTS_ONNX", "/nonexistent/kepler-no-tts-model.onnx");
+        kl_env_set("KEPLER_SCHEDULE_SPEAK", NULL);
+        kl_env_set("PATH", db);
+        kl_env_set("NOTIFY_LOG", logfile);
 
         snprintf(spdir, sizeof spdir, "%s/speak-cli1", dir);
-        setenv("KEPLER_SCHEDULE_DIR", spdir, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", spdir);
         long long sid = 0;
         long long realnow = (long long)time(NULL);
         ok(agent_schedule_add("Voice", "hello", realnow, 0, realnow, &sid, 0,
@@ -3098,7 +3099,7 @@ int main(void) {
                               &sid, 0, &out, &err) == 0 && sid > 0,
            "speak-cli: schedule reminder for env flag");
         free(out); free(err); out = err = NULL;
-        setenv("KEPLER_SCHEDULE_SPEAK", "1", 1);
+        kl_env_set("KEPLER_SCHEDULE_SPEAK", "1");
         char *runj[] = { "run", "--json" };
         ok(RUN(runj, 0, rc, out, err) == 0 && rc == 0 && out &&
            has(out, "\"fired\":1,\"notified\":1,\"notify_failed\":0,") &&
@@ -3110,7 +3111,7 @@ int main(void) {
                               0, &out, &err) == 0 && sid > 0,
            "speak-cli: schedule reminder with env flag off");
         free(out); free(err); out = err = NULL;
-        setenv("KEPLER_SCHEDULE_SPEAK", "0", 1);
+        kl_env_set("KEPLER_SCHEDULE_SPEAK", "0");
         ok(RUN(runj, 0, rc, out, err) == 0 && rc == 0 && out &&
            has(out, "\"spoken\":0,\"speak_failed\":0") &&
            !has(out, "speak unavailable"),
@@ -3129,11 +3130,11 @@ int main(void) {
            "speak-cli: daemon --help documents --speak");
         free(out); free(err); out = err = NULL;
 
-        if (old_tts) { setenv("KEPLER_TTS_ONNX", old_tts, 1); free(old_tts); }
-        else unsetenv("KEPLER_TTS_ONNX");
-        if (old_env) { setenv("KEPLER_SCHEDULE_SPEAK", old_env, 1);
+        if (old_tts) { kl_env_set("KEPLER_TTS_ONNX", old_tts); free(old_tts); }
+        else kl_env_set("KEPLER_TTS_ONNX", NULL);
+        if (old_env) { kl_env_set("KEPLER_SCHEDULE_SPEAK", old_env);
                        free(old_env); }
-        else unsetenv("KEPLER_SCHEDULE_SPEAK");
+        else kl_env_set("KEPLER_SCHEDULE_SPEAK", NULL);
     }
 
     {   // daemon --speak: reminder loop stays alive with unavailable TTS
@@ -3141,13 +3142,13 @@ int main(void) {
                             ? strdup(getenv("KEPLER_TTS_ONNX")) : NULL;
         char *old_env = getenv("KEPLER_SCHEDULE_SPEAK")
                             ? strdup(getenv("KEPLER_SCHEDULE_SPEAK")) : NULL;
-        setenv("KEPLER_TTS_ONNX", "/nonexistent/kepler-no-tts-model.onnx", 1);
-        unsetenv("KEPLER_SCHEDULE_SPEAK");
+        kl_env_set("KEPLER_TTS_ONNX", "/nonexistent/kepler-no-tts-model.onnx");
+        kl_env_set("KEPLER_SCHEDULE_SPEAK", NULL);
         char ddir[PATH_MAX];
         snprintf(ddir, sizeof ddir, "%s/speak-daemon", dir);
-        setenv("KEPLER_SCHEDULE_DIR", ddir, 1);
-        setenv("PATH", db, 1);
-        setenv("NOTIFY_LOG", logfile, 1);
+        kl_env_set("KEPLER_SCHEDULE_DIR", ddir);
+        kl_env_set("PATH", db);
+        kl_env_set("NOTIFY_LOG", logfile);
         long long dnow = (long long)time(NULL);
         long long did = 0;
         ok(agent_schedule_add("DaemonVoice", "проверка", dnow, 0, dnow, &did,
@@ -3210,24 +3211,24 @@ int main(void) {
             free(cout);
             unlink(dout);
         }
-        if (old_tts) { setenv("KEPLER_TTS_ONNX", old_tts, 1); free(old_tts); }
-        else unsetenv("KEPLER_TTS_ONNX");
-        if (old_env) { setenv("KEPLER_SCHEDULE_SPEAK", old_env, 1);
+        if (old_tts) { kl_env_set("KEPLER_TTS_ONNX", old_tts); free(old_tts); }
+        else kl_env_set("KEPLER_TTS_ONNX", NULL);
+        if (old_env) { kl_env_set("KEPLER_SCHEDULE_SPEAK", old_env);
                        free(old_env); }
-        else unsetenv("KEPLER_SCHEDULE_SPEAK");
+        else kl_env_set("KEPLER_SCHEDULE_SPEAK", NULL);
     }
 
-    if (old_path) { setenv("PATH", old_path, 1); free(old_path); }
-    else unsetenv("PATH");
-    if (old_dir) { setenv("KEPLER_SCHEDULE_DIR", old_dir, 1); free(old_dir); }
-    else unsetenv("KEPLER_SCHEDULE_DIR");
-    if (old_home) { setenv("HOME", old_home, 1); free(old_home); }
-    else unsetenv("HOME");
-    if (old_xdg) { setenv("XDG_DATA_HOME", old_xdg, 1); free(old_xdg); }
-    else unsetenv("XDG_DATA_HOME");
-    if (old_qdir) { setenv("KEPLER_QUEUE_DIR", old_qdir, 1); free(old_qdir); }
-    else unsetenv("KEPLER_QUEUE_DIR");
-    unsetenv("NOTIFY_LOG");
+    if (old_path) { kl_env_set("PATH", old_path); free(old_path); }
+    else kl_env_set("PATH", NULL);
+    if (old_dir) { kl_env_set("KEPLER_SCHEDULE_DIR", old_dir); free(old_dir); }
+    else kl_env_set("KEPLER_SCHEDULE_DIR", NULL);
+    if (old_home) { kl_env_set("HOME", old_home); free(old_home); }
+    else kl_env_set("HOME", NULL);
+    if (old_xdg) { kl_env_set("XDG_DATA_HOME", old_xdg); free(old_xdg); }
+    else kl_env_set("XDG_DATA_HOME", NULL);
+    if (old_qdir) { kl_env_set("KEPLER_QUEUE_DIR", old_qdir); free(old_qdir); }
+    else kl_env_set("KEPLER_QUEUE_DIR", NULL);
+    kl_env_set("NOTIFY_LOG", NULL);
     remove_tree(dir);
     printf("\nschedule cli: %s (%d failures)\n",
            fails ? "FAILED" : "all checks passed", fails);

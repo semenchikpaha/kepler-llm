@@ -51,14 +51,14 @@ int main(void) {
     snprintf(cfgdir, sizeof cfgdir, "%s/xdg", dir);
     snprintf(user, sizeof user, "%s/kepler/chat.conf", cfgdir);
     snprintf(sys, sizeof sys, "%s/system.conf", dir);
-    setenv("XDG_CONFIG_HOME", cfgdir, 1);
-    setenv("KLLM_CHAT_SYS_CONFIG", sys, 1);
-    unsetenv("KLLM_CHAT_CONFIG");
+    kl_env_set("XDG_CONFIG_HOME", cfgdir);
+    kl_env_set("KLLM_CHAT_SYS_CONFIG", sys);
+    kl_env_set("KLLM_CHAT_CONFIG", NULL);
     // Keep the default-language checks independent of the developer's locale.
-    setenv("LC_ALL", "C", 1);
-    unsetenv("LC_MESSAGES");
-    setenv("LANG", "C", 1);
-    unsetenv("LANGUAGE");
+    kl_env_set("LC_ALL", "C");
+    kl_env_set("LC_MESSAGES", NULL);
+    kl_env_set("LANG", "C");
+    kl_env_set("LANGUAGE", NULL);
 
     char path[1024];
     check(chatc_user_path(path, sizeof path) == 0 && !strcmp(path, user),
@@ -85,24 +85,24 @@ int main(void) {
     check(!strcmp(c.place, "auto"), "defaults: device layout auto");
 
     // Interface language follows the POSIX locale unless a config/flag wins.
-    unsetenv("LC_ALL");
-    setenv("LC_MESSAGES", "ru_RU.UTF-8", 1);
-    setenv("LANG", "en_US.UTF-8", 1);
+    kl_env_set("LC_ALL", NULL);
+    kl_env_set("LC_MESSAGES", "ru_RU.UTF-8");
+    kl_env_set("LANG", "en_US.UTF-8");
     chatc_defaults(&c);
     check(!strcmp(c.lang, "ru"), "locale: LC_MESSAGES=ru wins over LANG=en");
-    setenv("LC_ALL", "C", 1);
+    kl_env_set("LC_ALL", "C");
     chatc_defaults(&c);
     check(!strcmp(c.lang, "en"), "locale: LC_ALL=C wins over LANG/MESSAGES");
-    unsetenv("LC_ALL");
-    unsetenv("LC_MESSAGES");
-    setenv("LANG", "ru_RU.UTF-8", 1);
+    kl_env_set("LC_ALL", NULL);
+    kl_env_set("LC_MESSAGES", NULL);
+    kl_env_set("LANG", "ru_RU.UTF-8");
     chatc_defaults(&c);
     check(!strcmp(c.lang, "ru"), "locale: LANG=ru_RU.UTF-8 selects ru");
-    setenv("LANG", "en_US.UTF-8", 1);
+    kl_env_set("LANG", "en_US.UTF-8");
     chatc_defaults(&c);
     check(!strcmp(c.lang, "en"), "locale: non-Russian locale falls back to en");
-    setenv("LC_ALL", "C", 1);
-    setenv("LANG", "C", 1);
+    kl_env_set("LC_ALL", "C");
+    kl_env_set("LANG", "C");
 
     // Missing files are fine.
     check(chatc_load(&c) == 0 && !strcmp(c.mode, "chat"), "load: missing files keep defaults");
@@ -136,7 +136,7 @@ int main(void) {
     check(chatc_set(&c, "seed", "-3") == 1, "set: negative seed rejected");
     check(chatc_set(&c, "seed", "42") == 0 && c.seed == 42 && c.seed_set,
           "set: seed accepted");
-    setenv("HOME", dir, 1);
+    kl_env_set("HOME", dir);
     check(chatc_set(&c, "model", "~/models/m.gguf") == 0,
           "set: model with ~");
     char tilde[1024];

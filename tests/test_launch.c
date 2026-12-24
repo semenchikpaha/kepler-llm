@@ -41,8 +41,8 @@ int main(void) {
     // Path naming: device name is sanitised, XDG_CACHE_HOME wins, HOME is the
     // fallback and the file carries gpu, driver and sm.
     char path[1024];
-    setenv("XDG_CACHE_HOME", dir, 1);
-    unsetenv("KLLM_AUTOTUNE_FILE");
+    kl_env_set("XDG_CACHE_HOME", dir);
+    kl_env_set("KLLM_AUTOTUNE_FILE", NULL);
     check(gpu_autotune_cache_path(path, sizeof path, "GeForce GT 740M", 12345, 30) == 0,
           "cache path: formats");
     char want_path[1200];
@@ -51,13 +51,13 @@ int main(void) {
     check(gpu_autotune_cache_path(path, sizeof path, "a/b:c", 0, 86) == 0 &&
           strstr(path, "autotune-a_b_c-0-86.json") != NULL,
           "cache path: punctuation becomes underscore");
-    unsetenv("XDG_CACHE_HOME");
-    setenv("HOME", dir, 1);
+    kl_env_set("XDG_CACHE_HOME", NULL);
+    kl_env_set("HOME", dir);
     check(gpu_autotune_cache_path(path, sizeof path, "Card", 1, 61) == 0 &&
           !strncmp(path, dir, strlen(dir)) &&
           strstr(path, "/.cache/kepler/autotune-Card-1-61.json") != NULL,
           "cache path: HOME fallback");
-    setenv("XDG_CACHE_HOME", dir, 1);
+    kl_env_set("XDG_CACHE_HOME", dir);
 
     // Legacy parser (sm/driver only) remains available for old callers.
     char fpath[1200];
@@ -133,7 +133,7 @@ int main(void) {
 
     // Card identity is the normalized name + hardware facts, not the sm.
     // Disable external overlays for deterministic built-in checks.
-    setenv("KLLM_PROFILES", "off", 1);
+    kl_env_set("KLLM_PROFILES", "off");
     check(gpu_profile_for_device("NVIDIA GeForce GT 740M", 30, 2) != NULL &&
           !strcmp(gpu_profile_for_device("NVIDIA GeForce GT 740M", 30, 2), "gt-740m"),
           "profile: GT 740M matched by normalized name");
@@ -143,10 +143,10 @@ int main(void) {
           "profile: GTX 880M does not inherit sm_30 GT 740M rows");
     check(gpu_profile_for_device("NVIDIA GeForce GT 740M", 30, 8) == NULL,
           "profile: same name with different n_sm rejected");
-    setenv("KLLM_PROFILE", "generic", 1);
+    kl_env_set("KLLM_PROFILE", "generic");
     check(gpu_profile_for_device("NVIDIA GeForce GT 740M", 30, 2) == NULL,
           "profile: KLLM_PROFILE=generic disables matching");
-    unsetenv("KLLM_PROFILE");
+    kl_env_set("KLLM_PROFILE", NULL);
 
     gpu_clear_shapes();
     check(gpu_apply_builtin_plan("gt-740m") == 3 &&
@@ -170,8 +170,8 @@ int main(void) {
         " \"status\": \"reported\", \"source\": \"test\","
         " \"rows\": [{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024,"
         " \"R\": 4, \"W\": 8}]}");
-    unsetenv("KLLM_PROFILES");
-    setenv("KLLM_PROFILES_DIR", pdir, 1);
+    kl_env_set("KLLM_PROFILES", NULL);
+    kl_env_set("KLLM_PROFILES_DIR", pdir);
     const char *oid = gpu_profile_for_device("NVIDIA GeForce GTX 880M", 30, 8);
     check(oid && !strcmp(oid, "gtx-880m"),
           "overlay: alias matches a new card profile");
@@ -205,18 +205,18 @@ int main(void) {
     check(gpu_profile_overlay_stats("gt-740m", &orows, &ofiles) == 0 &&
           orows == 0 && ofiles == 0,
           "overlay: stats exclude other profiles");
-    setenv("KLLM_PROFILE", "gtx-880m", 1);
+    kl_env_set("KLLM_PROFILE", "gtx-880m");
     oid = gpu_profile_for_device("some unrelated adapter", 30, 8);
     check(oid && !strcmp(oid, "gtx-880m"),
           "overlay: KLLM_PROFILE selects an overlay id");
-    setenv("KLLM_PROFILE", "no-such-profile", 1);
+    kl_env_set("KLLM_PROFILE", "no-such-profile");
     check(gpu_profile_for_device("NVIDIA GeForce GTX 880M", 30, 8) == NULL,
           "profile: unknown KLLM_PROFILE falls back to generic");
-    unsetenv("KLLM_PROFILE");
-    setenv("KLLM_PROFILES", "off", 1);
+    kl_env_set("KLLM_PROFILE", NULL);
+    kl_env_set("KLLM_PROFILES", "off");
     check(gpu_profile_for_device("NVIDIA GeForce GTX 880M", 30, 8) == NULL,
           "overlay: KLLM_PROFILES=off disables external files");
-    unsetenv("KLLM_PROFILES");
+    kl_env_set("KLLM_PROFILES", NULL);
 
     // Directory order is explicit: later trusted dirs override earlier rows.
     snprintf(pfile, sizeof pfile, "%s/gt.json", pdir);
@@ -235,7 +235,7 @@ int main(void) {
         " \"R\": 2, \"W\": 2}]}");
     char pdirs[2600];
     snprintf(pdirs, sizeof pdirs, "%s:%s", pdir, pdir2);
-    setenv("KLLM_PROFILES_DIR", pdirs, 1);
+    kl_env_set("KLLM_PROFILES_DIR", pdirs);
     gpu_clear_shapes();
     check(gpu_apply_builtin_plan("gt-740m") == 3 &&
           gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) != NULL &&
@@ -251,7 +251,7 @@ int main(void) {
 
     // Invalid or forbidden files are rejected as a whole; symlinks and
     // non-.json files are not loaded from a trusted directory.
-    setenv("KLLM_PROFILES_DIR", pbad, 1);
+    kl_env_set("KLLM_PROFILES_DIR", pbad);
     snprintf(pfile, sizeof pfile, "%s/bad.json", pbad);
     const char *bad_alias = "NVIDIA GeForce Overlay Bad";
     put(pfile,
@@ -338,12 +338,12 @@ int main(void) {
     check(gpu_load_launch_cache(fpath, 30, 12345) == 0 &&
           gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) == NULL,
           "cache: unknown kernel candidate row is dropped");
-    unsetenv("KLLM_PROFILES_DIR");
-    unsetenv("KLLM_PROFILES");
+    kl_env_set("KLLM_PROFILES_DIR", NULL);
+    kl_env_set("KLLM_PROFILES", NULL);
 
     // Hardware-backed checks: profile selection, strict cache via env, and
     // isolation between two slots on the same physical card.
-    setenv("KLLM_PROFILES", "off", 1);
+    kl_env_set("KLLM_PROFILES", "off");
     int have_gpu = gpu_init() == 0;
     if (have_gpu) {
         GpuCacheIdentity cur;
@@ -359,9 +359,9 @@ int main(void) {
         make_strict(jb, sizeof jb, &cur,
                     "{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024, \"R\": 8, \"W\": 2}");
         put(custom, jb);
-        setenv("KLLM_AUTOTUNE_FILE", custom, 1);
-        setenv("KLLM_LAUNCH_PLAN", "off", 1);
-        unsetenv("KLLM_AUTOTUNE");
+        kl_env_set("KLLM_AUTOTUNE_FILE", custom);
+        kl_env_set("KLLM_LAUNCH_PLAN", "off");
+        kl_env_set("KLLM_AUTOTUNE", NULL);
         gpu_clear_shapes();
         int an = gpu_apply_launch_plan();
         check(an == 1 && gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) != NULL &&
@@ -391,10 +391,10 @@ int main(void) {
                  " \"K\": 1024, \"R\": 1, \"W\": 1}]}",
                  ov_id, cur.gpu);
         put(ovfile, ovjson);
-        setenv("KLLM_PROFILES_DIR", ovdir, 1);
-        unsetenv("KLLM_PROFILES");
-        unsetenv("KLLM_LAUNCH_PLAN");
-        setenv("KLLM_AUTOTUNE", "off", 1);
+        kl_env_set("KLLM_PROFILES_DIR", ovdir);
+        kl_env_set("KLLM_PROFILES", NULL);
+        kl_env_set("KLLM_LAUNCH_PLAN", NULL);
+        kl_env_set("KLLM_AUTOTUNE", "off");
         gpu_clear_shapes();
         int applied = gpu_apply_launch_plan();
         check(applied >= 1 &&
@@ -405,10 +405,10 @@ int main(void) {
         check(gpu_tuning_report(&otr) == 0 && otr.overlay_rows == 1 &&
               otr.overlay_files == 1,
               "report: overlay rows/files counted for the current profile");
-        setenv("KLLM_PROFILES", "off", 1);
-        unsetenv("KLLM_PROFILES_DIR");
-        setenv("KLLM_LAUNCH_PLAN", "off", 1);
-        unsetenv("KLLM_AUTOTUNE");
+        kl_env_set("KLLM_PROFILES", "off");
+        kl_env_set("KLLM_PROFILES_DIR", NULL);
+        kl_env_set("KLLM_LAUNCH_PLAN", "off");
+        kl_env_set("KLLM_AUTOTUNE", NULL);
 
         GpuCacheIdentity foreign = cur;
         snprintf(foreign.pci, sizeof foreign.pci, "0000:ff:00.0");
@@ -426,7 +426,7 @@ int main(void) {
         make_strict(jb, sizeof jb, &cur,
                     "{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024, \"R\": 8, \"W\": 2}");
         put(custom, jb);
-        setenv("KLLM_AUTOTUNE", "off", 1);
+        kl_env_set("KLLM_AUTOTUNE", "off");
         gpu_clear_shapes();
         check(gpu_apply_launch_plan() == 0 &&
               gpu_shape_cfg(QF_Q6K, 512, 1024, &R, &W) == NULL,
@@ -454,13 +454,13 @@ int main(void) {
             check(ok1 && ok0, "slots: geometry and shape rules are per-slot");
             gpu_clear_shapes();
         }
-        unsetenv("KLLM_AUTOTUNE_FILE");
-        unsetenv("KLLM_LAUNCH_PLAN");
-        unsetenv("KLLM_AUTOTUNE");
+        kl_env_set("KLLM_AUTOTUNE_FILE", NULL);
+        kl_env_set("KLLM_LAUNCH_PLAN", NULL);
+        kl_env_set("KLLM_AUTOTUNE", NULL);
     } else {
         printf("gpu unavailable: hardware-backed launch checks skipped\n");
     }
-    unsetenv("KLLM_PROFILES");
+    kl_env_set("KLLM_PROFILES", NULL);
 
     printf("\n%s (%d failures)\n", fails ? "launch: FAILED" : "launch: passed", fails);
     return fails ? 1 : 0;

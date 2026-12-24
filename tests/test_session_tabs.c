@@ -15,6 +15,7 @@ int main(void) {
 // session_tabs.c implementation.
 #define _GNU_SOURCE
 #include "session_tabs.h"
+#include "kl_platform.h"
 #include "session_log.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -60,7 +61,7 @@ int main(void) {
     char root[PATH_MAX];
     snprintf(root, sizeof root, "%s/ktabs-XXXXXX", tmp);
     if (!mkdtemp(root)) { perror("mkdtemp"); return 1; }
-    setenv("KEPLER_TABS_DIR", root, 1);
+    kl_env_set("KEPLER_TABS_DIR", root);
 
     char j1[PATH_MAX], j2[PATH_MAX], j3[PATH_MAX];
     snprintf(j1, sizeof j1, "%s/chat-aaaa1111.jsonl", root);
@@ -232,7 +233,7 @@ int main(void) {
         fclose(sf);
         chmod(script, 0755);
     }
-    setenv("KEPLER_CHAT_BIN", script, 1);
+    kl_env_set("KEPLER_CHAT_BIN", script);
 
     // Queue one message, spawn, wait for the recorded argv, and verify the
     // journal lock is held by the worker until it exits.
@@ -262,12 +263,12 @@ int main(void) {
         }
         check(free_again, "journal lock is released when the worker exits");
     }
-    unsetenv("KEPLER_CHAT_BIN");
+    kl_env_set("KEPLER_CHAT_BIN", NULL);
 
     char cmd[PATH_MAX + 32];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
     if (system(cmd)) { /* best effort */ }
-    unsetenv("KEPLER_TABS_DIR");
+    kl_env_set("KEPLER_TABS_DIR", NULL);
     printf("\ntest_session_tabs: passed (%d failures)\n", fails);
     return fails ? 1 : 0;
 }

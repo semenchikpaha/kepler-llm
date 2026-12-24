@@ -114,24 +114,24 @@ int main(void) {
     put_file(q, "x");
     char envp[512];
     snprintf(envp, sizeof envp, "%s/other.json", dir);
-    setenv("KLLM_TEST_PIPE_MANIFEST", envp, 1);
+    kl_env_set("KLLM_TEST_PIPE_MANIFEST", envp);
     rc = pipeline_resolve(&pl, "tts", dir, "KLLM_TEST_PIPE_MANIFEST",
                           "model.onnx", "model_zero.onnx", err, sizeof err);
     snprintf(want, sizeof want, "%s/m.onnx", dir);
     check(rc == 0 && !strcmp(pl.graph, want), "env manifest override applies");
     pipeline_close(&pl);
-    unsetenv("KLLM_TEST_PIPE_MANIFEST");
+    kl_env_set("KLLM_TEST_PIPE_MANIFEST", NULL);
 
     // 6. Malformed manifest is an error, not a fallback.
     snprintf(q, sizeof q, "%s/e.json", td);
     put_file(q, "{not json");
     snprintf(envp, sizeof envp, "%s/e.json", td);
-    setenv("KLLM_TEST_PIPE_MANIFEST", envp, 1);
+    kl_env_set("KLLM_TEST_PIPE_MANIFEST", envp);
     rc = pipeline_resolve(&pl, "tts", dir, "KLLM_TEST_PIPE_MANIFEST",
                           "model.onnx", NULL, err, sizeof err);
     check(rc < 0 && err[0], "malformed manifest is rejected");
     pipeline_close(&pl);
-    unsetenv("KLLM_TEST_PIPE_MANIFEST");
+    kl_env_set("KLLM_TEST_PIPE_MANIFEST", NULL);
 
     // 7. The registry supplies the same defaults without repeating them at
     // every adapter, and an unlisted kind fails before any file is touched.

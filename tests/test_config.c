@@ -1,5 +1,6 @@
 // test_config.c — parser + planner smoke test (no GPU required).
 #include "config.h"
+#include "kl_platform.h"
 #include "test_model.h"
 #include "kv_fmt.h"
 #include <stdio.h>
@@ -72,7 +73,7 @@ int main(void) {
         for (int i = 0; i < 4; i++) {
             const char *v = getenv(names[i]);
             saved[i] = v ? strdup(v) : NULL;
-            unsetenv(names[i]);
+            kl_env_set(names[i], NULL);
         }
         char out[16], err[128];
         KeplerConfig p;
@@ -82,32 +83,32 @@ int main(void) {
            !strcmp(out, "voice_gpu") && !strcmp(getenv("KEPLER_ASR_GPU"), "0") &&
            !strcmp(getenv("KEPLER_TTS_GPU"), "1") && !getenv("KLLM_CPU"),
            "place: voice_gpu sets ASR cpu, TTS gpu");
-        setenv("KEPLER_TTS_GPU", "0", 1);
+        kl_env_set("KEPLER_TTS_GPU", "0");
         ok(kc_place_apply(&p, "voice_gpu", out, sizeof out,
                           err, sizeof err) == 0 &&
            !strcmp(getenv("KEPLER_TTS_GPU"), "0"),
            "place: explicit KEPLER_TTS_GPU override wins");
-        unsetenv("KEPLER_TTS_GPU");
+        kl_env_set("KEPLER_TTS_GPU", NULL);
         ok(kc_place_apply(&p, "llm_cpu", out, sizeof out,
                           err, sizeof err) == 0 &&
            !strcmp(out, "llm_cpu") && !strcmp(getenv("KLLM_CPU"), "1") &&
            !strcmp(getenv("KEPLER_ASR_GPU"), "0") &&
            !strcmp(getenv("KEPLER_TTS_GPU"), "0"),
            "place: llm_cpu forces CPU for all modalities");
-        unsetenv("KEPLER_ASR_GPU");
-        unsetenv("KEPLER_TTS_GPU");
+        kl_env_set("KEPLER_ASR_GPU", NULL);
+        kl_env_set("KEPLER_TTS_GPU", NULL);
         ok(kc_place_apply(&p, "sequential", out, sizeof out,
                           err, sizeof err) == 0 &&
            !strcmp(getenv("KEPLER_ASR_GPU"), "1") &&
            !strcmp(getenv("KEPLER_TTS_GPU"), "1"),
            "place: sequential prefers GPU for ASR and TTS");
-        unsetenv("KLLM_CPU");
+        kl_env_set("KLLM_CPU", NULL);
         ok(kc_place_apply(&p, "bogus", out, sizeof out,
                           err, sizeof err) == -1 && err[0],
            "place: unknown profile is an explicit error");
         for (int i = 0; i < 4; i++) {
-            if (saved[i]) { setenv(names[i], saved[i], 1); free(saved[i]); }
-            else unsetenv(names[i]);
+            if (saved[i]) { kl_env_set(names[i], saved[i]); free(saved[i]); }
+            else kl_env_set(names[i], NULL);
         }
     }
 

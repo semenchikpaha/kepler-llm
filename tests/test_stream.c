@@ -9,6 +9,7 @@
 // checks that the streaming path actually copied bytes and kept the per-layer
 // host sources in place (no duplicate slabs).
 #include "forward.h"
+#include "kl_platform.h"
 #include "test_model.h"
 #include "runtime.h"
 #include "gpu_model.h"
@@ -55,7 +56,7 @@ static void clear_plan_env(void) {
         "KLLM_STREAM", "KLLM_NO_STREAM", "KLLM_GPU_CORE_OFF",
     };
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
-        unsetenv(names[i]);
+        kl_env_set(names[i], NULL);
 }
 
 static RtRun rt_run_plan(const char *path, int ntok) {
@@ -111,8 +112,8 @@ int main(int argc, char **argv) {
     if (gpu_init()) { printf("  SKIP (no GPU: %s)\n", gpu_last_error()); return 0; }
     // Both handles use the same model handle: the resident one uploads from
     // the host copies, the streamed one reuses them as its copy source.
-    setenv("KLLM_KEEP_HOST", "1", 1);
-    setenv("KLLM_VISION", "0", 1);
+    kl_env_set("KLLM_KEEP_HOST", "1");
+    kl_env_set("KLLM_VISION", "0");
 
     QwModel m;
     if (qw_load(&m, path)) { fprintf(stderr, "load failed: %s\n", path); return 1; }
@@ -229,7 +230,7 @@ int main(int argc, char **argv) {
         check(base.ok, "runtime resident baseline prefill and decode");
         check(base.stream_from == -1, "runtime baseline is not streamed");
 
-        setenv("KLLM_STREAM", "12", 1);
+        kl_env_set("KLLM_STREAM", "12");
         RtRun st = rt_run_plan(path, 4);
         check(st.ok && st.stream_from == want_res,
               "KLLM_STREAM selects the streamed runtime plan");
@@ -238,8 +239,8 @@ int main(int argc, char **argv) {
 
         // Explicit KLLM_STREAM outranks KLLM_GPU_LAYERS.
         clear_plan_env();
-        setenv("KLLM_STREAM", "12", 1);
-        setenv("KLLM_GPU_LAYERS", "4", 1);
+        kl_env_set("KLLM_STREAM", "12");
+        kl_env_set("KLLM_GPU_LAYERS", "4");
         RtRun prio = rt_run_plan(path, 4);
         check(prio.ok && prio.stream_from == want_res,
               "KLLM_STREAM wins over KLLM_GPU_LAYERS at runtime");
@@ -249,8 +250,8 @@ int main(int argc, char **argv) {
         // KLLM_NO_STREAM only disables the automatic path: an explicit
         // stream plan still runs.
         clear_plan_env();
-        setenv("KLLM_STREAM", "12", 1);
-        setenv("KLLM_NO_STREAM", "1", 1);
+        kl_env_set("KLLM_STREAM", "12");
+        kl_env_set("KLLM_NO_STREAM", "1");
         RtRun ns = rt_run_plan(path, 4);
         check(ns.ok && ns.stream_from == want_res,
               "KLLM_NO_STREAM does not disable explicit KLLM_STREAM");
@@ -259,24 +260,24 @@ int main(int argc, char **argv) {
 
         // KLLM_GPU_LAYERS=0 disables the GPU path even with KLLM_STREAM set.
         clear_plan_env();
-        setenv("KLLM_STREAM", "12", 1);
-        setenv("KLLM_GPU_LAYERS", "0", 1);
+        kl_env_set("KLLM_STREAM", "12");
+        kl_env_set("KLLM_GPU_LAYERS", "0");
         RtRun zero = rt_run_plan(path, 0);
         check(zero.ok && !zero.gpu_active && zero.stream_from == -1,
               "KLLM_GPU_LAYERS=0 wins over KLLM_STREAM and runs on CPU");
 
         // KLLM_CPU wins over every GPU selector.
         clear_plan_env();
-        setenv("KLLM_CPU", "1", 1);
-        setenv("KLLM_STREAM", "12", 1);
-        setenv("KLLM_GPU_LAYERS", "4", 1);
+        kl_env_set("KLLM_CPU", "1");
+        kl_env_set("KLLM_STREAM", "12");
+        kl_env_set("KLLM_GPU_LAYERS", "4");
         RtRun cpu = rt_run_plan(path, 0);
         check(cpu.ok && !cpu.gpu_active && cpu.stream_from == -1,
               "KLLM_CPU=1 wins over KLLM_STREAM and KLLM_GPU_LAYERS");
 
         // Explicit partial offload and device-split plans stay selectable.
         clear_plan_env();
-        setenv("KLLM_GPU_LAYERS", "4", 1);
+        kl_env_set("KLLM_GPU_LAYERS", "4");
         RtRun part = rt_run_plan(path, 2);
         check(part.ok && part.gpu_active && part.stream_from == -1,
               "KLLM_GPU_LAYERS=4 selects partial offload");
@@ -284,10 +285,10 @@ int main(int argc, char **argv) {
         clear_plan_env();
         char cutenv[32];
         snprintf(cutenv, sizeof cutenv, "%d", nl / 2 > 0 ? nl / 2 : 1);
-        setenv("KLLM_DEVICES", "0,0", 1);
-        setenv("KLLM_SPLIT", cutenv, 1);
-        setenv("KLLM_STREAM", "12", 1);
-        setenv("KLLM_GPU_LAYERS", "4", 1);
+        kl_env_set("KLLM_DEVICES", "0,0");
+        kl_env_set("KLLM_SPLIT", cutenv);
+        kl_env_set("KLLM_STREAM", "12");
+        kl_env_set("KLLM_GPU_LAYERS", "4");
         RtRun split = rt_run_plan(path, 4);
         check(split.ok && split.stream_from == -1,
               "KLLM_DEVICES wins over KLLM_STREAM and KLLM_GPU_LAYERS");

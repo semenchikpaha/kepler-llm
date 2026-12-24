@@ -2,6 +2,7 @@
 // It streams each weight block once for B activation rows; every row must
 // match the single-row GEMV bit for bit (memcmp) on real tensors.
 #include "model.h"
+#include "kl_platform.h"
 #include "test_model.h"
 #include "qfmt.h"
 #include <stdio.h>
@@ -42,9 +43,9 @@ static int check(const char *name, const QTensor *t) {
     // agree with each other while both are wrong. Compare one row against the
     // exact int16 reference too; this catches subscale tables that are not
     // reordered with the weights (attn_q is deinterleaved per head).
-    setenv("KLLM_CPU_ACCURATE", "1", 1);
+    kl_env_set("KLLM_CPU_ACCURATE", "1");
     qf_gemv_cpu(t, x, ys);
-    unsetenv("KLLM_CPU_ACCURATE");
+    kl_env_set("KLLM_CPU_ACCURATE", NULL);
     double cexact = cosine(yb, ys, M);
     int exact_ok = cexact >= 0.9999;
     // The contract is exact: the batched dot decodes each weight block once but

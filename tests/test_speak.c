@@ -1,6 +1,7 @@
 // test_speak — markdown flattening and sentence splitting for the chat voice.
 // Pure text: no model, no audio device, no terminal.
 #include "chat_internal.h"
+#include "kl_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -332,7 +333,7 @@ static void test_hands_free_text(void) {
 }
 
 static void test_schedule_commands(void) {
-    setenv("TZ", "UTC", 1);
+    kl_env_set("TZ", "UTC");
     tzset();
     const long long now = 1797760800LL;   // 2026-12-20 10:00:00 UTC
     SpeechScheduleCmd c;

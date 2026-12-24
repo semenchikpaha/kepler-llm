@@ -1,5 +1,6 @@
 // test_engine_proc — spawn a real worker binary, use it, and stop it.
 #include "engine_client.h"
+#include "kl_platform.h"
 #include "engine_proc.h"
 
 #include <stdio.h>
@@ -71,9 +72,9 @@ int main(int argc, char **argv) {
     }
 
     // A zero park budget turns PARK into a clean, recoverable error.
-    setenv("KLLM_SNAP_CACHE_MB", "0", 1);
+    kl_env_set("KLLM_SNAP_CACHE_MB", "0");
     p = engine_proc_spawn(worker, 10000, err, sizeof err);
-    unsetenv("KLLM_SNAP_CACHE_MB");
+    kl_env_set("KLLM_SNAP_CACHE_MB", NULL);
     check(p != NULL, "spawn a worker with a zero park budget");
     if (p) {
         EngineClient *c2 = p->client;

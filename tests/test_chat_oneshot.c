@@ -53,7 +53,7 @@ int main(void) {
     // The checks below match English UI strings; keep the child chat in English
     // regardless of the developer's locale (the locale default is tested in
     // test_chat_config).
-    setenv("LC_ALL", "C", 1);
+    kl_env_set("LC_ALL", "C");
     const char *chat = getenv("KLLM_CHAT_BIN");
     if (!chat) chat = "./tools/chat";
     // A few checks run the binary from another directory, so resolve it now.

@@ -9,6 +9,7 @@
 // produce the same greedy continuation, and snapshots must round-trip a split
 // session.
 #include "forward.h"
+#include "kl_platform.h"
 #include "test_model.h"
 #include "runtime.h"
 #include "gpu_model.h"
@@ -45,10 +46,10 @@ int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     if (gpu_init()) { printf("  SKIP (no GPU: %s)\n", gpu_last_error()); return 0; }
-    setenv("KLLM_VISION", "0", 1);
+    kl_env_set("KLLM_VISION", "0");
     // The direct-handle phase builds four uploads from the same QwModel, so
     // keep the packed host copies until all handles are gone.
-    setenv("KLLM_KEEP_HOST", "1", 1);
+    kl_env_set("KLLM_KEEP_HOST", "1");
 
     QwModel m;
     if (qw_load(&m, path)) { fprintf(stderr, "load failed: %s\n", path); return 1; }
@@ -185,7 +186,7 @@ int main(int argc, char **argv) {
     free(emb);
     for (int i = 0; i < ne; i++) free(ref_e[i]);
     qw_free(&m);
-    unsetenv("KLLM_KEEP_HOST");
+    kl_env_set("KLLM_KEEP_HOST", NULL);
 
     // 3) End to end through the runtime: KLLM_DEVICES with repeated indices
     //    selects the split backend; greedy tokens must match the resident one.
@@ -206,13 +207,13 @@ int main(int argc, char **argv) {
             // plain token sequence and restore-check the split snapshot below.
             rt_free(r);
 
-            setenv("KLLM_DEVICES", "0,0,0", 1);
+            kl_env_set("KLLM_DEVICES", "0,0,0");
             char cutenv[64];
             snprintf(cutenv, sizeof cutenv, "%d,%d", cuts[0], cuts[1]);
-            setenv("KLLM_SPLIT", cutenv, 1);
+            kl_env_set("KLLM_SPLIT", cutenv);
             r = rt_new(path, 128);
-            unsetenv("KLLM_DEVICES");
-            unsetenv("KLLM_SPLIT");
+            kl_env_set("KLLM_DEVICES", NULL);
+            kl_env_set("KLLM_SPLIT", NULL);
             if (!r) {
                 printf("FAIL runtime split load: %s\n", rt_last_error());
                 fails++;

@@ -192,14 +192,14 @@ int main(void) {
     if (!bin) bin = "./tools/kepler";
     char home[] = "/tmp/kengcli-home-XXXXXX";
     if (!mkdtemp(home)) { perror("mkdtemp"); return 1; }
-    setenv("HOME", home, 1);
-    unsetenv("XDG_CONFIG_HOME");
-    unsetenv("XDG_DATA_HOME");
-    unsetenv("XDG_CACHE_HOME");
-    unsetenv("XDG_STATE_HOME");
-    unsetenv("KEPLER_CONFIG");
-    unsetenv("KLLM_MODEL");
-    unsetenv("KLLM_CHAT_CONFIG");
+    kl_env_set("HOME", home);
+    kl_env_set("XDG_CONFIG_HOME", NULL);
+    kl_env_set("XDG_DATA_HOME", NULL);
+    kl_env_set("XDG_CACHE_HOME", NULL);
+    kl_env_set("XDG_STATE_HOME", NULL);
+    kl_env_set("KEPLER_CONFIG", NULL);
+    kl_env_set("KLLM_MODEL", NULL);
+    kl_env_set("KLLM_CHAT_CONFIG", NULL);
 
     char models[600], a[700], b[700], conf[700];
     snprintf(models, sizeof models, "%s/models", home);
@@ -391,7 +391,7 @@ int main(void) {
     if (nfd >= 0 && fport > 0) {
         pid_t fg = fork();
         if (fg == 0) {
-            setenv("NOTIFY_SOCKET", npath, 1);
+            kl_env_set("NOTIFY_SOCKET", npath);
             char ps[16];
             snprintf(ps, sizeof ps, "%d", fport);
             execl(bin, bin, "serve", "start", "--foreground", "--port", ps,
@@ -455,7 +455,7 @@ int main(void) {
     int pport = free_port();
     ok(pport > 0, "pool engine port picked");
     if (copied && pport > 0) {
-        setenv("KEPLER_TEST_FAKE_SERVE_LOG", plog, 1);
+        kl_env_set("KEPLER_TEST_FAKE_SERVE_LOG", plog);
 
         snprintf(cmd, sizeof cmd, "%s serve start --workers 0", pbin);
         out = run(cmd, &rc);
@@ -609,7 +609,7 @@ int main(void) {
            "engine is stopped after the pool test");
         free(out);
 
-        unsetenv("KEPLER_TEST_FAKE_SERVE_LOG");
+        kl_env_set("KEPLER_TEST_FAKE_SERVE_LOG", NULL);
     }
 
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", home);

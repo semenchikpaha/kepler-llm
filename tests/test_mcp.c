@@ -7,6 +7,7 @@ int main(void) {
     return 0;
 }
 #else
+#include "kl_platform.h"
 // test_mcp — the MCP client against a fake server (stdio and HTTP).
 #include "mcp.h"
 #include <signal.h>
@@ -172,14 +173,14 @@ int main(int argc, char **argv) {
     mcp_close(set);
 
     // A call that outlives the timeout must fail, not block the chat.
-    setenv("KLLM_MCP_CALL_MS", "300", 1);
+    kl_env_set("KLLM_MCP_CALL_MS", "300");
     err = NULL;
     set = mcp_open(conf, &err);
     check(set && mcp_server_ok(set, 0), "timeout: server is up");
     rc = mcp_call(set, "fake_slow", "{}", &out);
     check(rc == -1, "timeout: slow call is cut off");
     free(out);
-    unsetenv("KLLM_MCP_CALL_MS");
+    kl_env_set("KLLM_MCP_CALL_MS", NULL);
     mcp_close(set);
 
     // A server that exits before initialize is kept with an explanation.
@@ -219,7 +220,7 @@ int main(int argc, char **argv) {
     snprintf(httpbad, sizeof httpbad, "%s/http-bad.conf", dir);
     snprintf(dlog, sizeof dlog, "%s/http-delete.log", dir);
 
-    setenv("KLLM_MCP_DELETE_MS", "200", 1);
+    kl_env_set("KLLM_MCP_DELETE_MS", "200");
     pid_t hpid = start_http(script, portfile, dlog);
     int have_http = hpid > 0 && read_small(portfile, ports, sizeof ports) == 0;
     check(have_http, "http: fake server is listening");
@@ -264,11 +265,11 @@ int main(int argc, char **argv) {
               "http: the next call works after a drop");
         free(out);
 
-        setenv("KLLM_MCP_CALL_MS", "300", 1);
+        kl_env_set("KLLM_MCP_CALL_MS", "300");
         rc = mcp_call(set, "web_slow", "{}", &out);
         check(rc == -1, "http: slow call is cut off");
         free(out);
-        unsetenv("KLLM_MCP_CALL_MS");
+        kl_env_set("KLLM_MCP_CALL_MS", NULL);
         mcp_close(set);
         check(wait_lines(dlog, 1, 2000) >= 1 && first_line_starts(dlog, "fake-"),
               "http: close deletes the session");
@@ -311,7 +312,7 @@ int main(int argc, char **argv) {
         free(err);
         check(count_lines(dlog) == 2, "http: a dead server gets no delete");
     }
-    unsetenv("KLLM_MCP_DELETE_MS");
+    kl_env_set("KLLM_MCP_DELETE_MS", NULL);
     if (hpid > 0) {
         kill(hpid, SIGTERM);
         waitpid(hpid, NULL, 0);

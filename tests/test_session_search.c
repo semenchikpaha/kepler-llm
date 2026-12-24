@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "agent_tools.h"
+#include "kl_platform.h"
 #include "session_log.h"
 #include "session_search.h"
 
@@ -366,7 +367,7 @@ static void test_tools(const char *dir, const char *pa, const char *pb) {
     char oldbuf[1024];
     oldbuf[0] = 0;
     if (old) snprintf(oldbuf, sizeof oldbuf, "%s", old);
-    setenv("KLLM_CHAT_LOG_DIR", dir, 1);
+    kl_env_set("KLLM_CHAT_LOG_DIR", dir);
 
     agent_tools_set_journal(pa);
     int rc = agent_tool_run("session_search", "{\"query\":\"погода\",\"limit\":5}",
@@ -433,8 +434,8 @@ static void test_tools(const char *dir, const char *pa, const char *pb) {
           "tool summary names the session query");
     free(sum);
 
-    if (oldbuf[0]) setenv("KLLM_CHAT_LOG_DIR", oldbuf, 1);
-    else unsetenv("KLLM_CHAT_LOG_DIR");
+    if (oldbuf[0]) kl_env_set("KLLM_CHAT_LOG_DIR", oldbuf);
+    else kl_env_set("KLLM_CHAT_LOG_DIR", NULL);
 }
 
 static void test_scan_api(const char *pa) {

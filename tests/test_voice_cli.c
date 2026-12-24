@@ -123,21 +123,21 @@ int main(void) {
     mkdir_p(pull_home);
 
     // Keep the user's voice environment out of the isolated homes.
-    unsetenv("KEPLER_TTS_ONNX");
-    unsetenv("KEPLER_TTS_VOCAB");
-    unsetenv("KEPLER_TTS_CONFIG");
-    unsetenv("KEPLER_TTS_MANIFEST");
-    unsetenv("KEPLER_TTS_SPEAKER");
-    unsetenv("KEPLER_ASR_ONNX");
-    unsetenv("KEPLER_ASR_VOCAB");
-    unsetenv("KEPLER_ASR_MEL");
-    unsetenv("KEPLER_ASR_MANIFEST");
-    unsetenv("KEPLER_VAD_ONNX");
-    unsetenv("KEPLER_VAD_MANIFEST");
-    unsetenv("KEPLER_VOICE_MIRROR");
+    kl_env_set("KEPLER_TTS_ONNX", NULL);
+    kl_env_set("KEPLER_TTS_VOCAB", NULL);
+    kl_env_set("KEPLER_TTS_CONFIG", NULL);
+    kl_env_set("KEPLER_TTS_MANIFEST", NULL);
+    kl_env_set("KEPLER_TTS_SPEAKER", NULL);
+    kl_env_set("KEPLER_ASR_ONNX", NULL);
+    kl_env_set("KEPLER_ASR_VOCAB", NULL);
+    kl_env_set("KEPLER_ASR_MEL", NULL);
+    kl_env_set("KEPLER_ASR_MANIFEST", NULL);
+    kl_env_set("KEPLER_VAD_ONNX", NULL);
+    kl_env_set("KEPLER_VAD_MANIFEST", NULL);
+    kl_env_set("KEPLER_VOICE_MIRROR", NULL);
 
     // ---- empty HOME: honest not-installed status, check fails, dry-run ----
-    setenv("HOME", empty_home, 1);
+    kl_env_set("HOME", empty_home);
     char *out = run("%s voice status --json", bin);
     ok(out && out_rc(out) == 0, "empty: voice status exits 0");
     ok(out && strstr(out_body(out), "\"asr\":{\"ready\":false") &&
@@ -324,7 +324,7 @@ int main(void) {
              fix_home);
     write_file(p, "{\n  \"sampling_rate\": 24000,\n  \"num_speakers\": 3\n}\n");
 
-    setenv("HOME", fix_home, 1);
+    kl_env_set("HOME", fix_home);
     out = run("%s voice status --json", bin);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "\"asr\":{\"ready\":true") &&
@@ -658,7 +658,7 @@ int main(void) {
              vad_rev);
     ok(make_sparse(p, vad_yaml_b) == 0, "mirror: create sparse vad yaml");
 
-    setenv("HOME", pull_home, 1);
+    kl_env_set("HOME", pull_home);
     char mirror_url[PATH_MAX + 16];
     snprintf(mirror_url, sizeof mirror_url, "file://%s", mirror);
     out = run("%s voice pull gigaam-v4-ctc gigaam-v4-rnnt ru-vits gigaam-vad "
@@ -961,8 +961,8 @@ int main(void) {
     char fresh_home[PATH_MAX];
     snprintf(fresh_home, sizeof fresh_home, "%s/envmirror", root);
     mkdir_p(fresh_home);
-    setenv("HOME", fresh_home, 1);
-    setenv("KEPLER_VOICE_MIRROR", mirror_url, 1);
+    kl_env_set("HOME", fresh_home);
+    kl_env_set("KEPLER_VOICE_MIRROR", mirror_url);
     out = run("%s voice pull ru-vits", bin);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "ru-vits: ready"),
