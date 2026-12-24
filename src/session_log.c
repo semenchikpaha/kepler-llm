@@ -36,7 +36,7 @@ int slog_meta_read(const char *journal, SlogMeta *m) {
     m->ctx = -1;
     char *p = meta_path_for(journal);
     if (!p) return -1;
-    FILE *f = fopen(p, "r");
+    FILE *f = fopen(p, "rb");
     free(p);
     if (!f) return -1;
     char line[PATH_MAX + 48];
@@ -185,7 +185,7 @@ static int index_scan(FILE *f, long **offp, int *np, long long *complete,
 
 SessionLog *slog_open_path(const char *path) {
     if (!path || !*path) return NULL;
-    FILE *rf = fopen(path, "r");
+    FILE *rf = fopen(path, "rb");
     if (!rf) return NULL;
     long *off = NULL;
     int n = 0;
@@ -247,7 +247,7 @@ int slog_peek(const char *path, int *count, char **first_text) {
     if (count) *count = 0;
     if (first_text) *first_text = NULL;
     if (!path || !*path) return -1;
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "rb");
     if (!f) return -1;
     long *off = NULL;
     int n = 0;
@@ -437,7 +437,7 @@ int slog_read_ts(SessionLog *l, int i, char **role, char **text,
     if (text) *text = NULL;
     if (ts) *ts = 0;
     if (!l || i < 0 || i >= l->n) return -1;
-    FILE *f = fopen(l->path, "r");
+    FILE *f = fopen(l->path, "rb");
     if (!f) return -1;
     int rc = read_at(f, l->off[i], role, text, ts);
     fclose(f);
@@ -453,7 +453,7 @@ int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx) {
     if (from < 0) from = 0;
     if (to < 0 || to > l->n) to = l->n;
     if (from >= to) return 0;
-    FILE *f = fopen(l->path, "r");
+    FILE *f = fopen(l->path, "rb");
     if (!f) return -1;
     int rc = 0;
     for (int i = from; i < to; i++) {
@@ -470,7 +470,7 @@ int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx) {
 
 int slog_scan_file(const char *path, SlogScanVisit fn, void *ctx) {
     if (!path || !*path || !fn) return -1;
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "rb");
     if (!f) return -1;
     char *line = NULL;
     size_t lc = 0;
@@ -503,7 +503,7 @@ int slog_read_offset(const char *path, long long off, char **role,
     if (text) *text = NULL;
     if (ts) *ts = 0;
     if (!path || !*path || off < 0 || off > LONG_MAX) return -1;
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "rb");
     if (!f) return -1;
     int rc = read_at(f, (long)off, role, text, ts);
     fclose(f);
