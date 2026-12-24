@@ -439,7 +439,7 @@ static int run_session(const char *path, const char *text, int steps,
 }
 
 static int live_tests(const char *model) {
-    if (access(model, R_OK) != 0) {
+    if (kl_file_readable(model) != 0) {
         printf("  SKIP live model not found: %s\n", model);
         return 0;
     }

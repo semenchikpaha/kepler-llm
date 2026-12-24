@@ -6,6 +6,7 @@
 //
 //   test_gemv_b [model.gguf] [B]
 #include "gguf.h"
+#include "kl_platform.h"
 #include "test_model.h"
 #include "qfmt.h"
 #include "gpu.h"
@@ -38,7 +39,7 @@ int main(int argc, char **argv) {
     // launch_b fail and left BB.q/k/v zeroed on v64 -> "!!!!" garbage. The
     // numeric loop below only covers formats present as tensors, so check the
     // file itself here.
-    if (B == 2 && access("kernels/gemv_b2_q8_R8W4.ptx", R_OK)) {
+    if (B == 2 && kl_file_readable("kernels/gemv_b2_q8_R8W4.ptx")) {
         fprintf(stderr, "  FAIL missing required kernel kernels/gemv_b2_q8_R8W4.ptx\n");
         return 1;
     }
@@ -71,7 +72,7 @@ int main(int argc, char **argv) {
             int R = Rs[wi / 3], W = Ws[wi % 3];
             char ptx[512];
             snprintf(ptx, sizeof ptx, "kernels/gemv_b%d_%s_R%dW%d.ptx", B, CASES[ci].file + 5, R, W);
-            if (B != 64 && access(ptx, R_OK)) { skipped++; continue; }
+            if (B != 64 && kl_file_readable(ptx)) { skipped++; continue; }
 
             if (B != 64) gpu_set_launch(R, W);
             GpuTensor gt = {0};

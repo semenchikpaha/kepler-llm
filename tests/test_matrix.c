@@ -1,6 +1,7 @@
 // test_matrix.c — correctness matrix: every format x every (R,W) launch config,
 // validated against the CPU reference BEFORE any throughput number is reported.
 #include "gguf.h"
+#include "kl_platform.h"
 #include "test_model.h"
 #include "qfmt.h"
 #include "gpu.h"
@@ -69,7 +70,7 @@ int main(int argc, char **argv) {
             int R = wantR[wi], W = wantW[wi];
             char ptx[512];
             snprintf(ptx, sizeof ptx, "kernels/%s_R%dW%d.ptx", CASES[ci].file, R, W);
-            if (access(ptx, R_OK)) {
+            if (kl_file_readable(ptx)) {
                 printf("  FAIL %-6s R=%d W=%d  missing kernel %s\n", qf_name(q.fmt), R, W, ptx);
                 bad++; total++; continue;
             }
@@ -138,7 +139,7 @@ int main(int argc, char **argv) {
                             int R = wantR[wi], W = wantW[wi];
                             char ptx[512];
                             snprintf(ptx, sizeof ptx, "kernels/gemv_q4_R%dW%d.ptx", R, W);
-                            if (access(ptx, R_OK)) {
+                            if (kl_file_readable(ptx)) {
                                 printf("  FAIL %-6s R=%d W=%d  missing kernel %s\n", qf_name(q.fmt), R, W, ptx);
                                 bad++; total++; continue;
                             }
@@ -187,7 +188,7 @@ int main(int argc, char **argv) {
                         int R = wantR[wi], W = wantW[wi];
                         char ptx[512];
                         snprintf(ptx, sizeof ptx, "kernels/gemv_q4_R%dW%d.ptx", R, W);
-                        if (access(ptx, R_OK)) {
+                        if (kl_file_readable(ptx)) {
                             printf("  FAIL %-6s R=%d W=%d  missing kernel %s\n", qf_name(q.fmt), R, W, ptx);
                             bad++; total++; continue;
                         }

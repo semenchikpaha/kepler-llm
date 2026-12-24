@@ -587,7 +587,7 @@ static void live_fork_tests(const char *model) {
 
 int main(int argc, char **argv) {
     const char *model = argc > 1 ? argv[1] : getenv("KLLM_MODEL");
-    int have_model = model && *model && access(model, R_OK) == 0;
+    int have_model = model && *model && kl_file_readable(model) == 0;
     if (gpu_init()) {
         printf("test_paged_batch: SKIP (no GPU: %s)\n", gpu_last_error());
         return 0;

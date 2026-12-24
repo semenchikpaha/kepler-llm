@@ -13,6 +13,7 @@
 //
 //   test_decode_cpu [model.gguf]
 #include "gpu.h"
+#include "kl_platform.h"
 #include "test_model.h"
 #include "gpu_model.h"
 #include "model.h"
@@ -32,7 +33,7 @@ static double cos2(const float *a, const float *b, int n) {
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
-    if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     QwModel m;
     if (qw_load(&m, path)) { fprintf(stderr, "load failed: %s\n", path); return 1; }
     const int E = m.hp.n_embd;

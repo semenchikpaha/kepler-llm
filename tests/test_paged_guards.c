@@ -263,7 +263,7 @@ int main(int argc, char **argv) {
         printf("test_paged_guards: SKIP (no model path)\n");
         return 0;
     }
-    if (access(model, R_OK) != 0) {
+    if (kl_file_readable(model) != 0) {
         printf("test_paged_guards: SKIP (no model at %s)\n", model);
         return 0;
     }

@@ -38,7 +38,7 @@ static Emb run(const char *path, const char *env_cpu, const char *env_gl,
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
-    if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     // Encode once with a throwaway CPU runtime.
     kl_env_set("KLLM_CPU", "1");
