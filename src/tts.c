@@ -26,7 +26,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <sys/stat.h>
 
 #define TTS_RATE_DEFAULT 16000
@@ -236,9 +235,7 @@ static int tts_env_int(const char *name, int def, int lo, int hi) {
 }
 
 static double tts_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+    return (double)kl_platform_mono_ms();
 }
 
 // ---- engine ---------------------------------------------------------------

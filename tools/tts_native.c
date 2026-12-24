@@ -5,12 +5,12 @@
 #include "audio_capture.h"
 #include "audio_output.h"
 #include "tts.h"
+#include "kl_platform.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 static void usage(void) {
     printf("usage: tts_native [--model DIR|FILE] [--vocab FILE] [--config FILE]\n"
@@ -62,8 +62,7 @@ int main(int argc, char **argv) {
         text[pos] = 0;
     }
 
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    long long t0 = kl_platform_mono_ns(), t1 = 0;
     float *pcm = NULL;
     size_t n = 0;
     if (tts_synthesize(t, text, &pcm, &n, err, sizeof err)) {
@@ -71,9 +70,8 @@ int main(int argc, char **argv) {
         tts_close(t);
         return 1;
     }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double sec = (double)(t1.tv_sec - t0.tv_sec) +
-                 (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    t1 = kl_platform_mono_ns();
+    double sec = (double)(t1 - t0) / 1e9;
 
     short *s16 = malloc(n * sizeof *s16);
     if (!s16) { free(pcm); tts_close(t); fprintf(stderr, "tts_native: oom\n"); return 1; }

@@ -2,12 +2,12 @@
 // A device-to-device copy moves 2*N bytes (one read + one write), which is the
 // apples-to-apples figure against a bandwidth-bound GEMV.
 #include "clocksub.h"
+#include "kl_platform.h"
 #include "gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-static double now_ms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec*1000.0+t.tv_nsec/1e6;}
+static double now_ms(void){return (double)kl_platform_mono_ms();}
 
 // Verify the destination of the copy, not the return code. A no-op or a
 // silently corrupt transfer still returns CUDA_SUCCESS and would otherwise

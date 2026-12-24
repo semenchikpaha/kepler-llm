@@ -10,16 +10,14 @@
 #include "asr.h"
 #include "audio_capture.h"
 #include "onnx_gpu.h"
+#include "kl_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 static double now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+    return (double)kl_platform_mono_ns() * 1e-9;
 }
 
 int main(int argc, char **argv) {

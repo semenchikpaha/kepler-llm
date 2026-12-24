@@ -4,6 +4,7 @@
 // operator/dtype/shape is not offloaded (the caller then runs it on the CPU),
 // and -1 on a real error. See onnx_exec.c for the CPU path and dispatcher.
 #include "onnx_exec_internal.h"
+#include "kl_platform.h"
 #include "backend_ops.h"
 #include "onnx_gpu.h"
 
@@ -12,7 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 // ---- GPU dispatch ---------------------------------------------------------
 //
@@ -561,11 +561,11 @@ int ox_gp_matmulinteger(OnnxExec *x, const OnnxNode *n,
     for (int i = 0; i < nd - 2; i++) od[i] = a->dim[i];
     od[nd - 2] = M;
     od[nd - 1] = N;
-    struct timespec t0, t1, t2;
-    if (getenv("OX_MMI_TIME")) clock_gettime(CLOCK_MONOTONIC, &t0);
+    long long t0 = 0, t1 = 0, t2 = 0;
+    if (getenv("OX_MMI_TIME")) t0 = kl_platform_mono_ns();
     OtTensor *o = ox_ot_new_dev(ONNX_INT32, nd, od);
     if (!o) return ox_fail(err, cap, "gpu: out of memory");
-    if (getenv("OX_MMI_TIME")) clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (getenv("OX_MMI_TIME")) t1 = kl_platform_mono_ns();
     if (getenv("OX_GPU_DEBUG"))
         fprintf(stderr, "[mmi2] %s M=%d K=%d N=%d b=%d as=%d bs=%d os=%d "
                 "azp=%d bsc=%d per_col=%d\n", n->name, M, K, N, batch, as, bs,
@@ -585,9 +585,9 @@ int ox_gp_matmulinteger(OnnxExec *x, const OnnxNode *n,
     }
     if (getenv("OX_MMI_TIME")) {
         og_sync();
-        clock_gettime(CLOCK_MONOTONIC, &t2);
-        double d0 = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
-        double d1 = (t2.tv_sec - t1.tv_sec) + (t2.tv_nsec - t1.tv_nsec) / 1e9;
+        t2 = kl_platform_mono_ns();
+        double d0 = (double)(t1 - t0) / 1e9;
+        double d1 = (double)(t2 - t1) / 1e9;
         fprintf(stderr, "[mmi] %-32s M=%d K=%d N=%d b=%d alloc %.3f launch %.3f ms\n",
                 n->name, M, K, N, batch, d0 * 1e3, d1 * 1e3);
     }

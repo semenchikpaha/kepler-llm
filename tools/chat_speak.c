@@ -8,13 +8,13 @@
 #include "audio_output.h"
 #include "gpu.h"
 #include "tts.h"
+#include "kl_platform.h"
 
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 // ---- background playback ---------------------------------------------------
 
@@ -65,7 +65,7 @@ static KlCond *speak_cv(void) {
 }
 
 static int stop_requested(void);
-static double since(const struct timespec *t0);
+static double since(double t0);
 static void *speak_worker(void *arg);
 
 // Streaming sink: the TTS decoder hands us PCM as soon as a chunk is ready,
@@ -75,7 +75,7 @@ typedef struct {
     AudioOutput *ao;
     int failed;
     double *first;
-    const struct timespec *t0;
+    double t0;
 } SpeakSink;
 
 static int speak_chunk(void *ctx, const float *pcm, size_t n) {
@@ -110,11 +110,8 @@ static int stop_requested(void) {
     return v;
 }
 
-static double since(const struct timespec *t0) {
-    struct timespec t1;
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    return (double)(t1.tv_sec - t0->tv_sec) +
-           (double)(t1.tv_nsec - t0->tv_nsec) / 1e9;
+static double since(double t0) {
+    return (double)(kl_platform_mono_ns() - t0) * 1e-9;
 }
 
 // Open the model lazily and keep it warm between replies.
@@ -200,11 +197,10 @@ static int synthesize_and_play(TtsEngine **slot, char *cur, size_t cap,
     }
     int rc = 0;
     double first = -1;
-    struct timespec t0;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    double t0 = (double)kl_platform_mono_ns();
     for (int i = 0; i < n && !stop_requested(); i++) {
         char err[256] = "";
-        SpeakSink sink = { ao, 0, &first, &t0 };
+        SpeakSink sink = { ao, 0, &first, t0 };
         int srr = tts_synthesize_stream(tts, sent[i], speak_chunk, &sink,
                                         err, sizeof err);
         if (srr < 0) {
@@ -258,7 +254,7 @@ static int synthesize_and_play(TtsEngine **slot, char *cur, size_t cap,
     }
     if (st) {
         st->first = first < 0 ? 0.0 : first;
-        st->total = since(&t0);
+        st->total = since(t0);
         st->sentences = n;
         st->stopped = stop_requested();
     }
@@ -267,7 +263,7 @@ static int synthesize_and_play(TtsEngine **slot, char *cur, size_t cap,
     // Streamed replies aggregate it in the worker into one line per reply.
     if (!streamed)
         chat_log("[speak] first audio %.2f s, total %.2f s, %d sentence(s)%s\n",
-                 first < 0 ? 0.0 : first, since(&t0), n,
+                 first < 0 ? 0.0 : first, since(t0), n,
                  stop_requested() ? ", stopped" : "");
     speech_free(sent, n);
     return rc;
@@ -385,7 +381,7 @@ static void *speak_worker(void *arg) {
     char cur[512] = "";
     AudioOutput *ao = NULL;
     int ao_rate = 0;
-    struct timespec stream_t0 = {0, 0};
+    double stream_t0 = 0;
     double stream_first = -1;
     int stream_sentences = 0, stream_stopped = 0, stream_had = 0;
     for (;;) {
@@ -423,7 +419,7 @@ static void *speak_worker(void *arg) {
             if (stream_had) {
                 chat_log("[speak] first audio %.2f s, total %.2f s, %d sentence(s)%s\n",
                          stream_first < 0 ? 0.0 : stream_first,
-                         since(&stream_t0), stream_sentences,
+                         since(stream_t0), stream_sentences,
                          stream_stopped || stopped ? ", stopped" : "");
                 stream_had = 0;
             }
@@ -441,7 +437,7 @@ static void *speak_worker(void *arg) {
         }
         g_s.working = 1;
         if (j->streamed && !stream_had) {
-            clock_gettime(CLOCK_MONOTONIC, &stream_t0);
+            stream_t0 = (double)kl_platform_mono_ns();
             stream_had = 1;
             stream_first = -1;
             stream_sentences = 0;
@@ -484,7 +480,7 @@ static void *speak_worker(void *arg) {
             if (stream_had) {
                 chat_log("[speak] first audio %.2f s, total %.2f s, %d sentence(s)%s\n",
                          stream_first < 0 ? 0.0 : stream_first,
-                         since(&stream_t0), stream_sentences,
+                         since(stream_t0), stream_sentences,
                          stream_stopped || stopped ? ", stopped" : "");
                 stream_had = 0;
             }

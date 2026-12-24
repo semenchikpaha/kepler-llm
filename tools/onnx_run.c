@@ -8,12 +8,12 @@
 // never loads it.
 #include "onnx.h"
 #include "onnx_exec.h"
+#include "kl_platform.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 static int fails, checks;
 
@@ -200,9 +200,7 @@ static double diff_tensor(const OtTensor *t, const Rec *r, const void *ref) {
 }
 
 static double now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+    return (double)kl_platform_mono_ns() * 1e-9;
 }
 
 int main(int argc, char **argv) {

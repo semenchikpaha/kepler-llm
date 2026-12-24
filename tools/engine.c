@@ -147,9 +147,7 @@ static void child_registry_remove(const char *model) {
 static void handle_signal(int s) { (void)s; g_done = 1; }
 
 static uint64_t now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+    return (uint64_t)kl_platform_mono_ms();
 }
 
 // Best-effort sd_notify(3) without linking libsystemd: send one datagram to

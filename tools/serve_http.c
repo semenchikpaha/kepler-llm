@@ -341,9 +341,7 @@ static int env_seconds(const char *name, int def) {
 }
 
 static long long http_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return kl_platform_mono_ms();
 }
 
 // Wait until fd is readable or the absolute deadline passes. Slices keep a

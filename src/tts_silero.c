@@ -19,7 +19,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #define SILERO_RATE 48000
 #define SILERO_SPEAKERS 16
@@ -43,9 +42,7 @@ struct SileroEngine {
 };
 
 static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+    return (double)kl_platform_mono_ms();
 }
 
 static int want_timing(void) {

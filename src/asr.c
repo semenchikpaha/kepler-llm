@@ -26,7 +26,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <time.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -1147,11 +1146,10 @@ static char *transcribe_pcm(AsrEngine *a, const float *pcm, long n,
                     (kllm_now_ms() - t0) / 1000.0);
         return txt;
     }
-    struct timespec t0, t1, t2, t3, t4;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    long long t0 = kl_platform_mono_ns(), t1 = 0, t2 = 0, t3 = 0, t4 = 0;
     int T = 0;
     float *feat = features(a, pcm, n, &T);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    t1 = kl_platform_mono_ns();
     if (!feat || T <= 0) { free(feat); snprintf(err, cap, "asr: audio too short"); return NULL; }
 
     const char *dumpf = getenv("ASR_DUMP_FEAT");
@@ -1177,13 +1175,13 @@ static char *transcribe_pcm(AsrEngine *a, const float *pcm, long n,
         return NULL;
     }
     free(feat);
-    clock_gettime(CLOCK_MONOTONIC, &t2);
+    t2 = kl_platform_mono_ns();
     ox_reset_peak(a->pipe.exec);
     og_dev_peak_reset();
     int runrc = ox_run(a->pipe.exec, err, cap);
     asr_note_peak(a);
     if (runrc) return NULL;
-    clock_gettime(CLOCK_MONOTONIC, &t3);
+    t3 = kl_platform_mono_ns();
 
     char *txt = NULL;
     int rnnt_ntok = 0, rnnt_te = 0, rnnt_l = 0;
@@ -1225,12 +1223,11 @@ static char *transcribe_pcm(AsrEngine *a, const float *pcm, long n,
     }
     if (!txt) return NULL;
     if (timing) {
-        clock_gettime(CLOCK_MONOTONIC, &t4);
+        t4 = kl_platform_mono_ns();
         double sec[4];
-        struct timespec *ts[5] = { &t0, &t1, &t2, &t3, &t4 };
+        long long ts[5] = { t0, t1, t2, t3, t4 };
         for (int i = 0; i < 4; i++)
-            sec[i] = (double)(ts[i + 1]->tv_sec - ts[i]->tv_sec) +
-                     (double)(ts[i + 1]->tv_nsec - ts[i]->tv_nsec) / 1e9;
+            sec[i] = (double)(ts[i + 1] - ts[i]) / 1e9;
         fprintf(stderr, "[asr_t] feat %.3f bind %.3f run %.3f decode %.3f s\n",
                 sec[0], sec[1], sec[2], sec[3]);
         if (a->mode == ASR_MODE_RNNT)

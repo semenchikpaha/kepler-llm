@@ -10,13 +10,13 @@
 #include "backend_ops.h"
 #include "onnx_gpu.h"
 #include "par.h"
+#include "kl_platform.h"
 
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 // ---- errors ---------------------------------------------------------------
 
@@ -186,9 +186,7 @@ OtTensor *ox_ot_alias_view(int dtype, int ndim, const int64_t *dims,
 // Coarse accounting of where a GPU node's wall time goes (OX_PROF only).
 static double g_t_dev, g_t_new, g_t_host;
 static double now_s(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+    return (double)kl_platform_mono_ns() * 1e-9;
 }
 static int prof_on(void) { static int v = -1; if (v < 0) v = getenv("OX_PROF") != NULL; return v; }
 
@@ -1206,8 +1204,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         if (og_ev_create(&gt0) || og_ev_create(&gt1)) gt = 0;
         else fprintf(stderr, "[gt] run\n");
     }
-    struct timespec wall0, wall1;
-    clock_gettime(CLOCK_MONOTONIC, &wall0);
+    double wall0 = now_s(), wall1 = 0;
     // OX_GPU_SPAN: one event pair around the whole node loop. With no per-node
     // sync it measures the card's real critical path, gaps included.
     // OX_GPU_LOG: one event pair per node, no per-node sync. At the end the
@@ -1255,8 +1252,8 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 x->last_op = c0->name ? strdup(c0->name) : NULL;
                 char msg[256];
                 msg[0] = 0;
-                struct timespec a, b;
-                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                double a = 0, b = 0;
+                if (prof) a = now_s();
                 if (ox_exec_subdiv_trcast(x, s0, d0, t0, c0, msg, sizeof msg))
                     return ox_fail(err, errcap, "node %d (Sub+Div+Transpose+Cast): %s",
                                    i, msg);
@@ -1265,9 +1262,8 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 release_inputs(x, t0);
                 release_inputs(x, c0);
                 if (prof) {
-                    clock_gettime(CLOCK_MONOTONIC, &b);
-                    double dt = (double)(b.tv_sec - a.tv_sec) +
-                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    b = now_s();
+                    double dt = b - a;
                     const char *op = "SubDivTrCast";
                     if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
@@ -1319,16 +1315,15 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 x->last_op = pd[25]->name ? strdup(pd[25]->name) : NULL;
                 char msg[256];
                 msg[0] = 0;
-                struct timespec a, b;
-                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                double a = 0, b = 0;
+                if (prof) a = now_s();
                 if (ox_exec_istft_prepdft(x, pd, msg, sizeof msg))
                     return ox_fail(err, errcap, "node %d (IstftPrepDft): %s",
                                    i, msg);
                 for (int q = 0; q < 26; q++) release_inputs(x, pd[q]);
                 if (prof) {
-                    clock_gettime(CLOCK_MONOTONIC, &b);
-                    double dt = (double)(b.tv_sec - a.tv_sec) +
-                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    b = now_s();
+                    double dt = b - a;
                     const char *op = "IstftPrepDft";
                     if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
@@ -1382,16 +1377,15 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 x->last_op = pn[14]->name ? strdup(pn[14]->name) : NULL;
                 char msg[256];
                 msg[0] = 0;
-                struct timespec a, b;
-                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                double a = 0, b = 0;
+                if (prof) a = now_s();
                 if (ox_exec_istft_prep(x, pn, msg, sizeof msg))
                     return ox_fail(err, errcap, "node %d (IstftPrep): %s",
                                    i, msg);
                 for (int q = 0; q < 15; q++) release_inputs(x, pn[q]);
                 if (prof) {
-                    clock_gettime(CLOCK_MONOTONIC, &b);
-                    double dt = (double)(b.tv_sec - a.tv_sec) +
-                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    b = now_s();
+                    double dt = b - a;
                     const char *op = "IstftPrep";
                     if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
@@ -1444,16 +1438,15 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 x->last_op = dn[10]->name ? strdup(dn[10]->name) : NULL;
                 char msg[256];
                 msg[0] = 0;
-                struct timespec a, b;
-                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                double a = 0, b = 0;
+                if (prof) a = now_s();
                 if (ox_exec_istft_dft(x, dn, msg, sizeof msg))
                     return ox_fail(err, errcap, "node %d (IstftDft): %s",
                                    i, msg);
                 for (int q = 0; q < 11; q++) release_inputs(x, dn[q]);
                 if (prof) {
-                    clock_gettime(CLOCK_MONOTONIC, &b);
-                    double dt = (double)(b.tv_sec - a.tv_sec) +
-                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    b = now_s();
+                    double dt = b - a;
                     const char *op = "IstftDft";
                     if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
@@ -1499,8 +1492,8 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 x->last_op = c0->name ? strdup(c0->name) : NULL;
                 char msg[256];
                 msg[0] = 0;
-                struct timespec a, b;
-                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                double a = 0, b = 0;
+                if (prof) a = now_s();
                 if (ox_exec_col2im_win_sq(x, e0, c0, msg, sizeof msg))
                     return ox_fail(err, errcap, "node %d (WinSqCol2Im): %s",
                                    i, msg);
@@ -1508,9 +1501,8 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 release_inputs(x, t0);
                 release_inputs(x, c0);
                 if (prof) {
-                    clock_gettime(CLOCK_MONOTONIC, &b);
-                    double dt = (double)(b.tv_sec - a.tv_sec) +
-                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    b = now_s();
+                    double dt = b - a;
                     const char *op = "WinSqCol2Im";
                     if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
@@ -1561,16 +1553,15 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 x->last_op = cn[8]->name ? strdup(cn[8]->name) : NULL;
                 char msg[256];
                 msg[0] = 0;
-                struct timespec a, b;
-                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                double a = 0, b = 0;
+                if (prof) a = now_s();
                 if (ox_exec_cmplxcat(x, cn, msg, sizeof msg))
                     return ox_fail(err, errcap, "node %d (CmplxCat): %s",
                                    i, msg);
                 for (int q = 0; q < 9; q++) release_inputs(x, cn[q]);
                 if (prof) {
-                    clock_gettime(CLOCK_MONOTONIC, &b);
-                    double dt = (double)(b.tv_sec - a.tv_sec) +
-                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    b = now_s();
+                    double dt = b - a;
                     const char *op = "CmplxCat";
                     if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
@@ -1619,16 +1610,15 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 x->last_op = rn[8]->name ? strdup(rn[8]->name) : NULL;
                 char msg[256];
                 msg[0] = 0;
-                struct timespec a, b;
-                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                double a = 0, b = 0;
+                if (prof) a = now_s();
                 if (ox_exec_rmsnorm9(x, rn, msg, sizeof msg))
                     return ox_fail(err, errcap, "node %d (RMSNorm chain): %s",
                                    i, msg);
                 for (int q = 0; q < 9; q++) release_inputs(x, rn[q]);
                 if (prof) {
-                    clock_gettime(CLOCK_MONOTONIC, &b);
-                    double dt = (double)(b.tv_sec - a.tv_sec) +
-                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    b = now_s();
+                    double dt = b - a;
                     const char *op = "RMSNormChain";
                     if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
@@ -1671,8 +1661,8 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 x->last_op = a2->name ? strdup(a2->name) : NULL;
                 char msg[256];
                 msg[0] = 0;
-                struct timespec ta, tb;
-                if (prof) clock_gettime(CLOCK_MONOTONIC, &ta);
+                double ta = 0, tb = 0;
+                if (prof) ta = now_s();
                 if (ox_exec_scale_transpose_add(x, m0, t1, a2, msg, sizeof msg))
                     return ox_fail(err, errcap, "node %d (ScaleTrAdd): %s",
                                    i, msg);
@@ -1680,9 +1670,8 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 release_inputs(x, t1);
                 release_inputs(x, a2);
                 if (prof) {
-                    clock_gettime(CLOCK_MONOTONIC, &tb);
-                    double dt = (double)(tb.tv_sec - ta.tv_sec) +
-                                (double)(tb.tv_nsec - ta.tv_nsec) / 1e9;
+                    tb = now_s();
+                    double dt = tb - ta;
                     const char *op = "ScaleTrAdd";
                     if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
@@ -1727,17 +1716,16 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     x->last_op = c->name ? strdup(c->name) : NULL;
                     char msg[256];
                     msg[0] = 0;
-                    struct timespec a, b;
-                    if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                    double a = 0, b = 0;
+                    if (prof) a = now_s();
                     if (ox_exec_transpose_split(x, tr, c, msg, sizeof msg))
                         return ox_fail(err, errcap, "node %d (Transpose+Split): %s",
                                        i, msg);
                     release_inputs(x, tr);
                     release_inputs(x, c);
                     if (prof) {
-                        clock_gettime(CLOCK_MONOTONIC, &b);
-                        double dt = (double)(b.tv_sec - a.tv_sec) +
-                                    (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                        b = now_s();
+                        double dt = b - a;
                         const char *op = "TransposeSplit";
                         if (trace) {
                             fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
@@ -1780,17 +1768,16 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     x->last_op = c->name ? strdup(c->name) : NULL;
                     char msg[256];
                     msg[0] = 0;
-                    struct timespec a, b;
-                    if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                    double a = 0, b = 0;
+                    if (prof) a = now_s();
                     if (ox_exec_transpose_cast(x, tr, c, msg, sizeof msg))
                         return ox_fail(err, errcap, "node %d (Transpose+Cast): %s",
                                        i, msg);
                     release_inputs(x, tr);
                     release_inputs(x, c);
                     if (prof) {
-                        clock_gettime(CLOCK_MONOTONIC, &b);
-                        double dt = (double)(b.tv_sec - a.tv_sec) +
-                                    (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                        b = now_s();
+                        double dt = b - a;
                         const char *op = "TransposeCast";
                         if (trace) {
                             fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
@@ -1824,17 +1811,16 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                 x->last_op = c->name ? strdup(c->name) : NULL;
                 char msg[256];
                 msg[0] = 0;
-                struct timespec a, b;
-                if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                double a = 0, b = 0;
+                if (prof) a = now_s();
                 if (ox_exec_matmul_fused_add(x, tr, c, msg, sizeof msg))
                     return ox_fail(err, errcap, "node %d (MatMul+Add): %s",
                                    i, msg);
                 release_inputs(x, tr);
                 release_inputs(x, c);
                 if (prof) {
-                    clock_gettime(CLOCK_MONOTONIC, &b);
-                    double dt = (double)(b.tv_sec - a.tv_sec) +
-                                (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                    b = now_s();
+                    double dt = b - a;
                     const char *op = "MatMulAdd";
                     if (trace) {
                         fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
@@ -1880,8 +1866,8 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     x->last_op = g4->name ? strdup(g4->name) : NULL;
                     char msg[256];
                     msg[0] = 0;
-                    struct timespec a, b;
-                    if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+                    double a = 0, b = 0;
+                    if (prof) a = now_s();
                     if (ox_exec_gelu5(x, g0, g2, g3, g4, msg, sizeof msg))
                         return ox_fail(err, errcap, "node %d (GELU chain): %s",
                                        i, msg);
@@ -1891,9 +1877,8 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
                     release_inputs(x, g3);
                     release_inputs(x, g4);
                     if (prof) {
-                        clock_gettime(CLOCK_MONOTONIC, &b);
-                        double dt = (double)(b.tv_sec - a.tv_sec) +
-                                    (double)(b.tv_nsec - a.tv_nsec) / 1e9;
+                        b = now_s();
+                        double dt = b - a;
                         const char *op = "GeluChain";
                         if (trace) {
                             fprintf(stderr, "[ox_trace] %4d %-18s %-36s %8.3f ms up 0 dn 0\n",
@@ -1920,13 +1905,13 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         x->last_op = n->name ? strdup(n->name) : NULL;
         char msg[256];
         msg[0] = 0;
-        struct timespec a, b;
-        if (prof) clock_gettime(CLOCK_MONOTONIC, &a);
+        double a = 0, b = 0;
+        if (prof) a = now_s();
         size_t up0 = og_up_bytes(), dn0 = og_dn_bytes();
-        struct timespec ga, gb;
+        double ga = 0, gb = 0;
         int gslot = -1;
         if (glog && evs[i] && eve[i]) { gslot = i; og_ev_record(evs[i]); }
-        if (gt) { clock_gettime(CLOCK_MONOTONIC, &ga); og_ev_record(gt0); }
+        if (gt) { ga = now_s(); og_ev_record(gt0); }
         if (run_node(x, n, msg, sizeof msg)) {
             if (gt) { og_ev_destroy(gt0); og_ev_destroy(gt1); }
             return ox_fail(err, errcap, "node %d (%s, %s): %s", i,
@@ -1941,19 +1926,18 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         if (gt) {
             og_ev_record(gt1);
             og_ev_sync(gt1);
-            clock_gettime(CLOCK_MONOTONIC, &gb);
+            gb = now_s();
             if (x->last_gpu)
                 fprintf(stderr, "[gt] %4d %-18s %-36s %8.3f %8.3f\n", i,
                         n->op_type ? n->op_type : "?",
                         n->name ? n->name : "?", og_ev_ms(gt0, gt1),
-                        (double)(gb.tv_sec - ga.tv_sec) * 1e3 +
-                        (double)(gb.tv_nsec - ga.tv_nsec) / 1e6);
+                        (gb - ga) * 1e3);
         }
         release_inputs(x, n);
         drain_outputs(x, n);
         if (prof) {
-            clock_gettime(CLOCK_MONOTONIC, &b);
-            double dt = (double)(b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
+            b = now_s();
+            double dt = b - a;
             const char *op = n->op_type ? n->op_type : "?";
             if (trace) {
                 const Entry *eo = n->n_outputs ? ox_map_find(x, n->outputs[0]) : NULL;
@@ -2062,12 +2046,11 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         og_ev_destroy(sp0);
         og_ev_destroy(sp1);
     }
-    clock_gettime(CLOCK_MONOTONIC, &wall1);
+    wall1 = now_s();
     if (getenv("OX_XFER"))
         fprintf(stderr, "[xfer] run: up %zu B, dn %zu B, wall %.3f s\n",
                 og_up_bytes() - xup0, og_dn_bytes() - xdn0,
-                (double)(wall1.tv_sec - wall0.tv_sec) +
-                (double)(wall1.tv_nsec - wall0.tv_nsec) / 1e9);
+                wall1 - wall0);
     free_uses(x);
     // Pull the declared graph outputs back to the host so normal callers can
     // read them without knowing about device residency.

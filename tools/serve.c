@@ -88,8 +88,7 @@ static void pool_add_llm(void) {
 
 
 uint64_t serve_now_ns(void) {
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    return (uint64_t)kl_platform_mono_ns();
 }
 
 
