@@ -602,7 +602,7 @@ static int voice_enable(Daemon *d, const char *wake_word, char *err, size_t errc
 static char *reply_ping(void) {
     KlBuf b = {0};
     if (kl_buf_addf(&b, "{\"ok\":true,\"pong\":true,\"pid\":%ld,\"version\":%d}",
-                    (long)getpid(), CHATD_PROTO_VERSION)) {
+                    kl_process_id(), CHATD_PROTO_VERSION)) {
         kl_buf_free(&b);
         return reply_error("out of memory");
     }
@@ -637,7 +637,7 @@ static char *reply_status(Daemon *d) {
     int first = 1;
     if (kl_buf_s(&b, "{")) goto oom;
     kv_bool(&b, &first, "ok", 1);
-    kv_ll(&b, &first, "pid", (long long)getpid());
+    kv_ll(&b, &first, "pid", (long long)kl_process_id());
     kv_str(&b, &first, "model", d->c->model ? d->c->model : "");
     kv_ll(&b, &first, "ctx", ctx);
     kv_str(&b, &first, "mode", mode_name(mode));
@@ -957,12 +957,12 @@ static void *notify_thread_fn(void *arg) {
 
 static void chatd_cleanup(Daemon *d) {
     if (!d) return;
-    if (d->sock_path[0]) unlink(d->sock_path);
+    if (d->sock_path[0]) kl_file_remove(d->sock_path, NULL, 0);
     if (d->lock) {
         kl_file_unlock(d->lock);
         d->lock = NULL;
     }
-    if (d->lock_path[0]) unlink(d->lock_path);
+    if (d->lock_path[0]) kl_file_remove(d->lock_path, NULL, 0);
 }
 
 static int open_journal(Daemon *d, const char *journal_arg) {
@@ -981,7 +981,7 @@ static int open_journal(Daemon *d, const char *journal_arg) {
         return -1;
     c->repl = 1;
     c->park_on = 0;
-    if (access(path, F_OK) == 0) {
+    if (kl_file_exists(path)) {
         char arg[PATH_MAX];
         snprintf(arg, sizeof arg, "%s", path);
         if (resume_session_ex(c, arg, 0) && c->log) return 0;
@@ -1033,19 +1033,11 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
                     lerr[0] ? lerr : "lock failed");
         goto fail;
     }
-#if !defined(_WIN32)
     {
-        int lfd = kl_file_lock_fd(d.lock);
-        if (lfd >= 0 && ftruncate(lfd, 0) == 0) {
-            char pidbuf[32];
-            int pn = snprintf(pidbuf, sizeof pidbuf, "%ld\n", (long)getpid());
-            if (pn > 0) {
-                ssize_t w = write(lfd, pidbuf, (size_t)pn);
-                (void)w;
-            }
-        }
+        char pidbuf[32];
+        int pn = snprintf(pidbuf, sizeof pidbuf, "%ld\n", kl_process_id());
+        if (pn > 0) (void)kl_file_lock_write(d.lock, pidbuf, (size_t)pn, NULL, 0);
     }
-#endif
 
     if (open_journal(&d, journal_arg) != 0) {
         fprintf(stderr, "chatd: cannot open journal %s\n", d.journal);
@@ -1089,7 +1081,7 @@ int chat_daemon_run(Chat *c, const char *socket_override, const char *journal_ar
     }
 
     printf("chatd: listening on %s (pid %ld, journal %s)\n", d.sock_path,
-           (long)getpid(), d.journal);
+           kl_process_id(), d.journal);
     fflush(stdout);
     if (getenv("NOTIFY_SOCKET")) {
         char nerr[256] = "";
