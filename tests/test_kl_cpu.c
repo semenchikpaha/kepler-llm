@@ -2,6 +2,7 @@
 // backend (no GPU weights, no CUDA context). This is the "model and session
 // without a GPU" path behind kl_model_opts.use_gpu = 0.
 #include "kepler.h"
+#include "test_model.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,8 +24,7 @@ static int on_token(void *ud, int id, const char *piece, int stop) {
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1]
-                                : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     kl_model_opts mo;

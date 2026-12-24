@@ -9,6 +9,7 @@
 // checks that the streaming path actually copied bytes and kept the per-layer
 // host sources in place (no duplicate slabs).
 #include "forward.h"
+#include "test_model.h"
 #include "runtime.h"
 #include "gpu_model.h"
 #include "gpu.h"
@@ -105,7 +106,7 @@ static int same_tokens(const RtRun *a, const RtRun *b) {
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     if (gpu_init()) { printf("  SKIP (no GPU: %s)\n", gpu_last_error()); return 0; }
     // Both handles use the same model handle: the resident one uploads from

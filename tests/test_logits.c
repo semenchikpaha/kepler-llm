@@ -1,6 +1,7 @@
 // test_logits.c — run the CPU reference forward on a token sequence produced by
 // tools/ref_dump and compare the final logits against libllama.
 #include "clocksub.h"
+#include "test_model.h"
 #include "forward.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,7 +43,7 @@ static int load_ref(const char *path, Ref *r) {
 }
 
 int main(int argc, char **argv) {
-    const char *mpath = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *mpath = test_model_path(argc, argv);
     const char *refp  = argc > 2 ? argv[2] : "/tmp/ref.txt";
     int gen = argc > 3 ? atoi(argv[3]) : 0;
     int use_gpu = argc > 4 && !strcmp(argv[4], "gpu");

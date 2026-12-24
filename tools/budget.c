@@ -29,7 +29,11 @@ static size_t qt_bytes(const QTensor *t) {
     return b;
 }
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = argc > 1 ? argv[1] : getenv("KLLM_MODEL");
+    if (!path || !*path) {
+        fprintf(stderr, "usage: %s MODEL.gguf (or set KLLM_MODEL)\n", argv[0]);
+        return 2;
+    }
     QwModel m;
     if (qw_load(&m, path)) return 1;
     const QwHparams *h = &m.hp;

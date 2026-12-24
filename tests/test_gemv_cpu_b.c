@@ -2,6 +2,7 @@
 // It streams each weight block once for B activation rows; every row must
 // match the single-row GEMV bit for bit (memcmp) on real tensors.
 #include "model.h"
+#include "test_model.h"
 #include "qfmt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -105,7 +106,7 @@ static int check_prepared(const char *name, const QTensor *t) {
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     QwModel m;
     if (qw_load(&m, path)) { fprintf(stderr, "load failed: %s\n", path); return 1; }

@@ -4,6 +4,7 @@
 // the same mean-pooled direction. The vector is also checked to be finite and
 // L2-normalised.
 #include "runtime.h"
+#include "test_model.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,7 +36,7 @@ static Emb run(const char *path, const char *env_cpu, const char *env_gl,
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     // Encode once with a throwaway CPU runtime.

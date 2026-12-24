@@ -1,5 +1,6 @@
 // test_fmt.c — validate + benchmark the universal quant GEMV kernels on real GGUF tensors.
 #include "clocksub.h"
+#include "test_model.h"
 #include "gguf.h"
 #include "qfmt.h"
 #include "gpu.h"
@@ -45,9 +46,7 @@ static int run_one(const char *path, const char *tname, int iters, int R, int W)
     uint32_t seed = 12345;
     for (int i = 0; i < K; i++) { seed = seed*1664525u + 1013904223u; x[i] = (float)((int)(seed % 2000) - 1000) * 0.0005f; }
 
-    t0 = now_ms();
     qf_gemv_cpu_ref(&q, x, ref);
-    double cpu_ms = kllm_dt_ms(t0);
 
     gpu_gemv_sync(&gt, x, y);
     double maxrel = 0; int worst = -1;
@@ -69,7 +68,7 @@ static int run_one(const char *path, const char *tname, int iters, int R, int W)
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     int iters = argc > 2 ? atoi(argv[2]) : 20;
     int R = argc > 3 ? atoi(argv[3]) : 4;
     int W = argc > 4 ? atoi(argv[4]) : 4;

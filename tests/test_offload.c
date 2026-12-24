@@ -4,6 +4,7 @@
 // split. If the state handoff or the per-layer boundary is wrong, the top
 // token flips long before the cosine moves.
 #include "forward.h"
+#include "test_model.h"
 #include "gpu.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +32,7 @@ static double cosine(const float *a, const float *b, int n, double *maxabs) {
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     if (gpu_init()) { printf("  SKIP (no GPU: %s)\n", gpu_last_error()); return 0; }
 

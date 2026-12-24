@@ -14,6 +14,7 @@
 //
 //   test_prefill_hyb [model.gguf] [il0] [n ...]
 #include "gpu.h"
+#include "test_model.h"
 #include "gpu_model.h"
 #include "model.h"
 #include "forward.h"
@@ -43,7 +44,7 @@ static int compare(const float *a, const float *b, size_t n, double *cos_out, do
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     int il0 = argc > 2 ? atoi(argv[2]) : 12;
     if (gpu_init()) { fprintf(stderr, "gpu_init: %s\n", gpu_last_error()); return 1; }
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }

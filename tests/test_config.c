@@ -1,5 +1,6 @@
 // test_config.c — parser + planner smoke test (no GPU required).
 #include "config.h"
+#include "test_model.h"
 #include "kv_fmt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,8 +111,7 @@ int main(void) {
         }
     }
 
-    const char *model = getenv("KLLM_MODEL");
-    if (!model) model = "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *model = test_model_path(0, NULL);
     KcPlan pl;
     if (kc_plan(model, &d, &pl) == 0) {
         printf("\nplan: %d layers (%d attn + %d recr), hidden %d, vocab %d\n",

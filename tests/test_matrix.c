@@ -1,6 +1,7 @@
 // test_matrix.c — correctness matrix: every format x every (R,W) launch config,
 // validated against the CPU reference BEFORE any throughput number is reported.
 #include "gguf.h"
+#include "test_model.h"
 #include "qfmt.h"
 #include "gpu.h"
 #include <stdio.h>
@@ -18,7 +19,7 @@ static const struct { const char *tensor; qfmt_t fmt; const char *file; } CASES[
 #define NCASES (int)(sizeof(CASES)/sizeof(CASES[0]))
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     const char *extra = argc > 2 ? argv[2] : NULL;  // optional extra tensor (e.g. a Q4_0 model)
     if (gpu_init()) { fprintf(stderr, "gpu_init failed\n"); return 1; }
     if (gpu_alloc_xy(8192, 260000)) { fprintf(stderr, "alloc failed\n"); return 1; }

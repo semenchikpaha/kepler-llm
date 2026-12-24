@@ -7,6 +7,7 @@
 //
 //   test_snapshot [model.gguf] [H ...]
 #include "runtime.h"
+#include "test_model.h"
 #include "chat.h"
 #include "kl_platform.h"
 #include <stdio.h>
@@ -54,7 +55,7 @@ static void *restore_fresh_thread(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     const char *ce = getenv("KLLM_TEST_CTX");

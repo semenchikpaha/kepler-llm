@@ -13,6 +13,7 @@
 //
 //   test_decode_cpu [model.gguf]
 #include "gpu.h"
+#include "test_model.h"
 #include "gpu_model.h"
 #include "model.h"
 #include "forward.h"
@@ -30,7 +31,7 @@ static double cos2(const float *a, const float *b, int n) {
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     QwModel m;
     if (qw_load(&m, path)) { fprintf(stderr, "load failed: %s\n", path); return 1; }

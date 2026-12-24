@@ -11,6 +11,7 @@
 // KLLM_PREFILL_MIN (tok/s) overrides the 60 tok/s default floor; the floor is
 // set with headroom so slower cards still pass while the regression does not.
 #include "gpu.h"
+#include "test_model.h"
 #include "gpu_model.h"
 #include "model.h"
 #include "forward.h"
@@ -28,7 +29,7 @@ static double now_ms(void) {
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     int n = argc > 2 ? atoi(argv[2]) : 1509;
     const char *ctxenv = getenv("KLLM_TEST_CTX");
     const int ctx = ctxenv ? atoi(ctxenv) : 16384;

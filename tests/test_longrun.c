@@ -19,6 +19,7 @@
 // Cosine must stay >= 0.999 at every checkpoint. KLLM_LONGRUN_MIN overrides
 // the floor and KLLM_LONGRUN_EVERY the checkpoint spacing.
 #include "runtime.h"
+#include "test_model.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,7 +44,7 @@ static double cosine(const float *a, const float *b, int n, int *top_a, int *top
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     int N = argc > 2 ? atoi(argv[2]) : 240;
     if (N < 2 || N > MAXN) N = 240;
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }

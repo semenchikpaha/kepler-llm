@@ -17,6 +17,7 @@
 // KLLM_DRIFT_MIN overrides. Exit is non-zero on a missing/incompatible ref or a
 // dropped checkpoint.
 #include "runtime.h"
+#include "test_model.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +39,7 @@ static double cosine(const float *a, const float *b, int n, int *ta, int *tb) {
 }
 
 int main(int argc, char **argv) {
-    const char *mpath = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *mpath = test_model_path(argc, argv);
     const char *refp  = argc > 2 ? argv[2] : "/tmp/opencode/ref240.txt";
     if (access(mpath, R_OK)) { printf("  SKIP (no model at %s)\n", mpath); return 0; }
     if (access(refp, R_OK))  { printf("  SKIP (no ref at %s)\n", refp); return 0; }

@@ -110,7 +110,12 @@ int main(int argc, char **argv) {
         else if (!path) path = argv[i];
         else { fprintf(stderr, "usage: %s [model.gguf] [--write-cache]\n", argv[0]); return 2; }
     }
-    if (!path) path = "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    if (!path) path = getenv("KLLM_MODEL");
+    if (!path || !*path) {
+        fprintf(stderr, "usage: %s MODEL.gguf [--write-cache] (or set KLLM_MODEL)\n",
+                argv[0]);
+        return 2;
+    }
     QwModel m;
     if (qw_load(&m, path)) return 1;
     if (gpu_init()) { fprintf(stderr, "%s\n", gpu_last_error()); return 1; }

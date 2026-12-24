@@ -6,6 +6,7 @@
 //
 //   test_gemv_b [model.gguf] [B]
 #include "gguf.h"
+#include "test_model.h"
 #include "qfmt.h"
 #include "gpu.h"
 #include <stdio.h>
@@ -23,7 +24,7 @@ static const struct { const char *tensor; qfmt_t fmt; const char *file; } CASES[
 #define NCASES (int)(sizeof(CASES)/sizeof(CASES[0]))
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     int B = argc > 2 ? atoi(argv[2]) : 2;
     if (B < 2) { fprintf(stderr, "B must be >= 2\n"); return 2; }
     if (gpu_init()) { fprintf(stderr, "gpu_init: %s\n", gpu_last_error()); return 1; }

@@ -9,6 +9,7 @@
 // produce the same greedy continuation, and snapshots must round-trip a split
 // session.
 #include "forward.h"
+#include "test_model.h"
 #include "runtime.h"
 #include "gpu_model.h"
 #include "gpu_split.h"
@@ -41,7 +42,7 @@ static void check(int ok, const char *what) {
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     if (gpu_init()) { printf("  SKIP (no GPU: %s)\n", gpu_last_error()); return 0; }
     setenv("KLLM_VISION", "0", 1);

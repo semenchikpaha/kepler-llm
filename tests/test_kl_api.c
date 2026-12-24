@@ -6,6 +6,7 @@
 //
 //   test_kl_api [model.gguf]
 #include "kepler.h"
+#include "test_model.h"
 #include "gpu.h"
 #include "kl_platform.h"
 #include <stdatomic.h>
@@ -57,8 +58,7 @@ static void *gen_thread(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1]
-                                : "/home/semen4ik/models/Qwen3.5-0.8B-MTP-Q4_K_M.gguf";
+    const char *path = test_model_path(argc, argv);
     if (!kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     kl_error err;
