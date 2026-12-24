@@ -1543,9 +1543,9 @@ static int tool_read_file(const char *args, char **out) {
     Buf b = {0};
     char *line = NULL;
     size_t lcap = 0;
-    ssize_t lr;
+    long lr;
     int lineno = 0, kept = 0;
-    while ((lr = getline(&line, &lcap, f)) >= 0) {
+    while ((lr = kl_file_getline(&line, &lcap, f)) >= 0) {
         lineno++;
         if (memchr(line, 0, (size_t)lr)) {
             free(line); free(b.p); fclose(f);

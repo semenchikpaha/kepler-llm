@@ -159,7 +159,7 @@ static int index_scan(FILE *f, long **offp, int *np, off_t *complete,
     for (;;) {
         off_t at = ftello(f);
         if (at < 0 || at > LONG_MAX) { free(off); free(line); return -1; }
-        ssize_t got = getline(&line, &lc, f);
+        long got = kl_file_getline(&line, &lc, f);
         if (got < 0) break;
         if (got == 0) continue;
         if (line[got - 1] != '\n') break;
@@ -426,7 +426,7 @@ static int read_at(FILE *f, long off, char **role, char **text,
     char *line = NULL;
     size_t cap = 0;
     if (fseeko(f, (off_t)off, SEEK_SET) != 0) return -1;
-    ssize_t got = getline(&line, &cap, f);
+    long got = kl_file_getline(&line, &cap, f);
     if (got < 0) { free(line); return -1; }
     int rc = parse_line(line, role, text, ts);
     free(line);
@@ -480,7 +480,7 @@ int slog_scan_file(const char *path, SlogScanVisit fn, void *ctx) {
     for (;;) {
         off_t at = ftello(f);
         if (at < 0 || at > LONG_MAX) { rc = -1; break; }
-        ssize_t got = getline(&line, &lc, f);
+        long got = kl_file_getline(&line, &lc, f);
         if (got < 0) break;
         if (got == 0) continue;
         if (line[got - 1] != '\n') break;   // torn final line: not a record

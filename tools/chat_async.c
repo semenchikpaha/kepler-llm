@@ -142,8 +142,8 @@ static void queue_load(Chat *c) {
     if (!f) return;
     char *line = NULL;
     size_t cap = 0;
-    ssize_t n;
-    while ((n = getline(&line, &cap, f)) > 0) {
+    long n;
+    while ((n = kl_file_getline(&line, &cap, f)) > 0) {
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
         if (!n) continue;
         char *text = q_unescape(line);

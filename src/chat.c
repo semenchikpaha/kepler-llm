@@ -256,7 +256,7 @@ char *chat_read_message(FILE *in) {
     } while (0)
 
     for (;;) {
-        ssize_t r = getline(&line, &lcap, in);
+        long r = kl_file_getline(&line, &lcap, in);
         if (r < 0) break;                     // EOF or EINTR (caller checks)
         while (r > 0 && (line[r - 1] == '\n' || line[r - 1] == '\r')) line[--r] = 0;
 

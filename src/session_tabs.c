@@ -172,9 +172,9 @@ int session_tabs_load(SessionTabSet *s) {
     if (!f) return 0;
     char *line = NULL;
     size_t cap = 0;
-    ssize_t len;
+    long len;
     int active = 0;
-    while ((len = getline(&line, &cap, f)) > 0) {
+    while ((len = kl_file_getline(&line, &cap, f)) > 0) {
         strip_eol(line);
         if (!line[0] || line[0] == '#') continue;
         if (!strncmp(line, "active=", 7)) {
@@ -345,7 +345,7 @@ static int load_vec(const char *path, char ***out, int *count) {
     char *line = NULL;
     size_t lcap = 0;
     int bad = 0;
-    while (getline(&line, &lcap, f) > 0) {
+    while (kl_file_getline(&line, &lcap, f) > 0) {
         strip_eol(line);
         if (!line[0]) continue;
         char *s = esc_get(line);
@@ -514,7 +514,7 @@ int session_park_load(const char *journal, SessionPark *p) {
     if (!f) return 0;
     char *line = NULL;
     size_t cap = 0;
-    while (getline(&line, &cap, f) > 0) {
+    while (kl_file_getline(&line, &cap, f) > 0) {
         strip_eol(line);
         const char *v = NULL;
         int field = 0;
@@ -595,7 +595,7 @@ int session_allow_take(const char *journal, char *tool, size_t cap) {
     char *line = NULL;
     size_t lcap = 0;
     int got = 0;
-    while (getline(&line, &lcap, f) > 0) {
+    while (kl_file_getline(&line, &lcap, f) > 0) {
         strip_eol(line);
         if (strncmp(line, "tool=", 5)) continue;
         char *s = esc_get(line + 5);
@@ -621,7 +621,7 @@ int session_allow_check(const char *journal, const char *tool) {
     char *line = NULL;
     size_t lcap = 0;
     char have[SESSION_PARK_TOOL] = "";
-    while (getline(&line, &lcap, f) > 0) {
+    while (kl_file_getline(&line, &lcap, f) > 0) {
         strip_eol(line);
         if (strncmp(line, "tool=", 5)) continue;
         char *s = esc_get(line + 5);

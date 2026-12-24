@@ -257,9 +257,9 @@ static int load_file(ChatConfig *c, const char *path) {
     if (!f) return 1;
     char *line = NULL;
     size_t cap = 0;
-    ssize_t n;
+    long n;
     long total = 0;
-    while ((n = getline(&line, &cap, f)) >= 0) {
+    while ((n = kl_file_getline(&line, &cap, f)) >= 0) {
         total += n;
         if (total > CFG_MAX_BYTES) break;
         char *s = kl_trim(line);

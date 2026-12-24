@@ -4,6 +4,7 @@
 //   tokenize model.gguf --ids "text"  # ids only, one per line
 //   tokenize model.gguf --file f      # encode each line of f, print ids
 #include "gguf.h"
+#include "kl_platform.h"
 #include "tokenizer.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,7 +58,7 @@ int main(int argc, char **argv) {
         FILE *fp = fopen(argv[argi + 1], "r");
         if (!fp) { perror("open"); return 1; }
         char *line = NULL; size_t cap = 0;
-        while (getline(&line, &cap, fp) > 0) {
+        while (kl_file_getline(&line, &cap, fp) > 0) {
             size_t l = strlen(line);
             if (l && line[l - 1] == '\n') line[l - 1] = 0;
             encode_print(t, line, ids_only);
