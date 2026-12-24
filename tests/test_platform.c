@@ -243,6 +243,20 @@ int main(void) {
     kl_file_unlock(lk);
     lk = kl_file_lock(lockpath, 0, 1, lerr, sizeof lerr);
     check(lk != NULL, "shared lock succeeds when uncontended");
+#if !defined(_WIN32)
+    {
+        int lfd = kl_file_lock_fd(lk);
+        int dupfd = lfd >= 0 ? dup(lfd) : -1;
+        void *adopted = kl_file_lock_adopt(dupfd);
+        check(lfd >= 0 && adopted != NULL,
+              "lock descriptor can be handed off to a worker");
+        if (adopted) kl_file_unlock(adopted);
+        else if (dupfd >= 0) close(dupfd);
+    }
+#else
+    check(kl_file_lock_fd(lk) == -1 && kl_file_lock_adopt(-1) == NULL,
+          "lock descriptor handoff is unavailable on Windows");
+#endif
     kl_file_unlock(lk);
     unlink(lockpath);
     check(kl_file_lock("", 1, 1, lerr, sizeof lerr) == NULL && lerr[0],
