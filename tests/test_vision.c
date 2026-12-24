@@ -20,8 +20,6 @@
 #include <string.h>
 #include <limits.h>
 #include <stdint.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 static int fails;
 
@@ -126,7 +124,7 @@ static void manifest_checks(void) {
 
     // Without a manifest a directory means the conventional mmproj.gguf.
     snprintf(p, sizeof p, "%s/kepler.json", root);
-    unlink(p);
+    kl_file_remove(p, NULL, 0);
     check(vision_load(root) == NULL, "directory without a manifest fails");
     check(vision_error() && strstr(vision_error(), "mmproj.gguf"),
           "default name is reported");
@@ -171,14 +169,9 @@ static void manifest_checks(void) {
         kl_env_set("KEPLER_VISION_MMPROJ", NULL);
         if (saved) { kl_env_set("HOME", saved); free(saved); }
         else kl_env_set("HOME", NULL);
-        char hcmd[600];
-        snprintf(hcmd, sizeof hcmd, "rm -rf '%s'", home);
-        if (system(hcmd)) { /* best effort */ }
+        if (test_rmtree(home)) { /* best effort */ }
     }
-
-    char cmd[600];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
-    if (system(cmd)) { /* best effort */ }
+    if (test_rmtree(root)) { /* best effort */ }
 }
 
 // Projector metadata peek and compatibility-aware discovery need no model
@@ -215,10 +208,7 @@ static void find_checks(const char *mmproj, int dim) {
     check(vision_find_for_model(root, dim, "/explicit/proj.gguf", out, sizeof out,
                                 why, sizeof why) == 0 &&
           !strcmp(out, "/explicit/proj.gguf"), "find: explicit path wins");
-
-    char cmd[600];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
-    if (system(cmd)) { /* best effort */ }
+    if (test_rmtree(root)) { /* best effort */ }
 }
 
 
@@ -375,7 +365,7 @@ static void gemma4_checks(const char *mmproj) {
 
             // A prefixed projector name in the model's own directory
             // ("gemma-4-E2B-it-mmproj-F16.gguf") is discovered too.
-            char linkp[700], cmd[600];
+            char linkp[700];
             char *ownroot = test_mkdtemp("kepler-vision-own");
             if (ownroot) {
                 char ownm[600];
@@ -390,11 +380,9 @@ static void gemma4_checks(const char *mmproj) {
                           !strcmp(out, linkp),
                           "gemma4 find: discovers a -mmproj- GGUF next to the model");
                 }
-                snprintf(cmd, sizeof cmd, "rm -rf '%s'", ownroot);
-                if (system(cmd)) { /* best effort */ }
+                if (test_rmtree(ownroot)) { /* best effort */ }
             }
-            snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
-            if (system(cmd)) { /* best effort */ }
+            if (test_rmtree(root)) { /* best effort */ }
         }
     }
 }
@@ -474,9 +462,7 @@ int main(void) {
             check(vd && vision_text_dim(vd) == dim,
                   "directory manifest gives the same projector");
             vision_free(vd);
-            char cmd[600];
-            snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
-            if (system(cmd)) { /* best effort */ }
+            if (test_rmtree(root)) { /* best effort */ }
         }
     }
 

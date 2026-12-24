@@ -6,11 +6,11 @@
 // can be checked without a GPU or a GGUF file.
 #include "host_budget.h"
 #include "kl_platform.h"
+#include "test_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static int fails;
 static void check(int ok, const char *what) {
@@ -200,11 +200,12 @@ int main(void) {
           "missing MemAvailable fails the parse");
 
     // System reading through a temp meminfo file, with the env overrides.
-    char path[] = "/tmp/hostbudget_XXXXXX";
-    int fd = mkstemp(path);
-    check(fd >= 0, "temp meminfo created");
-    if (fd >= 0) {
-        FILE *f = fdopen(fd, "w");
+    char path[512];
+    int made = kl_temp_file_create("hostbudget", ".meminfo", path,
+                                   sizeof path, NULL, 0) == 0;
+    FILE *f = made ? fopen(path, "w") : NULL;
+    check(f != NULL, "temp meminfo created");
+    if (f) {
         fputs(sample, f);
         fclose(f);
         kl_env_set("KLLM_HOST_BUDGET_MB", NULL);
@@ -225,7 +226,7 @@ int main(void) {
               host_budget_can_pin(&b, 100000),
               "unreadable meminfo degrades to unlimited");
         kl_env_set("KLLM_MEMINFO", NULL);
-        unlink(path);
+        kl_file_remove(path, NULL, 0);
     }
 
     // Accounting.

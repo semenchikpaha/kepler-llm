@@ -6,6 +6,7 @@
 // back for a shape it claims to support) is caught here, not in the audio.
 #include "onnx.h"
 #include "kl_platform.h"
+#include "test_util.h"
 #include "onnx_exec.h"
 
 #include <math.h>
@@ -174,17 +175,19 @@ static Buf node_ints_attr(const char *op, const char *in, const char *out,
 }
 
 static char *write_tmp(const void *p, size_t n) {
-    char *path = strdup("/tmp/kepler-ox-XXXXXX");
-    if (!path) return NULL;
-    int fd = mkstemp(path);
-    if (fd < 0) { free(path); return NULL; }
-    size_t off = 0;
-    while (off < n) {
-        ssize_t w = write(fd, (const uint8_t *)p + off, n - off);
-        if (w <= 0) { close(fd); unlink(path); free(path); return NULL; }
-        off += (size_t)w;
+    char buf[512];
+    if (kl_temp_file_create("kepler-ox", ".onnx", buf, sizeof buf, NULL, 0) != 0)
+        return NULL;
+    FILE *f = fopen(buf, "wb");
+    if (!f) { kl_file_remove(buf, NULL, 0); return NULL; }
+    size_t wrote = fwrite(p, 1, n, f);
+    if (fclose(f) != 0 || wrote != n) {
+        kl_file_remove(buf, NULL, 0);
+        return NULL;
     }
-    close(fd);
+    char *path = malloc(strlen(buf) + 1);
+    if (!path) { kl_file_remove(buf, NULL, 0); return NULL; }
+    strcpy(path, buf);
     return path;
 }
 
@@ -634,7 +637,7 @@ static void check_regressions(void) {
     check(g != NULL, "regress: model loads");
     OnnxExec *x = g ? ox_create(g, err, sizeof err) : NULL;
     check(x != NULL, "regress: exec create");
-    if (!x) { if (g) onnx_free(g); unlink(path); free(path); return; }
+    if (!x) { if (g) onnx_free(g); kl_file_remove(path, NULL, 0); free(path); return; }
 
     int64_t dr[3] = { 2, 2, 2 }, dca[3] = { 1, 1, 4 }, dct[3] = { 1, 1, 5 };
     check(ox_set_input(x, "r", ONNX_FLOAT, dr, 3, r_vals) == 0, "regress: input r");
@@ -673,7 +676,7 @@ static void check_regressions(void) {
 
     ox_free(x);
     onnx_free(g);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     free(path);
 }
 
@@ -748,7 +751,7 @@ static void check_conv_fast(void) {
         ox_free(x);
     }
     if (g) onnx_free(g);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     free(path);
 }
 
@@ -839,7 +842,7 @@ static void check_math_regressions(void) {
     }
     if (x) ox_free(x);
     if (g) onnx_free(g);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     free(path);
     (void)sc;
 }
@@ -951,7 +954,7 @@ static void check_dqlstm(void) {
     check(g != NULL, "dqlstm: model loads");
     OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
     check(ex != NULL, "dqlstm: exec create");
-    if (!ex) { if (g) onnx_free(g); unlink(path); free(path); return; }
+    if (!ex) { if (g) onnx_free(g); kl_file_remove(path, NULL, 0); free(path); return; }
     int64_t dx[3] = { 2, 2, 3 }, dh[3] = { 1, 2, 2 };
     check(ox_set_input(ex, "X", ONNX_FLOAT, dx, 3, xd) == 0, "dqlstm: input X");
     check(ox_set_input(ex, "h0", ONNX_FLOAT, dh, 3, h0) == 0, "dqlstm: input h0");
@@ -980,7 +983,7 @@ static void check_dqlstm(void) {
     check(oc && close_enough(oc->data, want_c, 4), "dqlstm: Y_c values");
     ox_free(ex);
     onnx_free(g);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     free(path);
 }
 
@@ -1064,7 +1067,7 @@ static void check_lstm(void) {
     check(g != NULL, "lstm: model loads");
     OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
     check(ex != NULL, "lstm: exec create");
-    if (!ex) { if (g) onnx_free(g); unlink(path); free(path); return; }
+    if (!ex) { if (g) onnx_free(g); kl_file_remove(path, NULL, 0); free(path); return; }
     int64_t dx[3] = { 2, 1, 3 }, dh[3] = { 1, 1, 2 };
     check(ox_set_input(ex, "X", ONNX_FLOAT, dx, 3, xd) == 0, "lstm: input X");
     check(ox_set_input(ex, "h0", ONNX_FLOAT, dh, 3, h0) == 0, "lstm: input h0");
@@ -1088,7 +1091,7 @@ static void check_lstm(void) {
           "lstm: Y_c values");
     ox_free(ex);
     onnx_free(g);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     free(path);
 }
 
@@ -1151,7 +1154,7 @@ static void check_extra_ops(void) {
     OnnxModel *g = onnx_load(path, err, sizeof err);
     OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
     check(ex != NULL, "extra ops: model loads");
-    if (!ex) { if (g) onnx_free(g); unlink(path); free(path); return; }
+    if (!ex) { if (g) onnx_free(g); kl_file_remove(path, NULL, 0); free(path); return; }
     check(ox_run(ex, err, sizeof err) == 0, "extra ops: run");
     const OtTensor *flat_t = ox_get(ex, "flat");
     const OtTensor *id_t = ox_get(ex, "id");
@@ -1176,7 +1179,7 @@ static void check_extra_ops(void) {
           "extra ops: Expand broadcast shape=1");
     ox_free(ex);
     onnx_free(g);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     free(path);
 }
 
@@ -1318,7 +1321,7 @@ static void check_silero_ops(void) {
     OnnxModel *g = onnx_load(path, err, sizeof err);
     OnnxExec *ex = g ? ox_create(g, err, sizeof err) : NULL;
     check(ex != NULL, "silero ops: model loads");
-    if (!ex) { if (g) onnx_free(g); unlink(path); free(path); return; }
+    if (!ex) { if (g) onnx_free(g); kl_file_remove(path, NULL, 0); free(path); return; }
     ox_set_keep_all(ex, 1);
     int64_t dx[2] = { 2, 3 }, dm[1] = { 3 }, dap[3] = { 1, 1, 5 };
     int64_t dsi[2] = { 1, 3 }, dgc[1] = { 2 }, dci[3] = { 1, 2, 9 };
@@ -1374,7 +1377,7 @@ static void check_silero_ops(void) {
           close_enough(t->data, want_c2, 12), "silero ops: Col2Im");
     ox_free(ex);
     onnx_free(g);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     free(path);
 
     // Double precision: Cast f32<->f64, Sub, Div and MatMul (the vocoder's
@@ -1457,7 +1460,7 @@ static void check_silero_ops(void) {
             ox_free(ex);
         }
         if (g) onnx_free(g);
-        unlink(path);
+        kl_file_remove(path, NULL, 0);
         free(path);
         free(model.p);
     }
@@ -1523,7 +1526,7 @@ static void check_silero_ops(void) {
                     ox_free(ex);
                 }
                 if (g) onnx_free(g);
-                unlink(path);
+                kl_file_remove(path, NULL, 0);
                 free(path);
                 free(model.p);
             }
@@ -1642,7 +1645,7 @@ static void check_mi_fast(void) {
             ox_free(ex);
         }
         if (g) onnx_free(g);
-        unlink(path);
+        kl_file_remove(path, NULL, 0);
         free(path);
     }
     free(in_a.p); free(out_o.p); free(w_b.p); free(w_az.p); free(w_bz.p);
@@ -1754,7 +1757,7 @@ static void check_ew_fast(void) {
             ox_free(ex);
         }
         if (g) onnx_free(g);
-        unlink(path);
+        kl_file_remove(path, NULL, 0);
         free(path);
     }
     free(in_a.p); free(w_b.p); free(w_row.p); free(w_per.p);
@@ -1876,7 +1879,7 @@ static void check_shape_fast(void) {
             ox_free(ex);
         }
         if (g) onnx_free(g);
-        unlink(path);
+        kl_file_remove(path, NULL, 0);
         free(path);
     }
     free(in_sl.p); free(in_ix.p); free(out_sl.p); free(out_id.p);
@@ -1896,11 +1899,11 @@ int main(void) {
     char err[256];
     OnnxModel *g = onnx_load(path, err, sizeof err);
     check(g != NULL, "parse: model loads");
-    if (!g) { unlink(path); free(m.p); free(path); return 1; }
+    if (!g) { kl_file_remove(path, NULL, 0); free(m.p); free(path); return 1; }
 
     OnnxExec *x = ox_create(g, err, sizeof err);
     check(x != NULL, "exec: create");
-    if (!x) { onnx_free(g); unlink(path); free(m.p); free(path); return 1; }
+    if (!x) { onnx_free(g); kl_file_remove(path, NULL, 0); free(m.p); free(path); return 1; }
 
     int64_t da[3] = { 1, 2, 2 };
     float a[4] = { 1, 2, 3, 4 }, b[4] = { 5, 6, 7, 8 };
@@ -2283,7 +2286,7 @@ int main(void) {
     ox_free(x);
 
     onnx_free(g);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     free(m.p);
     free(path);
     check_regressions();

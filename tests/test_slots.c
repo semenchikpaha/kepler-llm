@@ -7,8 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 static int fails;
 
@@ -60,12 +58,13 @@ int main(void) {
     char err[256];
     check(slot_register(&a, err, sizeof err) == 0, "register llm slot");
     check(strstr(a.id, "llm-") == a.id, "slot id names the modality");
-    check(a.pid == (int)getpid() && a.proc_start > 0, "slot carries pid and start time");
+    check(a.pid == (int)kl_process_id() && a.proc_start > 0,
+          "slot carries pid and start time");
 
     char apath[SLOT_PATH_MAX + 64];
     snprintf(apath, sizeof apath, "%s/%s.slot", sd, a.id);
-    struct stat st;
-    check(stat(apath, &st) == 0 && S_ISREG(st.st_mode), "descriptor file exists");
+    KlFileInfo fi;
+    check(kl_file_info(apath, &fi) == 0 && fi.regular, "descriptor file exists");
 
     Slot b;
     memset(&b, 0, sizeof b);
@@ -89,7 +88,7 @@ int main(void) {
           "descriptor fields round-trip");
     check(ra && ra->proc_start == a.proc_start, "start time round-trips");
 
-    long long rss = slot_rss_mb(getpid());
+    long long rss = slot_rss_mb(kl_process_id());
     check(rss > 0 && rss < 1024 * 1024, "rss of this process is readable");
 
     // A 2 MiB + 1 byte file rounds up to 3 MB.
@@ -103,7 +102,7 @@ int main(void) {
     }
     check(slot_file_mb(fpath) == 3, "file size rounds up to whole MB");
     check(slot_file_mb(dir) >= 3, "directory size sums its files");
-    unlink(fpath);
+    kl_file_remove(fpath, NULL, 0);
 
     // Dead pid and a recycled pid (same number, earlier start time) are stale.
     char dead[SLOT_PATH_MAX + 64];
@@ -114,7 +113,7 @@ int main(void) {
     char reused_body[256];
     snprintf(reused_body, sizeof reused_body,
              "id=stale-reused-0\nmodality=llm\nfile=/x\npid=%d\nproc_start=1\n",
-             (int)getpid());
+             (int)kl_process_id());
     put(reused, reused_body);
     char corrupt[SLOT_PATH_MAX + 64];
     snprintf(corrupt, sizeof corrupt, "%s/broken.slot", sd);
@@ -122,13 +121,13 @@ int main(void) {
 
     n = slot_list(v, 8, 1, err, sizeof err);
     check(n == 2, "stale and corrupt files are not listed");
-    check(access(dead, F_OK) != 0 && access(reused, F_OK) != 0 &&
-          access(corrupt, F_OK) != 0, "stale and corrupt files are removed");
+    check(!kl_file_exists(dead) && !kl_file_exists(reused) &&
+          !kl_file_exists(corrupt), "stale and corrupt files are removed");
     n = slot_list(v, 8, 0, err, sizeof err);
     check(n == 2, "a read-only listing leaves live slots alone");
 
     slot_unregister(a.id);
-    check(access(apath, F_OK) != 0, "unregister removes the descriptor");
+    check(!kl_file_exists(apath), "unregister removes the descriptor");
     n = slot_list(v, 8, 1, err, sizeof err);
     check(n == 1 && find(v, n, "llm") == NULL && find(v, n, "asr") != NULL,
           "unregister drops only its own slot");
@@ -152,10 +151,10 @@ int main(void) {
 
     // Clean up the directories this test created.
     snprintf(want, sizeof want, "%s/kepler/slots", dir);
-    rmdir(want);
+    kl_dir_remove(want, NULL, 0);
     snprintf(want, sizeof want, "%s/kepler", dir);
-    rmdir(want);
-    rmdir(dir);
+    kl_dir_remove(want, NULL, 0);
+    kl_dir_remove(dir, NULL, 0);
 
     printf("slots: all checks passed (%d failures)\n", fails);
     return fails ? 1 : 0;

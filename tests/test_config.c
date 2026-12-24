@@ -2,6 +2,7 @@
 #include "config.h"
 #include "kl_platform.h"
 #include "test_model.h"
+#include "test_util.h"
 #include "kv_fmt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,7 +48,9 @@ int main(void) {
     ok(kc_set(&c, "model.flash", "off") == 0 && c.flash == 0, "set model.flash=off");
     ok(kc_set(&c, "nonsense.key", "1") == -1, "unknown key rejected");
 
-    const char *tmp = "/tmp/kepler_test.conf";
+    char tmp[512];
+    ok(kl_temp_file_create("kepler-test", ".conf", tmp, sizeof tmp,
+                           NULL, 0) == 0, "temp config");
     ok(kc_save(&c, tmp) == 0, "save config");
     KeplerConfig d;
     kc_defaults(&d);
@@ -63,6 +66,7 @@ int main(void) {
     kc_defaults(&e);
     ok(kc_load(&e, tmp) == 0 && e.ctx == 777 && !strcmp(e.backend, "cpu"), "parse section file");
     ok(kc_backend_cpu(&e) != NULL, "cpu backend detected");
+    kl_file_remove(tmp, NULL, 0);
 
     // Placement profiles set the per-modality env knobs unless the user
     // already set them; an invalid profile is an explicit error.

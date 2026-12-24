@@ -260,11 +260,11 @@ int main(void) {
     // Clean up the temp tree (only files this test made).
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/kepler/chat.conf", cfgdir);
-    unlink(path);
-    rmdir(mk);
-    rmdir(cfgdir);
-    rmdir(desk);
-    rmdir(home);
+    kl_file_remove(path, NULL, 0);
+    kl_dir_remove(mk, NULL, 0);
+    kl_dir_remove(cfgdir, NULL, 0);
+    kl_dir_remove(desk, NULL, 0);
+    kl_dir_remove(home, NULL, 0);
 
     printf("\ntest_tool_policy: passed (%d failures)\n", failures);
     return failures ? 1 : 0;

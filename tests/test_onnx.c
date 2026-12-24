@@ -1,5 +1,7 @@
 // test_onnx — hand-built ModelProto, no fixtures and no onnxruntime.
 #include "onnx.h"
+#include "kl_platform.h"
+#include "test_util.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -124,17 +126,19 @@ static Buf model_proto(void) {
 }
 
 static char *write_tmp(const void *p, size_t n) {
-    char *path = strdup("/tmp/kepler-onnx-XXXXXX");
-    if (!path) return NULL;
-    int fd = mkstemp(path);
-    if (fd < 0) { free(path); return NULL; }
-    size_t off = 0;
-    while (off < n) {
-        ssize_t w = write(fd, (const uint8_t *)p + off, n - off);
-        if (w <= 0) { close(fd); unlink(path); free(path); return NULL; }
-        off += (size_t)w;
+    char buf[512];
+    if (kl_temp_file_create("kepler-onnx", ".onnx", buf, sizeof buf, NULL, 0) != 0)
+        return NULL;
+    FILE *f = fopen(buf, "wb");
+    if (!f) { kl_file_remove(buf, NULL, 0); return NULL; }
+    size_t wrote = fwrite(p, 1, n, f);
+    if (fclose(f) != 0 || wrote != n) {
+        kl_file_remove(buf, NULL, 0);
+        return NULL;
     }
-    close(fd);
+    char *path = malloc(strlen(buf) + 1);
+    if (!path) { kl_file_remove(buf, NULL, 0); return NULL; }
+    strcpy(path, buf);
     return path;
 }
 
@@ -188,16 +192,16 @@ int main(void) {
     OnnxModel *bad = trunc ? onnx_load(trunc, err, sizeof err) : NULL;
     check(trunc && !bad, "parse: truncated model rejected");
     if (bad) onnx_free(bad);
-    if (trunc) { unlink(trunc); free(trunc); }
+    if (trunc) { kl_file_remove(trunc, NULL, 0); free(trunc); }
 
     const char junk[] = "definitely not protobuf";
     char *jp = write_tmp(junk, sizeof junk - 1);
     OnnxModel *jb = jp ? onnx_load(jp, err, sizeof err) : NULL;
     check(jp && !jb, "parse: junk rejected");
     if (jb) onnx_free(jb);
-    if (jp) { unlink(jp); free(jp); }
+    if (jp) { kl_file_remove(jp, NULL, 0); free(jp); }
 
-    if (path) { unlink(path); free(path); }
+    if (path) { kl_file_remove(path, NULL, 0); free(path); }
     free(m.p);
     printf(fails ? "test_onnx: %d failure(s)\n" : "test_onnx: all checks passed\n", fails);
     return fails ? 1 : 0;

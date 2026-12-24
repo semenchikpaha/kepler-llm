@@ -5,8 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 static int failures = 0;
 
@@ -20,7 +18,7 @@ static void put_exe(const char *path, const char *text) {
     if (!f) { perror(path); exit(1); }
     fputs(text, f);
     fclose(f);
-    chmod(path, 0755);
+    kl_file_chmod(path, 0755);
 }
 
 typedef struct {
@@ -123,7 +121,7 @@ int main(void) {
     check(update_check_start(&uc, "0.1.5", on_found, &cb) == 0,
           "start: background check launches");
     char target[64] = "";
-    for (int i = 0; i < 100 && !cb.called; i++) usleep(10000);
+    for (int i = 0; i < 100 && !cb.called; i++) kl_sleep_ms(10);
     int have = update_check_target(&uc, target, sizeof target);
     update_check_stop(&uc);
     check(cb.called == 1 && !strcmp(cb.latest, "0.2.0"),
@@ -164,15 +162,15 @@ int main(void) {
     check(update_install("v9.9.8", ierr, sizeof ierr) < 0 &&
           strstr(ierr, "simulated install failure") != NULL,
           "install: reports the installer's last error line");
-    unlink(marker);
-    rmdir(pfx);
+    kl_file_remove(marker, NULL, 0);
+    kl_dir_remove(pfx, NULL, 0);
     kl_env_set("KEPLER_PREFIX", NULL);
     kl_env_set("KEPLER_TEST_PREFIX", NULL);
     kl_env_set("KEPLER_TARBALL", NULL);
 
-    unlink(curl);
-    rmdir(bin);
-    rmdir(dir);
+    kl_file_remove(curl, NULL, 0);
+    kl_dir_remove(bin, NULL, 0);
+    kl_dir_remove(dir, NULL, 0);
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

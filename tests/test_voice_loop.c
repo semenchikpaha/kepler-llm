@@ -52,8 +52,7 @@ static int hint_contains(const char *needle) {
     return ok;
 }
 static void sleep_ms(int ms) {
-    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
-    nanosleep(&ts, NULL);
+    kl_sleep_ms(ms);
 }
 static int wait_hint(const char *needle, int present, int ms) {
     for (int i = 0; i < ms / 10; i++) {
@@ -107,7 +106,7 @@ static int write_file(const char *path, const void *data, size_t n, int exe) {
     if (!f) return -1;
     if (n && fwrite(data, 1, n, f) != n) { fclose(f); return -1; }
     fclose(f);
-    return exe ? chmod(path, 0755) : 0;
+    return exe ? kl_file_chmod(path, 0755) : 0;
 }
 
 static void put_text(const char *path, const char *text) {
@@ -379,8 +378,8 @@ int main(void) {
     g_hfbg_failed = 0;
     kl_mutex_unlock(g_hfbg_m);
     kl_env_set("PATH", newpath);
-    unlink(slowarec);
-    rmdir(slowbin);
+    kl_file_remove(slowarec, NULL, 0);
+    kl_dir_remove(slowbin, NULL, 0);
 
     // Spoken scheduler commands: parser execution, store updates, errors and
     // the end-to-end hands-free path.
@@ -521,20 +520,20 @@ int main(void) {
     for (size_t i = 0; i < sizeof sched_files / sizeof sched_files[0]; i++) {
         char sp[PATH_MAX];
         snprintf(sp, sizeof sp, "%s/%s", scheddir, sched_files[i]);
-        unlink(sp);
+        kl_file_remove(sp, NULL, 0);
     }
-    rmdir(scheddir);
+    kl_dir_remove(scheddir, NULL, 0);
 
     char path[PATH_MAX];
     const char *files[] = { pcm, queue, asr, arec };
     for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
         snprintf(path, sizeof path, "%s.next", files[i]);
-        unlink(path);
-        unlink(files[i]);
+        kl_file_remove(path, NULL, 0);
+        kl_file_remove(files[i], NULL, 0);
     }
-    rmdir(bin);
-    rmdir(empty);
-    rmdir(dir);
+    kl_dir_remove(bin, NULL, 0);
+    kl_dir_remove(empty, NULL, 0);
+    kl_dir_remove(dir, NULL, 0);
     kl_env_set("PATH", oldpath);
 
     printf("test_voice_loop: %s (%d failures)\n", fails ? "FAILED" : "passed", fails);

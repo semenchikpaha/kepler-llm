@@ -7,11 +7,12 @@
 #include "config.h"
 #include "gemma4.h"
 #include "qfmt.h"
+#include "kl_platform.h"
+#include "test_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <unistd.h>
 #include <math.h>
 
 typedef struct { const char *name; int nd; uint64_t dims[2]; uint32_t type; size_t bytes, off; } T;
@@ -56,11 +57,14 @@ static void write_f32(FILE *f, size_t n, float val) {
 static size_t align32(size_t n) { return (n + 31) & ~(size_t)31; }
 
 int main(void) {
-    char path[] = "/tmp/kllm_gemma4_XXXXXX";
-    int fd = mkstemp(path);
-    if (fd < 0) { perror("mkstemp"); return 1; }
-    FILE *f = fdopen(fd, "wb");
-    if (!f) { perror("fdopen"); return 1; }
+    char path[512];
+    if (kl_temp_file_create("kllm_gemma4", ".gguf", path, sizeof path,
+                            NULL, 0) != 0) {
+        printf("FAIL temp file\n");
+        return 1;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) { printf("FAIL open %s\n", path); return 1; }
 
     const int E = 32, V = 32, L = 2, H = 1, KVH = 1, PLE = 16;
     const int HDF = 64, HDS = 32;
@@ -187,7 +191,7 @@ int main(void) {
     if (gemma4_load(&m, path)) {
         printf("FAIL gemma4_load\n");
         fails++;
-        unlink(path);
+        kl_file_remove(path, NULL, 0);
         return 1;
     }
     Gm4Hparams *hp = &m.hp;
@@ -254,7 +258,7 @@ int main(void) {
 #undef CK
 
     gemma4_free(&m);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     printf(fails ? "test_gemma4: FAIL (%d)\n" : "test_gemma4: ok\n", fails);
     return fails ? 1 : 0;
 }

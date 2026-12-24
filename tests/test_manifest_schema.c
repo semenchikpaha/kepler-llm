@@ -3,11 +3,12 @@
 // making the permissive loader stricter.
 #include "manifest_schema.h"
 #include "pipelines.h"
+#include "kl_platform.h"
+#include "test_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static int fails;
 static void check(int ok, const char *what) {
@@ -43,16 +44,17 @@ static int has_diag(const Diags *l, const char *level, const char *key,
 }
 
 static int load_tmp(KeplerManifest *m, const char *text) {
-    static char path[256];
-    snprintf(path, sizeof path, "/tmp/test_manifest_schema_%d.json",
-             (int)getpid());
+    static char path[512];
+    if (kl_temp_file_create("test_manifest_schema", ".json", path,
+                            sizeof path, NULL, 0) != 0)
+        return -1;
     FILE *f = fopen(path, "w");
     if (!f) return -1;
     fputs(text, f);
     fclose(f);
     char err[256] = "";
     int rc = manifest_load(m, path, err, sizeof err);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     return rc;
 }
 

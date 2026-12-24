@@ -145,8 +145,8 @@ int main(void) {
     check(model_find_installed("tts", pref, "graph", "model.onnx", out, sizeof out) == 1 &&
           !strcmp(out, d1), "discovery: preferred order beats lexicographic order");
 
-    unlink(strcat(strcpy(p, d1), "/model.onnx"));
-    unlink(strcat(strcpy(p, d2), "/model.onnx"));
+    kl_file_remove(strcat(strcpy(p, d1), "/model.onnx"), NULL, 0);
+    kl_file_remove(strcat(strcpy(p, d2), "/model.onnx"), NULL, 0);
     snprintf(d3, sizeof d3, "%s/extra", base);
     touch_model(d3, "model.onnx");
     snprintf(p, sizeof p, "%s/kepler.json", d3);
@@ -191,9 +191,8 @@ int main(void) {
     if (saved_home) { kl_env_set("HOME", saved_home); free(saved_home); }
     else kl_env_set("HOME", NULL);
 
-    char cmd[1100];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s'", root, home);
-    if (system(cmd)) { /* best effort */ }
+    if (test_rmtree(root)) { /* best effort */ }
+    if (test_rmtree(home)) { /* best effort */ }
     printf(fails ? "test_model_dir: %d failure(s)\n"
                  : "test_model_dir: all checks passed\n", fails);
     return fails ? 1 : 0;

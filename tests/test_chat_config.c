@@ -235,8 +235,8 @@ int main(void) {
     c.seed = 123456789u;
     c.seed_set = 1;
     check(chatc_save(&c) == 0, "save: writes the user file");
-    struct stat st;
-    check(stat(user, &st) == 0 && S_ISREG(st.st_mode), "save: file exists");
+    KlFileInfo fi;
+    check(kl_file_info(user, &fi) == 0 && fi.regular, "save: file exists");
 
     ChatConfig d;
     chatc_defaults(&d);
@@ -326,16 +326,16 @@ int main(void) {
     chatc_save(&d);
     chatc_save(&d);
     snprintf(tmp, sizeof tmp, "%s.tmp", user);
-    check(access(tmp, F_OK) != 0, "save: no temporary file left behind");
+    check(!kl_file_exists(tmp), "save: no temporary file left behind");
 
-    unlink(user);
-    unlink(sys);
-    unlink(syscopy);
+    kl_file_remove(user, NULL, 0);
+    kl_file_remove(sys, NULL, 0);
+    kl_file_remove(syscopy, NULL, 0);
     char cook[512];
     snprintf(cook, sizeof cook, "%s/kepler", cfgdir);
-    rmdir(cook);
-    rmdir(cfgdir);
-    rmdir(dir);
+    kl_dir_remove(cook, NULL, 0);
+    kl_dir_remove(cfgdir, NULL, 0);
+    kl_dir_remove(dir, NULL, 0);
     printf("\nchat config: %s (%d failures)\n", failures ? "FAILED" : "all checks passed", failures);
     return failures ? 1 : 0;
 }

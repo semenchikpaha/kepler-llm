@@ -464,9 +464,7 @@ int main(void) {
     test_search(td, pa, pb, pc);
     test_tools(td, pa, pb);
     test_scan_api(pa);
-    char cmd[600];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", td);
-    if (system(cmd) != 0) { /* best effort */ }
+    if (test_rmtree(td) != 0) { /* best effort */ }
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

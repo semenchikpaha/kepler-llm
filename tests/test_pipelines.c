@@ -137,9 +137,7 @@ int main(void) {
     if (saved) { kl_env_set("HOME", saved); free(saved); }
     else kl_env_set("HOME", NULL);
 
-    char cmd[1100];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", home);
-    if (system(cmd)) { /* best effort */ }
+    if (test_rmtree(home)) { /* best effort */ }
     printf(fails ? "test_pipelines: %d failure(s)\n"
                  : "test_pipelines: all checks passed\n", fails);
     return fails ? 1 : 0;

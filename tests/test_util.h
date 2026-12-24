@@ -24,6 +24,28 @@ static inline char *test_mkdtemp(const char *tag) {
     return out;
 }
 
+// Best-effort recursive removal through the platform seam (no shell).
+static inline int test_rmtree(const char *path) {
+    char err[128];
+    if (kl_file_directory_nofollow(path) == 1) {
+        KlDirList list;
+        if (kl_dir_list(path, NULL, 0, &list, err, sizeof err) == 0) {
+            for (size_t i = 0; i < list.count; i++) {
+                size_t n = strlen(path) + strlen(list.names[i]) + 2;
+                char *child = malloc(n);
+                if (child) {
+                    snprintf(child, n, "%s/%s", path, list.names[i]);
+                    test_rmtree(child);
+                    free(child);
+                }
+            }
+            kl_dir_list_free(&list);
+        }
+        return kl_dir_remove(path, err, sizeof err);
+    }
+    return kl_file_remove(path, err, sizeof err);
+}
+
 // Decode system()/waitpid() status into the process exit code, or -1.
 static inline int test_wait_exit(int status) {
 #if defined(_WIN32)

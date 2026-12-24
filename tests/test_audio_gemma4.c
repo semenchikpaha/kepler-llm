@@ -121,9 +121,7 @@ static void wav_checks(void) {
     check(audio_wav_load(p, &s, &n, &rate) != 0 && audio_last_error()[0],
           "missing RIFF header is rejected");
 
-    char cmd[600];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
-    if (system(cmd)) { /* best effort */ }
+    if (test_rmtree(root)) { /* best effort */ }
 }
 
 static void manifest_checks(void) {
@@ -150,7 +148,7 @@ static void manifest_checks(void) {
           "malformed manifest error names the file");
 
     snprintf(p, sizeof p, "%s/kepler.json", root);
-    unlink(p);
+    kl_file_remove(p, NULL, 0);
     check(audio_load(root) == NULL, "directory without a manifest fails");
     check(audio_last_error() && strstr(audio_last_error(), "mmproj.gguf"),
           "default name is reported");
@@ -192,14 +190,10 @@ static void manifest_checks(void) {
         kl_env_set("KEPLER_AUDIO_MMPROJ", NULL);
         if (saved) { kl_env_set("HOME", saved); free(saved); }
         else kl_env_set("HOME", NULL);
-        char hcmd[600];
-        snprintf(hcmd, sizeof hcmd, "rm -rf '%s'", home);
-        if (system(hcmd)) { /* best effort */ }
+        if (test_rmtree(home)) { /* best effort */ }
     }
 
-    char cmd[600];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
-    if (system(cmd)) { /* best effort */ }
+    if (test_rmtree(root)) { /* best effort */ }
 }
 
 static void gemma4_checks(const char *mmproj) {
@@ -375,9 +369,7 @@ static void gemma4_checks(const char *mmproj) {
         check(ad && audio_text_dim(ad) == dim,
               "directory manifest gives the same projector");
         audio_free(ad);
-        char cmd[600];
-        snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
-        if (system(cmd)) { /* best effort */ }
+        if (test_rmtree(root)) { /* best effort */ }
     }
 }
 

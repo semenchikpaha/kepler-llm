@@ -11,6 +11,7 @@
 #include "forward.h"
 #include "kl_platform.h"
 #include "test_model.h"
+#include "test_util.h"
 #include "runtime.h"
 #include "gpu_model.h"
 #include "gpu_split.h"
@@ -44,7 +45,7 @@ static void check(int ok, const char *what) {
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
-    if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     if (gpu_init()) { printf("  SKIP (no GPU: %s)\n", gpu_last_error()); return 0; }
     kl_env_set("KLLM_VISION", "0");
     // The direct-handle phase builds four uploads from the same QwModel, so
@@ -247,9 +248,10 @@ int main(int argc, char **argv) {
                     expect[i] = rt_greedy(r);
                     if (rt_feed(r, expect[i])) break;
                 }
-                char tmp[128];
-                snprintf(tmp, sizeof tmp, "/tmp/kllm_split_snap_%ld.bin", (long)getpid());
-                int sv = snap ? rt_snapshot_save(snap, tmp) : -1;
+                char tmp[512];
+                int have_tmp = kl_temp_file_create("kllm_split_snap", ".bin",
+                                                   tmp, sizeof tmp, NULL, 0) == 0;
+                int sv = snap && have_tmp ? rt_snapshot_save(snap, tmp) : -1;
                 RtSnap *ld = sv == 0 ? rt_snapshot_load(r, tmp) : NULL;
                 check(sv == 0 && ld != NULL, "split snapshot saves and loads");
                 if (ld) {
@@ -264,7 +266,7 @@ int main(int argc, char **argv) {
                           "disk-loaded split snapshot restores the continuation");
                     rt_snapshot_free(ld);
                 }
-                unlink(tmp);
+                if (have_tmp) kl_file_remove(tmp, NULL, 0);
                 check(snap && rt_restore(r, snap) == 0, "split snapshot restored");
                 int again[3];
                 for (int i = 0; i < 3; i++) {

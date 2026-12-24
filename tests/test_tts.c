@@ -8,12 +8,13 @@
 // 0,22,0,26,0,33,0,41,0,37,0,40,0,1,0; without the trailing 0 the model
 // swallows the final phone, and without the space it swallows a final vowel.
 #include "tts.h"
+#include "kl_platform.h"
+#include "test_util.h"
 
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static int fails;
 
@@ -42,13 +43,20 @@ static int same_ids(int64_t *ids, size_t n, const int64_t *want, size_t wn) {
 }
 
 int main(void) {
-    char path[] = "/tmp/kepler-tts-XXXXXX";
-    int fd = mkstemp(path);
-    if (fd < 0) { printf("FAIL temp vocab\n"); return 1; }
-    if (write(fd, vocab_json, strlen(vocab_json)) != (ssize_t)strlen(vocab_json)) {
-        close(fd); unlink(path); printf("FAIL temp vocab write\n"); return 1;
+    char path[512];
+    if (kl_temp_file_create("kepler-tts", ".json", path, sizeof path,
+                            NULL, 0) != 0) {
+        printf("FAIL temp vocab\n");
+        return 1;
     }
-    close(fd);
+    FILE *vf = fopen(path, "w");
+    if (!vf || fwrite(vocab_json, strlen(vocab_json), 1, vf) != 1) {
+        if (vf) fclose(vf);
+        kl_file_remove(path, NULL, 0);
+        printf("FAIL temp vocab write\n");
+        return 1;
+    }
+    fclose(vf);
 
     char err[256] = {0};
     int64_t *ids = NULL;
@@ -98,8 +106,9 @@ int main(void) {
     // on Russian words, and the four digit tokens it happens to know are read
     // as noise ("в 2026 году" was unintelligible, the spelled form was not).
     {
-        char npath[] = "/tmp/kepler-tts-num-XXXXXX";
-        int nfd = mkstemp(npath);
+        char npath[512];
+        int have_npath = kl_temp_file_create("kepler-tts-num", ".json", npath,
+                                             sizeof npath, NULL, 0) == 0;
         const char *letters = "абвгдежзийклмнопрстуфхцчшщъыьэюя";
         char json[2048];
         int jn = snprintf(json, sizeof json, "{\n  \" \": 1");
@@ -109,9 +118,15 @@ int main(void) {
             jn += snprintf(json + jn, sizeof json - (size_t)jn,
                            ",\n  \"%.2s\": %u", c, id++);
         snprintf(json + jn, sizeof json - (size_t)jn, "\n}\n");
-        int wrote = nfd >= 0 &&
-                    write(nfd, json, strlen(json)) == (ssize_t)strlen(json);
-        if (nfd >= 0) close(nfd);
+        int wrote = 0;
+        if (have_npath) {
+            FILE *nf = fopen(npath, "w");
+            if (nf) {
+                int okw = fwrite(json, strlen(json), 1, nf) == 1;
+                if (fclose(nf) != 0) okw = 0;
+                wrote = okw;
+            }
+        }
 
         struct { const char *digits, *words; } cases[] = {
             { "0", "ноль" },
@@ -137,7 +152,7 @@ int main(void) {
         } else {
             check(0, "tokenize: digits are spelled out (temp vocab)");
         }
-        unlink(npath);
+        if (have_npath) kl_file_remove(npath, NULL, 0);
     }
 
     // Grapheme exports (utrobinmv ru voices) carry "+" before the stressed
@@ -145,13 +160,20 @@ int main(void) {
     // means the MMS normaliser must NOT fold ё and must not append a space
     // token, because those graphs are trained on the bare interleaving.
     {
-        char gpath[] = "/tmp/kepler-tts-gr-XXXXXX";
-        int gfd = mkstemp(gpath);
+        char gpath[512];
+        int have_gpath = kl_temp_file_create("kepler-tts-gr", ".json", gpath,
+                                             sizeof gpath, NULL, 0) == 0;
         const char *gjson = "{\n  \" \": 1,\n  \"п\": 2,\n  \"ё\": 3,\n"
                             "  \"+\": 4,\n  \"с\": 5\n}\n";
-        int wrote = gfd >= 0 &&
-                    write(gfd, gjson, strlen(gjson)) == (ssize_t)strlen(gjson);
-        if (gfd >= 0) close(gfd);
+        int wrote = 0;
+        if (have_gpath) {
+            FILE *gf = fopen(gpath, "w");
+            if (gf) {
+                int okw = fwrite(gjson, strlen(gjson), 1, gf) == 1;
+                if (fclose(gf) != 0) okw = 0;
+                wrote = okw;
+            }
+        }
         if (wrote) {
             rc = tts_tokenize(gpath, "пё+с", &ids, &n, err, sizeof err);
             const int64_t wantg[9] = { 0, 2, 0, 3, 0, 4, 0, 5, 0 };
@@ -161,10 +183,10 @@ int main(void) {
         } else {
             check(0, "tokenize: grapheme profile (temp vocab)");
         }
-        unlink(gpath);
+        if (have_gpath) kl_file_remove(gpath, NULL, 0);
     }
 
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     printf(fails ? "test_tts: %d failure(s)\n" : "test_tts: all checks passed\n", fails);
     return fails ? 1 : 0;
 }

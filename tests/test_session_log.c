@@ -53,9 +53,14 @@ int main(void) {
     check(l != NULL, "journal opens in a fresh nested directory");
     if (!l) return 1;
 
+    KlFileInfo fi;
+    check(kl_file_info(slog_path(l), &fi) == 0 && fi.regular,
+          "journal file exists");
+#if !defined(_WIN32)
     struct stat st;
     check(stat(slog_path(l), &st) == 0 && (st.st_mode & 0777) == 0600,
           "journal file is private (0600)");
+#endif
 
     const char *role[] = {
         "user", "assistant", "tool", "user", "assistant",
@@ -186,9 +191,7 @@ int main(void) {
     check(l2 && strcmp(slog_path(l2), "") != 0, "a second session opens too");
     slog_close(l2);
 
-    char cmd[600];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", td);
-    if (system(cmd) != 0) { /* best effort */ }
+    if (test_rmtree(td) != 0) { /* best effort */ }
 
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;

@@ -6,11 +6,12 @@
 // forcing and detokenization.
 #include "tokenizer.h"
 #include "gguf.h"
+#include "kl_platform.h"
+#include "test_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <unistd.h>
 
 static int fails;
 #define CK(cond, msg) do { if (!(cond)) { printf("FAIL %s\n", msg); fails++; } else printf("PASS %s\n", msg); } while (0)
@@ -32,9 +33,8 @@ static void wkv_arr_u32(FILE *f, const char *k, const uint32_t *v, int n) {
     for (int i = 0; i < n; i++) w4(f, v[i]);
 }
 
-static char path[] = "/tmp/kllm_tok_gemma4_XXXXXX";
-
 int main(void) {
+    char path[512];
     enum { NV = 269 };
     const char *toks[NV];
     uint32_t types[NV];
@@ -63,10 +63,13 @@ int main(void) {
         "a b",
     };
 
-    int fd = mkstemp(path);
-    if (fd < 0) { perror("mkstemp"); return 1; }
-    FILE *f = fdopen(fd, "wb");
-    if (!f) { perror("fdopen"); return 1; }
+    if (kl_temp_file_create("kllm_tok_gemma4", ".gguf", path, sizeof path,
+                            NULL, 0) != 0) {
+        printf("FAIL temp file\n");
+        return 1;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) { printf("FAIL open %s\n", path); return 1; }
 
     fwrite("GGUF", 1, 4, f);
     w4(f, 3);
@@ -87,9 +90,9 @@ int main(void) {
     fclose(f);
 
     GgufFile g;
-    if (gguf_open(&g, path)) { printf("FAIL gguf_open: %s\n", gguf_error(&g)); unlink(path); return 1; }
+    if (gguf_open(&g, path)) { printf("FAIL gguf_open: %s\n", gguf_error(&g)); kl_file_remove(path, NULL, 0); return 1; }
     Tokenizer *t = tok_load(&g);
-    if (!t) { printf("FAIL tok_load\n"); gguf_close(&g); unlink(path); return 1; }
+    if (!t) { printf("FAIL tok_load\n"); gguf_close(&g); kl_file_remove(path, NULL, 0); return 1; }
 
     CK(tok_n_vocab(t) == NV, "vocab size");
     CK(tok_add_bos(t) == 1, "BOS forced on for gemma4");
@@ -136,7 +139,7 @@ int main(void) {
 
     tok_free(t);
     gguf_close(&g);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
     printf(fails ? "test_tok_gemma4: FAIL (%d)\n" : "test_tok_gemma4: ok\n", fails);
     return fails ? 1 : 0;
 }

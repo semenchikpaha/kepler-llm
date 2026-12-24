@@ -10,6 +10,7 @@
 #include "test_model.h"
 #include "chat.h"
 #include "kl_platform.h"
+#include "test_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,7 +57,7 @@ static void *restore_fresh_thread(void *arg) {
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
-    if (access(path, R_OK)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     const char *ce = getenv("KLLM_TEST_CTX");
     int ctx = ce ? atoi(ce) : 1024;
@@ -145,23 +146,22 @@ int main(int argc, char **argv) {
         double need = (cpu || kvb == 0) ? 0.999999 : 0.9999;
 
         // Disk round-trip: the file must reproduce the in-memory snapshot.
-        char tmp[] = "/tmp/kepler-snap-XXXXXX";
-        int tfd = mkstemp(tmp);
+        char tmp[512];
+        int made = kl_temp_file_create("kepler-snap", ".bin", tmp, sizeof tmp,
+                                       NULL, 0) == 0;
         double save_ms = 0, load_ms = 0, disk_cos = 0;
         int disk_ok = 1;
-        if (tfd < 0) {
+        if (!made) {
             printf("  SKIP H=%d snapshot temp file\n", h);
             disk_ok = 0;
         } else {
-            close(tfd);
-            struct timespec s0, s1, s2;
-            clock_gettime(CLOCK_MONOTONIC, &s0);
+            long long ns0 = kl_platform_mono_ns();
             int sv = rt_snapshot_save(snap, tmp);
-            clock_gettime(CLOCK_MONOTONIC, &s1);
+            long long ns1 = kl_platform_mono_ns();
             RtSnap *ld = sv == 0 ? rt_snapshot_load(rt, tmp) : NULL;
-            clock_gettime(CLOCK_MONOTONIC, &s2);
-            save_ms = (s1.tv_sec - s0.tv_sec) * 1e3 + (s1.tv_nsec - s0.tv_nsec) / 1e6;
-            load_ms = (s2.tv_sec - s1.tv_sec) * 1e3 + (s2.tv_nsec - s1.tv_nsec) / 1e6;
+            long long ns2 = kl_platform_mono_ns();
+            save_ms = (ns1 - ns0) / 1e6;
+            load_ms = (ns2 - ns1) / 1e6;
             disk_ok = sv == 0 && ld && rt_snapshot_len(ld) == h &&
                       rt_snapshot_bytes(ld) == rt_snapshot_bytes(snap);
             if (disk_ok) {
@@ -193,19 +193,24 @@ int main(int argc, char **argv) {
             // A good save must atomically replace the corrupt file and leave
             // no temp behind, so a torn/partial cache can never survive.
             char tpath[sizeof tmp + 32];
-            snprintf(tpath, sizeof tpath, "%s.tmp.%ld", tmp, (long)getpid());
-            unlink(tmp);   // let rt_snapshot_save create it, not mkstemp
+            snprintf(tpath, sizeof tpath, "%s.tmp.%ld", tmp, kl_process_id());
+            kl_file_remove(tmp, NULL, 0);   // let rt_snapshot_save create it
             if (disk_ok && rt_snapshot_save(snap, tmp) != 0) disk_ok = 0;
+            KlFileInfo fi;
+            if (disk_ok && (kl_file_info(tmp, &fi) != 0 || !fi.regular))
+                disk_ok = 0;
+#if !defined(_WIN32)
             struct stat st;
             if (disk_ok && (stat(tmp, &st) != 0 || (st.st_mode & 0777) != 0600))
                 disk_ok = 0;
+#endif
             if (disk_ok) {
                 RtSnap *again = rt_snapshot_load(rt, tmp);
                 if (!again || rt_snapshot_len(again) != h) disk_ok = 0;
                 if (again) rt_snapshot_free(again);
             }
-            if (access(tpath, F_OK) == 0) disk_ok = 0;
-            unlink(tmp);
+            if (kl_file_exists(tpath)) disk_ok = 0;
+            kl_file_remove(tmp, NULL, 0);
             if (!disk_ok) { printf("  FAIL H=%d disk round-trip\n", h); fails++; }
             printf("  disk H=%-4d save=%.1f ms load=%.1f ms (%.2f MB) cos=%.8f\n",
                    h, save_ms, load_ms,

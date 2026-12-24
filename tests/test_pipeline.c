@@ -11,8 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 static int fails;
 
@@ -92,7 +90,7 @@ int main(void) {
                           err, sizeof err);
     check(rc < 0 && contains(err, "manifest kind 'asr', expected 'tts'"),
           "file with a foreign manifest kind is rejected");
-    unlink(mf);
+    kl_file_remove(mf, NULL, 0);
     rc = pipeline_resolve(&pl, "tts", want, NULL, "model.onnx", NULL,
                           err, sizeof err);
     check(rc == 0 && !strcmp(pl.graph, want), "file argument is used as is");
@@ -163,9 +161,7 @@ int main(void) {
     check(rc < 0 && contains(err, "unknown pipeline kind 'no-such-kind'"),
           "unknown pipeline kind is an error when opening");
 
-    char cmd[600];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", td);
-    if (system(cmd) != 0) { printf("FAIL cleanup\n"); fails++; }
+    if (test_rmtree(td) != 0) { printf("FAIL cleanup\n"); fails++; }
     printf(fails ? "test_pipeline: %d failure(s)\n"
                  : "test_pipeline: all checks passed\n", fails);
     return fails ? 1 : 0;

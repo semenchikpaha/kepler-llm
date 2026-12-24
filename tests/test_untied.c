@@ -13,11 +13,12 @@
 #include "qfmt.h"
 #include "gpu.h"
 #include "gpu_model.h"
+#include "kl_platform.h"
+#include "test_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <unistd.h>
 #include <math.h>
 
 typedef struct { const char *name; int nd; uint64_t dims[2]; uint32_t type; size_t bytes, off; } T;
@@ -99,11 +100,15 @@ static void check_cpu_attention_gate(QwModel *m) {
 }
 
 static void check_model(const char *gate, int expect_gate, int expect_fail) {
-    char path[] = "/tmp/kllm_untied_XXXXXX";
-    int fd = mkstemp(path);
-    if (fd < 0) { perror("mkstemp"); fails++; return; }
-    FILE *f = fdopen(fd, "wb");
-    if (!f) { perror("fdopen"); fails++; return; }
+    char path[512];
+    if (kl_temp_file_create("kllm_untied", ".gguf", path, sizeof path,
+                            NULL, 0) != 0) {
+        printf("  FAIL temp file\n");
+        fails++;
+        return;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) { printf("  FAIL open %s\n", path); fails++; return; }
 
     const int E = 32, F = 64, V = 8, HD = 32, NH = 1, NKV = 1;
     const int QD = NH * HD * 2, KD = NKV * HD;
@@ -184,10 +189,10 @@ static void check_model(const char *gate, int expect_gate, int expect_fail) {
     if (expect_fail) {
         if (!lr) { printf("  FAIL unknown output_gate_type accepted\n"); fails++; qw_free(&m); }
         else printf("  PASS rejected unknown output_gate_type '%s'\n", gate);
-        unlink(path);
+        kl_file_remove(path, NULL, 0);
         return;
     }
-    if (lr) { printf("  FAIL qw_load (gate=%s)\n", gate ? gate : "default"); fails++; unlink(path); return; }
+    if (lr) { printf("  FAIL qw_load (gate=%s)\n", gate ? gate : "default"); fails++; kl_file_remove(path, NULL, 0); return; }
     if (expect_gate >= 0 && m.hp.output_gate_type != expect_gate) {
         printf("  FAIL output_gate_type=%d, expected %d (%s)\n",
                m.hp.output_gate_type, expect_gate, gate ? gate : "default");
@@ -239,7 +244,7 @@ static void check_model(const char *gate, int expect_gate, int expect_fail) {
 
     check_cpu_attention_gate(&m);
     qw_free(&m);
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
 }
 
 int main(void) {

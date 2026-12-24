@@ -5,11 +5,12 @@
 // built-in names: that is the difference between "the model is described
 // wrong" and "the model works but ignores its description".
 #include "manifest.h"
+#include "kl_platform.h"
+#include "test_util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static int fails;
 
@@ -19,8 +20,10 @@ static void check(int ok, const char *what) {
 }
 
 static const char *write_tmp(const char *text) {
-    static char path[256];
-    snprintf(path, sizeof path, "/tmp/test_manifest_%d.json", (int)getpid());
+    static char path[512];
+    if (kl_temp_file_create("test_manifest", ".json", path, sizeof path,
+                            NULL, 0) != 0)
+        return NULL;
     FILE *f = fopen(path, "w");
     if (!f) return NULL;
     fputs(text, f);
@@ -62,30 +65,30 @@ int main(void) {
           "escapes and \\u are decoded");
     check(manifest_int(&m, "enabled", 5) == 5, "bool is not an integer");
     manifest_free(&m);
-    unlink(p);
+    kl_file_remove(p, NULL, 0);
 
     p = write_tmp("{ \"rate\": 16000, }");
     check(manifest_load(&m, p, err, sizeof err) == -1,
           "trailing comma is rejected");
     check(strstr(err, "malformed") != NULL, "error names the problem");
     manifest_free(&m);
-    unlink(p);
+    kl_file_remove(p, NULL, 0);
 
     p = write_tmp("[1, 2, 3]");
     check(manifest_load(&m, p, err, sizeof err) == -1,
           "an array is not a manifest");
     manifest_free(&m);
-    unlink(p);
+    kl_file_remove(p, NULL, 0);
 
     p = write_tmp("{\"text_input\": }");
     check(manifest_load(&m, p, err, sizeof err) == -1, "missing value rejected");
     manifest_free(&m);
-    unlink(p);
+    kl_file_remove(p, NULL, 0);
 
     p = write_tmp("");
     check(manifest_load(&m, p, err, sizeof err) == -1, "empty file rejected");
     manifest_free(&m);
-    unlink(p);
+    kl_file_remove(p, NULL, 0);
 
     printf(fails ? "test_manifest: %d failure(s)\n"
                  : "test_manifest: all checks passed\n", fails);

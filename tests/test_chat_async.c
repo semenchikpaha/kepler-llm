@@ -272,7 +272,7 @@ int main(void) {
           "queued message three runs last");
     release_turn();
     wait_idle(&c, 2000);
-    check(access(qpath, F_OK) != 0, "drained queue removes its file");
+    check(!kl_file_exists(qpath), "drained queue removes its file");
     g_log[0] = 0;
     g_log_n = 0;
     chat_async_status(&c);
@@ -304,7 +304,7 @@ int main(void) {
     chat_async_submit(&c, "keep1\nline");
     chat_async_submit(&c, "keep\\2");
     chat_async_stop(&c);
-    check(access(qpath, F_OK) == 0, "queued messages survive stop");
+    check(kl_file_exists(qpath), "queued messages survive stop");
     q = read_all(qpath, NULL);
     check(q && strstr(q, "keep1\\nline") && strstr(q, "keep\\\\2"),
           "queue file escapes newlines and backslashes");
@@ -325,7 +325,7 @@ int main(void) {
           "restored queue delivers the backslash message second");
     release_turn();
     wait_idle(&c2, 2000);
-    check(access(qpath, F_OK) != 0, "restored queue file disappears when drained");
+    check(!kl_file_exists(qpath), "restored queue file disappears when drained");
     chat_async_stop(&c2);
 
     // Resuming a session swaps the journal; a queue left beside the new one
@@ -347,7 +347,7 @@ int main(void) {
           "resumed queue message runs in the worker");
     release_turn();
     wait_idle(&c4, 2000);
-    check(access(qpath, F_OK) != 0, "reloaded queue removes its file when drained");
+    check(!kl_file_exists(qpath), "reloaded queue removes its file when drained");
     chat_async_stop(&c4);
 
     // 5. Loading through the worker: first open uses chat_open_model; a
@@ -402,9 +402,7 @@ int main(void) {
     free(c2.model);
     free(c3.model);
     free(c4.model);
-    char cmd[PATH_MAX + 32];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", root);
-    if (system(cmd)) { /* best effort */ }
+    if (test_rmtree(root)) { /* best effort */ }
     printf("\ntest_chat_async: passed (%d failures)\n", fails);
     return fails ? 1 : 0;
 }
