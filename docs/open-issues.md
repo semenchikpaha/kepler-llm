@@ -115,10 +115,15 @@
   проверяет `-fsyntax-only -Werror` всех `src/`, `tools/` и
   `tests/test_*.c` через MinGW-w64; `make mingw-build` тем же компилятором
   собирает и линкует `build/mingw/{kepler,chat,serve,engine_worker}.exe`,
-  а `make mingw-test-build` — объединённый `build/mingw/tests/testsuite.exe`
-  (запуск под Windows/Wine пока не настроен).
-  Остаются Linux-only инструменты: рабочий стол, голосовой ввод и
-  системные уведомления без Windows-бэкенда возвращают ошибку, а не падают.
+  а `make mingw-test-build` — объединённый `build/mingw/tests/testsuite.exe`.
+  В CI джоба `windows-mingw` после кросс-сборки ставит Wine/Xvfb и
+  прогоняет smoke из 55 переносимых тестов (ядра, форматы, конфиги,
+  пайплайны, чат/сессии, сэмплер, TTS/VAD и платформенный шов);
+  `test_platform` проходит полностью — process-тесты используют
+  self-helper вместо `/bin/sh`, а путь локального сокета (AF_UNIX) под
+  Wine помечается `SKIP`. Остаются Linux-only инструменты:
+  рабочий стол, голосовой ввод и системные уведомления без Windows-бэкенда
+  возвращают ошибку, а не падают.
 
   Что нужно:
 
@@ -126,13 +131,13 @@
      основных `.exe`). Для MSVC отдельно нужен слой совместимости под
      `__attribute__((target))`, интринсики, `__asm__` и `typeof` в
      CPU/GPU-ядрах.
-  2. Довести Windows-ветки `kl_platform.c` и тесты от кросс-сборки до
-     реального запуска: `tests/test_platform`, `tests/run_tests.py fast` и
-     smoke-сценарий `kepler doctor` → CPU-инференс → `kepler serve`/`chat`;
-     при необходимости вернуть Windows-реализации POSIX-only обвязок
-     (локальные сокеты/пайпы, процессы) вместо `SKIP`.
-  3. Добавить запуск Windows-тестов и smoke-теста в CI (на данный момент
-     `windows-mingw` делает syntax-check и кросс-линковку, но не запуск).
+  2. Расширить Wine-smoke на остальные переносимые fast-тесты и прогнать
+     end-to-end сценарий `kepler doctor` → CPU-инференс →
+     `kepler serve`/`chat`; при необходимости вернуть Windows-реализации
+     POSIX-only обвязок (AF_UNIX-локальные сокеты и т. п.) вместо `SKIP`.
+  3. Добавить в CI полный прогон Windows-fast-набора и smoke-теста
+     продуктивных `.exe` под Wine (сейчас `windows-mingw` запускает 55
+     тестовых бинарников и ещё не запускает `kepler.exe`).
   4. Явно отключить или адаптировать Linux-only инструменты (рабочий стол,
      `/proc`, сигналы, termios/raw TTY, голосовые устройства), чтобы
      неподдерживаемая функция давала понятную ошибку, а не падала.
