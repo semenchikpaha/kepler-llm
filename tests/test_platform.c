@@ -271,6 +271,9 @@ int main(void) {
               "path real resolves existing paths and rejects missing ones");
     }
 
+    kl_signal_ignore_pipe();
+    check(1, "SIGPIPE ignore helper is callable on every platform");
+
     // Terminal seam: non-TTY safety and argument validation.
     {
         int tty_in = kl_term_is_tty(KL_STDIO_IN);

@@ -1861,6 +1861,12 @@ void kl_socket_close(KlSocket s) {
 }
 #endif
 
+void kl_signal_ignore_pipe(void) {
+#if !defined(_WIN32) && defined(SIGPIPE)
+    signal(SIGPIPE, SIG_IGN);
+#endif
+}
+
 // ---- terminal / stdio -----------------------------------------------------
 #if defined(_WIN32)
 static DWORD g_term_saved_mode;

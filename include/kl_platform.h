@@ -351,6 +351,10 @@ int  kl_socket_set_timeouts(KlSocket s, int recv_ms, int send_ms,
                             char *err, size_t cap);
 void kl_socket_close(KlSocket s);
 
+// Ignore SIGPIPE on POSIX so a broken child/socket cannot kill the process.
+// No-op on Windows, which has no SIGPIPE.
+void kl_signal_ignore_pipe(void);
+
 // ---- terminal / stdio -----------------------------------------------------
 // Minimal terminal primitives for the interactive chat UI. The seam hides
 // termios/poll on POSIX and console modes on Windows so the frontend does not
