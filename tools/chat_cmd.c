@@ -333,7 +333,8 @@ void help(void) {
 int same_model(const char *a, const char *b) {
     if (!a || !*a || !b || !*b) return 0;
     char ra[4096], rb[4096];
-    if (realpath(a, ra) && realpath(b, rb)) return !strcmp(ra, rb);
+    if (kl_path_real(a, ra, sizeof ra) == 0 &&
+        kl_path_real(b, rb, sizeof rb) == 0) return !strcmp(ra, rb);
     return !strcmp(a, b);
 }
 

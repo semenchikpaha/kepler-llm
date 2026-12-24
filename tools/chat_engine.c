@@ -186,7 +186,8 @@ int chat_engine_model_ok(const char *path, const char *model_dir) {
     if (!path || !*path || !model_dir || !*model_dir) return 0;
     if (!strchr(path, '/')) return 1;   // bare name resolved by the engine
     char dir[PATH_MAX], real[PATH_MAX];
-    if (!realpath(model_dir, dir) || !realpath(path, real)) return 0;
+    if (kl_path_real(model_dir, dir, sizeof dir) != 0 ||
+        kl_path_real(path, real, sizeof real) != 0) return 0;
     size_t dl = strlen(dir);
     if (strncmp(real, dir, dl)) return 0;
     return real[dl] == '/' || real[dl] == 0;

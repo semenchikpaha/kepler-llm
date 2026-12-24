@@ -336,8 +336,9 @@ static void scan_models(void) {
 // any readable file on the host.
 static int path_under_model_dir(const char *path, char *out, size_t cap) {
     char dir[4096], real[4096];
-    if (!g_kc.model_dir[0] || !realpath(g_kc.model_dir, dir)) return -1;
-    if (!realpath(path, real)) return -1;
+    if (!g_kc.model_dir[0] ||
+        kl_path_real(g_kc.model_dir, dir, sizeof dir) != 0) return -1;
+    if (kl_path_real(path, real, sizeof real) != 0) return -1;
     size_t dl = strlen(dir);
     if (strncmp(real, dir, dl) != 0) return -1;
     if (real[dl] != '/' && real[dl] != 0) return -1;

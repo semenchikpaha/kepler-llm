@@ -33,7 +33,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
 
 #define PS_MAX_HEAD     8192u
@@ -813,8 +812,7 @@ static int ps_resolve_model(const char *model, const char *dir,
     if (out && cap) out[0] = 0;
     if (!model || !*model) return 0;
     if (strchr(model, '/')) {
-        struct stat st;
-        if (stat(model, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+        if (!kl_file_regular(model)) return 0;
         if (out && cap) snprintf(out, cap, "%s", model);
         return 1;
     }
@@ -1946,12 +1944,8 @@ int planner_serve_run(int port, int json) {
     char csrf[33];
     ps_make_csrf(csrf);
     g_ps_stop = 0;
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = ps_sig_handler;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGINT, ps_sig_handler);
+    signal(SIGTERM, ps_sig_handler);
     if (json) {
         printf("{\"format\":\"kepler-planner-serve\",\"url\":"
                "\"http://127.0.0.1:%d/\",\"port\":%d}\n",

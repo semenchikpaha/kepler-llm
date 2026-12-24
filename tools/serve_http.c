@@ -34,17 +34,18 @@
 // snapshot endpoints from reading or overwriting arbitrary files.
 static int snap_dir_is_root(const char *dir) {
     char rd[PATH_MAX], cand[PATH_MAX], rr[PATH_MAX];
-    if (!realpath(dir, rd)) return 0;
+    if (kl_path_real(dir, rd, sizeof rd) != 0) return 0;
     const char *env = getenv("KLLM_CHAT_LOG_DIR");
-    if (env && *env && realpath(env, cand) && !strcmp(rd, cand)) return 1;
+    if (env && *env && kl_path_real(env, cand, sizeof cand) == 0 &&
+        !strcmp(rd, cand)) return 1;
     const char *xdg = getenv("XDG_DATA_HOME");
     if (xdg && *xdg &&
         snprintf(cand, sizeof cand, "%s/kepler/sessions", xdg) < (int)sizeof cand &&
-        realpath(cand, rr) && !strcmp(rd, rr)) return 1;
+        kl_path_real(cand, rr, sizeof rr) == 0 && !strcmp(rd, rr)) return 1;
     const char *home = getenv("HOME");
     if (home && *home &&
         snprintf(cand, sizeof cand, "%s/.local/share/kepler/sessions", home) < (int)sizeof cand &&
-        realpath(cand, rr) && !strcmp(rd, rr)) return 1;
+        kl_path_real(cand, rr, sizeof rr) == 0 && !strcmp(rd, rr)) return 1;
     return 0;
 }
 
