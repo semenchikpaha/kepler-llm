@@ -10,19 +10,15 @@
 #include "config.h"
 #include "kl_util.h"
 #include "net_util.h"
-#include <errno.h>
 #include <limits.h>
 #include <math.h>
-#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <time.h>
-#include <unistd.h>
 #include <dirent.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 
 #ifndef KEPLER_VERSION
@@ -208,7 +204,7 @@ static int j_get_logit_bias(const J *j, int *ids, float *vals, int max) {
     return n;
 }
 
-static int http_stream_start(int fd) {
+static int http_stream_start(KlSocket fd) {
     int rc = swrite_s(fd,
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: application/x-ndjson\r\n"
@@ -248,7 +244,8 @@ static void think_feed(ThinkSplit *ts, const char *s, int len,
 
 
 typedef struct {
-    int fd, chat, wire_oai;
+    KlSocket fd;
+    int chat, wire_oai;
     int aborted;                 // client closed the socket: stop generating
     const char *model, *created;
     const char *oai_id;
@@ -257,13 +254,13 @@ typedef struct {
     int wire_cpl;                // /completion SSE frames
 } SinkCtx;
 
-static int oai_chunk(int fd, const char *model, const char *id, long created,
+static int oai_chunk(KlSocket fd, const char *model, const char *id, long created,
                      const char *piece, int first, const char *finish);
-static int ndjson_chunk(int fd, int chat, const char *model, const char *created,
+static int ndjson_chunk(KlSocket fd, int chat, const char *model, const char *created,
                         const char *content, const char *thinking, int done, const char *reason,
                         int eval_count, uint64_t eval_ns,
                         int prompt_count, uint64_t prompt_ns, int cached);
-static int cpl_chunk(int fd, const char *content, int final, int predicted,
+static int cpl_chunk(KlSocket fd, const char *content, int final, int predicted,
                      int evaluated, uint64_t prompt_ns, uint64_t pred_ns);
 
 static void sink_think(void *ctx, const char *s, int len) {
@@ -300,7 +297,7 @@ static void sink_content(void *ctx, const char *s, int len) {
     free(buf);
 }
 
-static int ndjson_chunk(int fd, int chat, const char *model, const char *created,
+static int ndjson_chunk(KlSocket fd, int chat, const char *model, const char *created,
                         const char *content, const char *thinking, int done, const char *reason,
                         int eval_count, uint64_t eval_ns,
                         int prompt_count, uint64_t prompt_ns, int cached) {
@@ -411,17 +408,17 @@ static long unix_now(void) { return (long)time(NULL); }
 #include "tools_call.c"
 
 
-static int oai_tool_chunks(int fd, const char *model, const char *id, long created,
+static int oai_tool_chunks(KlSocket fd, const char *model, const char *id, long created,
                            const char *call_id_prefix, const ChatToolCalls *tc);
 
-static int oai_sse_start(int fd) {
+static int oai_sse_start(KlSocket fd) {
     int rc = swrite_s(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                           "Cache-Control: no-cache\r\nConnection: close\r\n\r\n");
     if (!rc) g_status = 200;
     return rc;
 }
 
-static int oai_chunk(int fd, const char *model, const char *id, long created,
+static int oai_chunk(KlSocket fd, const char *model, const char *id, long created,
                      const char *piece, int first, const char *finish) {
     char *b = NULL; size_t n = 0, cap = 0; char tmp[64];
     BUF_S(b, n, cap, "data: {\"id\":\"chatcmpl-");
@@ -448,7 +445,7 @@ static int oai_chunk(int fd, const char *model, const char *id, long created,
     return w;
 }
 
-static int oai_reply(int fd, const char *model, const char *id, long created,
+static int oai_reply(KlSocket fd, const char *model, const char *id, long created,
                      const char *resp, const char *finish, int ntok, int gen,
                      const ChatToolCalls *tc) {
     char *b = NULL; size_t n = 0, cap = 0; char tmp[64];
@@ -601,30 +598,18 @@ static int encode_inferred(Runtime *rt, const char *text, int **ids_out) {
     }
 }
 
-// A client that timed out, pressed Ctrl+C or was closed sends FIN on its
-// request socket. While prefill runs no response bytes are written, so without
-// an explicit check the worker would keep computing a request nobody waits
-// for. The request was already read completely, so readable data or EOF here
-// means the client is gone (a pipelined request is not expected on this wire).
-static int fd_client_gone(int fd) {
-    if (fd < 0) return 0;
-    struct pollfd p = { fd, POLLIN, 0 };
-    int r = poll(&p, 1, 0);
-    if (r <= 0) return 0;
-    if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) return 1;
-    if (p.revents & POLLIN) {
-        char c;
-        ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-        if (n == 0) return 1;
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
-            return 1;
-    }
-    return 0;
+// A reset or failed request socket means no response can reach the client, so
+// stop before spending a long prefill on it. A clean EOF is not enough: a
+// client may half-close its sending side after the request and still read the
+// response (one-shot HTTP clients do this).
+static int fd_client_gone(KlSocket fd) {
+    if (fd == KL_SOCKET_INVALID) return 0;
+    return kl_socket_peer_closed(fd, NULL, 0) < 0;
 }
 
 // Prefill in bounded chunks so a gone client cancels a long prompt quickly.
 // Returns 0 on success, 1 when the client/server aborted, -1 on runtime error.
-static int prefill_checked(Runtime *rt, const int *ids, int n, int fd) {
+static int prefill_checked(Runtime *rt, const int *ids, int n, KlSocket fd) {
     const int chunk = 64;
     for (int off = 0; off < n; off += chunk) {
         if (g_done || fd_client_gone(fd)) return 1;
@@ -648,7 +633,7 @@ static int generation_prepare_vision(Runtime *rt, const char *text, int **ids_ou
     return 0;
 }
 
-static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_out, GenStart *gs) {
+static int generation_prepare(KlSocket fd, Runtime *rt, const char *text, int **ids_out, GenStart *gs) {
     if (strstr(text, RT_IMG_OPEN)) {
         if (serve_vision_ensure(rt)) {
             http_reply(fd, 400, "Bad Request",
@@ -805,7 +790,7 @@ static int generation_prepare(int fd, Runtime *rt, const char *text, int **ids_o
 }
 
 // llama.cpp /completion wire format: SSE frames with content and final stop.
-static int cpl_stream_start(int fd) {
+static int cpl_stream_start(KlSocket fd) {
     int rc = swrite_s(fd,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
         "Cache-Control: no-cache\r\nConnection: close\r\n\r\n");
@@ -813,7 +798,7 @@ static int cpl_stream_start(int fd) {
     return rc;
 }
 
-static int cpl_chunk(int fd, const char *content, int final, int predicted,
+static int cpl_chunk(KlSocket fd, const char *content, int final, int predicted,
                      int evaluated, uint64_t prompt_ns, uint64_t pred_ns) {
     char *b = NULL; size_t n = 0, cap = 0;
     BUF_S(b, n, cap, "data: {\"content\":\"");
@@ -838,7 +823,7 @@ static int cpl_chunk(int fd, const char *content, int final, int predicted,
 }
 
 // common sampling loop; writes chunks to fd when stream != 0
-static int run_generation(int fd, int chat, const char *model, Runtime *rt, const char *text,
+static int run_generation(KlSocket fd, int chat, const char *model, Runtime *rt, const char *text,
                           int raw, int stream, int think, int json,
                           SampleParams *sp, int npred, char **stop, int nstop,
                           const ChatToolCalls *tcalls) {
@@ -869,7 +854,7 @@ static int run_generation(int fd, int chat, const char *model, Runtime *rt, cons
     int pn = 0;
     int tok = -1;
     char oai_id[48]; long oai_ts = unix_now();
-    snprintf(oai_id, sizeof oai_id, "%ld-%d", oai_ts, (int)getpid());
+    snprintf(oai_id, sizeof oai_id, "%ld-%ld", oai_ts, kl_process_id());
     if (stream && (wire_oai ? oai_sse_start(fd) :
                    wire_cpl ? cpl_stream_start(fd) : http_stream_start(fd))) {
         free(ids); return -1;
@@ -1183,7 +1168,7 @@ static int parse_chat_messages(const J *j, ImgTemps *temps, ChatMsg **out, int *
     return 0;
 }
 
-int handle_generate(int fd, const char *body, size_t blen) {
+int handle_generate(KlSocket fd, const char *body, size_t blen) {
     ImgTemps temps = {0};
     J j; j.s = body; j.end = body + blen;
     char *prompt = NULL, *system = NULL, *model = NULL;
@@ -1283,7 +1268,7 @@ static long g_call_seq = 0;
 
 // One OpenAI stream delta carrying all calls of a reply. The arguments are
 // complete, so one delta per call is enough; the client reassembles by index.
-static int oai_tool_chunks(int fd, const char *model, const char *id, long created,
+static int oai_tool_chunks(KlSocket fd, const char *model, const char *id, long created,
                            const char *call_id_prefix, const ChatToolCalls *tc) {
     for (int i = 0; i < tc->n; i++) {
         char *b = NULL; size_t n = 0, cap = 0; char tmp[64];
@@ -1311,7 +1296,7 @@ static int oai_tool_chunks(int fd, const char *model, const char *id, long creat
 }
 
 // The whole reply in one chat.completion body: content plus any calls.
-static int oai_tool_body(int fd, const char *model, const char *id, long created,
+static int oai_tool_body(KlSocket fd, const char *model, const char *id, long created,
                          const char *content, const char *finish,
                          const ChatToolCalls *tc, const char *call_id_prefix,
                          int prompt_tokens, int gen_tokens) {
@@ -1356,7 +1341,7 @@ static int oai_tool_body(int fd, const char *model, const char *id, long created
     return w;
 }
 
-static int oai_tool_stream(int fd, const char *model, const char *text, int think,
+static int oai_tool_stream(KlSocket fd, const char *model, const char *text, int think,
                            SampleParams *sp, int npred, char **stop, int nstop, ChatMode cmode,
                            int want_stream) {
     int *ids = NULL;
@@ -1442,7 +1427,7 @@ static int oai_tool_stream(int fd, const char *model, const char *text, int thin
     return w ? -1 : 0;
 }
 
-int handle_chat(int fd, const char *body, size_t blen) {
+int handle_chat(KlSocket fd, const char *body, size_t blen) {
     ImgTemps temps = {0};
     J j; j.s = body; j.end = body + blen;
     char *model = NULL; j_get_str(&j, "model", &model);
@@ -1509,7 +1494,7 @@ int handle_chat(int fd, const char *body, size_t blen) {
     return rc;
 }
 
-int handle_openai_chat(int fd, const char *body, size_t blen) {
+int handle_openai_chat(KlSocket fd, const char *body, size_t blen) {
     ImgTemps temps = {0};
     J j; j.s = body; j.end = body + blen;
     char *model = NULL; j_get_str(&j, "model", &model);
@@ -1604,7 +1589,7 @@ int handle_openai_chat(int fd, const char *body, size_t blen) {
 
 // ---- llama.cpp compatibility endpoints and snapshot API ----------------
 
-int handle_props(int fd) {
+int handle_props(KlSocket fd) {
     char *b = NULL; size_t n = 0, cap = 0;
     char tmp[64];
     int ctx = rt_n_ctx(g_rt);
@@ -1624,7 +1609,7 @@ int handle_props(int fd) {
     return rc;
 }
 
-int handle_tokenize(int fd, const char *body, size_t blen) {
+int handle_tokenize(KlSocket fd, const char *body, size_t blen) {
     J j; j.s = body; j.end = body + blen;
     char *content = NULL;
     if (j_get_str(&j, "content", &content) || !content) {
@@ -1653,7 +1638,7 @@ int handle_tokenize(int fd, const char *body, size_t blen) {
     return rc;
 }
 
-int handle_completion(int fd, const char *body, size_t blen) {
+int handle_completion(KlSocket fd, const char *body, size_t blen) {
     J j; j.s = body; j.end = body + blen;
     char *prompt = NULL, *model = NULL;
     j_get_str(&j, "prompt", &prompt);
@@ -1691,7 +1676,7 @@ int handle_completion(int fd, const char *body, size_t blen) {
 // is restricted to the kepler sessions directory so the API cannot read or
 // overwrite arbitrary files.
 
-int handle_snapshot_save(int fd, const char *body, size_t blen) {
+int handle_snapshot_save(KlSocket fd, const char *body, size_t blen) {
     J j; j.s = body; j.end = body + blen;
     char *path = NULL;
     if (j_get_str(&j, "path", &path) || !path) {
@@ -1729,7 +1714,7 @@ int handle_snapshot_save(int fd, const char *body, size_t blen) {
     return http_reply(fd, 200, "OK", resp);
 }
 
-int handle_snapshot_load(int fd, const char *body, size_t blen) {
+int handle_snapshot_load(KlSocket fd, const char *body, size_t blen) {
     J j; j.s = body; j.end = body + blen;
     char *path = NULL;
     if (j_get_str(&j, "path", &path) || !path) {
@@ -1819,7 +1804,7 @@ static void sb_printf(SB *b, const char *fmt, ...) {
 
 // /api/embed (mode 0), OpenAI /v1/embeddings (mode 1), legacy /api/embeddings
 // (mode 2). The runtime returns mean-pooled, L2-normalised vectors.
-int handle_embed(int fd, const char *body, size_t blen, int mode) {
+int handle_embed(KlSocket fd, const char *body, size_t blen, int mode) {
     J j; j.s = body; j.end = body + blen;
     char *model = NULL; j_get_str(&j, "model", &model);
     J in;

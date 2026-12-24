@@ -23,14 +23,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <unistd.h>
 #include <errno.h>
 #include <signal.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <poll.h>
 #include <time.h>
 #include <stdarg.h>
 #include <math.h>
@@ -132,20 +126,14 @@ static int json_body_bad(const char *body, size_t len) {
 }
 
 
-static int srv_listen(const char *host, int port) {
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return -1;
-    int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in a; memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
+static KlSocket srv_listen(const char *host, int port) {
     // Same policy as the engine: opt in to the LAN with host = 0.0.0.0,
     // everything else stays on loopback.
-    a.sin_addr.s_addr = (host && !strcmp(host, "0.0.0.0"))
-                            ? htonl(INADDR_ANY) : htonl(INADDR_LOOPBACK);
-    a.sin_port = htons(port);
-    if (bind(s, (struct sockaddr*)&a, sizeof a) < 0) { close(s); return -1; }
-    if (listen(s, 8) < 0) { close(s); return -1; }
+    const char *bindhost = (host && !strcmp(host, "0.0.0.0"))
+                               ? "0.0.0.0" : "127.0.0.1";
+    KlSocket s = KL_SOCKET_INVALID;
+    if (kl_socket_tcp_listen(&s, bindhost, port, 8, NULL, NULL, 0) != 0)
+        return KL_SOCKET_INVALID;
     return s;
 }
 
@@ -156,33 +144,33 @@ static int find_mmproj(const char *model, char *out, size_t cap) {
 }
 
 
-int serve_connection(int c) {
+int serve_connection(KlSocket c) {
     ku_sock_timeouts(c);
 
     char head[8192];
     int hlen = read_header(c, head, sizeof head);
-    if (hlen < 0) { close(c); return 0; }
+    if (hlen < 0) { kl_socket_close(c); return 0; }
     int method; char path[256];
-    if (parse_req_line(head, &method, path, sizeof path) < 0) { close(c); return 0; }
+    if (parse_req_line(head, &method, path, sizeof path) < 0) { kl_socket_close(c); return 0; }
     int cl = get_content_length(head);
     char *body = NULL; size_t blen = 0;
     if (cl < 0) {
         http_reply(c, 413, "Payload Too Large",
                    "{\"error\":\"bad or too large Content-Length\"}\n");
-        close(c);
+        kl_socket_close(c);
         return 0;
     }
     if (read_body(c, &body, &blen, (size_t)cl) < 0) {
         free(body);
         http_reply(c, 400, "Bad Request", "{\"error\":\"truncated request body\"}\n");
-        close(c);
+        kl_socket_close(c);
         return 0;
     }
     if (method == 1 && !find_ci(head, "multipart/form-data") &&
         json_body_bad(body, blen)) {
         free(body);
         reply_error(c, 400, "Bad Request", "request body is not a JSON object");
-        close(c);
+        kl_socket_close(c);
         return 0;
     }
     uint64_t req_t0 = serve_now_ns();
@@ -270,7 +258,7 @@ int serve_connection(int c) {
             g_status ? g_status : (rc ? 499 : 200),
             rc && !g_status ? " client-gone" : "", req_ms);
     free(body);
-    close(c);
+    kl_socket_close(c);
     return 0;
 }
 
@@ -401,8 +389,8 @@ int main(int argc, char **argv) {
     g_model_name = base ? base + 1 : model;
     serve_chat_init(model, g_rt);
 
-    int srv = srv_listen(host, port);
-    if (srv < 0) { fprintf(stderr, "serve: cannot listen on %s:%d\n", host, port); rt_free(g_rt); return 1; }
+    KlSocket srv = srv_listen(host, port);
+    if (srv == KL_SOCKET_INVALID) { fprintf(stderr, "serve: cannot listen on %s:%d\n", host, port); rt_free(g_rt); return 1; }
     char layout[128];
     kc_place_layout(place, layout, sizeof layout);
     fprintf(stderr, "serve: place=%s (%s)\n", place, layout);
@@ -414,7 +402,7 @@ int main(int argc, char **argv) {
     serve_queue_configure();
     if (serve_queue_start()) {
         fprintf(stderr, "serve: cannot start worker: %s\n", strerror(errno));
-        close(srv);
+        kl_socket_close(srv);
         serve_chat_shutdown();
         if (g_asr) asr_close(g_asr);
         if (g_tts) tts_close(g_tts);
@@ -425,15 +413,13 @@ int main(int argc, char **argv) {
     }
 
     while (!g_done) {
-        struct pollfd pfd = { srv, POLLIN, 0 };
-        int pr = poll(&pfd, 1, serve_queue_poll());
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
+        KlSocketPoll pfd = { srv, KL_SOCKET_POLL_READ, 0 };
+        int pr = kl_socket_poll(&pfd, 1, serve_queue_poll(), NULL, 0);
+        if (pr < 0) break;
         if (pr == 0) continue;
-        int c = accept(srv, NULL, NULL);
-        if (c < 0) continue;
+        if (!(pfd.revents & KL_SOCKET_POLL_READ)) continue;
+        KlSocket c = KL_SOCKET_INVALID;
+        if (kl_socket_accept(srv, &c, NULL, 0) != 0) continue;
         serve_queue_accept(c);
     }
     serve_queue_stop();

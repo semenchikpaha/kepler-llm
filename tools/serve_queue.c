@@ -1,16 +1,12 @@
 // serve_queue.c — bounded FIFO request queue and idle prewarming.
 #include "serve_internal.h"
 #include "idle_gate.h"
-#include <errno.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
 
 // ---- request queue ---------------------------------------------------------
 // One worker owns the single runtime/device, so requests are serialised, but
@@ -19,7 +15,7 @@
 // KLLM_QUEUE_TIMEOUT gets 503 instead of pinning a socket forever, and a full
 // queue fails immediately. KLLM_QUEUE_MAX defaults to 8 (hard max 32).
 #define SRV_QMAX 32
-typedef struct { int fd; double t_enq; } QueuedReq;
+typedef struct { KlSocket fd; double t_enq; } QueuedReq;
 static QueuedReq g_q[SRV_QMAX];
 static int g_q_head, g_q_count;
 static int g_q_max = 8;
@@ -36,7 +32,7 @@ static double now_sec(void) {
 
 // Raw 503 writer usable from both the accept loop and the worker: it does not
 // touch the shared g_status that the request logger uses.
-static void queue_busy_reply(int fd, const char *reason) {
+static void queue_busy_reply(KlSocket fd, const char *reason) {
     char body[128];
     snprintf(body, sizeof body, "{\"error\":\"server busy: %s\"}\n", reason);
     char head[256];
@@ -48,12 +44,11 @@ static void queue_busy_reply(int fd, const char *reason) {
         swrite(fd, body, strlen(body));
     // Drain the unread request before close: closing with bytes still queued
     // makes the kernel send RST, and the client can lose our 503 response.
-    shutdown(fd, SHUT_WR);
-    char tmp[512];
-    while (recv(fd, tmp, sizeof tmp, MSG_DONTWAIT) > 0) {}
+    (void)kl_socket_shutdown_write(fd);
+    (void)kl_socket_drain(fd, (size_t)-1);
 }
 
-static int queue_push(int fd) {
+static int queue_push(KlSocket fd) {
     pthread_mutex_lock(&g_q_mtx);
     if (g_q_stop || g_q_count >= g_q_max) {
         pthread_mutex_unlock(&g_q_mtx);
@@ -85,7 +80,7 @@ static void queue_expire(void) {
     pthread_mutex_unlock(&g_q_mtx);
     for (int i = 0; i < nexp; i++) {
         queue_busy_reply(expired[i], "request queue timeout");
-        close(expired[i]);
+        kl_socket_close(expired[i]);
     }
 }
 
@@ -94,11 +89,11 @@ static void queue_expire(void) {
 // client's send and turn the reply into RST. Hold them briefly until their
 // request is readable (or 1 s passes), drain it, then answer.
 #define SRV_REJMAX 32
-typedef struct { int fd; double deadline; const char *reason; } RejectReq;
+typedef struct { KlSocket fd; double deadline; const char *reason; } RejectReq;
 static RejectReq g_rej[SRV_REJMAX];
 static int g_nrej;
 
-static void queue_reject_add(int fd, const char *reason) {
+static void queue_reject_add(KlSocket fd, const char *reason) {
     if (g_nrej < SRV_REJMAX) {
         RejectReq *r = &g_rej[g_nrej++];
         r->fd = fd;
@@ -106,7 +101,7 @@ static void queue_reject_add(int fd, const char *reason) {
         r->reason = reason;
     } else {
         queue_busy_reply(fd, reason);
-        close(fd);
+        kl_socket_close(fd);
     }
 }
 
@@ -115,15 +110,12 @@ static void queue_reject_poll(void) {
     int keep = 0;
     for (int i = 0; i < g_nrej; i++) {
         RejectReq *r = &g_rej[i];
-        struct pollfd pfd = { r->fd, POLLIN, 0 };
-        int ready = poll(&pfd, 1, 0) > 0;
-        if (ready) {
-            char tmp[1024];
-            while (recv(r->fd, tmp, sizeof tmp, MSG_DONTWAIT) > 0) {}
-        }
+        KlSocketPoll pfd = { r->fd, KL_SOCKET_POLL_READ, 0 };
+        int ready = kl_socket_poll(&pfd, 1, 0, NULL, 0) > 0;
+        if (ready) (void)kl_socket_drain(r->fd, (size_t)-1);
         if (ready || now >= r->deadline) {
             queue_busy_reply(r->fd, r->reason);
-            close(r->fd);
+            kl_socket_close(r->fd);
         } else {
             g_rej[keep++] = *r;
         }
@@ -134,7 +126,7 @@ static void queue_reject_poll(void) {
 static void queue_reject_flush(void) {
     for (int i = 0; i < g_nrej; i++) {
         queue_busy_reply(g_rej[i].fd, g_rej[i].reason);
-        close(g_rej[i].fd);
+        kl_socket_close(g_rej[i].fd);
     }
     g_nrej = 0;
 }
@@ -311,7 +303,7 @@ int serve_queue_poll(void) {
     return g_nrej ? 50 : 200;
 }
 
-void serve_queue_accept(int fd) {
+void serve_queue_accept(KlSocket fd) {
     if (queue_push(fd))
         queue_reject_add(fd, "request queue full");
 }
@@ -327,7 +319,8 @@ void serve_queue_stop(void) {
         idle_gate_free(g_prewarm_gate);
         g_prewarm_gate = NULL;
     }
-    int pending[SRV_QMAX], npending = 0;
+    KlSocket pending[SRV_QMAX];
+    int npending = 0;
     pthread_mutex_lock(&g_q_mtx);
     while (g_q_count > 0) {
         pending[npending++] = g_q[g_q_head].fd;
@@ -338,6 +331,6 @@ void serve_queue_stop(void) {
     queue_reject_flush();
     for (int i = 0; i < npending; i++) {
         queue_busy_reply(pending[i], "server is stopping");
-        close(pending[i]);
+        kl_socket_close(pending[i]);
     }
 }

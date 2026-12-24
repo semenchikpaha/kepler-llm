@@ -41,34 +41,34 @@ AsrEngine *serve_asr(void);
 TtsEngine *serve_tts(void);
 void asr_cost_refresh(void);
 
-int handle_transcriptions(int fd, const char *head, const char *body,
+int handle_transcriptions(KlSocket fd, const char *head, const char *body,
                           size_t blen);
-int handle_speech(int fd, const char *body, size_t blen);
+int handle_speech(KlSocket fd, const char *body, size_t blen);
 
 // Chat/generate/embeddings endpoints and snapshot/prefix cache (serve_chat.c).
 void serve_chat_set_mode_arg(const char *arg);
 void serve_chat_init(const char *model_file, Runtime *rt);
 void serve_chat_shutdown(void);
 const char *serve_prefix_dir(void);
-int handle_generate(int fd, const char *body, size_t blen);
-int handle_chat(int fd, const char *body, size_t blen);
-int handle_openai_chat(int fd, const char *body, size_t blen);
-int handle_completion(int fd, const char *body, size_t blen);
-int handle_tokenize(int fd, const char *body, size_t blen);
-int handle_props(int fd);
-int handle_snapshot_save(int fd, const char *body, size_t blen);
-int handle_snapshot_load(int fd, const char *body, size_t blen);
-int handle_embed(int fd, const char *body, size_t blen, int mode);
+int handle_generate(KlSocket fd, const char *body, size_t blen);
+int handle_chat(KlSocket fd, const char *body, size_t blen);
+int handle_openai_chat(KlSocket fd, const char *body, size_t blen);
+int handle_completion(KlSocket fd, const char *body, size_t blen);
+int handle_tokenize(KlSocket fd, const char *body, size_t blen);
+int handle_props(KlSocket fd);
+int handle_snapshot_save(KlSocket fd, const char *body, size_t blen);
+int handle_snapshot_load(KlSocket fd, const char *body, size_t blen);
+int handle_embed(KlSocket fd, const char *body, size_t blen, int mode);
 
 // Shared server plumbing from serve.c.
 uint64_t serve_now_ns(void);
-int serve_connection(int c);
+int serve_connection(KlSocket c);
 
 // Request queue / idle prewarm (serve_queue.c).
 void serve_queue_configure(void);
 int  serve_queue_start(void);
 int  serve_queue_poll(void);
-void serve_queue_accept(int fd);
+void serve_queue_accept(KlSocket fd);
 void serve_queue_stop(void);
 
 #endif

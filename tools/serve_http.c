@@ -5,10 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <errno.h>
-#include <sys/socket.h>
-#include <poll.h>
 #include <time.h>
 #include <limits.h>
 
@@ -95,22 +91,18 @@ int json_escape_cat(char **b, size_t *n, size_t *cap, const char *s) {
 }
 
 // ---- socket helpers ----
-int swrite(int fd, const char *s, size_t n) {
+int swrite(KlSocket fd, const char *s, size_t n) {
     size_t w = 0;
     while (w < n) {
-        ssize_t r = write(fd, s + w, n - w);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (r == 0) return -1;
+        long r = kl_socket_write(fd, s + w, n - w, NULL, 0);
+        if (r <= 0) return -1;
         w += (size_t)r;
     }
     return 0;
 }
-int swrite_s(int fd, const char *s) { return swrite(fd, s, strlen(s)); }
+int swrite_s(KlSocket fd, const char *s) { return swrite(fd, s, strlen(s)); }
 
-int http_reply_bytes(int fd, int code, const char *status, const char *ctype,
+int http_reply_bytes(KlSocket fd, int code, const char *status, const char *ctype,
                      const void *body, size_t len) {
     g_status = code;
     char head[512];
@@ -122,7 +114,7 @@ int http_reply_bytes(int fd, int code, const char *status, const char *ctype,
     return len ? swrite(fd, body, len) : 0;
 }
 
-int http_reply(int fd, int code, const char *status, const char *body) {
+int http_reply(KlSocket fd, int code, const char *status, const char *body) {
     return http_reply_bytes(fd, code, status, "application/json",
                             body, strlen(body));
 }
@@ -130,7 +122,7 @@ int http_reply(int fd, int code, const char *status, const char *body) {
 // JSON error body with the message escaped. Used where the reason is known
 // (a failed generation names the buffer or context that ran out, not just
 // "generation failed"), so clients can show something actionable.
-int reply_error(int fd, int code, const char *reason, const char *msg) {
+int reply_error(KlSocket fd, int code, const char *reason, const char *msg) {
     char esc[512];
     size_t k = 0;
     for (const char *p = msg ? msg : ""; *p && k + 6 < sizeof esc; p++) {
@@ -355,24 +347,21 @@ static long long http_now_ms(void) {
 
 // Wait until fd is readable or the absolute deadline passes. Slices keep a
 // signal-interrupted accept loop responsive without changing the deadline.
-static int wait_readable(int fd, long long deadline) {
+static int wait_readable(KlSocket fd, long long deadline) {
     for (;;) {
         long long left = deadline - http_now_ms();
         if (left <= 0) return 0;
-        struct pollfd p = { fd, POLLIN, 0 };
+        KlSocketPoll p = { fd, KL_SOCKET_POLL_READ, 0 };
         int wait = left > 1000 ? 1000 : (int)left;
-        int pr = poll(&p, 1, wait);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
+        int pr = kl_socket_poll(&p, 1, wait, NULL, 0);
+        if (pr < 0) return -1;
         if (pr == 0) continue;
-        if (p.revents & POLLNVAL) return -1;
-        if (p.revents & (POLLIN | POLLHUP | POLLERR)) return 1;
+        if (p.revents & (KL_SOCKET_POLL_READ | KL_SOCKET_POLL_HUP |
+                         KL_SOCKET_POLL_ERR)) return 1;
     }
 }
 
-int read_header(int fd, char *buf, size_t cap) {
+int read_header(KlSocket fd, char *buf, size_t cap) {
     size_t n = 0;
     long long deadline = http_now_ms() +
         (long long)env_seconds("KLLM_HEADER_TIMEOUT", 30) * 1000;
@@ -380,8 +369,7 @@ int read_header(int fd, char *buf, size_t cap) {
         int wr = wait_readable(fd, deadline);
         if (wr <= 0) return -1;
         char c;
-        ssize_t r;
-        do { r = read(fd, &c, 1); } while (r < 0 && errno == EINTR);
+        long r = kl_socket_read(fd, &c, 1, NULL, 0);
         if (r <= 0) return -1;
         buf[n++] = c;
         if (n >= 4 && memcmp(buf + n - 4, "\r\n\r\n", 4) == 0) { buf[n] = 0; return (int)n; }
@@ -411,7 +399,7 @@ int parse_req_line(const char *head, int *method, char *path, size_t pathsz) {
     path[i] = 0;
     return 0;
 }
-int read_body(int fd, char **buf, size_t *len, size_t cl) {
+int read_body(KlSocket fd, char **buf, size_t *len, size_t cl) {
     if (cl > SERVE_MAX_BODY) return -1;
     char *b = malloc(cl + 1);          // always NUL-terminated for the JSON parsers
     if (!b) return -1;
@@ -421,9 +409,8 @@ int read_body(int fd, char **buf, size_t *len, size_t cl) {
     while (got < cl) {
         int wr = wait_readable(fd, deadline);
         if (wr <= 0) { free(b); return -1; }
-        ssize_t r = read(fd, b + got, cl - got);
+        long r = kl_socket_read(fd, b + got, cl - got, NULL, 0);
         if (r < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             free(b);
             return -1;
         }

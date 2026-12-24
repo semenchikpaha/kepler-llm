@@ -93,7 +93,7 @@ static int part_value(const char *h, size_t hn, const char *key, char *out,
     return -1;
 }
 
-int handle_transcriptions(int fd, const char *head, const char *body,
+int handle_transcriptions(KlSocket fd, const char *head, const char *body,
                                  size_t blen) {
     const char *ct = find_ci(head, "content-type:");
     if (!ct || !find_ci(ct, "multipart/form-data"))
@@ -282,7 +282,7 @@ static void tts_cost_refresh(void) {
 // wants sizes in the header, so they are the usual "unknown" 0xffffffff,
 // which ffmpeg, mpv and browsers accept.
 typedef struct {
-    int fd;
+    KlSocket fd;
     int failed;
 } SpeechSink;
 
@@ -307,7 +307,7 @@ static int speech_chunk(void *ctx, const float *pcm, size_t n) {
     return 0;
 }
 
-static int speech_stream(int fd, TtsEngine *t, const char *text, int pcm_out) {
+static int speech_stream(KlSocket fd, TtsEngine *t, const char *text, int pcm_out) {
     int n = 0;
     char **sent = speech_split(text, &n);
     if (!sent) return reply_error(fd, 500, "Internal Server Error", "out of memory");
@@ -352,7 +352,7 @@ static int speech_stream(int fd, TtsEngine *t, const char *text, int pcm_out) {
     return rc;
 }
 
-int handle_speech(int fd, const char *body, size_t blen) {
+int handle_speech(KlSocket fd, const char *body, size_t blen) {
     J obj = { body, body + blen };
     char *text = NULL;
     if (j_get_str(&obj, "input", &text) || !text || !*text) {

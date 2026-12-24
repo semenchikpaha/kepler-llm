@@ -4,6 +4,7 @@
 #ifndef SERVE_HTTP_H
 #define SERVE_HTTP_H
 #include <stddef.h>
+#include "kl_platform.h"
 
 // g_status is the HTTP status of the last reply; portable.c logs it.
 extern int g_status;
@@ -33,14 +34,14 @@ extern int g_status;
 int json_escape_cat(char **b, size_t *n, size_t *cap, const char *s);
 
 // ---- socket helpers ----
-int swrite(int fd, const char *s, size_t n);
-int swrite_s(int fd, const char *s);
-int http_reply(int fd, int code, const char *status, const char *body);
+int swrite(KlSocket fd, const char *s, size_t n);
+int swrite_s(KlSocket fd, const char *s);
+int http_reply(KlSocket fd, int code, const char *status, const char *body);
 // Same, with an explicit content type and a binary body of `len` bytes
 // (audio/wav, image/png, ...). Content-Length is exact, not strlen.
-int http_reply_bytes(int fd, int code, const char *status, const char *ctype,
+int http_reply_bytes(KlSocket fd, int code, const char *status, const char *ctype,
                      const void *body, size_t len);
-int reply_error(int fd, int code, const char *reason, const char *msg);
+int reply_error(KlSocket fd, int code, const char *reason, const char *msg);
 
 // ---- minimal JSON input ----
 typedef struct { const char *s, *end; } J;
@@ -60,10 +61,10 @@ char *j_arr_str_next(J *arr);
 // ---- HTTP ----
 // Case-insensitive substring search, used for header names/parameters.
 const char *find_ci(const char *h, const char *needle);
-int read_header(int fd, char *buf, size_t cap);
+int read_header(KlSocket fd, char *buf, size_t cap);
 int get_content_length(const char *head);
 int parse_req_line(const char *head, int *method, char *path, size_t pathsz);
-int read_body(int fd, char **buf, size_t *len, size_t cl);
+int read_body(KlSocket fd, char **buf, size_t *len, size_t cl);
 // True when `path` is a snapshot file inside the kepler sessions directory.
 int http_snapshot_path_ok(const char *path);
 
