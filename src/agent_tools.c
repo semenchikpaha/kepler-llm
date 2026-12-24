@@ -10,21 +10,15 @@
 #include "session_search.h"
 #include <pthread.h>
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
-#include <unistd.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -1149,13 +1143,13 @@ static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t n) {
 }
 
 static char *pdf_cache_dir(void) {
-    const char *xdg = getenv("XDG_CACHE_HOME");
-    if (xdg && *xdg)
-        return kl_asprintf("%s/kepler/pdf-pages", xdg);
-    const char *home = getenv("HOME");
-    if (home && *home)
-        return kl_asprintf("%s/.cache/kepler/pdf-pages", home);
-    return kl_asprintf("/tmp/kepler-pdf-pages-%ld", (long)getuid());
+    char base[PATH_MAX];
+    if (kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", base,
+                            sizeof base) == 0)
+        return kl_asprintf("%s/pdf-pages", base);
+    char tmp[PATH_MAX];
+    if (kl_platform_tmp_dir(tmp, sizeof tmp) != 0) snprintf(tmp, sizeof tmp, ".");
+    return kl_asprintf("%s/kepler-pdf-pages-%ld", tmp, kl_process_id());
 }
 
 static int run_pdftoppm_page(const char *helper, const char *pdf,
@@ -1163,7 +1157,7 @@ static int run_pdftoppm_page(const char *helper, const char *pdf,
                              int page) {
     char page_s[32];
     snprintf(page_s, sizeof page_s, "%d", page);
-    if (unlink(png) != 0 && errno != ENOENT) return -1;
+    if (kl_file_remove(png, NULL, 0) != 0) return -1;
     char dpi_s[16];
     snprintf(dpi_s, sizeof dpi_s, "%d", PDF_RENDER_DPI);
     const char *av[] = {
@@ -1180,21 +1174,21 @@ static int run_pdftoppm_page(const char *helper, const char *pdf,
     KlProcessResult res;
     char perr[128] = "";
     if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) {
-        unlink(png);
+        kl_file_remove(png, NULL, 0);
         return -1;
     }
     int ok = !res.cancelled && !res.timed_out && res.exit_code == 0;
     kl_process_result_free(&res);
     if (!ok) {
-        unlink(png);
+        kl_file_remove(png, NULL, 0);
         return -1;
     }
-    struct stat st;
-    if (stat(png, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        unlink(png);
+    KlFileInfo fi;
+    if (kl_file_info(png, &fi) != 0 || !fi.regular || fi.size == 0) {
+        kl_file_remove(png, NULL, 0);
         return -1;
     }
-    chmod(png, 0600);
+    kl_file_chmod(png, 0600);
     return 0;
 }
 
@@ -1276,31 +1270,14 @@ static int ocr_cache_read(const char *png, uint64_t sig, char **out) {
     *out = NULL;
     char *path = ocr_cache_path(png);
     if (!path) return -1;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    free(path);
-    if (fd < 0) return -1;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        (uint64_t)st.st_size > (uint64_t)PDF_OCR_MAX_BYTES + 64) {
-        close(fd);
-        return -1;
-    }
-    size_t cap = (size_t)st.st_size;
-    char *buf = malloc(cap + 1);
-    if (!buf) { close(fd); return -1; }
+    char *buf = NULL;
     size_t n = 0;
-    while (n < cap) {
-        ssize_t r = read(fd, buf + n, cap - n);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (r == 0) break;
-        n += (size_t)r;
-    }
-    close(fd);
-    buf[n] = 0;
-    if (n != cap || memchr(buf, 0, n)) { free(buf); return -1; }
+    char rerr[128] = "";
+    int rc = kl_file_read_all(path, (size_t)PDF_OCR_MAX_BYTES + 64, 1,
+                              &buf, &n, rerr, sizeof rerr);
+    free(path);
+    if (rc != 0) return -1;
+    if (n == 0 || memchr(buf, 0, n)) { free(buf); return -1; }
     char want[48];
     int wl = snprintf(want, sizeof want, "kepler-ocr-v1 %016llx\n",
                       (unsigned long long)sig);
@@ -1333,30 +1310,15 @@ static void ocr_cache_write(const char *png, uint64_t sig, const char *text) {
     int hl = snprintf(header, sizeof header, "kepler-ocr-v1 %016llx\n",
                       (unsigned long long)sig);
     if (hl <= 0 || (size_t)hl >= sizeof header) { free(path); return; }
-    char *tmp = kl_asprintf("%s.tmp.%ld", path, (long)getpid());
-    if (!tmp) { free(path); return; }
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                  0600);
-    if (fd < 0) { free(tmp); free(path); return; }
-    const char *parts[2] = { header, text };
-    size_t lens[2] = { (size_t)hl, strlen(text) };
-    int ok = 1;
-    for (int i = 0; i < 2 && ok; i++) {
-        size_t off = 0;
-        while (off < lens[i]) {
-            ssize_t w = write(fd, parts[i] + off, lens[i] - off);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                ok = 0;
-                break;
-            }
-            off += (size_t)w;
-        }
-    }
-    if (close(fd) != 0) ok = 0;
-    if (ok && rename(tmp, path) == 0) { free(tmp); free(path); return; }
-    unlink(tmp);
-    free(tmp);
+    size_t tlen = strlen(text);
+    char *all = malloc((size_t)hl + tlen);
+    if (!all) { free(path); return; }
+    memcpy(all, header, (size_t)hl);
+    memcpy(all + hl, text, tlen);
+    char werr[256] = "";
+    kl_write_file_atomic_bytes(path, all, (size_t)hl + tlen, 0600,
+                               werr, sizeof werr);
+    free(all);
     free(path);
 }
 
@@ -1377,15 +1339,15 @@ static int pdf_render_scanned(const char *path, int first_page, int max_pages,
     if (max_pages < 1) max_pages = 1;
     if (max_pages > PDF_RENDER_MAX_PAGES) max_pages = PDF_RENDER_MAX_PAGES;
 
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    KlFileInfo st;
+    if (kl_file_info(path, &st) != 0 || !st.regular) return -1;
     char *dir = pdf_cache_dir();
     if (!dir || mkdir_p_0700(dir) != 0) { free(dir); return -1; }
     uint64_t h = 14695981039346656037ULL;
     h = fnv1a_bytes(h, path, strlen(path));
-    long long mt = (long long)st.st_mtim.tv_sec;
-    long long ns = (long long)st.st_mtim.tv_nsec;
-    long long sz = (long long)st.st_size;
+    long long mt = st.mtime_sec;
+    long long ns = st.mtime_nsec;
+    long long sz = (long long)st.size;
     h = fnv1a_bytes(h, &mt, sizeof mt);
     h = fnv1a_bytes(h, &ns, sizeof ns);
     h = fnv1a_bytes(h, &sz, sizeof sz);
@@ -1636,42 +1598,26 @@ static int tool_list_dir(const char *args, char **out) {
         return -1;
     }
 
-    DIR *d = opendir(path);
-    if (!d) {
-        *out = kl_asprintf("ERROR: cannot open directory %s: %s", path, strerror(errno));
+    KlDirList list;
+    char derr[256] = "";
+    if (kl_dir_list(path, NULL, 0, &list, derr, sizeof derr) != 0) {
+        *out = kl_asprintf("ERROR: cannot open directory %s: %s", path,
+                           derr[0] ? derr : "I/O error");
         return -1;
     }
-    char **names = NULL;
-    int n = 0, cap = 0, more = 0;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        if (n == cap) {
-            int c = cap ? cap * 2 : 32;
-            char **p = realloc(names, sizeof(char *) * (size_t)c);
-            if (!p) break;
-            names = p;
-            cap = c;
-        }
-        if (n >= LIST_MAX_ENTRIES) { more = 1; break; }
-        names[n] = strdup(de->d_name);
-        if (names[n]) n++;
-    }
-    closedir(d);
-    if (n > 1) qsort(names, (size_t)n, sizeof(char *), name_cmp);
+    int n = list.count > LIST_MAX_ENTRIES ? LIST_MAX_ENTRIES : (int)list.count;
+    int more = list.count > LIST_MAX_ENTRIES;
 
     Buf b = {0};
     for (int i = 0; i < n && b.n < LIST_MAX_BYTES; i++) {
         char full[2048];
-        snprintf(full, sizeof full, "%s/%s", path, names[i]);
-        struct stat st;
-        int isdir = stat(full, &st) == 0 && S_ISDIR(st.st_mode);
+        snprintf(full, sizeof full, "%s/%s", path, list.names[i]);
+        int isdir = kl_file_directory(full);
         if (kl_buf_s(&b, isdir ? "d " : "f ")) break;
-        if (kl_buf_s(&b, names[i])) break;
+        if (kl_buf_s(&b, list.names[i])) break;
         if (kl_buf_s(&b, isdir ? "/\n" : "\n")) break;
     }
-    for (int i = 0; i < n; i++) free(names[i]);
-    free(names);
+    kl_dir_list_free(&list);
     if (!b.p) { *out = strdup("ERROR: out of memory"); return -1; }
     if (b.n == 0) {
         free(b.p);
@@ -1824,8 +1770,8 @@ static int tool_write_file(const char *args, char **out) {
         return -1;
     }
     {
-        struct stat st;
-        if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && has_image_ext(path)) {
+        KlFileInfo st;
+        if (kl_file_info(path, &st) == 0 && st.regular && has_image_ext(path)) {
             *out = kl_asprintf("ERROR: refusing to overwrite existing image %s; "
                              "choose a new path (for example a .txt file on the "
                              "Desktop) unless the user explicitly asked to edit it.", path);
@@ -2745,8 +2691,7 @@ static char *quote_cd_paths(const char *cmd) {
                         char path[4096];
                         memcpy(path, cmd + arg, pl);
                         path[pl] = 0;
-                        struct stat st;
-                        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                        if (kl_file_directory(path)) {
                             while (n + (arg - copied) + pl + 8 >= cap) {
                                 cap *= 2;
                                 char *np = realloc(out, cap);
@@ -2816,8 +2761,8 @@ static int refuse_image_overwrite(const char *cmd, char **out) {
         if (!raw[0]) continue;
         char path[PATH_MAX];
         if (agent_tool_expand_path(raw, path, sizeof path) != 0) continue;
-        struct stat st;
-        if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && has_image_ext(path)) {
+        KlFileInfo st;
+        if (kl_file_info(path, &st) == 0 && st.regular && has_image_ext(path)) {
             *out = kl_asprintf("ERROR: refusing to overwrite existing image %s with "
                              "shell redirection; use write_file with a new path "
                              "(for example a .txt file on the Desktop).", path);
@@ -2902,17 +2847,18 @@ static int tool_view_image(const char *args, char **out) {
         *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
-    struct stat st;
-    if (stat(path, &st) || !S_ISREG(st.st_mode)) {
-        *out = kl_asprintf("ERROR: cannot read image %s: %s", path, strerror(errno));
+    KlFileInfo st;
+    if (kl_file_info(path, &st) != 0 || !st.regular) {
+        int e = errno;
+        *out = kl_asprintf("ERROR: cannot read image %s: %s", path, strerror(e));
         return -1;
     }
-    if (st.st_size == 0) {
+    if (st.size == 0) {
         *out = kl_asprintf("ERROR: image %s is empty.", path);
         return -1;
     }
-    *out = kl_asprintf("Image %s (%lld bytes):\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE,
-                     path, (long long)st.st_size, path);
+    *out = kl_asprintf("Image %s (%llu bytes):\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE,
+                     path, st.size, path);
     return 0;
 }
 
