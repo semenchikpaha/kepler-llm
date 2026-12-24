@@ -17,18 +17,13 @@
 #include "vad.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef PATH_MAX
@@ -301,10 +296,10 @@ static unsigned long long package_bytes(const VoicePackage *p) {
 // ---- small file / formatting helpers --------------------------------------
 
 static int have_file(const char *path, unsigned long long *size) {
-    struct stat st;
-    if (!path || !*path || stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+    KlFileInfo fi;
+    if (!path || !*path || kl_file_info(path, &fi) != 0 || !fi.regular)
         return 0;
-    if (size) *size = (unsigned long long)st.st_size;
+    if (size) *size = fi.size;
     return 1;
 }
 
@@ -322,20 +317,12 @@ static void fmt_size(unsigned long long b, char *out, size_t cap) {
 }
 
 static char *read_text(const char *path, size_t *len_out) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long n = ftell(f);
-    if (n < 0 || n > (64L << 20)) { fclose(f); return NULL; }
-    rewind(f);
-    char *buf = malloc((size_t)n + 1);
-    if (!buf) { fclose(f); return NULL; }
-    if (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) {
-        free(buf); fclose(f); return NULL;
-    }
-    buf[n] = 0;
-    fclose(f);
-    if (len_out) *len_out = (size_t)n;
+    char *buf = NULL, rerr[128] = "";
+    size_t len = 0;
+    if (kl_file_read_all(path, (size_t)64 << 20, 0, &buf, &len,
+                         rerr, sizeof rerr) != 0)
+        return NULL;
+    if (len_out) *len_out = len;
     return buf;
 }
 
@@ -353,8 +340,8 @@ static long json_int(const char *text, const char *quoted_key, long def) {
 }
 
 static void voice_home(const char *kind, char *out, size_t cap) {
-    const char *h = getenv("HOME");
-    if (!h || !*h) h = ".";
+    char home[PATH_MAX];
+    const char *h = kl_platform_home_dir(home, sizeof home) == 0 ? home : ".";
     snprintf(out, cap, "%s/.local/share/kepler/%s", h, kind);
 }
 
@@ -1202,19 +1189,19 @@ static int str_cmp(const void *a, const void *b) {
 static int list_subdirs(const char *kind, char out[][256], int max) {
     char base[PATH_MAX];
     voice_home(kind, base, sizeof base);
-    DIR *d = opendir(base);
-    if (!d) return 0;
+    KlDirList list;
+    if (kl_dir_list(base, NULL, 0, &list, NULL, 0) != 0) return 0;
     int n = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) && n < max) {
-        if (e->d_name[0] == '.') continue;
+    for (size_t i = 0; i < list.count && n < max; i++) {
+        const char *name = list.names[i];
+        if (name[0] == '.') continue;
         char path[PATH_MAX];
-        snprintf(path, sizeof path, "%s/%s", base, e->d_name);
+        snprintf(path, sizeof path, "%s/%s", base, name);
         if (!model_is_dir(path)) continue;
-        snprintf(out[n], 256, "%s", e->d_name);
+        snprintf(out[n], 256, "%s", name);
         n++;
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     if (n > 1) qsort(out, (size_t)n, 256, str_cmp);
     return n;
 }
@@ -1327,7 +1314,7 @@ static int copy_file(const char *src, const char *dst, char *err, size_t cap) {
     if (fclose(out) != 0) ok = 0;
     fclose(in);
     if (!ok) {
-        unlink(dst);
+        kl_file_remove(dst, NULL, 0);
         snprintf(err, cap, "copy failed: %s -> %s", src, dst);
         return -1;
     }
@@ -1340,8 +1327,8 @@ static int copy_file(const char *src, const char *dst, char *err, size_t cap) {
 static int fetch_url(const char *url, const char *dest, char *err, size_t cap) {
     if (!strncmp(url, "file://", 7)) {
         const char *src = url + 7;
-        unlink(dest);
-        if (link(src, dest) == 0) return 0;
+        kl_file_remove(dest, NULL, 0);
+        if (kl_file_hardlink(src, dest) == 0) return 0;
         return copy_file(src, dest, err, cap);
     }
     int use_curl = have_cmd("curl");
@@ -1379,7 +1366,7 @@ static int fetch_url(const char *url, const char *dest, char *err, size_t cap) {
     int sig = res.term_signal;
     kl_process_result_free(&res);
     if (ok) return 0;
-    unlink(dest);
+    kl_file_remove(dest, NULL, 0);
     if (sig)
         snprintf(err, cap, "download interrupted: %s", url);
     else
@@ -1389,27 +1376,7 @@ static int fetch_url(const char *url, const char *dest, char *err, size_t cap) {
 
 static int write_atomic(const char *path, const char *data, size_t len,
                         char *err, size_t cap) {
-    char part[PATH_MAX];
-    snprintf(part, sizeof part, "%s.part", path);
-    FILE *f = fopen(part, "wb");
-    if (!f) {
-        snprintf(err, cap, "cannot write %s: %s", part, strerror(errno));
-        return -1;
-    }
-    int ok = fwrite(data, 1, len, f) == len;
-    if (fclose(f) != 0) ok = 0;
-    if (!ok) {
-        unlink(part);
-        snprintf(err, cap, "write failed: %s", part);
-        return -1;
-    }
-    if (rename(part, path) != 0) {
-        snprintf(err, cap, "rename %s -> %s: %s", part, path,
-                 strerror(errno));
-        unlink(part);
-        return -1;
-    }
-    return 0;
+    return kl_write_file_atomic_bytes(path, data, len, 0644, err, cap);
 }
 
 // ---- SHA-256 + safe ustar extraction --------------------------------------
@@ -1751,7 +1718,7 @@ static int tar_extract_members(const char *tar_path, const char *dir,
             char dest[PATH_MAX], partpath[PATH_MAX];
             snprintf(dest, sizeof dest, "%s/%s", dir, p->files[i].dest);
             snprintf(partpath, sizeof partpath, "%s.part", dest);
-            if (rename(partpath, dest) != 0) {
+            if (kl_file_rename(partpath, dest) != 0) {
                 snprintf(err, cap, "cannot install %s: %s", dest,
                          strerror(errno));
                 all_ok = 0;
@@ -1768,7 +1735,7 @@ done:
         char dest[PATH_MAX], partpath[PATH_MAX];
         snprintf(dest, sizeof dest, "%s/%s", dir, p->files[i].dest);
         snprintf(partpath, sizeof partpath, "%s.part", dest);
-        unlink(partpath);
+        kl_file_remove(partpath, NULL, 0);
     }
     fclose(in);
     return rc;
@@ -1812,7 +1779,7 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
             } else {
                 char tar[PATH_MAX];
                 snprintf(tar, sizeof tar, "%s/.%s.part", dir, p->archive);
-                unlink(tar);
+                kl_file_remove(tar, NULL, 0);
                 if (fetch_url(url, tar, err, sizeof err)) {
                     fprintf(stderr, "kepler voice pull: %s: %s\n", p->name,
                             err);
@@ -1854,7 +1821,7 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
                         }
                     }
                 }
-                unlink(tar);
+                kl_file_remove(tar, NULL, 0);
             }
         }
     } else {
@@ -1887,7 +1854,7 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
             }
             char part[PATH_MAX];
             snprintf(part, sizeof part, "%s.part", path);
-            if (force) unlink(part);
+            if (force) kl_file_remove(part, NULL, 0);
             int copied = vf->local ? copy_file(local, part, err, sizeof err)
                                    : fetch_url(url, part, err, sizeof err);
             if (copied) {
@@ -1906,7 +1873,7 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
                 fprintf(stderr, "kepler voice pull: %s: %s: size mismatch "
                                 "(got %llu, expected %llu bytes)\n",
                         p->name, vf->dest, got, vf->bytes);
-                unlink(part);
+                kl_file_remove(part, NULL, 0);
                 failed = 1;
                 break;
             }
@@ -1918,15 +1885,15 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
                                     "mismatch (got %s, expected %s)\n",
                             p->name, vf->dest,
                             hex[0] ? hex : "(unreadable)", vf->sha256);
-                    unlink(part);
+                    kl_file_remove(part, NULL, 0);
                     failed = 1;
                     break;
                 }
             }
-            if (rename(part, path) != 0) {
+            if (kl_file_rename(part, path) != 0) {
                 fprintf(stderr, "kepler voice pull: %s: rename %s: %s\n",
                         p->name, path, strerror(errno));
-                unlink(part);
+                kl_file_remove(part, NULL, 0);
                 failed = 1;
                 break;
             }
