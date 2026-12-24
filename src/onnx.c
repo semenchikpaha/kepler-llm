@@ -4,16 +4,12 @@
 // checked against the buffer end, and unknown fields are skipped by wire type.
 // The executor and converter consume these structures.
 #include "onnx.h"
+#include "kl_platform.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 // ---- protobuf primitives --------------------------------------------------
 
@@ -629,51 +625,25 @@ bad:
 OnnxModel *onnx_load(const char *path, char *err, size_t errcap) {
     Err e = { err, errcap };
     if (err && errcap) err[0] = 0;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) { seterr(&e, "open %s: %s", path, strerror(errno)); return NULL; }
-    struct stat st;
-    if (fstat(fd, &st) || st.st_size <= 0) {
-        seterr(&e, "stat %s failed or file is empty", path);
-        close(fd);
+    void *blob_v = NULL;
+    size_t sz = 0;
+    int mmapped = 0;
+    char map_err[192] = "";
+    if (kl_file_map_readonly(path, &blob_v, &sz, &mmapped,
+                             map_err, sizeof map_err) != 0) {
+        seterr(&e, "%s", map_err[0] ? map_err : "cannot read model");
         return NULL;
     }
-    long sz = (long)st.st_size;
-    uint8_t *blob = NULL;
-    int mmapped = 0;
-    // Weights are read-only: map them instead of copying the whole file into
-    // anonymous memory. The page cache then serves a reload in any process
-    // (and after a close), and clean pages are reclaimable under pressure.
-    void *p = mmap(NULL, (size_t)sz, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (p != MAP_FAILED) {
-        blob = p;
-        mmapped = 1;
-    } else {
-        // A filesystem without mmap support still gets the old read path.
-        blob = malloc((size_t)sz);
-        if (!blob) { seterr(&e, "out of memory (%ld bytes)", sz); close(fd); return NULL; }
-        long got = 0;
-        while (got < sz) {
-            ssize_t n = read(fd, blob + got, (size_t)(sz - got));
-            if (n <= 0) break;
-            got += n;
-        }
-        if (got != sz) {
-            seterr(&e, "short read on %s", path);
-            free(blob);
-            close(fd);
-            return NULL;
-        }
-    }
-    close(fd);
+    uint8_t *blob = blob_v;
 
     OnnxModel *m = calloc(1, sizeof *m);
     if (!m) {
         seterr(&e, "out of memory");
-        if (mmapped) munmap(blob, (size_t)sz); else free(blob);
+        kl_file_unmap(blob, sz, mmapped);
         return NULL;
     }
     m->blob = blob;
-    m->blob_size = (size_t)sz;
+    m->blob_size = sz;
     m->blob_mmapped = mmapped;
 
     Pb b = { blob, blob + m->blob_size };
@@ -701,8 +671,7 @@ void onnx_free(OnnxModel *m) {
     for (int i = 0; i < m->n_outputs; i++) value_free(&m->outputs[i]);
     free(m->outputs);
     if (m->blob) {
-        if (m->blob_mmapped) munmap(m->blob, m->blob_size);
-        else free(m->blob);
+        kl_file_unmap(m->blob, m->blob_size, m->blob_mmapped);
     }
     free(m);
 }

@@ -1,6 +1,7 @@
 // gguf.c — minimal GGUF v3 reader.
 #include "gguf.h"
 #include "qfmt.h"
+#include "kl_platform.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -8,10 +9,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 
 // Everything below reads from an mmap'ed file that may be truncated or
 // malicious. `fsz` is the hard end; a single out-of-range read poisons the
@@ -85,44 +82,34 @@ int gguf_open(GgufFile *g, const char *path) {
     memset(g, 0, sizeof *g);
     // Map the file read-only instead of copying it: a 2.2 GB f32 model would
     // otherwise sit in RAM twice (mapped weights + repacked tensors) and the
-    // kernel can drop clean pages under pressure. Fall back to read() if mmap
-    // is unavailable for this path.
-    int fd = open(path, O_RDONLY);
-    if (fd >= 0) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
-            void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-            if (p != MAP_FAILED) {
-                g->data = p; g->size = (size_t)st.st_size; g->mmapped = 1;
-                // Opt-in: the weights are read in long sequential passes, so
-                // 2 MB pages could cut TLB misses. Measured neutral on the
-                // i3-3217U (0.8B and 4B, decode and prefill unchanged), so
-                // this stays off unless KLLM_THP=1 asks for it.
-                const char *thp = getenv("KLLM_THP");
-                if (thp && (*thp == '1' || *thp == 'y' || *thp == 'Y'))
-                    madvise(p, (size_t)st.st_size, MADV_HUGEPAGE);
-                qf_mapped_note(p, (size_t)st.st_size);
-                last_map = p; last_map_len = (size_t)st.st_size;
-            }
-        }
-        close(fd);
-    }
-    if (!g->data) {
-        FILE *f = fopen(path, "rb");
-        if (!f) {
-            int e = errno;
+    // kernel can drop clean pages under pressure. The seam falls back to a
+    // heap copy when mapping is unavailable for this path.
+    void *map_data = NULL;
+    size_t map_size = 0;
+    int map_mapped = 0;
+    char map_err[192] = "";
+    if (kl_file_map_readonly(path, &map_data, &map_size, &map_mapped,
+                             map_err, sizeof map_err) != 0) {
+        if (!strcmp(map_err, "file is empty")) set_err(g, "file is empty");
+        else {
+            set_err(g, "cannot open file (%s)", map_err);
             perror(path);
-            set_err(g, "cannot open file (%s)", strerror(e));
-            return -1;
         }
-        fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-        if (sz <= 0) { fclose(f); set_err(g, "file is empty"); return -1; }
-        g->size = (size_t)sz;
-        g->data = malloc(g->size);
-        if (!g->data || fread(g->data, 1, g->size, f) != g->size) {
-            fclose(f); set_err(g, "cannot read %ld bytes into memory", sz); return -1;
-        }
-        fclose(f);
+        return -1;
+    }
+    g->data = map_data;
+    g->size = map_size;
+    g->mmapped = map_mapped;
+    if (g->mmapped) {
+        // Opt-in: the weights are read in long sequential passes, so 2 MB
+        // pages could cut TLB misses. Measured neutral on the i3-3217U (0.8B
+        // and 4B, decode and prefill unchanged), so this stays off unless
+        // KLLM_THP=1 asks for it.
+        const char *thp = getenv("KLLM_THP");
+        if (thp && (*thp == '1' || *thp == 'y' || *thp == 'Y'))
+            kl_file_advise_huge(g->data, g->size);
+        qf_mapped_note(g->data, g->size);
+        last_map = g->data; last_map_len = g->size;
     }
     fb = g->data; fp = 0; fsz = g->size; dbad = 0;
     char magic[4]; rd(magic, 4);
@@ -309,8 +296,7 @@ void gguf_close(GgufFile *g) {
     }
     free(g->kv); free(g->tensors);
     if (g->data) {
-        if (g->mmapped) munmap(g->data, g->size);
-        else free(g->data);
+        kl_file_unmap(g->data, g->size, g->mmapped);
     }
     memset(g, 0, sizeof *g);
 }
