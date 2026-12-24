@@ -1454,6 +1454,9 @@ int main(void) {
                                    merr, sizeof merr) == -1,
               "file mapping seam rejects empty paths");
     }
+    check(kl_platform_cpu_count() >= 1 && kl_platform_page_size() > 0 &&
+          kl_process_uid() >= 0,
+          "platform facts report cpu count, page size and uid");
     unlink(apath);
 
     // Time seam: known epoch round-trips through UTC and local conversions.

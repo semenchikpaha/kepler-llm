@@ -1,6 +1,7 @@
 // qfmt_gemv.c — CPU quantized GEMV: fused dots, int8 x q8_K paths,
 // batched prefill and the shared worker pool. Split out of qfmt.c.
 #include "qfmt_internal.h"
+#include "kl_platform.h"
 
 // ---------------------------------------------------------- thread pool
 //
@@ -1535,7 +1536,7 @@ static void *gemv_worker(void *arg) {
 }
 
 static int cpu_count(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    long n = kl_platform_cpu_count();
     if (n < 1) n = 1;
     if (n > 8) n = 8;
     return (int)n;

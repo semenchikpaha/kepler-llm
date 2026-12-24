@@ -48,6 +48,12 @@ int kl_platform_tmp_dir(char *out, size_t cap);
 
 // Process id of the current process (for scratch/lock names and diagnostics).
 long kl_process_id(void);
+// User id of the current process (0 when unavailable, e.g. on Windows).
+long kl_process_uid(void);
+// Number of logical CPUs available (always >= 1) and memory page size in
+// bytes (0 when unknown).
+int  kl_platform_cpu_count(void);
+long kl_platform_page_size(void);
 
 // Thread-safe civil-time conversion. kl_time_local / kl_time_utc mirror
 // localtime_r / gmtime_r and return 0 on success, -1 on failure.
@@ -175,6 +181,8 @@ int  kl_file_map_readonly(const char *path, void **data, size_t *size,
 void kl_file_unmap(void *data, size_t size, int mapped);
 // Best-effort request for transparent huge pages on a read-only mapping.
 void kl_file_advise_huge(void *data, size_t size);
+// Best-effort hint that clean pages in a mapped range can be dropped.
+void kl_file_release_pages(const void *data, size_t size);
 int  kl_file_remove(const char *path, char *err, size_t cap);
 // Rename/replace `from` with `to` on the same filesystem. Returns 0 or -1.
 int  kl_file_rename(const char *from, const char *to);

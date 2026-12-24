@@ -38,13 +38,12 @@ int slot_dir(char *out, size_t cap) {
     char tmp[SLOT_PATH_MAX];
 #if defined(_WIN32)
     if (kl_platform_tmp_dir(tmp, sizeof tmp) != 0) snprintf(tmp, sizeof tmp, ".");
-    long uid = 0;
 #else
     // Keep the historical POSIX fallback independent of $TMPDIR: tests and
     // callers expect /tmp/kepler-<uid> when no home/runtime directory exists.
     snprintf(tmp, sizeof tmp, "/tmp");
-    long uid = (long)getuid();
 #endif
+    long uid = kl_process_uid();
     int n = snprintf(out, cap, "%s/kepler-%ld/slots", tmp, uid);
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
@@ -264,7 +263,7 @@ long long slot_rss_mb(int pid) {
     int got = fscanf(f, "%lu %lu", &size, &resident);
     fclose(f);
     if (got != 2) return 0;
-    long page = sysconf(_SC_PAGESIZE);
+    long page = kl_platform_page_size();
     if (page <= 0) return 0;
     return (long long)((double)resident * page / (1024.0 * 1024.0) + 0.5);
 }

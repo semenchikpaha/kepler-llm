@@ -69,6 +69,44 @@ long kl_process_id(void) {
 #endif
 }
 
+long kl_process_uid(void) {
+#if defined(_WIN32)
+    return 0;
+#else
+    return (long)getuid();
+#endif
+}
+
+int kl_platform_cpu_count(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? (int)si.dwNumberOfProcessors : 1;
+#else
+#ifdef _SC_NPROCESSORS_ONLN
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+#else
+    return 1;
+#endif
+#endif
+}
+
+long kl_platform_page_size(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (long)si.dwPageSize;
+#else
+#ifdef _SC_PAGESIZE
+    long n = sysconf(_SC_PAGESIZE);
+    return n > 0 ? n : 0;
+#else
+    return 0;
+#endif
+#endif
+}
+
 int kl_time_local(time_t t, struct tm *out) {
     if (!out) return -1;
 #if defined(_WIN32)
@@ -1140,6 +1178,15 @@ void kl_file_unmap(void *data, size_t size, int mapped) {
 void kl_file_advise_huge(void *data, size_t size) {
 #if !defined(_WIN32) && defined(MADV_HUGEPAGE)
     if (data && size) madvise(data, size, MADV_HUGEPAGE);
+#else
+    (void)data;
+    (void)size;
+#endif
+}
+
+void kl_file_release_pages(const void *data, size_t size) {
+#if !defined(_WIN32) && defined(MADV_DONTNEED)
+    if (data && size) madvise((void *)data, size, MADV_DONTNEED);
 #else
     (void)data;
     (void)size;

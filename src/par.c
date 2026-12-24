@@ -1,8 +1,8 @@
 // par.c — persistent parallel-for pool (see par.h).
 #include "par.h"
+#include "kl_platform.h"
 #include <pthread.h>
 #include <stdlib.h>
-#include <unistd.h>
 
 #define PAR_MAX 8
 
@@ -22,8 +22,7 @@ static void           *g_arg;
 static __thread int    g_tid;
 
 static int par_cpu_count(void) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n < 1) n = 1;
+    long n = kl_platform_cpu_count();
     if (n > PAR_MAX) n = PAR_MAX;
     return (int)n;
 }

@@ -435,20 +435,14 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
     KcPlan pl;
     int have = path && kc_plan(path, &kc, &pl) == 0;
 
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    long ncpu = kl_platform_cpu_count();
     if (ncpu < 1) ncpu = 1;
 
     unsigned long long ram_total = 0, ram_avail = 0;
-    FILE *mi = fopen("/proc/meminfo", "r");
-    if (mi) {
-        char key[64];
-        unsigned long long val;
-        char unit[16];
-        while (fscanf(mi, "%63s %llu %15s", key, &val, unit) == 3) {
-            if (!strcmp(key, "MemTotal:")) ram_total = val << 10;
-            else if (!strcmp(key, "MemAvailable:")) ram_avail = val << 10;
-        }
-        fclose(mi);
+    KlPlatformMemory mem;
+    if (kl_platform_memory(&mem) == 0) {
+        ram_total = mem.total_bytes;
+        ram_avail = mem.available_bytes;
     }
 
     printf("kepler doctor\n");

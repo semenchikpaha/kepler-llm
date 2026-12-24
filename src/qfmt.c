@@ -1,5 +1,6 @@
 // qfmt.c — universal GGUF quant -> GPU-native repack layer.
 #include "qfmt_internal.h"
+#include "kl_platform.h"
 
 #if QF_HAVE_SIMD
 // The int8/fused-dot helpers need SSE4.1 and SSSE3 (maddubs, cvtepi8_epi16).
@@ -308,7 +309,7 @@ void qf_mapped_note(const void *p, size_t len) {
 // with explicit ints so the end arithmetic cannot overflow.
 static void qf_drop_band(const uint8_t *src, size_t rowb, int r0, int rows) {
     static long pg = -1;
-    if (pg < 0) pg = sysconf(_SC_PAGESIZE);
+    if (pg < 0) pg = kl_platform_page_size();
     if (pg <= 0) return;
     const uintptr_t a0 = (uintptr_t)src, b0 = (uintptr_t)(src + (size_t)(r0 + rows) * rowb);
     int mapped = 0;
@@ -319,7 +320,8 @@ static void qf_drop_band(const uint8_t *src, size_t rowb, int r0, int rows) {
     const uintptr_t b = a0 + (uintptr_t)((size_t)(r0 + rows) * rowb);
     const uintptr_t pa = a + (uintptr_t)((uintptr_t)pg - 1) - (a + (uintptr_t)((uintptr_t)pg - 1)) % (uintptr_t)pg;
     const uintptr_t pb = b - b % (uintptr_t)pg;
-    if (pb > pa && pb - pa < (uintptr_t)1 << 40) madvise((void *)pa, (size_t)(pb - pa), MADV_DONTNEED);
+    if (pb > pa && pb - pa < (uintptr_t)1 << 40)
+        kl_file_release_pages((const void *)pa, (size_t)(pb - pa));
 }
 
 static int qf_convert_rows(QTensor *t, int type, const uint8_t *src, int r0, int M, int K,
