@@ -108,9 +108,9 @@ static void prefix_cache_init(void) {
         if (x && *x)
             snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s/kepler/prefix", x);
         else {
-            const char *h = getenv("HOME");
-            snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s/.cache/kepler/prefix",
-                     h && *h ? h : ".");
+            char h[PATH_MAX];
+            if (kl_platform_home_dir(h, sizeof h) != 0) snprintf(h, sizeof h, ".");
+            snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s/.cache/kepler/prefix", h);
         }
     }
     kl_dir_create_p(g_pfx_dir, 0700, NULL, 0);

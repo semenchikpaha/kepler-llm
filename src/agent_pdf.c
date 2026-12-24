@@ -618,8 +618,8 @@ static int pdf_load_font(PdfDoc *d, char **fontname, char **err) {
         free(tmp);
         tmp = NULL;
     }
-    const char *home = getenv("HOME");
-    if (home && *home) {
+    char home[PATH_MAX];
+    if (kl_platform_home_dir(home, sizeof home) == 0) {
         static const char *rel[] = {
             "/.local/share/fonts/DejaVuSans.ttf",
             "/.fonts/DejaVuSans.ttf",

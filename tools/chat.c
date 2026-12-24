@@ -112,8 +112,9 @@ static int voice_prompt_path(char *out, size_t cap) {
     if (state && *state) {
         n = snprintf(out, cap, "%s/kepler/voice-prompted", state);
     } else {
-        const char *home = getenv("HOME");
-        if (!home || !*home) home = ".";
+        char home[PATH_MAX];
+        if (kl_platform_home_dir(home, sizeof home) != 0)
+            snprintf(home, sizeof home, ".");
         n = snprintf(out, cap, "%s/.local/state/kepler/voice-prompted", home);
     }
     return n > 0 && (size_t)n < cap ? 0 : -1;

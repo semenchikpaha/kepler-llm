@@ -18,9 +18,9 @@
 #include <string.h>
 
 static const char *home_dir(void) {
-    const char *h = getenv("HOME");
-    if (!h || !*h) h = getenv("USERPROFILE");
-    return h && *h ? h : ".";
+    static _Thread_local char buf[PATH_MAX];
+    if (kl_platform_home_dir(buf, sizeof buf) == 0) return buf;
+    return ".";
 }
 
 static void json_str(FILE *f, const char *s) {

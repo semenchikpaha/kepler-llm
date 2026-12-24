@@ -40,11 +40,12 @@ static const char *pfx_dir(void) {
         snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s", d);
     } else {
         const char *xdg = getenv("XDG_CACHE_HOME");
-        const char *home = getenv("HOME");
+        char home[PATH_MAX];
+        int have_home = kl_platform_home_dir(home, sizeof home) == 0;
         if (xdg && *xdg) {
             if (snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s/kepler/prefix", xdg)
                 >= (int)sizeof g_pfx_dir) g_pfx_dir[0] = 0;
-        } else if (home && *home) {
+        } else if (have_home) {
             if (snprintf(g_pfx_dir, sizeof g_pfx_dir,
                          "%s/.cache/kepler/prefix", home)
                 >= (int)sizeof g_pfx_dir) g_pfx_dir[0] = 0;
@@ -264,8 +265,7 @@ char *mode_rules_alloc(const Chat *c) {
     if (!base) return NULL;
     char cwd[PATH_MAX] = ".", home[PATH_MAX] = "", desk[PATH_MAX] = "";
     if (kl_platform_cwd(cwd, sizeof cwd) != 0) snprintf(cwd, sizeof cwd, ".");
-    const char *h = getenv("HOME");
-    if (h && *h) snprintf(home, sizeof home, "%s", h);
+    if (kl_platform_home_dir(home, sizeof home) != 0) home[0] = 0;
     if (agent_desktop_dir(desk, sizeof desk) != 0) desk[0] = 0;
     const char *extra = c->mode == MODE_PLAN
         ? " CWD: %s. Home: %s. Desktop: %s."

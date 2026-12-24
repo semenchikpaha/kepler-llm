@@ -55,14 +55,15 @@ static char *journal_path_dup(void) {
 // стол/... and ~/Desktop/...) resolve to real directories.
 int agent_tool_expand_path(const char *in, char *out, size_t cap) {
     if (!in) in = "";
-    const char *home = getenv("HOME");
+    char home[PATH_MAX];
+    if (kl_platform_home_dir(home, sizeof home) != 0) home[0] = 0;
     char desk[PATH_MAX];
     int have_desk = agent_desktop_dir(desk, sizeof desk) == 0;
-    if (home && home[0] && !strcmp(in, "~")) {
+    if (home[0] && !strcmp(in, "~")) {
         if (snprintf(out, cap, "%s", home) >= (int)cap) return -1;
         return 0;
     }
-    if (home && home[0] && !strncmp(in, "~/", 2)) {
+    if (home[0] && !strncmp(in, "~/", 2)) {
         const char *rest = in + 2;
         if (have_desk && (!strncmp(rest, "Desktop", 7) &&
                           (rest[7] == 0 || rest[7] == '/'))) {

@@ -14,8 +14,8 @@
 int agent_desktop_dir(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
     out[0] = 0;
-    const char *home = getenv("HOME");
-    if (!home || !*home) return -1;
+    char home[PATH_MAX];
+    if (kl_platform_home_dir(home, sizeof home) != 0) return -1;
     char cfg[PATH_MAX];
     if (snprintf(cfg, sizeof cfg, "%s/.config/user-dirs.dirs", home) < (int)sizeof cfg) {
         FILE *f = fopen(cfg, "r");

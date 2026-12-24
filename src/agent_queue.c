@@ -435,8 +435,8 @@ static char *queue_dir(void) {
         while (n > 1 && xdg[n - 1] == '/') n--;
         return kl_asprintf("%.*s/kepler/queue", (int)n, xdg);
     }
-    const char *home = getenv("HOME");
-    if (home && home[0]) {
+    char home[PATH_MAX];
+    if (kl_platform_home_dir(home, sizeof home) == 0) {
         size_t n = strlen(home);
         while (n > 1 && home[n - 1] == '/') n--;
         return kl_asprintf("%.*s/.local/share/kepler/queue", (int)n, home);
@@ -1062,8 +1062,8 @@ static char *journal_session_id(const char *journal, const char *task_id) {
 static char *resolve_parent_journal(const char *parent) {
     if (!parent || !*parent) return NULL;
     if (parent[0] == '~' && (parent[1] == '/' || parent[1] == 0)) {
-        const char *home = getenv("HOME");
-        if (!home || !*home) return NULL;
+        char home[PATH_MAX];
+        if (kl_platform_home_dir(home, sizeof home) != 0) return NULL;
         return kl_asprintf("%s%s", home, parent + 1);
     }
     if (strchr(parent, '/')) return strdup(parent);

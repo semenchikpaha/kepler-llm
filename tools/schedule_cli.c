@@ -611,9 +611,10 @@ int planner_cmd(int argc, char **argv, int json) {
     char *path = out ? strdup(out) : NULL;
     if (!out) {
         const char *xdg = getenv("XDG_DATA_HOME");
-        const char *home = getenv("HOME");
+        char home[PATH_MAX];
+        int have_home = kl_platform_home_dir(home, sizeof home) == 0;
         if (xdg && *xdg) path = kl_asprintf("%s/kepler/planner.html", xdg);
-        else if (home && *home)
+        else if (have_home)
             path = kl_asprintf("%s/.local/share/kepler/planner.html", home);
         if (!path) {
             cli_err("planner: cannot locate output path "

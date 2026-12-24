@@ -42,8 +42,8 @@ static int snap_dir_is_root(const char *dir) {
     if (xdg && *xdg &&
         snprintf(cand, sizeof cand, "%s/kepler/sessions", xdg) < (int)sizeof cand &&
         kl_path_real(cand, rr, sizeof rr) == 0 && !strcmp(rd, rr)) return 1;
-    const char *home = getenv("HOME");
-    if (home && *home &&
+    char home[PATH_MAX];
+    if (kl_platform_home_dir(home, sizeof home) == 0 &&
         snprintf(cand, sizeof cand, "%s/.local/share/kepler/sessions", home) < (int)sizeof cand &&
         kl_path_real(cand, rr, sizeof rr) == 0 && !strcmp(rd, rr)) return 1;
     return 0;

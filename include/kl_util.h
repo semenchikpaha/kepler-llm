@@ -37,8 +37,9 @@ static inline long long kl_real_ms(void) {
 }
 
 static inline const char *kl_home(void) {
-    const char *h = getenv("HOME");
-    return h && *h ? h : "";
+    static _Thread_local char buf[PATH_MAX];
+    if (kl_platform_home_dir(buf, sizeof buf) == 0) return buf;
+    return "";
 }
 
 static inline void kl_expand_tilde_home(const char *in, char *out, size_t cap,

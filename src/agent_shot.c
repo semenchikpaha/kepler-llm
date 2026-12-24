@@ -70,8 +70,12 @@ static int find_py(const char *mod, char *out, size_t cap) {
         snprintf(proj, sizeof proj, "%s/.venv/bin/python", cwd);
         cand[n++] = proj;
     }
-    const char *h = getenv("HOME");
-    if (h) { snprintf(home_venv, sizeof home_venv, "%s/.venv/bin/python", h); cand[n++] = home_venv; }
+    char home[PATH_MAX];
+    int have_home = kl_platform_home_dir(home, sizeof home) == 0;
+    if (have_home) {
+        snprintf(home_venv, sizeof home_venv, "%s/.venv/bin/python", home);
+        cand[n++] = home_venv;
+    }
     cand[n++] = "python3";
     for (int i = 0; i < n; i++) {
         if (!cand[i]) continue;
@@ -80,13 +84,13 @@ static int find_py(const char *mod, char *out, size_t cap) {
         if (strchr(cand[i], '/') && kl_path_find_exe(cand[i], NULL, 0) != 0) continue;
         if (py_has(cand[i], mod)) { snprintf(out, cap, "%s", cand[i]); return 0; }
     }
-    if (h) {
+    if (have_home) {
         KlDirList list;
-        if (kl_dir_list(h, NULL, 0, &list, NULL, 0) == 0) {
+        if (kl_dir_list(home, NULL, 0, &list, NULL, 0) == 0) {
             for (size_t i = 0; i < list.count; i++) {
                 char cand[PATH_MAX];
                 if (snprintf(cand, sizeof cand, "%s/%s/.venv/bin/python",
-                             h, list.names[i]) >= (int)sizeof cand)
+                             home, list.names[i]) >= (int)sizeof cand)
                     continue;
                 if (!kl_file_exists(cand)) continue;
                 if (py_has(cand, mod)) {

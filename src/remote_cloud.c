@@ -1,5 +1,6 @@
 // remote_cloud.c — OpenAI-compatible cloud gateway requests.
 #include "remote_internal.h"
+#include "kl_platform.h"
 #include "clocksub.h"
 #include "kl_json.h"
 #include "chat.h"
@@ -40,8 +41,8 @@ static int ofm_data_dir(char *out, size_t cap) {
         if (snprintf(out, cap, "%s", d) >= (int)cap) return -1;
         return 0;
     }
-    const char *home = getenv("HOME");
-    if (!home || !*home) return -1;
+    char home[PATH_MAX];
+    if (kl_platform_home_dir(home, sizeof home) != 0) return -1;
     if (snprintf(out, cap, "%s/.local/share/ofm", home) >= (int)cap) return -1;
     return 0;
 }

@@ -462,8 +462,8 @@ static int watch_resolve(const char *in, char **out, char **err) {
                              "bytes).", SCHED_MAX_WATCH);
     char *joined;
     if (in[0] == '~' && (in[1] == '/' || in[1] == 0)) {
-        const char *home = getenv("HOME");
-        if (!home || !*home)
+        char home[PATH_MAX];
+        if (kl_platform_home_dir(home, sizeof home) != 0)
             return sched_err(err, "ERROR: cannot expand ~ in watch path "
                                  "without HOME.");
         joined = in[1] == 0 ? strdup(home)
@@ -881,8 +881,8 @@ static char *sched_dir(void) {
         while (n > 1 && xdg[n - 1] == '/') n--;
         return kl_asprintf("%.*s/kepler/schedule", (int)n, xdg);
     }
-    const char *home = getenv("HOME");
-    if (home && home[0]) {
+    char home[PATH_MAX];
+    if (kl_platform_home_dir(home, sizeof home) == 0) {
         size_t n = strlen(home);
         while (n > 1 && home[n - 1] == '/') n--;
         return kl_asprintf("%.*s/.local/share/kepler/schedule", (int)n, home);

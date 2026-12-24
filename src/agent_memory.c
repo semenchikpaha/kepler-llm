@@ -209,8 +209,8 @@ static char *mem_dir(void) {
         while (n > 1 && xdg[n - 1] == '/') n--;
         return kl_asprintf("%.*s/kepler/memory", (int)n, xdg);
     }
-    const char *home = getenv("HOME");
-    if (home && home[0]) {
+    char home[PATH_MAX];
+    if (kl_platform_home_dir(home, sizeof home) == 0) {
         size_t n = strlen(home);
         while (n > 1 && home[n - 1] == '/') n--;
         return kl_asprintf("%.*s/.local/share/kepler/memory", (int)n, home);
@@ -364,8 +364,8 @@ static int store_open(MemStore *st, char **err) {
                                        *getenv("KEPLER_MEMORY_PLUGIN_DIR"))) {
         // Bare name not found by the loader: try the default install prefix
         // ($HOME/.local/lib/kepler-llm/plugins), where `make install` puts it.
-        const char *home = getenv("HOME");
-        if (home && *home) {
+        char home[PATH_MAX];
+        if (kl_platform_home_dir(home, sizeof home) == 0) {
             size_t n = strlen(home);
             while (n > 1 && home[n - 1] == '/') n--;
             size_t sl = strlen(spec);
@@ -725,8 +725,8 @@ static int embed_engine_port(void) {
         if (errno || !end || *end || p <= 0 || p > 65535) return 0;
         return (int)p;
     }
-    const char *home = getenv("HOME");
-    if (!home || !*home) return 0;
+    char home[PATH_MAX];
+    if (kl_platform_home_dir(home, sizeof home) != 0) return 0;
     char path[PATH_MAX];
     int n = snprintf(path, sizeof path, "%s/.local/share/kepler/engine.json",
                      home);

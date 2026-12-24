@@ -36,10 +36,13 @@ int slot_dir(char *out, size_t cap) {
         return n > 0 && (size_t)n < cap ? 0 : -1;
     }
     char tmp[SLOT_PATH_MAX];
-    if (kl_platform_tmp_dir(tmp, sizeof tmp) != 0) snprintf(tmp, sizeof tmp, "/tmp");
 #if defined(_WIN32)
+    if (kl_platform_tmp_dir(tmp, sizeof tmp) != 0) snprintf(tmp, sizeof tmp, ".");
     long uid = 0;
 #else
+    // Keep the historical POSIX fallback independent of $TMPDIR: tests and
+    // callers expect /tmp/kepler-<uid> when no home/runtime directory exists.
+    snprintf(tmp, sizeof tmp, "/tmp");
     long uid = (long)getuid();
 #endif
     int n = snprintf(out, cap, "%s/kepler-%ld/slots", tmp, uid);

@@ -51,7 +51,11 @@
 static char g_exe[4096];
 int g_json;
 
-const char *kepler_home(void) { const char *h = getenv("HOME"); return h && *h ? h : "."; }
+const char *kepler_home(void) {
+    static _Thread_local char buf[4096];
+    if (kl_platform_home_dir(buf, sizeof buf) == 0) return buf;
+    return ".";
+}
 
 static void help(FILE *f) {
     fprintf(f,

@@ -256,10 +256,11 @@ int mcp_config_path(char *out, size_t cap) {
     const char *e = getenv("KLLM_MCP_CONFIG");
     if (e && *e) return snprintf(out, cap, "%s", e) < (int)cap - 1 ? 0 : -1;
     const char *xdg = getenv("XDG_CONFIG_HOME");
-    const char *home = getenv("HOME");
+    char home[PATH_MAX] = "";
+    if (kl_platform_home_dir(home, sizeof home) != 0) home[0] = 0;
     int n;
     if (xdg && *xdg) n = snprintf(out, cap, "%s/kepler/mcp.conf", xdg);
-    else n = snprintf(out, cap, "%s/.config/kepler/mcp.conf", home && *home ? home : "");
+    else n = snprintf(out, cap, "%s/.config/kepler/mcp.conf", home);
     return n > 0 && (size_t)n < cap - 1 ? 0 : -1;
 }
 

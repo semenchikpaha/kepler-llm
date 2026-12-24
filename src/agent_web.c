@@ -2311,8 +2311,8 @@ static char *web_cache_dir(void) {
         while (n > 1 && xdg[n - 1] == '/') n--;
         return kl_asprintf("%.*s/kepler/web", (int)n, xdg);
     }
-    const char *home = getenv("HOME");
-    if (!home || home[0] != '/') return NULL;
+    char home[PATH_MAX];
+    if (kl_platform_home_dir(home, sizeof home) != 0 || home[0] != '/') return NULL;
     size_t n = strlen(home);
     while (n > 1 && home[n - 1] == '/') n--;
     return kl_asprintf("%.*s/.cache/kepler/web", (int)n, home);

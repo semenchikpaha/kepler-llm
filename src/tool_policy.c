@@ -96,7 +96,9 @@ int tool_policy_glob(const char *pattern, const char *text) {
 // Expand aliases in a rule pattern so `~/...`, `$HOME/...`, `Desktop/...` and
 // `Рабочий стол/...` address the same canonical resource the tools produce.
 static void expand_pattern(const char *in, char *out, size_t cap) {
-    const char *home = getenv("HOME");
+    char home_buf[PATH_MAX] = "";
+    if (kl_platform_home_dir(home_buf, sizeof home_buf) != 0) home_buf[0] = 0;
+    const char *home = home_buf[0] ? home_buf : NULL;
     if (home && !strncmp(in, "$HOME", 5)) {
         snprintf(out, cap, "%s%s", home, in + 5);
         return;
