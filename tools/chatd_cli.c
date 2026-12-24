@@ -18,11 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 #include <time.h>
-#include <unistd.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -120,7 +116,7 @@ static int chatd_stop_daemon(const char *sock, int *was_running,
     int ok = chatd_reply_ok(reply);
     long long pid = chatd_reply_ll(reply, "pid", 0);
     free(reply);
-    if (!ok || pid <= 1 || pid == (long long)getpid()) {
+    if (!ok || pid <= 1 || pid == kl_process_id()) {
         if (err && errcap) snprintf(err, errcap, "chatd returned an invalid ping reply");
         return -1;
     }
@@ -143,8 +139,7 @@ static int chatd_stop_daemon(const char *sock, int *was_running,
     // The daemon closes its listener early, joins the voice/turn threads,
     // unlinks the socket and only then releases the lock file.
     for (int i = 0; i < 400; i++) {
-        struct stat st;
-        int sock_gone = stat(sock, &st) != 0 && errno == ENOENT;
+        int sock_gone = !kl_file_exists_nofollow(sock);
         if (sock_gone && chatd_lock_free(sock)) return 0;
         char *req = chatd_req_simple("ping");
         if (!req) {
@@ -155,7 +150,7 @@ static int chatd_stop_daemon(const char *sock, int *was_running,
         int prc = chatd_client_call(sock, req, 100, &pr, NULL, 0);
         free(req);
         if (pr) free(pr);
-        if (prc != 0 && access(sock, F_OK) != 0 && chatd_lock_free(sock))
+        if (prc != 0 && !kl_file_exists(sock) && chatd_lock_free(sock))
             return 0;
         chatd_thread_sleep_ms(50);
     }
@@ -882,7 +877,7 @@ static int chatd_ask_run(const char *prog, int argc, char **argv, int json) {
             }
         }
     }
-    if (!text.n && !isatty(STDIN_FILENO)) {
+    if (!text.n && !kl_term_is_tty(KL_STDIO_IN)) {
         char buf[4096];
         size_t got;
         while ((got = fread(buf, 1, sizeof buf, stdin)) > 0) {
