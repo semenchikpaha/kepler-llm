@@ -1415,13 +1415,29 @@ int main(void) {
     check(kl_write_file_atomic("", atomic_ok, NULL, aerr, sizeof aerr) == -1 &&
           kl_write_file_atomic(apath, NULL, NULL, aerr, sizeof aerr) == -1,
           "atomic write rejects bad arguments");
-    check(kl_write_file_atomic_mode(apath, atomic_ok, (void *)"secret", 0600,
+    check(kl_write_file_atomic_mode(apath, atomic_ok, (void *)"hello", 0600,
                                     aerr, sizeof aerr) == 0,
           "atomic write with an explicit mode succeeds");
     {
         struct stat mst;
         check(stat(apath, &mst) == 0 && (mst.st_mode & 0777) == 0600,
               "atomic mode write applies the requested permissions");
+    }
+    {
+        void *mdata = NULL; size_t msize = 0; int mmapped = 0;
+        char merr[128] = "";
+        int mrc = kl_file_map_readonly(apath, &mdata, &msize,
+                                       &mmapped, merr, sizeof merr);
+        check(mrc == 0 && mdata && msize == 5 &&
+              !memcmp(mdata, "hello", 5) &&
+              kl_file_map_readonly("/definitely/no/such/file", &mdata,
+                                   &msize, &mmapped, merr,
+                                   sizeof merr) == -1 && merr[0],
+              "file mapping seam maps files and reports failures");
+        kl_file_unmap(mdata, msize, mmapped);
+        check(kl_file_map_readonly("", &mdata, &msize, &mmapped,
+                                   merr, sizeof merr) == -1,
+              "file mapping seam rejects empty paths");
     }
     unlink(apath);
 

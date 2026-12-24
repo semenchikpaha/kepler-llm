@@ -31,6 +31,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
@@ -951,6 +952,164 @@ int kl_file_lock_write(void *lock, const void *data, size_t n,
         off += (size_t)w;
     }
     return 0;
+#endif
+}
+
+int kl_file_map_readonly(const char *path, void **data, size_t *size,
+                         int *mapped, char *err, size_t cap) {
+    if (data) *data = NULL;
+    if (size) *size = 0;
+    if (mapped) *mapped = 0;
+    if (err && cap) err[0] = 0;
+    if (!path || !*path || !data || !size || !mapped) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid map argument");
+        return -1;
+    }
+#if defined(_WIN32)
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err && cap) snprintf(err, cap, "open %s failed: %lu", path,
+                                 (unsigned long)GetLastError());
+        return -1;
+    }
+    LARGE_INTEGER li;
+    if (!GetFileSizeEx(h, &li) || li.QuadPart <= 0) {
+        CloseHandle(h);
+        if (err && cap) snprintf(err, cap, "%s",
+                                 li.QuadPart == 0 ? "file is empty"
+                                                  : "cannot read file size");
+        return -1;
+    }
+    if ((uint64_t)li.QuadPart > (uint64_t)SIZE_MAX) {
+        CloseHandle(h);
+        if (err && cap) snprintf(err, cap, "%s", "file too large");
+        return -1;
+    }
+    size_t sz = (size_t)li.QuadPart;
+    HANDLE hm = CreateFileMappingA(h, NULL, PAGE_READONLY, 0, 0, NULL);
+    void *p = hm ? MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0) : NULL;
+    if (hm) CloseHandle(hm);
+    if (p) {
+        CloseHandle(h);
+        *data = p;
+        *size = sz;
+        *mapped = 1;
+        return 0;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        CloseHandle(h);
+        if (err && cap) snprintf(err, cap, "open %s: %s", path,
+                                 strerror(errno));
+        return -1;
+    }
+    uint8_t *buf = malloc(sz);
+    if (!buf) {
+        fclose(f);
+        CloseHandle(h);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    size_t got = fread(buf, 1, sz, f);
+    fclose(f);
+    CloseHandle(h);
+    if (got != sz) {
+        free(buf);
+        if (err && cap) snprintf(err, cap, "short read on %s", path);
+        return -1;
+    }
+    *data = buf;
+    *size = sz;
+    *mapped = 0;
+    return 0;
+#else
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) {
+        if (err && cap) snprintf(err, cap, "open %s: %s", path,
+                                 strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        if (err && cap) snprintf(err, cap, "stat %s: %s", path,
+                                 strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        if (err && cap) snprintf(err, cap, "%s", "not a regular file");
+        close(fd);
+        return -1;
+    }
+    if (st.st_size <= 0) {
+        if (err && cap) snprintf(err, cap, "%s", "file is empty");
+        close(fd);
+        return -1;
+    }
+    if ((uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
+        if (err && cap) snprintf(err, cap, "%s", "file too large");
+        close(fd);
+        return -1;
+    }
+    size_t sz = (size_t)st.st_size;
+    void *p = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p != MAP_FAILED) {
+        close(fd);
+        *data = p;
+        *size = sz;
+        *mapped = 1;
+        return 0;
+    }
+    uint8_t *buf = malloc(sz);
+    if (!buf) {
+        close(fd);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    size_t got = 0;
+    while (got < sz) {
+        ssize_t n = read(fd, buf + got, sz - got);
+        if (n > 0) got += (size_t)n;
+        else if (n == 0) break;
+        else if (errno != EINTR) break;
+    }
+    int saved = errno;
+    close(fd);
+    if (got != sz) {
+        free(buf);
+        if (err && cap) snprintf(err, cap, "short read on %s: %s", path,
+                                 strerror(saved));
+        return -1;
+    }
+    *data = buf;
+    *size = sz;
+    *mapped = 0;
+    return 0;
+#endif
+}
+
+void kl_file_unmap(void *data, size_t size, int mapped) {
+    if (!data) return;
+#if defined(_WIN32)
+    if (mapped) UnmapViewOfFile(data);
+    else free(data);
+#else
+    if (mapped) munmap(data, size);
+    else free(data);
+#endif
+}
+
+void kl_file_advise_huge(void *data, size_t size) {
+#if !defined(_WIN32) && defined(MADV_HUGEPAGE)
+    if (data && size) madvise(data, size, MADV_HUGEPAGE);
+#else
+    (void)data;
+    (void)size;
 #endif
 }
 

@@ -163,6 +163,14 @@ int  kl_file_info(const char *path, KlFileInfo *out);
 // err. Free *out with free().
 int  kl_file_read_all(const char *path, size_t max, int nofollow,
                       char **out, size_t *len, char *err, size_t cap);
+// Map a regular non-empty file read-only. On success fills `data`/`size`
+// and sets `mapped` to 1 for a true mapping or 0 when the seam fell back to
+// a heap copy; release with kl_file_unmap. Returns 0 or -1 with a reason.
+int  kl_file_map_readonly(const char *path, void **data, size_t *size,
+                          int *mapped, char *err, size_t cap);
+void kl_file_unmap(void *data, size_t size, int mapped);
+// Best-effort request for transparent huge pages on a read-only mapping.
+void kl_file_advise_huge(void *data, size_t size);
 int  kl_file_remove(const char *path, char *err, size_t cap);
 // Rename/replace `from` with `to` on the same filesystem. Returns 0 or -1.
 int  kl_file_rename(const char *from, const char *to);
