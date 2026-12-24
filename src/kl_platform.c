@@ -32,6 +32,8 @@
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/utsname.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -95,6 +97,219 @@ time_t kl_time_utc_to_epoch(struct tm *tm) {
     return _mkgmtime(tm);
 #else
     return timegm(tm);
+#endif
+}
+
+int kl_platform_home_dir(char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+#if defined(_WIN32)
+    const char *v = getenv("USERPROFILE");
+    if (!v || !*v) {
+        const char *drive = getenv("HOMEDRIVE");
+        const char *path = getenv("HOMEPATH");
+        if (drive && *drive && path && *path) {
+            int n = snprintf(out, cap, "%s%s", drive, path);
+            return n > 0 && (size_t)n < cap ? 0 : -1;
+        }
+        return -1;
+    }
+#else
+    const char *v = getenv("HOME");
+    if (!v || !*v) return -1;
+#endif
+    int n = snprintf(out, cap, "%s", v);
+    return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+
+int kl_platform_system(KlPlatformSystem *out, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!out) {
+        if (err && cap) snprintf(err, cap, "%s", "system info output is NULL");
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+#if defined(_WIN32)
+    DWORD hlen = (DWORD)sizeof out->host;
+    if (!GetComputerNameA(out->host, &hlen)) {
+        if (err && cap)
+            snprintf(err, cap, "GetComputerName failed: %lu",
+                     (unsigned long)GetLastError());
+        return -1;
+    }
+    snprintf(out->os, sizeof out->os, "%s", "Windows");
+    OSVERSIONINFOA vi;
+    memset(&vi, 0, sizeof vi);
+    vi.dwOSVersionInfoSize = sizeof vi;
+    if (GetVersionExA(&vi))
+        snprintf(out->kernel, sizeof out->kernel, "%lu.%lu.%lu",
+                 (unsigned long)vi.dwMajorVersion,
+                 (unsigned long)vi.dwMinorVersion,
+                 (unsigned long)vi.dwBuildNumber);
+    SYSTEM_INFO si;
+    GetNativeSystemInfo(&si);
+    switch (si.wProcessorArchitecture) {
+    case PROCESSOR_ARCHITECTURE_AMD64: snprintf(out->machine, sizeof out->machine, "x86_64"); break;
+    case PROCESSOR_ARCHITECTURE_INTEL: snprintf(out->machine, sizeof out->machine, "x86"); break;
+    case PROCESSOR_ARCHITECTURE_ARM64: snprintf(out->machine, sizeof out->machine, "arm64"); break;
+    case PROCESSOR_ARCHITECTURE_ARM: snprintf(out->machine, sizeof out->machine, "arm"); break;
+    default: snprintf(out->machine, sizeof out->machine, "unknown"); break;
+    }
+    return 0;
+#else
+    struct utsname u;
+    if (uname(&u) != 0) {
+        if (err && cap) snprintf(err, cap, "uname failed: %s", strerror(errno));
+        return -1;
+    }
+    snprintf(out->host, sizeof out->host, "%s", u.nodename);
+    snprintf(out->os, sizeof out->os, "%s", u.sysname);
+    snprintf(out->machine, sizeof out->machine, "%s", u.machine);
+    snprintf(out->kernel, sizeof out->kernel, "%s", u.release);
+    return 0;
+#endif
+}
+
+int kl_platform_memory(KlPlatformMemory *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms;
+    memset(&ms, 0, sizeof ms);
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return -1;
+    out->total_bytes = (unsigned long long)ms.ullTotalPhys;
+    out->available_bytes = (unsigned long long)ms.ullAvailPhys;
+    return 0;
+#else
+    char *buf = NULL, rerr[128] = "";
+    size_t len = 0;
+    if (kl_file_read_all("/proc/meminfo", 1024 * 1024, 0, &buf, &len,
+                         rerr, sizeof rerr) != 0)
+        return -1;
+    unsigned long long mem_total = 0, mem_avail = 0, mem_free = 0;
+    unsigned long long swap_total = 0, swap_free = 0;
+    char *p = buf, *end = buf + len;
+    while (p < end) {
+        char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        char line[256];
+        size_t copy = ll < sizeof line - 1 ? ll : sizeof line - 1;
+        memcpy(line, p, copy);
+        line[copy] = 0;
+        char key[64];
+        unsigned long long val = 0;
+        char unit[16] = "";
+        if (sscanf(line, "%63[^:]: %llu %15s", key, &val, unit) >= 2) {
+            if (!strcmp(key, "MemTotal")) mem_total = val;
+            else if (!strcmp(key, "MemAvailable")) mem_avail = val;
+            else if (!strcmp(key, "MemFree")) mem_free = val;
+            else if (!strcmp(key, "SwapTotal")) swap_total = val;
+            else if (!strcmp(key, "SwapFree")) swap_free = val;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(buf);
+    if (!mem_total) return -1;
+    if (!mem_avail) mem_avail = mem_free;
+    out->total_bytes = mem_total * 1024ULL;
+    out->available_bytes = mem_avail * 1024ULL;
+    out->swap_total_bytes = swap_total * 1024ULL;
+    out->swap_free_bytes = swap_free * 1024ULL;
+    return 0;
+#endif
+}
+
+int kl_platform_disk(const char *path, unsigned long long *total_bytes,
+                     unsigned long long *free_bytes) {
+    if (!path || !*path) return -1;
+#if defined(_WIN32)
+    ULARGE_INTEGER avail, total, freeb;
+    if (!GetDiskFreeSpaceExA(path, &avail, &total, &freeb)) return -1;
+    if (total_bytes) *total_bytes = (unsigned long long)total.QuadPart;
+    if (free_bytes) *free_bytes = (unsigned long long)freeb.QuadPart;
+    return 0;
+#else
+    struct statvfs vfs;
+    if (statvfs(path, &vfs) != 0) return -1;
+    if (total_bytes)
+        *total_bytes = (unsigned long long)vfs.f_frsize * vfs.f_blocks;
+    if (free_bytes)
+        *free_bytes = (unsigned long long)vfs.f_frsize * vfs.f_bavail;
+    return 0;
+#endif
+}
+
+int kl_platform_battery(int *percent, char *status, size_t cap) {
+    if (status && cap) status[0] = 0;
+    if (percent) *percent = -1;
+#if defined(_WIN32)
+    SYSTEM_POWER_STATUS ps;
+    if (!GetSystemPowerStatus(&ps)) return -1;
+    if ((ps.BatteryFlag & 128) || ps.BatteryLifePercent == 255) return -1;
+    if (percent) *percent = (int)ps.BatteryLifePercent;
+    if (status && cap) {
+        const char *st;
+        if (ps.ACLineStatus == 1 && ps.BatteryLifePercent == 100) st = "Full";
+        else if (ps.BatteryFlag & 8) st = "Charging";
+        else if (ps.ACLineStatus == 1) st = "Not charging";
+        else st = "Discharging";
+        snprintf(status, cap, "%s", st);
+    }
+    return 0;
+#else
+    KlDirList list;
+    if (kl_dir_list("/sys/class/power_supply", NULL, 0, &list, NULL, 0) != 0)
+        return -1;
+    int found = -1;
+    for (size_t i = 0; i < list.count && found != 0; i++) {
+        const char *name = list.names[i];
+        if (!name[0] || name[0] == '.') continue;
+        char path[PATH_MAX], buf[128];
+        snprintf(path, sizeof path, "/sys/class/power_supply/%s/type", name);
+        char *raw = NULL, rerr[128] = "";
+        size_t len = 0;
+        if (kl_file_read_all(path, sizeof buf, 0, &raw, &len, rerr,
+                             sizeof rerr) != 0)
+            continue;
+        size_t copy = len < sizeof buf - 1 ? len : sizeof buf - 1;
+        memcpy(buf, raw, copy);
+        buf[copy] = 0;
+        free(raw);
+        char *nl = strpbrk(buf, "\r\n");
+        if (nl) *nl = 0;
+        if (strcmp(buf, "Battery") != 0) continue;
+        snprintf(path, sizeof path, "/sys/class/power_supply/%s/capacity", name);
+        raw = NULL; len = 0; rerr[0] = 0;
+        if (kl_file_read_all(path, sizeof buf, 0, &raw, &len, rerr,
+                             sizeof rerr) != 0)
+            continue;
+        copy = len < sizeof buf - 1 ? len : sizeof buf - 1;
+        memcpy(buf, raw, copy);
+        buf[copy] = 0;
+        free(raw);
+        char *end = NULL;
+        long pct = strtol(buf, &end, 10);
+        if (end == buf || pct < 0 || pct > 100) continue;
+        if (percent) *percent = (int)pct;
+        if (status && cap) {
+            snprintf(path, sizeof path, "/sys/class/power_supply/%s/status", name);
+            raw = NULL; len = 0; rerr[0] = 0;
+            if (kl_file_read_all(path, sizeof buf, 0, &raw, &len, rerr,
+                                 sizeof rerr) == 0) {
+                copy = len < cap - 1 ? len : cap - 1;
+                if (copy > sizeof buf - 1) copy = sizeof buf - 1;
+                memcpy(status, raw, copy);
+                status[copy] = 0;
+                free(raw);
+                char *e = strpbrk(status, "\r\n");
+                if (e) *e = 0;
+            }
+        }
+        found = 0;
+    }
+    kl_dir_list_free(&list);
+    return found;
 #endif
 }
 

@@ -1391,6 +1391,39 @@ int main(void) {
           kl_time_utc_to_epoch(NULL) == (time_t)-1,
           "time seam rejects NULL arguments");
 
+    // Native host facts seam: system identity, memory, disk and optional
+    // battery information are all returned through platform-neutral structs.
+    KlPlatformSystem ps;
+    char perr[128] = "";
+    check(kl_platform_system(&ps, perr, sizeof perr) == 0 &&
+          ps.host[0] && ps.os[0] && ps.machine[0] && ps.kernel[0],
+          "platform system info reports host, os, machine and kernel");
+    perr[0] = 0;
+    check(kl_platform_system(NULL, perr, sizeof perr) == -1 && perr[0],
+          "platform system info rejects NULL output");
+    KlPlatformMemory pm;
+    check(kl_platform_memory(&pm) == 0 && pm.total_bytes > 0 &&
+          pm.available_bytes <= pm.total_bytes,
+          "platform memory info reports non-zero totals");
+    check(kl_platform_memory(NULL) == -1, "platform memory rejects NULL output");
+    unsigned long long dt = 0, dfree = 0;
+    check(kl_platform_disk(".", &dt, &dfree) == 0 && dt > 0 && dfree <= dt &&
+          kl_platform_disk("", &dt, &dfree) == -1 &&
+          kl_platform_disk("./", NULL, NULL) == 0,
+          "platform disk info reports filesystem totals");
+    int bpct = -1;
+    char bstat[64] = "x";
+    int brc = kl_platform_battery(&bpct, bstat, sizeof bstat);
+    check(brc == 0 ? (bpct >= 0 && bpct <= 100) : (brc == -1),
+          "platform battery info returns a valid reading or is unavailable");
+    char hbuf[16];
+    check(kl_platform_home_dir(NULL, 0) == -1 &&
+          kl_platform_home_dir(hbuf, sizeof hbuf) == -1,
+          "platform home rejects tiny buffers");
+    char hbig[4096];
+    int hrc = kl_platform_home_dir(hbig, sizeof hbig);
+    check(hrc == 0 || hrc == -1, "platform home lookup is safe");
+
     if (old_xdg[0]) setenv("XDG_DATA_HOME", old_xdg, 1);
     if (old_home[0]) setenv("HOME", old_home, 1);
 

@@ -57,6 +57,38 @@ int    kl_time_local(time_t t, struct tm *out);
 int    kl_time_utc(time_t t, struct tm *out);
 time_t kl_time_local_to_epoch(struct tm *tm);
 time_t kl_time_utc_to_epoch(struct tm *tm);
+
+// Per-user home directory (HOME on POSIX, USERPROFILE/HOMEDRIVE+HOMEPATH on
+// Windows). Returns 0, or -1 when no home is set or it does not fit.
+int kl_platform_home_dir(char *out, size_t cap);
+
+// Best-effort native system facts used by diagnostics and agent tools.
+// Strings are NUL-terminated and empty when unavailable. kl_platform_system
+// fails only when the host identity cannot be read at all.
+typedef struct {
+    char host[256];
+    char os[64];
+    char machine[64];
+    char kernel[64];
+} KlPlatformSystem;
+int kl_platform_system(KlPlatformSystem *out, char *err, size_t cap);
+
+typedef struct {
+    unsigned long long total_bytes;
+    unsigned long long available_bytes;
+    unsigned long long swap_total_bytes;
+    unsigned long long swap_free_bytes;
+} KlPlatformMemory;
+int kl_platform_memory(KlPlatformMemory *out);
+
+// Total and free bytes on the filesystem containing `path`.
+int kl_platform_disk(const char *path, unsigned long long *total_bytes,
+                     unsigned long long *free_bytes);
+
+// Battery percentage and status when the host exposes a battery. Returns 0
+// and fills percent/status, or -1 when no battery information is available.
+int kl_platform_battery(int *percent, char *status, size_t cap);
+
 // Fill `out` with `n` cryptographically strong random bytes (nonces/keys for
 // WebSocket handshakes, temporary names). Returns 0 on success or -1 when the
 // OS random source is unavailable; `out == NULL` with `n > 0` is rejected.
