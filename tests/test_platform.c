@@ -501,6 +501,21 @@ int main(void) {
         KlSpawnSpec bad = { 0 };
         check(kl_process_spawn_detached(&bad, &dpid, derr, sizeof derr) == -1 &&
               derr[0], "detached process spawn rejects a missing argv");
+        const char *ave[] = { "/bin/sh", "-c", "exit 7", NULL };
+        pid_t ep = fork();
+        if (ep == 0) {
+            char xerr[128] = "";
+            kl_process_exec_replace(ave, xerr, sizeof xerr);
+            _exit(99);
+        }
+        int est = 0;
+        check(ep > 0 && waitpid(ep, &est, 0) == ep &&
+              WIFEXITED(est) && WEXITSTATUS(est) == 7,
+              "exec replace runs the requested program");
+        const char *avbad[] = { "/nonexistent/kepler-exec-test", NULL };
+        char xerr[160] = "";
+        check(kl_process_exec_replace(avbad, xerr, sizeof xerr) == -1 &&
+              xerr[0], "exec replace reports a missing program");
     }
 #endif
 

@@ -725,8 +725,9 @@ int main(int argc, char **argv) {
         for (int i = 2; i < argc && n < 30; i++)
             if (i != mi) args[n++] = argv[i];
         args[n] = NULL;
-        execv(binpath, args);
-        perror(binpath);
+        char eerr[160] = "";
+        kl_process_exec_replace((const char *const *)args, eerr, sizeof eerr);
+        fprintf(stderr, "kepler: %s\n", eerr[0] ? eerr : binpath);
         free(path);
         return 1;
     }

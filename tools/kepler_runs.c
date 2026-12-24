@@ -144,8 +144,9 @@ int kepler_cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
             char binpath[4200];
             kepler_sibling_bin("chat", binpath, sizeof binpath);
             char *args[3] = { binpath, "--settings", NULL };
-            execv(binpath, args);
-            perror(binpath);
+            char eerr[160] = "";
+            kl_process_exec_replace((const char *const *)args, eerr, sizeof eerr);
+            fprintf(stderr, "kepler: %s\n", eerr[0] ? eerr : binpath);
             return 1;
         }
     }
@@ -240,8 +241,9 @@ int kepler_cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
         if (!oneshot) args[na++] = "--repl";
         for (int i = 0; i < npass && na < 78; i++) args[na++] = (char *)pass[i];
         args[na] = NULL;
-        execv(binpath, args);
-        perror(binpath);
+        char eerr[160] = "";
+        kl_process_exec_replace((const char *const *)args, eerr, sizeof eerr);
+        fprintf(stderr, "kepler: %s\n", eerr[0] ? eerr : binpath);
         free(path);
         return 1;
     }
@@ -279,8 +281,9 @@ int kepler_cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
 
     if (fg) {
         free(path);
-        execv(binpath, args);
-        perror(binpath);
+        char eerr[160] = "";
+        kl_process_exec_replace((const char *const *)args, eerr, sizeof eerr);
+        fprintf(stderr, "kepler: %s\n", eerr[0] ? eerr : binpath);
         return 1;
     }
 
@@ -826,8 +829,9 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
         if (max_models > 0) { args[na++] = "--max-models"; args[na++] = maxm_s; }
         args[na] = NULL;
         if (fg) {
-            execv(binpath, args);
-            perror(binpath);
+            char eerr[160] = "";
+            kl_process_exec_replace((const char *const *)args, eerr, sizeof eerr);
+            fprintf(stderr, "kepler: %s\n", eerr[0] ? eerr : binpath);
             return 1;
         }
 

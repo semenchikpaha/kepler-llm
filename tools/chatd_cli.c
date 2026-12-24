@@ -350,8 +350,10 @@ static int chatd_start_run(KeplerConfig *c, const ChatdStartOpts *o,
     args[na] = NULL;
 
     if (o->fg) {
-        execv(binpath, args);
-        chatd_cli_err(prog, json, "cannot run %s: %s", binpath, strerror(errno));
+        char eerr[160] = "";
+        kl_process_exec_replace((const char *const *)args, eerr, sizeof eerr);
+        chatd_cli_err(prog, json, "cannot run %s: %s", binpath,
+                      eerr[0] ? eerr : "exec failed");
         free(model_resolved);
         return 1;
     }

@@ -773,7 +773,10 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
             }
             char *args[] = { bin, "--model", (char *)path, "--port", port_s,
                              "--ctx", ctx_s, NULL };
-            execv(bin, args);
+            char eerr[160] = "";
+            kl_process_exec_replace((const char *const *)args, eerr,
+                                    sizeof eerr);
+            fprintf(stderr, "engine: %s\n", eerr[0] ? eerr : bin);
             _exit(127);
         }
         pids[np] = pid;

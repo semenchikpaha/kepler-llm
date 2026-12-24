@@ -1821,6 +1821,43 @@ int kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,
     return 0;
 }
 
+int kl_process_exec_replace(const char *const *argv, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!argv || !argv[0] || !*argv[0]) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid exec specification");
+        return -1;
+    }
+    char *cmd = NULL;
+    size_t cmdlen = 0, cmdcap = 0;
+    for (int i = 0; argv[i]; i++)
+        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, argv[i]) != 0) {
+            free(cmd);
+            if (err && cap) snprintf(err, cap, "%s", "out of memory");
+            return -1;
+        }
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL,
+                             &si, &pi);
+    DWORD ce = ok ? 0 : GetLastError();
+    free(cmd);
+    if (!ok) {
+        if (err && cap)
+            snprintf(err, cap, "%s: CreateProcess failed: %lu",
+                     argv[0], (unsigned long)ce);
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    ExitProcess(code);
+}
+
 struct KlChild {
     HANDLE process;
     long   pid;
@@ -2440,6 +2477,18 @@ int kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,
     }
     if (pid_out) *pid_out = (long)p2;
     return 0;
+}
+
+int kl_process_exec_replace(const char *const *argv, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!argv || !argv[0] || !*argv[0]) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid exec specification");
+        return -1;
+    }
+    execv(argv[0], (char *const *)argv);
+    if (err && cap)
+        snprintf(err, cap, "%s: %s", argv[0], strerror(errno));
+    return -1;
 }
 
 struct KlChild {

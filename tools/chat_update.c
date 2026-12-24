@@ -1,6 +1,7 @@
 // chat_update.c — self-update commands and re-exec into a fresh process
 // (split from chat_cmd.c). Frontend-private; declarations in chat_internal.h.
 #include "chat_internal.h"
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,9 +62,9 @@ void reexec_self(Chat *c, const char *model, int ctx) {
     c->mcp = NULL;
     term_restore();
     fflush(stdout); fflush(stderr);
-    execv(g_exe, (char *const *)av);
-    perror(g_exe);
-    chat_log("[reload failed]\n");
+    char eerr[160] = "";
+    kl_process_exec_replace(av, eerr, sizeof eerr);
+    chat_log("[reload failed: %s]\n", eerr[0] ? eerr : g_exe);
 }
 
 void update_found_cb(void *ctx, const char *latest) {

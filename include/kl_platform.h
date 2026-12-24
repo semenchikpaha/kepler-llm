@@ -153,6 +153,12 @@ typedef struct {
 int  kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,
                                char *err, size_t cap);
 
+// Replace the current program image with argv (POSIX execv). On Windows,
+// where exec does not exist, the child is launched with inherited stdio and
+// the caller's process exits with its status. Returns -1 only when the program
+// cannot be started, with a message in err.
+int  kl_process_exec_replace(const char *const *argv, char *err, size_t cap);
+
 // ---- stream sockets -------------------------------------------------------
 // Local (Unix-domain) stream endpoints for the engine transport. KlSocket is
 // a POSIX file descriptor or a Windows SOCKET; KL_SOCKET_INVALID is closed.
