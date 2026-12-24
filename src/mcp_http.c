@@ -3,17 +3,12 @@
 #include "clocksub.h"
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 // ---- streamable HTTP -------------------------------------------------------
 // One request per TCP connection (Connection: close). A reply is either a
@@ -22,26 +17,22 @@
 // local HTTP endpoint (or a local proxy) is the supported setup.
 
 typedef struct {
-    int fd;
+    KlSocket fd;
     char *buf;
     size_t n, pos, cap;
     long deadline;
     int eof;
 } Hr;
 
-static int poll_until(int fd, short ev, long deadline) {
+static int poll_until(KlSocket fd, unsigned ev, long deadline) {
     for (;;) {
         long left = deadline - kllm_mono_ms();
         if (left <= 0) return -1;
-        struct pollfd p = { fd, ev, 0 };
-        int pr = poll(&p, 1, left > 500 ? 500 : (int)left);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
+        KlSocketPoll p = { fd, ev, 0 };
+        int pr = kl_socket_poll(&p, 1, left > 500 ? 500 : (int)left, NULL, 0);
+        if (pr < 0) return -1;
         if (pr == 0) continue;
-        if (p.revents & (ev | POLLERR | POLLHUP)) return 0;
-        return -1;
+        return 0;
     }
 }
 
@@ -55,21 +46,18 @@ static int hr_fill(Hr *r) {
         r->n -= r->pos;
         r->pos = 0;
     }
-    for (;;) {
-        if (poll_until(r->fd, POLLIN, r->deadline)) return -1;
-        if (r->n + 8192 > r->cap) {
-            size_t c = (r->n + 8192) * 2;
-            char *nb = realloc(r->buf, c);
-            if (!nb) return -1;
-            r->buf = nb;
-            r->cap = c;
-        }
-        ssize_t got = read(r->fd, r->buf + r->n, r->cap - r->n);
-        if (got > 0) { r->n += (size_t)got; return 0; }
-        if (got == 0) { r->eof = 1; return -1; }
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-        return -1;
+    if (poll_until(r->fd, KL_SOCKET_POLL_READ, r->deadline)) return -1;
+    if (r->n + 8192 > r->cap) {
+        size_t c = (r->n + 8192) * 2;
+        char *nb = realloc(r->buf, c);
+        if (!nb) return -1;
+        r->buf = nb;
+        r->cap = c;
     }
+    long got = kl_socket_read(r->fd, r->buf + r->n, r->cap - r->n, NULL, 0);
+    if (got > 0) { r->n += (size_t)got; return 0; }
+    if (got == 0) { r->eof = 1; return -1; }
+    return -1;
 }
 
 static int hr_line(Hr *r, char *out, size_t cap) {
@@ -240,57 +228,35 @@ static int http_read_response(Hr *r, int need_body, HttpReply *p, char **err) {
     return -1;
 }
 
-static int http_connect(Server *s, long deadline, char **err) {
-    struct addrinfo hints, *ai = NULL, *a;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    int g = getaddrinfo(s->host, s->port, &hints, &ai);
-    if (g) {
-        *err = kl_asprintf("cannot resolve %s: %s", s->host, gai_strerror(g));
-        return -1;
+static KlSocket http_connect(Server *s, long deadline, char **err) {
+    char *end = NULL;
+    long pv = s->port ? strtol(s->port, &end, 10) : 0;
+    if (!s->port || end == s->port || *end || pv <= 0 || pv > 65535) {
+        *err = kl_asprintf("cannot connect to %s:%s", s->host,
+                           s->port ? s->port : "");
+        return KL_SOCKET_INVALID;
     }
-    int fd = -1;
-    for (a = ai; a; a = a->ai_next) {
-        fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-        if (fd < 0) continue;
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
-        int fl = fcntl(fd, F_GETFL, 0);
-        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-        int rc = connect(fd, a->ai_addr, a->ai_addrlen);
-        if (rc < 0 && errno == EINPROGRESS) {
-            if (poll_until(fd, POLLOUT, deadline) == 0) {
-                int so = 0;
-                socklen_t sl = sizeof so;
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so, &sl) == 0 && so == 0)
-                    rc = 0;
-                else
-                    errno = so;
-            }
-        }
-        if (rc == 0) break;
-        close(fd);
-        fd = -1;
-    }
-    freeaddrinfo(ai);
-    if (fd < 0) {
+    long left = deadline - kllm_mono_ms();
+    if (left <= 0) {
         *err = kl_asprintf("cannot connect to %s:%s", s->host, s->port);
-        return -1;
+        return KL_SOCKET_INVALID;
+    }
+    KlSocket fd = KL_SOCKET_INVALID;
+    char serr[160] = "";
+    if (kl_socket_tcp_connect(&fd, s->host, (int)pv,
+                              left > 5000 ? 5000 : (int)left,
+                              serr, sizeof serr) != 0) {
+        *err = kl_asprintf("cannot connect to %s:%s", s->host, s->port);
+        return KL_SOCKET_INVALID;
     }
     return fd;
 }
 
-static int http_send_all(int fd, const char *p, size_t n, long deadline) {
+static int http_send_all(KlSocket fd, const char *p, size_t n, long deadline) {
+    (void)deadline;
     while (n) {
-        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if (poll_until(fd, POLLOUT, deadline)) return -1;
-                continue;
-            }
-            return -1;
-        }
+        long w = kl_socket_write(fd, p, n, NULL, 0);
+        if (w <= 0) return -1;
         p += w;
         n -= (size_t)w;
     }
@@ -399,8 +365,8 @@ int mcp_http_rpc(Server *s, const char *method, const char *params,
     if (!req) return -1;
 
     char *ce = NULL;
-    int fd = http_connect(s, deadline, &ce);
-    if (fd < 0) {
+    KlSocket fd = http_connect(s, deadline, &ce);
+    if (fd == KL_SOCKET_INVALID) {
         free(req);
         if (!s->err) s->err = ce ? strdup(ce) : strdup("cannot connect");
         if (result) *result = ce;
@@ -409,7 +375,7 @@ int mcp_http_rpc(Server *s, const char *method, const char *params,
     }
     if (http_send_all(fd, req, strlen(req), deadline)) {
         free(req);
-        close(fd);
+        kl_socket_close(fd);
         if (!s->err) s->err = strdup("HTTP send failed");
         if (result) *result = strdup("HTTP send failed");
         return -1;
@@ -423,7 +389,7 @@ int mcp_http_rpc(Server *s, const char *method, const char *params,
     r.cap = 8192;
     r.buf = malloc(r.cap);
     if (!r.buf) {
-        close(fd);
+        kl_socket_close(fd);
         if (result) *result = strdup("out of memory");
         return -1;
     }
@@ -431,7 +397,7 @@ int mcp_http_rpc(Server *s, const char *method, const char *params,
     HttpReply rep;
     char *e = NULL;
     int br = http_read_response(&r, want_reply, &rep, &e);
-    close(fd);
+    kl_socket_close(fd);
     free(r.buf);
     if (br) {
         if (result) *result = e ? e : strdup("HTTP response failed");
@@ -472,9 +438,9 @@ void mcp_http_delete(Server *s) {
     if (!s->http || !s->session) return;
     long deadline = kllm_mono_ms() + mcp_env_ms("KLLM_MCP_DELETE_MS", 500);
     char *ce = NULL;
-    int fd = http_connect(s, deadline, &ce);
+    KlSocket fd = http_connect(s, deadline, &ce);
     free(ce);
-    if (fd < 0) return;
+    if (fd == KL_SOCKET_INVALID) return;
     char *host = http_host_header(s);
     char *req = host ? kl_asprintf(
         "DELETE %s HTTP/1.1\r\nHost: %s\r\nMcp-Session-Id: %s\r\n"
@@ -487,7 +453,7 @@ void mcp_http_delete(Server *s) {
         http_send_all(fd, req, strlen(req), deadline);
         free(req);
     }
-    close(fd);
+    kl_socket_close(fd);
 }
 
 // http://host[:port][/path][?query]
