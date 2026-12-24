@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 // Replace the process with a fresh one carrying the current settings. Model
 // and context switches reload the engine in place via chat_engine_reload();

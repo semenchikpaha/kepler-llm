@@ -16,7 +16,6 @@
 #include <string.h>
 #include <sys/types.h>
 #include <time.h>
-#include <unistd.h>
 
 int slot_dir(char *out, size_t cap) {
     if (!out || cap == 0) return -1;

@@ -18,7 +18,6 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
-#include <unistd.h>
 
 #ifndef KEPLER_VERSION
 #define KEPLER_VERSION "0.5.0"

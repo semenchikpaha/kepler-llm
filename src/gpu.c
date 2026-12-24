@@ -11,7 +11,6 @@
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #endif
-#include <unistd.h>
 #include <time.h>
 #include "clocksub.h"
 

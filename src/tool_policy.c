@@ -7,7 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 void tool_policy_init(ToolPolicy *p) {
     if (!p) return;

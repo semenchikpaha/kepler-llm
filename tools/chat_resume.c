@@ -15,7 +15,6 @@
 #include <time.h>
 #include <limits.h>
 #include <errno.h>
-#include <unistd.h>
 
 #ifndef KEPLER_VERSION
 #define KEPLER_VERSION "0.5.0"

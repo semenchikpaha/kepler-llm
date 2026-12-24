@@ -12,7 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif

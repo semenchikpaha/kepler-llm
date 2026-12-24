@@ -26,7 +26,6 @@
 #include <math.h>
 #include <stdarg.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #include <fcntl.h>
 
 // Per-session compute backend (CPU / full GPU / hybrid / layer split).
