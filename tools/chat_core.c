@@ -16,7 +16,6 @@
 #include <string.h>
 #include <signal.h>
 #include <time.h>
-#include <pthread.h>
 
 #ifndef KEPLER_VERSION
 #define KEPLER_VERSION "0.5.0"
@@ -24,9 +23,15 @@
 
 // Recursive: hist_push() locks, then calls hist_add(); ctx_clear() locks and
 // calls hist_clear(). Only the TUI worker and the command thread take it.
-static pthread_mutex_t g_chat_mtx = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-void chat_lock(void) { pthread_mutex_lock(&g_chat_mtx); }
-void chat_unlock(void) { pthread_mutex_unlock(&g_chat_mtx); }
+static KlMutex *g_chat_mtx;
+static int g_chat_mtx_once;
+static void chat_mtx_init(void) { g_chat_mtx = kl_mutex_new_recursive(); }
+static KlMutex *chat_mtx(void) {
+    kl_once(&g_chat_mtx_once, chat_mtx_init);
+    return g_chat_mtx;
+}
+void chat_lock(void) { kl_mutex_lock(chat_mtx()); }
+void chat_unlock(void) { kl_mutex_unlock(chat_mtx()); }
 
 double now_ms(void) {
     return (double)kl_platform_mono_ms();
@@ -43,7 +48,6 @@ const char *trc(const char *en, const char *ru) {
 volatile sig_atomic_t g_intr;
 
 static void on_sigint(int s) { (void)s; g_intr = 1; }
-
 // ---- terminal UI -----------------------------------------------------------
 // tools/chat keeps all screen state in src/chat_ui.c: the transcript is a list
 // of blocks and every redraw paints a whole frame. Nothing prints directly to
@@ -56,9 +60,7 @@ volatile sig_atomic_t g_winch;
 
 static void on_winch(int s) { (void)s; g_winch = 1; }
 void install_sigwinch(void) {
-#if defined(SIGWINCH)
-    signal(SIGWINCH, on_winch);
-#endif
+    (void)kl_signal_set_winch(on_winch);
 }
 
 int ui_on(void) { return !g_ui_failed && g_cui && cui_on(g_cui); }
@@ -145,7 +147,7 @@ int local_tool(const char *name) {
 }
 
 void install_sigint(void) {
-    signal(SIGINT, on_sigint);
+    (void)kl_signal_set_stop(on_sigint);
 }
 
 const char *g_exe;

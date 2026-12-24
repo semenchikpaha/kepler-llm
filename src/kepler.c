@@ -15,7 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
 
@@ -114,8 +113,8 @@ static void env_save(SavedEnv *s) {
     s->layers = b ? strdup(b) : NULL;
 }
 static void env_restore(SavedEnv *s) {
-    if (s->cpu) setenv("KLLM_CPU", s->cpu, 1); else unsetenv("KLLM_CPU");
-    if (s->layers) setenv("KLLM_GPU_LAYERS", s->layers, 1); else unsetenv("KLLM_GPU_LAYERS");
+    if (s->cpu) kl_env_set("KLLM_CPU", s->cpu); else kl_env_set("KLLM_CPU", NULL);
+    if (s->layers) kl_env_set("KLLM_GPU_LAYERS", s->layers); else kl_env_set("KLLM_GPU_LAYERS", NULL);
     free(s->cpu); free(s->layers);
 }
 
@@ -177,7 +176,13 @@ kl_status kl_device_caps(int index, kl_caps *out, kl_error *err) {
 // so two concurrent loads could otherwise see each other's values. Model loads
 // are heavy and share the process-wide GPU context anyway; serialise them and
 // leave the documented "kl_model is thread-safe after load" contract intact.
-static pthread_mutex_t g_load_mtx = PTHREAD_MUTEX_INITIALIZER;
+static KlMutex *g_load_mtx;
+static int g_load_mtx_once;
+static void load_mtx_init(void) { g_load_mtx = kl_mutex_new(); }
+static KlMutex *load_mtx(void) {
+    kl_once(&g_load_mtx_once, load_mtx_init);
+    return g_load_mtx;
+}
 
 static kl_status model_load_impl(const char *path, const kl_model_opts *opt,
                                  kl_model **out, kl_error *err) {
@@ -191,14 +196,14 @@ static kl_status model_load_impl(const char *path, const kl_model_opts *opt,
 
     SavedEnv se;
     env_save(&se);
-    if (opt->use_gpu == 0) setenv("KLLM_CPU", "1", 1);
-    else unsetenv("KLLM_CPU");
+    if (opt->use_gpu == 0) kl_env_set("KLLM_CPU", "1");
+    else kl_env_set("KLLM_CPU", NULL);
     if (opt->n_gpu_layers >= 0) {
         char buf[24];
         snprintf(buf, sizeof buf, "%d", opt->n_gpu_layers);
-        setenv("KLLM_GPU_LAYERS", buf, 1);
+        kl_env_set("KLLM_GPU_LAYERS", buf);
     } else {
-        unsetenv("KLLM_GPU_LAYERS");
+        kl_env_set("KLLM_GPU_LAYERS", NULL);
     }
 
     RtModel *r = rt_model_load(path, opt->n_ctx);
@@ -225,9 +230,9 @@ static kl_status model_load_impl(const char *path, const kl_model_opts *opt,
 
 kl_status kl_model_load(const char *path, const kl_model_opts *opt,
                         kl_model **out, kl_error *err) {
-    pthread_mutex_lock(&g_load_mtx);
+    kl_mutex_lock(load_mtx());
     kl_status st = model_load_impl(path, opt, out, err);
-    pthread_mutex_unlock(&g_load_mtx);
+    kl_mutex_unlock(load_mtx());
     return st;
 }
 

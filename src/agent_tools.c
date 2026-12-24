@@ -8,7 +8,6 @@
 #include "kl_json.h"
 #include "kl_util.h"
 #include "session_search.h"
-#include <pthread.h>
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -32,22 +31,28 @@
 #define RUN_MAX_BYTES   (64 * 1024)
 #define RUN_TIMEOUT_MS  30000
 
-static pthread_mutex_t g_journal_mtx = PTHREAD_MUTEX_INITIALIZER;
+static KlMutex *g_journal_mtx;
+static int g_journal_mtx_once;
+static void journal_mtx_init(void) { g_journal_mtx = kl_mutex_new(); }
+static KlMutex *journal_mtx(void) {
+    kl_once(&g_journal_mtx_once, journal_mtx_init);
+    return g_journal_mtx;
+}
 static char *g_journal_path;
 
 void agent_tools_set_journal(const char *path) {
     char *copy = path && *path ? strdup(path) : NULL;
     if (path && *path && !copy) return;
-    pthread_mutex_lock(&g_journal_mtx);
+    kl_mutex_lock(journal_mtx());
     free(g_journal_path);
     g_journal_path = copy;
-    pthread_mutex_unlock(&g_journal_mtx);
+    kl_mutex_unlock(journal_mtx());
 }
 
 static char *journal_path_dup(void) {
-    pthread_mutex_lock(&g_journal_mtx);
+    kl_mutex_lock(journal_mtx());
     char *copy = g_journal_path ? strdup(g_journal_path) : NULL;
-    pthread_mutex_unlock(&g_journal_mtx);
+    kl_mutex_unlock(journal_mtx());
     return copy;
 }
 

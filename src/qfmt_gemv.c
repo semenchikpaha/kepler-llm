@@ -20,16 +20,16 @@ typedef struct {
     int nthr;
     int B;              // >1 while a batched GEMV is running
     int isa;            // 0 = SSE, 1 = AVX1 float pairing, 2 = AVX2
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
+    KlMutex *mu;
+    KlCond *cv;
     unsigned gen;
     int done;
 } GemvPool;
 
 static GemvPool g_pool;
-static pthread_t g_workers[8];
+static KlThread *g_workers[8];
 static int g_pool_n = 1;        // threads including the caller
-static int g_pool_started;
+static int g_pool_once;
 
 // Fused quantized dot: dequantise a row and multiply by x in one pass, so the
 // CPU path never materialises a K-float scratch row per weight row. The CPU
@@ -1512,10 +1512,10 @@ static void gemv_rows(const QTensor *t, const float *x, float *y, int id, int nt
 static void *gemv_worker(void *arg) {
     int id = (int)(intptr_t)arg;
     unsigned seen = 0;
-    pthread_mutex_lock(&g_pool.mu);
+    kl_mutex_lock(g_pool.mu);
     for (;;) {
         while (g_pool.gen == seen)
-            pthread_cond_wait(&g_pool.cv, &g_pool.mu);
+            kl_cond_wait(g_pool.cv, g_pool.mu);
         seen = g_pool.gen;
         const QTensor *t = g_pool.t;
         const float *x = g_pool.x;
@@ -1523,15 +1523,15 @@ static void *gemv_worker(void *arg) {
         int nthr = g_pool.nthr;
         int B = g_pool.B;
         int isa = g_pool.isa;
-        pthread_mutex_unlock(&g_pool.mu);
+        kl_mutex_unlock(g_pool.mu);
         if (B > 1) gemv_rows_b(t, id, nthr, B, y, g_pool.X, g_pool.S,
                                g_pool.U, g_pool.FS, isa);
         else gemv_rows(t, x, y, id, nthr, isa);
-        pthread_mutex_lock(&g_pool.mu);
+        kl_mutex_lock(g_pool.mu);
         if (++g_pool.done == g_pool.nthr - 1)
-            pthread_cond_broadcast(&g_pool.cv);
+            kl_cond_broadcast(g_pool.cv);
     }
-    pthread_mutex_unlock(&g_pool.mu);
+    kl_mutex_unlock(g_pool.mu);
     return NULL;
 }
 
@@ -1550,9 +1550,7 @@ void qf_set_threads(int n) {
 
 int qf_threads(void) { return g_pool_n; }
 
-static void pool_start(void) {
-    if (g_pool_started) return;
-    g_pool_started = 1;
+static void pool_init(void) {
     if (!g_htbl_ready) {
         for (int i = 0; i < 65536; i++) g_htbl[i] = qf_half2float((uint16_t)i);
         g_htbl_ready = 1;
@@ -1561,13 +1559,21 @@ static void pool_start(void) {
     if (e && *e) qf_set_threads(atoi(e));
     else if (g_pool_n <= 1) qf_set_threads(0);
     if (g_pool_n <= 1) return;
-    pthread_mutex_init(&g_pool.mu, NULL);
-    pthread_cond_init(&g_pool.cv, NULL);
+    g_pool.mu = kl_mutex_new();
+    g_pool.cv = kl_cond_new();
+    if (!g_pool.mu || !g_pool.cv) { g_pool_n = 1; return; }
     g_pool.nthr = g_pool_n;
-    for (int i = 1; i < g_pool_n; i++)
-        if (pthread_create(&g_workers[i - 1], NULL, gemv_worker, (void *)(intptr_t)i))
+    for (int i = 1; i < g_pool_n; i++) {
+        g_workers[i - 1] = kl_thread_start(gemv_worker,
+                                           (void *)(intptr_t)i, NULL, 0);
+        if (!g_workers[i - 1])
             g_pool.nthr = i;
+    }
     g_pool_n = g_pool.nthr;
+}
+
+static void pool_start(void) {
+    kl_once(&g_pool_once, pool_init);
 }
 
 // The hot loop would otherwise do two branchy fp16 conversions per 32-weight
@@ -1617,19 +1623,19 @@ static void gemv_run(const QTensor *t, const float *x, float *y, int use8) {
         gemv_rows(t, x, y, 0, 1, isa);
         return;
     }
-    pthread_mutex_lock(&g_pool.mu);
+    kl_mutex_lock(g_pool.mu);
     g_pool.t = t; g_pool.x = x; g_pool.y = y; g_pool.nthr = g_pool_n;
     g_pool.B = 1; g_pool.isa = isa; g_pool.done = 0;
     g_pool.gen++;
-    pthread_cond_broadcast(&g_pool.cv);
-    pthread_mutex_unlock(&g_pool.mu);
+    kl_cond_broadcast(g_pool.cv);
+    kl_mutex_unlock(g_pool.mu);
 
     gemv_rows(t, x, y, 0, g_pool_n, isa);
 
-    pthread_mutex_lock(&g_pool.mu);
+    kl_mutex_lock(g_pool.mu);
     while (g_pool.done < g_pool.nthr - 1)
-        pthread_cond_wait(&g_pool.cv, &g_pool.mu);
-    pthread_mutex_unlock(&g_pool.mu);
+        kl_cond_wait(g_pool.cv, g_pool.mu);
+    kl_mutex_unlock(g_pool.mu);
 }
 
 // Batched form: x is B contiguous rows of K floats, y is B rows of M floats.
@@ -1652,17 +1658,17 @@ static void gemv_b_dispatch(const QTensor *t, int B, float *y,
     if (g_pool_n <= 1 || (long long)t->Mp * t->K < 262144) {
         gemv_rows_b(t, 0, 1, B, y, X, S, U, FS, isa);
     } else {
-        pthread_mutex_lock(&g_pool.mu);
+        kl_mutex_lock(g_pool.mu);
         g_pool.t = t; g_pool.x = NULL; g_pool.y = y; g_pool.nthr = g_pool_n;
         g_pool.X = X; g_pool.S = S; g_pool.U = U; g_pool.FS = FS;
         g_pool.B = B; g_pool.isa = isa; g_pool.done = 0; g_pool.gen++;
-        pthread_cond_broadcast(&g_pool.cv);
-        pthread_mutex_unlock(&g_pool.mu);
+        kl_cond_broadcast(g_pool.cv);
+        kl_mutex_unlock(g_pool.mu);
         gemv_rows_b(t, 0, g_pool_n, B, y, X, S, U, FS, isa);
-        pthread_mutex_lock(&g_pool.mu);
+        kl_mutex_lock(g_pool.mu);
         while (g_pool.done < g_pool.nthr - 1)
-            pthread_cond_wait(&g_pool.cv, &g_pool.mu);
-        pthread_mutex_unlock(&g_pool.mu);
+            kl_cond_wait(g_pool.cv, g_pool.mu);
+        kl_mutex_unlock(g_pool.mu);
     }
 #else
     (void)X; (void)S; (void)U; (void)FS; (void)isa;
