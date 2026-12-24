@@ -28,14 +28,32 @@ def expand(value, model):
     return value.replace("{model}", model or "")
 
 
-def build_command(entry, model, tmpdir):
+def resolve_command(entry):
     if entry.get("python"):
-        cmd = [sys.executable, entry["bin"]]
-    else:
-        cmd = ["./" + entry["bin"]]
+        return [sys.executable, entry["bin"]]
+    if os.name != "nt":
+        return ["./" + entry["bin"]]
+    # Windows has no test_* symlinks; route through the combined testsuite.exe
+    # and pass the test name explicitly. Standalone binaries may need .exe.
+    binpath = entry["bin"]
+    if binpath.startswith("tests/test_"):
+        suite = os.path.join(ROOT, "tests", "testsuite.exe")
+        if os.path.exists(suite):
+            return [suite, os.path.basename(binpath)]
+    exe = os.path.join(ROOT, binpath + ".exe")
+    if os.path.exists(exe):
+        return [exe]
+    return [os.path.join(ROOT, binpath)]
+
+
+def build_command(entry, model, tmpdir):
+    cmd = resolve_command(entry)
     cmd += [expand(a, model) for a in entry.get("args", [])]
     env = os.environ.copy()
     env["TMPDIR"] = tmpdir
+    if os.name == "nt":
+        env["TEMP"] = tmpdir
+        env["TMP"] = tmpdir
     for key, value in entry.get("env", {}).items():
         env[key] = expand(value, model)
     return cmd, env
