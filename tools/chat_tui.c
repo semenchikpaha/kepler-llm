@@ -9,12 +9,6 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
-#include <errno.h>
-#include <termios.h>
-#include <unistd.h>
-#include <poll.h>
-#include <sys/ioctl.h>
-#include <fcntl.h>
 #include <time.h>
 
 // ---- terminal line editing -------------------------------------------------
@@ -24,7 +18,6 @@
 // Delete and bracketed paste. ISIG stays on, so Ctrl-C still interrupts both
 // editing and generation through the normal signal handler.
 
-static struct termios g_saved_tio;
 int g_raw_on;
 void (*g_tui_idle)(void);
 
@@ -33,43 +26,34 @@ void term_restore(void) {
     if (!g_raw_on) { mouse_force_off(); return; }
     mouse_force_off();
     static const char off[] = "\x1b[?2004l\x1b[>4m";
-    ssize_t w = write(STDOUT_FILENO, off, sizeof off - 1);
-    (void)w;
-    tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_tio);
+    (void)kl_stdout_write(off, sizeof off - 1);
+    kl_term_raw_leave();
     g_raw_on = 0;
 }
 
 int term_raw(void) {
-    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 0;
-    if (tcgetattr(STDIN_FILENO, &g_saved_tio) < 0) return 0;
-    struct termios t = g_saved_tio;
-    t.c_lflag &= ~(ICANON | ECHO | IEXTEN);   // keep ISIG for Ctrl-C
-    t.c_iflag &= ~(IXON | ICRNL);             // let CR/LF arrive unchanged
-    t.c_cc[VMIN] = 1;
-    t.c_cc[VTIME] = 0;
-    if (tcsetattr(STDIN_FILENO, TCSANOW, &t) < 0) return 0;
+    if (!kl_term_raw_enter(NULL, 0)) return 0;
     // Bracketed paste keeps a pasted article one message; modifyOtherKeys
     // makes Shift/Ctrl+Enter distinguishable from plain Enter on terminals
     // that support it (others simply keep Ctrl+J as the line break).
     static const char on[] = "\x1b[?2004h\x1b[>4;2m";
-    ssize_t w = write(STDOUT_FILENO, on, sizeof on - 1);
-    (void)w;
+    (void)kl_stdout_write(on, sizeof on - 1);
     g_raw_on = 1;
     mouse_force_off();          // drop stale capture from an earlier session
     return 1;
 }
 
 int term_width(void) {
-    struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
+    int cols = 0, rows = 0;
+    if (kl_term_size(&cols, &rows) == 0 && cols > 0) return cols;
     const char *c = getenv("COLUMNS");
     int v = c ? atoi(c) : 0;
     return v > 0 ? v : 80;
 }
 
 int term_rows(void) {
-    struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) return ws.ws_row;
+    int cols = 0, rows = 0;
+    if (kl_term_size(&cols, &rows) == 0 && rows > 0) return rows;
     const char *l = getenv("LINES");
     int v = l ? atoi(l) : 0;
     return v > 0 ? v : 24;
@@ -163,8 +147,7 @@ void mouse_set(int on) {
     // though terminal-native selection is captured.
     const char *seq = on ? "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
                          : "\x1b[?1000l\x1b[?1002l\x1b[?1006l";
-    ssize_t w = write(STDOUT_FILENO, seq, strlen(seq));
-    (void)w;
+    (void)kl_stdout_write(seq, strlen(seq));
     g_mouse_on = on;
 }
 
@@ -173,10 +156,9 @@ void mouse_set(int on) {
 // sequence when entering raw mode and on the way out, even if this process
 // believes capture is already off.
 void mouse_force_off(void) {
-    if (!isatty(STDOUT_FILENO)) return;
+    if (!kl_term_is_tty(KL_STDIO_OUT)) return;
     static const char off[] = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l";
-    ssize_t w = write(STDOUT_FILENO, off, sizeof off - 1);
-    (void)w;
+    (void)kl_stdout_write(off, sizeof off - 1);
     g_mouse_on = 0;
 }
 
@@ -200,7 +182,7 @@ static int clipboard_cmd(const char *const argv[], const char *text, size_t n) {
 }
 
 static void osc52_copy(const char *text, size_t n) {
-    if (!isatty(STDOUT_FILENO)) return;
+    if (!kl_term_is_tty(KL_STDIO_OUT)) return;
     static const char b64[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t cap = ((n + 2) / 3) * 4 + 1;
@@ -218,13 +200,10 @@ static void osc52_copy(const char *text, size_t n) {
     }
     out[j] = 0;
     char head[] = "\x1b]52;c;";
-    ssize_t w = write(STDOUT_FILENO, head, sizeof head - 1);
-    (void)w;
-    w = write(STDOUT_FILENO, out, j);
-    (void)w;
+    (void)kl_stdout_write(head, sizeof head - 1);
+    (void)kl_stdout_write(out, j);
     char tail = '\a';
-    w = write(STDOUT_FILENO, &tail, 1);
-    (void)w;
+    (void)kl_stdout_write(&tail, 1);
     free(out);
 }
 
@@ -286,16 +265,13 @@ int mouse_drag_event(void) {
 // LineEdit's own sequence handling.
 static int esc_is_lone(int ms) {
     if (g_in_i < g_in_n) return 0;
-    struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
-    int pr = poll(&p, 1, ms);
-    return pr == 0;
+    return kl_stdin_poll(ms) == 0;
 }
 
 // Short follow-up read for escape sequences; a lone Esc must not block.
 int key_timeout(unsigned char *c, int ms) {
     if (g_in_i < g_in_n) { *c = g_in[g_in_i++]; return 1; }
-    struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
-    int pr = poll(&p, 1, ms);
+    int pr = kl_stdin_poll(ms);
     if (pr <= 0) return pr;
     return read_key(c);
 }
@@ -307,15 +283,20 @@ static int refill_keys(void) {
         // Wait with a timeout so background tabs keep running and their
         // markers stay fresh while the prompt is idle.
         if (g_tui_idle) {
-            struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
-            int pr = poll(&p, 1, 200);
+            int pr = kl_stdin_poll(200);
             if (pr == 0) { g_tui_idle(); continue; }
-            if (pr < 0 && errno != EINTR) return -1;
+            if (pr == -2) {
+                if (g_intr) return -2;
+                if (g_winch) { g_winch = 0; if (g_cui) cui_resized(g_cui); }
+                continue;
+            }
+            if (pr < 0) return -1;
         }
-        ssize_t n = read(STDIN_FILENO, g_in, sizeof g_in);
+        int intr = 0;
+        long n = kl_stdin_read(g_in, sizeof g_in, &intr);
         if (n > 0) { g_in_i = 0; g_in_n = (size_t)n; return 1; }
         if (n == 0) return 0;
-        if (errno == EINTR) {
+        if (intr) {
             if (g_intr) return -2;
             if (g_winch) { g_winch = 0; if (g_cui) cui_resized(g_cui); }
             continue;
@@ -370,9 +351,8 @@ int read_key(unsigned char *c) {
                 }
                 break;
             }
-            struct pollfd pfd = { STDIN_FILENO, POLLIN, 0 };
-            if (poll(&pfd, 1, 10) <= 0) break;
-            ssize_t n = read(STDIN_FILENO, g_in + g_in_n, sizeof g_in - g_in_n);
+            if (kl_stdin_poll(10) <= 0) break;
+            long n = kl_stdin_read(g_in + g_in_n, sizeof g_in - g_in_n, NULL);
             if (n <= 0) break;
             g_in_n += (size_t)n;
         }
@@ -402,9 +382,10 @@ int read_key(unsigned char *c) {
             memmove(g_in, g_in + g_in_i, have);
             g_in_i = 0;
             g_in_n = have;
-            ssize_t n = read(STDIN_FILENO, g_in + g_in_n, sizeof g_in - g_in_n);
+            int intr = 0;
+            long n = kl_stdin_read(g_in + g_in_n, sizeof g_in - g_in_n, &intr);
             if (n > 0) { g_in_n += (size_t)n; return read_key(c); }
-            if (n < 0 && errno == EINTR && !g_intr) return read_key(c);
+            if (n < 0 && intr && !g_intr) return read_key(c);
         }
     }
     if (g_in[g_in_i] == 0x10) { g_in_i++; return KEY_CTRL_P; }
@@ -577,11 +558,9 @@ static int voice_stop_poll(void *ctx) {
     double now = now_ms();
     for (;;) {
         if (g_in_i >= g_in_n) {
-            struct pollfd p = { STDIN_FILENO, POLLIN, 0 };
-            int pr = poll(&p, 1, 0);
-            if (pr <= 0 || !(p.revents & POLLIN)) break;
+            if (kl_stdin_poll(0) <= 0) break;
             g_in_i = g_in_n = 0;
-            ssize_t n = read(STDIN_FILENO, g_in, sizeof g_in);
+            long n = kl_stdin_read(g_in, sizeof g_in, NULL);
             if (n <= 0) break;
             g_in_n = (size_t)n;
         }
