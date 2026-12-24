@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <fcntl.h>
 #endif
 
 static int fails;
@@ -516,6 +517,38 @@ int main(void) {
         char xerr[160] = "";
         check(kl_process_exec_replace(avbad, xerr, sizeof xerr) == -1 &&
               xerr[0], "exec replace reports a missing program");
+        char fdp[256];
+        snprintf(fdp, sizeof fdp, "/tmp/kepler-detach-fd-%ld.txt",
+                 (long)getpid());
+        int ffd = open(fdp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        char fbenv[64] = "";
+        if (ffd >= 0) snprintf(fbenv, sizeof fbenv, "KEPLER_TEST_FD=%d", ffd);
+        const char *envs[2] = { fbenv, NULL };
+        const char *avfd[] = { "/bin/sh", "-c",
+            "echo inherited-ok >&$KEPLER_TEST_FD", NULL };
+        KlSpawnSpec fs = { 0 };
+        fs.argv = avfd;
+        fs.env_set = envs;
+        fs.inherit_fd = ffd;
+        long fpid = 0;
+        char ferr[128] = "";
+        int frc = ffd >= 0 &&
+            kl_process_spawn_detached(&fs, &fpid, ferr, sizeof ferr) == 0;
+        if (ffd >= 0) close(ffd);
+        for (int i = 0; i < 100 && frc && kl_process_exists(fpid); i++) {
+            struct timespec ts = { 0, 10 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+        char fbuf[128] = "";
+        FILE *ff = fopen(fdp, "rb");
+        if (ff) {
+            size_t n = fread(fbuf, 1, sizeof fbuf - 1, ff);
+            fbuf[n] = 0;
+            fclose(ff);
+        }
+        check(frc && strstr(fbuf, "inherited-ok") != NULL,
+              "detached process keeps the requested descriptor open");
+        unlink(fdp);
     }
 #endif
 

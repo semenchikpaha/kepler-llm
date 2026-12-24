@@ -148,6 +148,7 @@ typedef struct {
     const char *const *env_unset;
     const char *log_path;
     int log_mode;   // POSIX log file mode; 0 defaults to 0644
+    int inherit_fd; // POSIX: extra descriptor kept open across exec, -1 none
 } KlSpawnSpec;
 
 int  kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,

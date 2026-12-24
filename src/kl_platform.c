@@ -2447,6 +2447,10 @@ int kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,
             dup2(logfd >= 0 ? logfd : devnull, STDOUT_FILENO);
         if (devnull != STDERR_FILENO)
             dup2(logfd >= 0 ? logfd : devnull, STDERR_FILENO);
+        if (spec->inherit_fd >= 0) {
+            int fl = fcntl(spec->inherit_fd, F_GETFD, 0);
+            if (fl >= 0) fcntl(spec->inherit_fd, F_SETFD, fl & ~FD_CLOEXEC);
+        }
         if (devnull > STDERR_FILENO) close(devnull);
         if (logfd > STDERR_FILENO) close(logfd);
         if (envp) environ = envp;

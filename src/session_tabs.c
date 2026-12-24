@@ -677,36 +677,34 @@ static char *chat_bin(void) {
 // Spawn the detached worker and hand it `lock_fd` (the per-journal lock the
 // caller acquired): the descriptor survives exec, so no window exists where
 // another process can steal the tab between the parent releasing it and the
-// worker starting. Returns 0 when the intermediate child forked the worker.
+// worker starting. Returns 0 when the worker was started.
 static int spawn_detached(const char *journal, int lock_fd) {
     char *bin = chat_bin();
     if (!bin) return -1;
-    pid_t pid = fork();
-    if (pid < 0) { free(bin); return -1; }
-    if (pid == 0) {
-        setsid();
-        pid_t g = fork();
-        if (g != 0) _exit(g < 0 ? 127 : 0);
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > 2) close(devnull);
-        }
-        if (lock_fd >= 0) {
-            fcntl(lock_fd, F_SETFD, 0);   // keep it open across exec
-            char fb[16];
-            snprintf(fb, sizeof fb, "%d", lock_fd);
-            setenv("KEPLER_SESSION_LOCK_FD", fb, 1);
-        }
-        execl(bin, bin, "--session-worker", journal, (char *)NULL);
-        _exit(127);
+    const char *argv[5];
+    int n = 0;
+    argv[n++] = bin;
+    argv[n++] = "--session-worker";
+    argv[n++] = journal;
+    argv[n] = NULL;
+    const char *env_set[2] = { NULL, NULL };
+    char fbv[32] = "";
+    if (lock_fd >= 0) {
+        snprintf(fbv, sizeof fbv, "KEPLER_SESSION_LOCK_FD=%d", lock_fd);
+        env_set[0] = fbv;
     }
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    KlSpawnSpec spec = { 0 };
+    spec.argv = argv;
+    spec.env_set = lock_fd >= 0 ? env_set : NULL;
+    spec.inherit_fd = lock_fd;
+    long dpid = 0;
+    char derr[128] = "";
+    int rc = kl_process_spawn_detached(&spec, &dpid, derr, sizeof derr);
+    if (rc != 0)
+        fprintf(stderr, "session worker: %s\n",
+                derr[0] ? derr : "cannot start");
     free(bin);
-    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+    return rc;
 }
 
 int session_runtime_spawn(const char *journal) {
