@@ -8,6 +8,7 @@
 #include "runtime.h"
 #include "gpu.h"
 #include "kl_queue.h"
+#include "kl_platform.h"
 #include "clocksub.h"
 
 #include <stdarg.h>
@@ -183,7 +184,7 @@ static kl_status model_load_impl(const char *path, const kl_model_opts *opt,
                                  kl_model **out, kl_error *err) {
     if (!path || !out) return fail(err, KL_EINVAL, "path and out are required");
     *out = NULL;
-    if (access(path, R_OK) != 0)
+    if (!kl_file_readable(path))
         return fail(err, KL_ENOENT, "cannot open %s", path);
     kl_model_opts def;
     model_opts_copy(&def, opt);
