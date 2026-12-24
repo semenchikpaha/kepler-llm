@@ -95,6 +95,26 @@ int  kl_file_regular_nofollow(const char *path);
 // Size in bytes and modification time (Unix seconds) of an existing file.
 int  kl_file_size(const char *path, unsigned long long *out);
 int  kl_file_mtime(const char *path, long long *out);
+
+// File metadata without leaking struct stat/off_t. Following the final symlink
+// and no-follow variants are reported separately. Returns 0 if the path exists
+// (stat succeeds), -1 otherwise.
+typedef struct {
+    unsigned long long size;
+    long long mtime_sec;
+    long long mtime_nsec;
+    int regular;
+    int regular_nofollow;
+    int directory;
+    int directory_nofollow;
+} KlFileInfo;
+int  kl_file_info(const char *path, KlFileInfo *out);
+
+// Read a whole regular file into a NUL-terminated heap buffer (rejects files
+// larger than max bytes). With nofollow, a final symlink is rejected. Returns
+// 0 and sets *out/*len, or -1 with a reason in err. Free *out with free().
+int  kl_file_read_all(const char *path, size_t max, int nofollow,
+                      char **out, size_t *len, char *err, size_t cap);
 int  kl_file_remove(const char *path, char *err, size_t cap);
 // Rename/replace `from` with `to` on the same filesystem. Returns 0 or -1.
 int  kl_file_rename(const char *from, const char *to);

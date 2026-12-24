@@ -140,6 +140,23 @@ int main(void) {
                   kl_write_file_atomic_bytes("", "x", 1, 0600, aerr,
                                              sizeof aerr) == -1 && aerr[0],
                   "atomic byte write creates and replaces files");
+            KlFileInfo fi;
+            char *rd = NULL;
+            size_t rlen = 0;
+            char rerr[128] = "";
+            check(kl_file_info(fpath, &fi) == 0 && fi.size == 2 &&
+                  fi.regular && fi.regular_nofollow &&
+                  !fi.directory && !fi.directory_nofollow &&
+                  fi.mtime_sec > 0 &&
+                  kl_file_read_all(fpath, 16, 1, &rd, &rlen, rerr,
+                                   sizeof rerr) == 0 &&
+                  rlen == 2 && rd && !memcmp(rd, "hi", 2) &&
+                  kl_file_read_all(fpath, 1, 0, &rd, &rlen, rerr,
+                                   sizeof rerr) == -1 &&
+                  kl_file_read_all("/", 16, 0, &rd, &rlen, rerr,
+                                   sizeof rerr) == -1,
+                  "file info and whole-file read report metadata and limits");
+            free(rd);
             char tpath[768] = "", terr[128] = "";
             int trc = kl_temp_file_create("kepler-test", ".tmp", tpath,
                                           sizeof tpath, terr, sizeof terr);

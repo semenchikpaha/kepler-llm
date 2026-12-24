@@ -967,6 +967,155 @@ int kl_file_size(const char *path, unsigned long long *out) {
 #endif
 }
 
+int kl_file_info(const char *path, KlFileInfo *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof *out);
+    if (!path || !*path) return -1;
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return -1;
+    out->size = ((unsigned long long)d.nFileSizeHigh << 32) | d.nFileSizeLow;
+    ULONGLONG ft = ((ULONGLONG)d.ftLastWriteTime.dwHighDateTime << 32) |
+                   d.ftLastWriteTime.dwLowDateTime;
+    long long total_sec = (long long)(ft / 10000000ULL) - 11644473600LL;
+    out->mtime_sec = total_sec;
+    out->mtime_nsec = (long long)(ft % 10000000ULL) * 100LL;
+    int is_dir = (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    int is_link = (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    out->regular = !is_dir;
+    out->regular_nofollow = !is_dir && !is_link;
+    out->directory = is_dir;
+    out->directory_nofollow = is_dir && !is_link;
+    return 0;
+#else
+    struct stat st, lst;
+    if (stat(path, &st) != 0) return -1;
+    if (lstat(path, &lst) != 0) lst = st;
+    out->size = (unsigned long long)st.st_size;
+    out->mtime_sec = (long long)st.st_mtime;
+#if defined(__APPLE__)
+    out->mtime_nsec = (long long)st.st_mtimespec.tv_nsec;
+#else
+    out->mtime_nsec = (long long)st.st_mtim.tv_nsec;
+#endif
+    out->regular = S_ISREG(st.st_mode);
+    out->regular_nofollow = S_ISREG(lst.st_mode);
+    out->directory = S_ISDIR(st.st_mode);
+    out->directory_nofollow = S_ISDIR(lst.st_mode);
+    return 0;
+#endif
+}
+
+int kl_file_read_all(const char *path, size_t max, int nofollow,
+                     char **out, size_t *len, char *err, size_t cap) {
+    if (out) *out = NULL;
+    if (len) *len = 0;
+    if (err && cap) err[0] = 0;
+    if (!path || !*path || !out || !len) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid read argument");
+        return -1;
+    }
+#if defined(_WIN32)
+    if (nofollow) {
+        DWORD a = GetFileAttributesA(path);
+        if (a == INVALID_FILE_ATTRIBUTES ||
+            (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+            if (err && cap) snprintf(err, cap, "%s", "not a regular file");
+            return -1;
+        }
+    }
+    unsigned long long sz = 0;
+    if (kl_file_size(path, &sz) != 0) {
+        if (err && cap) snprintf(err, cap, "stat %s: %s", path, strerror(errno));
+        return -1;
+    }
+    if (sz > max || sz > (unsigned long long)SIZE_MAX - 1) {
+        if (err && cap) snprintf(err, cap, "%s", "file too large");
+        return -1;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (err && cap) snprintf(err, cap, "open %s: %s", path, strerror(errno));
+        return -1;
+    }
+    size_t want = (size_t)sz;
+    char *buf = malloc(want + 1);
+    if (!buf) {
+        fclose(f);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    size_t got = fread(buf, 1, want, f);
+    int bad = got != want || ferror(f);
+    fclose(f);
+    if (bad) {
+        free(buf);
+        if (err && cap) snprintf(err, cap, "%s", "short read");
+        return -1;
+    }
+    buf[want] = 0;
+    *out = buf;
+    *len = want;
+    return 0;
+#else
+    int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    if (nofollow) flags |= O_NOFOLLOW;
+#else
+    (void)nofollow;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) {
+        if (err && cap) snprintf(err, cap, "open %s: %s", path, strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        if (err && cap) snprintf(err, cap, "stat %s: %s", path, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        if (err && cap) snprintf(err, cap, "%s", "not a regular file");
+        close(fd);
+        return -1;
+    }
+    if (st.st_size < 0 || (unsigned long long)st.st_size > max ||
+        (unsigned long long)st.st_size > (unsigned long long)SIZE_MAX - 1) {
+        if (err && cap) snprintf(err, cap, "%s", "file too large");
+        close(fd);
+        return -1;
+    }
+    size_t size = (size_t)st.st_size;
+    char *buf = malloc(size + 1);
+    if (!buf) {
+        close(fd);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
+    size_t got = 0;
+    while (got < size) {
+        ssize_t r = read(fd, buf + got, size - got);
+        if (r > 0) got += (size_t)r;
+        else if (r < 0 && errno == EINTR) continue;
+        else break;
+    }
+    close(fd);
+    if (got != size) {
+        free(buf);
+        if (err && cap) snprintf(err, cap, "%s", "short read");
+        return -1;
+    }
+    buf[size] = 0;
+    *out = buf;
+    *len = size;
+    return 0;
+#endif
+}
+
 int kl_file_mtime(const char *path, long long *out) {
     if (out) *out = 0;
     if (!path || !*path || !out) return -1;
