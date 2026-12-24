@@ -47,7 +47,8 @@ void model_root_dir(const char *path, char *out, size_t cap);
 const char *model_side_path(const char *model, const char *name,
                             char *out, size_t cap);
 
-// Find an installed model directory of `kind` under $HOME/.local/share/kepler/<kind>.
+// Find an installed model directory of `kind` under the platform data dir for
+// "kepler" (~/.local/share/kepler/<kind>, or %LOCALAPPDATA%\kepler\<kind>).
 // `preferred` is a NULL-terminated list of historical subdirectory names (for
 // example "ru_vits", "mms_rus"); each is tried in order and may be a legacy
 // install without kepler.json when `default_graph` exists inside it. Other

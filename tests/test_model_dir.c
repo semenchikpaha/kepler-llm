@@ -123,11 +123,17 @@ int main(void) {
     // selected only by a matching kepler.json with an existing graph.
     char *home = test_mkdtemp("kepler-model-home");
     if (!home) { printf("FAIL temp home\n"); free(root); return 1; }
-    char *old_home = getenv("HOME");
-    char *saved_home = old_home ? strdup(old_home) : NULL;
-    kl_env_set("HOME", home);
-    char base[1024], d1[1024], d2[1024], d3[1024];
-    snprintf(base, sizeof base, "%s/.local/share/kepler/tts", home);
+    const char *data_env = test_data_env_var();
+    char *old_data = getenv(data_env);
+    char *saved_data = old_data ? strdup(old_data) : NULL;
+    char data[1024], base[1024], d1[1024], d2[1024], d3[1024];
+    if (test_set_data_root(home, data, sizeof data) != 0) {
+        printf("FAIL data root override\n");
+        free(root);
+        free(home);
+        return 1;
+    }
+    snprintf(base, sizeof base, "%s/tts", data);
     mkdirs(base);
     const char *pref[] = { "ru_vits", "mms_rus", NULL };
     check(model_find_installed("tts", pref, "graph", "model.onnx", out, sizeof out) == 0 &&
@@ -153,7 +159,7 @@ int main(void) {
           !strcmp(out, d3), "discovery: manifest-declared model outside preferred names");
 
     // Other directories are skipped unless kind/family/graph all resolve.
-    snprintf(base, sizeof base, "%s/.local/share/kepler/asr", home);
+    snprintf(base, sizeof base, "%s/asr", data);
     mkdirs(base);
     struct { const char *name, *json, *file; } cases[] = {
         { "0badkind", "{\"kind\":\"tts\",\"family\":\"gigaam\"}\n", "v4_ctc.int8.onnx" },
@@ -176,7 +182,7 @@ int main(void) {
           !strcmp(out, want), "discovery: mismatch/broken/missing-graph skipped, lexical pick");
 
     // A kind directory that is itself the model wins over its children.
-    snprintf(base, sizeof base, "%s/.local/share/kepler/vision", home);
+    snprintf(base, sizeof base, "%s/vision", data);
     mkdirs(base);
     snprintf(p, sizeof p, "%s/kepler.json", base);
     write_file(p, "{\"kind\":\"vision\",\"family\":\"qwen3vl\"}\n");
@@ -186,8 +192,8 @@ int main(void) {
     check(model_find_installed("vision", NULL, "mmproj", "mmproj.gguf", out, sizeof out) == 1 &&
           !strcmp(out, base), "discovery: kind directory itself can be the model");
 
-    if (saved_home) { kl_env_set("HOME", saved_home); free(saved_home); }
-    else kl_env_set("HOME", NULL);
+    if (saved_data) { kl_env_set(data_env, saved_data); free(saved_data); }
+    else kl_env_set(data_env, NULL);
 
     if (test_rmtree(root)) { /* best effort */ }
     if (test_rmtree(home)) { /* best effort */ }

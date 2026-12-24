@@ -111,12 +111,16 @@ int main(void) {
     // directory outside historical names is found, a broken one is skipped.
     char *home = test_mkdtemp("kepler-pipelines-home");
     if (!home) { printf("FAIL temp home\n"); return 1; }
-    char *old_home = getenv("HOME");
-    char *saved = old_home ? strdup(old_home) : NULL;
-    kl_env_set("HOME", home);
-
-    char base[1024], d[1024], p[1024], out[1024];
-    snprintf(base, sizeof base, "%s/.local/share/kepler/vision", home);
+    const char *data_env = test_data_env_var();
+    char *old_data = getenv(data_env);
+    char *saved = old_data ? strdup(old_data) : NULL;
+    char data[1024], base[1024], d[1024], p[1024], out[1024];
+    if (test_set_data_root(home, data, sizeof data) != 0) {
+        printf("FAIL data root override\n");
+        free(home);
+        return 1;
+    }
+    snprintf(base, sizeof base, "%s/vision", data);
     mkdirs(base);
     snprintf(d, sizeof d, "%s/custom", base);
     mkdirs(d);
@@ -132,8 +136,8 @@ int main(void) {
     check(kllm_pipeline_find_installed(NULL, out, sizeof out) == 0 &&
           out[0] == 0, "discovery: NULL record finds nothing");
 
-    if (saved) { kl_env_set("HOME", saved); free(saved); }
-    else kl_env_set("HOME", NULL);
+    if (saved) { kl_env_set(data_env, saved); free(saved); }
+    else kl_env_set(data_env, NULL);
 
     if (test_rmtree(home)) { /* best effort */ }
     free(home);

@@ -18,9 +18,10 @@ void          vision_free(VisionEngine *v);
 const char   *vision_error(void);
 
 // Default projector when no path is given on the command line:
-// $KEPLER_VISION_MMPROJ, else the installed model directory under
-// $HOME/.local/share/kepler/vision discovered through its kepler.json (which
-// names the mmproj file, so pass the result to vision_load as usual). NULL
+// $KEPLER_VISION_MMPROJ, else the installed model directory under the
+// platform data dir (<data>/kepler/vision) discovered through its kepler.json
+// (which names the mmproj file, so pass the result to vision_load as usual).
+// NULL
 // when neither exists. The returned pointer is owned by the library.
 const char   *vision_default_mmproj(void);
 

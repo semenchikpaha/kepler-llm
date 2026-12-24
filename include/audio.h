@@ -24,8 +24,9 @@ void          audio_free(AudioEngine *a);
 const char   *audio_last_error(void);
 
 // Default projector when no path is given: $KEPLER_AUDIO_MMPROJ, else the
-// installed model directory under $HOME/.local/share/kepler/audio discovered
-// through its kepler.json (which names the mmproj file). NULL when absent.
+// installed model directory under the platform data dir (<data>/kepler/audio)
+// discovered through its kepler.json (which names the mmproj file). NULL when
+// absent.
 const char   *audio_default_mmproj(void);
 
 // Read only the metadata of a mmproj file or audio model directory. Returns

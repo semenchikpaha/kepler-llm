@@ -25,6 +25,26 @@ static inline char *test_mkdtemp(const char *tag) {
     return out;
 }
 
+// Environment variable that redirects the per-user data root used by
+// kl_platform_app_dir(KLLM_APPDIR_DATA, ...). POSIX uses XDG_DATA_HOME;
+// Windows uses LOCALAPPDATA.
+static inline const char *test_data_env_var(void) {
+#if defined(_WIN32)
+    return "LOCALAPPDATA";
+#else
+    return "XDG_DATA_HOME";
+#endif
+}
+
+// Point the platform data directory at a sandbox root and copy the resolved
+// kepler app dir into kepler_dir. Tests build fixtures from that returned path
+// so separators and platform-specific layouts stay in one place.
+static inline int test_set_data_root(const char *root, char *kepler_dir,
+                                     size_t cap) {
+    if (kl_env_set(test_data_env_var(), root) != 0) return -1;
+    return kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", kepler_dir, cap);
+}
+
 // Best-effort recursive removal through the platform seam (no shell).
 static inline int test_rmtree(const char *path) {
     char err[128];

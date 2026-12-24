@@ -144,13 +144,13 @@ int model_find_installed(const char *kind, const char *const *preferred,
                          char *out, size_t cap) {
     if (!kind || !*kind || !out || cap == 0) return 0;
     out[0] = 0;
-    char home[4096];
-    if (kl_platform_home_dir(home, sizeof home) != 0) return 0;
+    char root[4096];
+    if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", root, sizeof root) != 0)
+        return 0;
     const char *dg = default_graph ? default_graph : "model.onnx";
     const char *fk = file_key ? file_key : "graph";
-    char base[1024];
-    if (snprintf(base, sizeof base, "%s/.local/share/kepler/%s", home, kind) >=
-        (int)sizeof base)
+    char base[2048];
+    if (snprintf(base, sizeof base, "%s/%s", root, kind) >= (int)sizeof base)
         return 0;
     if (!model_is_dir(base)) return 0;
 

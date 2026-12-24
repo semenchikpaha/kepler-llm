@@ -163,32 +163,34 @@ static void manifest_checks(void) {
 
     char *home = test_mkdtemp("kepler-audio-home");
     if (home) {
-        char *old_home = getenv("HOME");
-        char *saved = old_home ? strdup(old_home) : NULL;
-        kl_env_set("HOME", home);
-        kl_env_set("KEPLER_AUDIO_MMPROJ", NULL);
-        check(audio_default_mmproj() == NULL, "no installed audio -> no default");
-        char vd[512], vp[512], want[512];
-        snprintf(vd, sizeof vd, "%s/.local/share/kepler/audio/custom", home);
-        mkdirs(vd);
-        snprintf(vp, sizeof vp, "%s/kepler.json", vd);
-        write_file(vp, "{\"kind\":\"audio\",\"family\":\"gemma4a\","
-                       "\"mmproj\":\"proj.gguf\"}\n");
-        check(audio_default_mmproj() == NULL,
-              "installed manifest with missing mmproj is skipped");
-        snprintf(vp, sizeof vp, "%s/proj.gguf", vd);
-        write_file(vp, "not a gguf");
-        snprintf(want, sizeof want, "%s", vd);
-        const char *def = audio_default_mmproj();
-        check(def && !strcmp(def, want),
-              "installed audio directory is discovered by default");
-        kl_env_set("KEPLER_AUDIO_MMPROJ", "/explicit/proj.gguf");
-        def = audio_default_mmproj();
-        check(def && !strcmp(def, "/explicit/proj.gguf"),
-              "KEPLER_AUDIO_MMPROJ overrides installed discovery");
-        kl_env_set("KEPLER_AUDIO_MMPROJ", NULL);
-        if (saved) { kl_env_set("HOME", saved); free(saved); }
-        else kl_env_set("HOME", NULL);
+        const char *env_name = test_data_env_var();
+        char *old_env = getenv(env_name);
+        char *saved = old_env ? strdup(old_env) : NULL;
+        char data[1024], vd[1200], vp[1200], want[1200];
+        if (test_set_data_root(home, data, sizeof data) == 0) {
+            kl_env_set("KEPLER_AUDIO_MMPROJ", NULL);
+            check(audio_default_mmproj() == NULL, "no installed audio -> no default");
+            snprintf(vd, sizeof vd, "%s/audio/custom", data);
+            mkdirs(vd);
+            snprintf(vp, sizeof vp, "%s/kepler.json", vd);
+            write_file(vp, "{\"kind\":\"audio\",\"family\":\"gemma4a\","
+                           "\"mmproj\":\"proj.gguf\"}\n");
+            check(audio_default_mmproj() == NULL,
+                  "installed manifest with missing mmproj is skipped");
+            snprintf(vp, sizeof vp, "%s/proj.gguf", vd);
+            write_file(vp, "not a gguf");
+            snprintf(want, sizeof want, "%s", vd);
+            const char *def = audio_default_mmproj();
+            check(def && !strcmp(def, want),
+                  "installed audio directory is discovered by default");
+            kl_env_set("KEPLER_AUDIO_MMPROJ", "/explicit/proj.gguf");
+            def = audio_default_mmproj();
+            check(def && !strcmp(def, "/explicit/proj.gguf"),
+                  "KEPLER_AUDIO_MMPROJ overrides installed discovery");
+            kl_env_set("KEPLER_AUDIO_MMPROJ", NULL);
+        }
+        if (saved) { kl_env_set(env_name, saved); free(saved); }
+        else kl_env_set(env_name, NULL);
         if (test_rmtree(home)) { /* best effort */ }
         free(home);
     }
