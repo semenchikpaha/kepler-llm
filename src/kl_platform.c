@@ -498,7 +498,9 @@ void kl_file_unlock(void *lock) {
     CloseHandle((HANDLE)lock);
 #else
     int *tok = lock;
-    flock(*tok, LOCK_UN);
+    // Closing the descriptor releases the flock when this is the last
+    // reference to the open file description. Do not call LOCK_UN: a detached
+    // worker may have inherited the same descriptor and must keep the lock.
     close(*tok);
     free(tok);
 #endif
