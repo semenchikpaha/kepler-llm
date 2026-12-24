@@ -147,7 +147,7 @@ static int cloud_request_json(const char *base, const char *key,
                    &h, &status, err, errcap))
         return -1;
     int rc = rm_read_body_all(&h, resp, rn);
-    close(h.fd);
+    kl_socket_close(h.fd);
     if (rc) snprintf(err, errcap, "read failed");
     return rc;
 }
@@ -535,7 +535,7 @@ int rm_cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
         if (stream_err || aborted || final) break;
         if (rm_interrupt && *rm_interrupt) { aborted = 1; break; }
     }
-    close(h.fd);
+    kl_socket_close(h.fd);
     kl_buf_free(&sse);
 
     if (stream_err) {

@@ -6,16 +6,11 @@
 #include "kl_json.h"
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
 #include "remote_internal.h"
 
 volatile sig_atomic_t *rm_interrupt;
@@ -24,7 +19,7 @@ void remote_set_interrupt(volatile sig_atomic_t *flag) { rm_interrupt = flag; }
 
 // ---- HTTP -----------------------------------------------------------------
 
-static int wait_fd(int fd, short ev, long long deadline) {
+static int wait_fd(KlSocket fd, unsigned ev, long long deadline) {
     for (;;) {
         // Ctrl+C / Esc / spoken stop sets the shared interrupt flag while the
         // HTTP read may be blocked for a long prefill. Wake up regularly and
@@ -32,21 +27,20 @@ static int wait_fd(int fd, short ev, long long deadline) {
         if (rm_interrupt && *rm_interrupt) return -1;
         long long left = deadline - kllm_mono_ms();
         if (left <= 0) return -1;
-        struct pollfd p = { fd, ev, 0 };
+        KlSocketPoll p = { fd, ev, 0 };
         int step = left > 200 ? 200 : (int)left;
-        int r = poll(&p, 1, step);
-        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        int r = kl_socket_poll(&p, 1, step, NULL, 0);
+        if (r < 0) return -1;
         if (r == 0) continue;
         return 0;
     }
 }
 
-static int send_all_fd(int fd, const char *p, size_t n, long long deadline) {
+static int send_all_fd(KlSocket fd, const char *p, size_t n, long long deadline) {
     while (n) {
-        if (wait_fd(fd, POLLOUT, deadline)) return -1;
-        ssize_t r = send(fd, p, n, MSG_NOSIGNAL);
-        if (r < 0) { if (errno == EINTR) continue; return -1; }
-        if (r == 0) return -1;
+        if (wait_fd(fd, KL_SOCKET_POLL_WRITE, deadline)) return -1;
+        long r = kl_socket_write(fd, p, n, NULL, 0);
+        if (r <= 0) return -1;
         p += r;
         n -= (size_t)r;
     }
@@ -67,9 +61,10 @@ static int read_line_h(Hr *h, char *buf, size_t cap) {
         if (h->pend_n == 0) {
             // Idle time is measured from this call, not from the last recv:
             // a caller may sit on already-buffered bytes for a while.
-            if (wait_fd(h->fd, POLLIN, kllm_mono_ms() + h->idle_ms)) return -1;
-            ssize_t r = recv(h->fd, h->pend, sizeof h->pend, 0);
-            if (r < 0) { if (errno == EINTR) continue; return -1; }
+            if (wait_fd(h->fd, KL_SOCKET_POLL_READ,
+                        kllm_mono_ms() + h->idle_ms)) return -1;
+            long r = kl_socket_read(h->fd, h->pend, sizeof h->pend, NULL, 0);
+            if (r < 0) return -1;
             if (r == 0) {
                 // Clean EOF without a final newline: the bytes so far form the
                 // last line.
@@ -153,25 +148,18 @@ int rm_parse_base_url(const char *url, char *host, size_t hcap,
 }
 
 static int connect_fd(const char *host, const char *port, long long deadline) {
-    struct addrinfo hints = {0}, *ai = NULL;
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, port, &hints, &ai)) return -1;
-    int fd = -1;
-    for (struct addrinfo *a = ai; a; a = a->ai_next) {
-        fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-        if (fd < 0) continue;
-        // A refused connect fails immediately; a filtered port must not stall
-        // discovery or a start for minutes.
-        long long left = deadline - kllm_mono_ms();
-        int cto = left > 0 && left < 2000 ? (int)left : 2000;
-        struct timeval tv = { cto / 1000, (cto % 1000) * 1000 };
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-        if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) break;
-        close(fd);
-        fd = -1;
-    }
-    freeaddrinfo(ai);
+    char *end = NULL;
+    long pv = strtol(port, &end, 10);
+    if (!port || end == port || *end || pv <= 0 || pv > 65535) return -1;
+    // A refused connect fails immediately; a filtered port must not stall
+    // discovery or a start for minutes.
+    long long left = deadline - kllm_mono_ms();
+    if (left <= 0) return -1;
+    int cto = left < 2000 ? (int)left : 2000;
+    KlSocket fd = KL_SOCKET_INVALID;
+    char err[160] = "";
+    if (kl_socket_tcp_connect(&fd, host, (int)pv, cto, err, sizeof err) != 0)
+        return -1;
     return fd;
 }
 
@@ -197,7 +185,7 @@ static int http_send(Hr *h, const char *method, const char *host, const char *po
     int rc = send_all_fd(h->fd, req.p, req.n, h->deadline);
     kl_buf_free(&req);
     if (rc) return -1;
-    if (!strcmp(method, "GET")) shutdown(h->fd, SHUT_WR);
+    if (!strcmp(method, "GET")) kl_socket_shutdown_write(h->fd);
     return 0;
 }
 
@@ -205,20 +193,20 @@ int rm_http_start(const char *host, const char *port, const char *method,
                       const char *path, const char *headers, const char *body, size_t blen,
                       int timeout_ms, Hr *h, int *status, char *err, size_t errcap) {
     memset(h, 0, sizeof *h);
-    h->fd = -1;
+    h->fd = KL_SOCKET_INVALID;
     h->deadline = kllm_mono_ms() + timeout_ms;
     // Headers can arrive only after a long prompt evaluation, so the first
     // read gets the full timeout; the body then uses a short idle cap.
     h->idle_ms = timeout_ms;
     h->last_ms = kllm_mono_ms();
     h->fd = connect_fd(host, port, h->deadline);
-    if (h->fd < 0) {
+    if (h->fd == KL_SOCKET_INVALID) {
         snprintf(err, errcap, "cannot connect to %s:%s", host, port);
         return -1;
     }
     if (http_send(h, method, host, port, path, headers, body, blen)) {
         snprintf(err, errcap, "write failed");
-        close(h->fd); h->fd = -1; return -1;
+        kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID; return -1;
     }
 
     char line[1024];
@@ -231,10 +219,10 @@ int rm_http_start(const char *host, const char *port, const char *method,
         if (got > 0) break;                 // a status line, even an odd one
         if (t + 1 >= tries) {
             snprintf(err, errcap, "no response");
-            close(h->fd); h->fd = -1; return -1;
+            kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID; return -1;
         }
-        close(h->fd);
-        if ((h->fd = connect_fd(host, port, h->deadline)) < 0) {
+        kl_socket_close(h->fd);
+        if ((h->fd = connect_fd(host, port, h->deadline)) == KL_SOCKET_INVALID) {
             snprintf(err, errcap, "cannot reconnect to %s:%s", host, port);
             return -1;
         }
@@ -242,20 +230,20 @@ int rm_http_start(const char *host, const char *port, const char *method,
         h->done = 0;
         if (http_send(h, "GET", host, port, path, headers, NULL, 0)) {
             snprintf(err, errcap, "write failed");
-            close(h->fd); h->fd = -1; return -1;
+            kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID; return -1;
         }
     }
     int st = 0;
     if (sscanf(line, "HTTP/%*s %d", &st) != 1) {
         snprintf(err, errcap, "bad status line");
-        close(h->fd); h->fd = -1; return -1;
+        kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID; return -1;
     }
     *status = st;
     h->left = -1;
     for (;;) {
         if (read_line_h(h, line, sizeof line) < 0) {
             snprintf(err, errcap, "bad response headers");
-            close(h->fd); h->fd = -1; return -1;
+            kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID; return -1;
         }
         if (!*line) break;
         if (!strncasecmp(line, "Content-Length:", 15)) h->left = atoll(line + 15);
@@ -272,7 +260,7 @@ int rm_http_start(const char *host, const char *port, const char *method,
             kl_buf_add(&e, tmp, (size_t)n);
         snprintf(err, errcap, "HTTP %d: %.300s", st, e.p ? e.p : "");
         kl_buf_free(&e);
-        close(h->fd); h->fd = -1; return -1;
+        kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID; return -1;
     }
     return 0;
 }
@@ -291,10 +279,10 @@ static int take_bytes(Hr *h, char *out, size_t n) {
             n -= take;
             continue;
         }
-        if (wait_fd(h->fd, POLLIN, h->last_ms + h->idle_ms)) return -1;
-        ssize_t r = recv(h->fd, out, n, 0);
-        if (r < 0) { if (errno == EINTR) continue; return -1; }
-        if (r == 0) return -1;
+        if (wait_fd(h->fd, KL_SOCKET_POLL_READ,
+                    h->last_ms + h->idle_ms)) return -1;
+        long r = kl_socket_read(h->fd, out, n, NULL, 0);
+        if (r <= 0) return -1;
         h->last_ms = kllm_mono_ms();
         out += r;
         n -= (size_t)r;
@@ -316,20 +304,15 @@ int rm_body_read(Hr *h, char *buf, size_t cap) {
             if (h->left > 0) h->left -= (long long)take;
             return (int)take;
         }
-        for (;;) {
-            if (wait_fd(h->fd, POLLIN, h->last_ms + h->idle_ms)) return -1;
-            size_t want = cap;
-            if (h->left > 0 && (long long)want > h->left) want = (size_t)h->left;
-            ssize_t r = recv(h->fd, buf, want, 0);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                return -1;
-            }
-            if (r == 0) { h->done = 1; return 0; }
-            if (h->left > 0) h->left -= r;
-            return (int)r;
-        }
+        if (wait_fd(h->fd, KL_SOCKET_POLL_READ,
+                    h->last_ms + h->idle_ms)) return -1;
+        size_t want = cap;
+        if (h->left > 0 && (long long)want > h->left) want = (size_t)h->left;
+        long r = kl_socket_read(h->fd, buf, want, NULL, 0);
+        if (r < 0) return -1;
+        if (r == 0) { h->done = 1; return 0; }
+        if (h->left > 0) h->left -= r;
+        return (int)r;
     }
     // Chunked framing: size line, data, CRLF. The size line is read first;
     // the CRLF is consumed as exactly two bytes so a buffered "\r\n\r\n"
@@ -362,19 +345,12 @@ int rm_body_read(Hr *h, char *buf, size_t cap) {
         memmove(h->pend, h->pend + take, h->pend_n - take);
         h->pend_n -= take;
     } else {
-        for (;;) {
-            if (wait_fd(h->fd, POLLIN, h->last_ms + h->idle_ms)) return -1;
-            ssize_t r = recv(h->fd, buf, want, 0);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                return -1;
-            }
-            if (r == 0) return -1;
-            h->last_ms = kllm_mono_ms();
-            take = (size_t)r;
-            break;
-        }
+        if (wait_fd(h->fd, KL_SOCKET_POLL_READ,
+                    h->last_ms + h->idle_ms)) return -1;
+        long r = kl_socket_read(h->fd, buf, want, NULL, 0);
+        if (r <= 0) return -1;
+        h->last_ms = kllm_mono_ms();
+        take = (size_t)r;
     }
     h->chunk_left -= (long long)take;
     if (h->chunk_left == 0) {
@@ -418,7 +394,7 @@ static int http_json(const char *url, const char *method, const char *path,
                    &h, &status, err, errcap))
         return -1;
     int rc = rm_read_body_all(&h, resp, rn);
-    close(h.fd);
+    kl_socket_close(h.fd);
     if (rc) snprintf(err, errcap, "read failed");
     return rc;
 }
@@ -453,7 +429,7 @@ int remote_tokenize(Remote *r, const char *text, int **ids_out, int *n_out) {
     char *resp = NULL;
     size_t rn = 0;
     int rc = rm_read_body_all(&h, &resp, &rn);
-    close(h.fd);
+    kl_socket_close(h.fd);
     if (rc) return -1;
     KlJsonCur root = { resp, resp + rn };
     KlJsonCur v, e;
@@ -810,7 +786,7 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
         if (aborted || final) break;
         if (rm_interrupt && *rm_interrupt) { aborted = 1; break; }
     }
-    close(h.fd);
+    kl_socket_close(h.fd);
     kl_buf_free(&sse);
 
     if (out.n == 0 && !final && !aborted) {
@@ -879,7 +855,7 @@ int remote_snapshot_save(Remote *r, const char *path, int *tokens,
     char *resp = NULL;
     size_t rn = 0;
     int rc = rm_read_body_all(&h, &resp, &rn);
-    close(h.fd);
+    kl_socket_close(h.fd);
     if (rc) {
         free(resp);
         snprintf(err, errcap, "snapshot save: read failed");
@@ -924,7 +900,7 @@ int remote_snapshot_load(Remote *r, const char *path, const int *ids, int nids,
     char *resp = NULL;
     size_t rn = 0;
     rc = rm_read_body_all(&h, &resp, &rn);
-    close(h.fd);
+    kl_socket_close(h.fd);
     if (rc) {
         free(resp);
         snprintf(err, errcap, "snapshot load: read failed");

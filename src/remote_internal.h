@@ -3,6 +3,7 @@
 #ifndef KLLM_REMOTE_INTERNAL_H
 #define KLLM_REMOTE_INTERNAL_H
 #include "remote.h"
+#include "kl_platform.h"
 #include "kl_util.h"
 #include "kl_json.h"
 #include <signal.h>
@@ -37,7 +38,7 @@ struct Remote {
 };
 
 typedef struct {
-    int fd;
+    KlSocket fd;
     int chunked;
     long long left;        // content-length remaining, -1 = until EOF
     long long chunk_left;
