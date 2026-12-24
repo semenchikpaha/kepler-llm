@@ -1591,10 +1591,6 @@ static int tool_read_file(const char *args, char **out) {
     return 0;
 }
 
-static int name_cmp(const void *a, const void *b) {
-    return strcmp(*(char *const *)a, *(char *const *)b);
-}
-
 static int tool_list_dir(const char *args, char **out) {
     char raw[PATH_MAX] = ".", path[PATH_MAX];
     agent_arg_str(args, "path", raw, sizeof raw);

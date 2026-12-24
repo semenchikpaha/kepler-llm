@@ -665,8 +665,8 @@ static int event_read_line(const char *path, char *out, size_t cap) {
     if (memchr(buf, 0, len)) { free(buf); return -1; }
     while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
         buf[--len] = 0;
-    if (strlen(buf) >= cap) { free(buf); return -1; }
-    strcpy(out, buf);
+    if (len >= (size_t)cap) { free(buf); return -1; }
+    memcpy(out, buf, len + 1);
     free(buf);
     return 0;
 }

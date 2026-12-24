@@ -892,9 +892,9 @@ static int hypr_windows(WinEntry **out, int *count) {
 static void parse_wm_class(const char *cls, char *out, size_t cap) {
     out[0] = 0;
     if (!cls) return;
-    char *q = strrchr(cls, '"');
+    const char *q = strrchr(cls, '"');
     if (q && q > cls) {
-        char *p = q - 1;
+        const char *p = q - 1;
         while (p > cls && *p != '"') p--;
         if (*p == '"' && q > p + 1) {
             size_t n = (size_t)(q - p - 1);

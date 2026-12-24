@@ -499,13 +499,6 @@ static int ps_ci_prefix(const char *s, const char *pfx) {
     return 1;
 }
 
-static const char *ps_find_ci(const char *hay, const char *needle) {
-    size_t n = strlen(needle);
-    for (const char *p = hay; *p; p++)
-        if (ps_ci_prefix(p, needle) && n > 0) return p;
-    return NULL;
-}
-
 static const char *ps_find_line_end(const char *p, const char *end) {
     for (; p < end; p++) {
         if (*p == '\r' && p + 1 < end && p[1] == '\n') return p;
@@ -647,7 +640,7 @@ static int ps_read_request(KlSocket fd, const volatile sig_atomic_t *stop,
     if (strlen(tmp) >= sizeof r->path) {
         free(tmp); *status = 414; return -1;
     }
-    strcpy(r->path, tmp);
+    memcpy(r->path, tmp, strlen(tmp) + 1);
     free(tmp);
 
     // Header is still NUL-terminated at hdr_end; temporarily keep it parseable.
@@ -1664,13 +1657,6 @@ static int ps_query_month(const PsRequest *r, long long now, int *year, int *mon
     }
     ps_fields_free(qf, nqf);
     return 0;
-}
-
-static void ps_strip_newline(char *s) {
-    if (s) {
-        size_t n = strlen(s);
-        while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = 0;
-    }
 }
 
 static int ps_action_add(KlSocket fd, long long now, const char *csrf,

@@ -326,7 +326,8 @@ static int web_parse_url(const char *in, WebUrl *u, char **err) {
     }
     char tail[WEB_MAX_URL];
     if (rest_len == 0) {
-        strcpy(tail, "/");
+        tail[0] = '/';
+        tail[1] = 0;
     } else {
         memcpy(tail, ae, rest_len);
         tail[rest_len] = 0;
