@@ -932,6 +932,12 @@ int main(void) {
         check(kl_socket_poll(&wpp, 1, 1000, serr, sizeof serr) >= 1 &&
               (wpp.revents & KL_SOCKET_POLL_WRITE),
               "socket poll reports a writable endpoint");
+        check(kl_socket_set_timeouts(cs, 30000, 60000, serr, sizeof serr) == 0,
+              "separate socket receive/send timeouts succeed");
+        serr[0] = 0;
+        check(kl_socket_set_timeouts(KL_SOCKET_INVALID, 1, 1, serr,
+                                     sizeof serr) == -1 && serr[0],
+              "socket timeouts reject an invalid endpoint");
         check(kl_socket_shutdown_write(cs) == 0,
               "socket write half-close succeeds");
         check(kl_socket_shutdown(cs) == 0, "socket shutdown succeeds");

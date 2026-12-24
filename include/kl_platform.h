@@ -320,6 +320,9 @@ int  kl_socket_shutdown_write(KlSocket s);
 // Bound blocking reads/writes on a stream endpoint; timeout_ms <= 0 clears
 // the bound (wait forever). Returns 0 or -1 with a concrete reason in err.
 int  kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap);
+// Separate receive/send bounds; <= 0 disables the respective timeout.
+int  kl_socket_set_timeouts(KlSocket s, int recv_ms, int send_ms,
+                            char *err, size_t cap);
 void kl_socket_close(KlSocket s);
 
 // Long-lived supervised child connected to the parent by a fresh local stream

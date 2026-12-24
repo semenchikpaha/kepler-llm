@@ -867,8 +867,13 @@ int kl_socket_tcp_listen(KlSocket *out, const char *host, int port,
             continue;
         }
         int one = 1;
+#ifdef SO_EXCLUSIVEADDRUSE
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                   (const char *)&one, sizeof one);
+#else
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one,
                    sizeof one);
+#endif
         if (bind(s, ai->ai_addr, (int)ai->ai_addrlen) != 0 ||
             listen(s, backlog > 0 ? backlog : 16) != 0) {
             last_err = WSAGetLastError();
@@ -1097,22 +1102,28 @@ int kl_socket_shutdown_write(KlSocket s) {
     return shutdown((SOCKET)s, SD_SEND) == 0 ? 0 : -1;
 }
 
-int kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap) {
+int kl_socket_set_timeouts(KlSocket s, int recv_ms, int send_ms,
+                           char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (s == KL_SOCKET_INVALID) {
         if (err && cap) snprintf(err, cap, "%s", "invalid socket endpoint");
         return -1;
     }
-    DWORD tv = timeout_ms > 0 ? (DWORD)timeout_ms : 0;
-    if (setsockopt((SOCKET)s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv,
-                   sizeof tv) != 0 ||
-        setsockopt((SOCKET)s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv,
-                   sizeof tv) != 0) {
+    DWORD rv = recv_ms > 0 ? (DWORD)recv_ms : 0;
+    DWORD sv = send_ms > 0 ? (DWORD)send_ms : 0;
+    if (setsockopt((SOCKET)s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rv,
+                   sizeof rv) != 0 ||
+        setsockopt((SOCKET)s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&sv,
+                   sizeof sv) != 0) {
         if (err && cap) snprintf(err, cap, "socket timeout failed: %d",
                                  WSAGetLastError());
         return -1;
     }
     return 0;
+}
+
+int kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap) {
+    return kl_socket_set_timeouts(s, timeout_ms, timeout_ms, err, cap);
 }
 
 void kl_socket_close(KlSocket s) {
@@ -1514,22 +1525,29 @@ int kl_socket_shutdown_write(KlSocket s) {
     return shutdown((int)s, SHUT_WR) == 0 ? 0 : -1;
 }
 
-int kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap) {
+int kl_socket_set_timeouts(KlSocket s, int recv_ms, int send_ms,
+                           char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (s == KL_SOCKET_INVALID) {
         if (err && cap) snprintf(err, cap, "%s", "invalid socket endpoint");
         return -1;
     }
-    struct timeval tv;
-    tv.tv_sec = timeout_ms > 0 ? timeout_ms / 1000 : 0;
-    tv.tv_usec = timeout_ms > 0 ? (timeout_ms % 1000) * 1000 : 0;
-    if (setsockopt((int)s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0 ||
-        setsockopt((int)s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0) {
+    struct timeval rv, sv;
+    rv.tv_sec = recv_ms > 0 ? recv_ms / 1000 : 0;
+    rv.tv_usec = recv_ms > 0 ? (recv_ms % 1000) * 1000 : 0;
+    sv.tv_sec = send_ms > 0 ? send_ms / 1000 : 0;
+    sv.tv_usec = send_ms > 0 ? (send_ms % 1000) * 1000 : 0;
+    if (setsockopt((int)s, SOL_SOCKET, SO_RCVTIMEO, &rv, sizeof rv) != 0 ||
+        setsockopt((int)s, SOL_SOCKET, SO_SNDTIMEO, &sv, sizeof sv) != 0) {
         if (err && cap) snprintf(err, cap, "socket timeout failed: %s",
                                  strerror(errno));
         return -1;
     }
     return 0;
+}
+
+int kl_socket_set_timeout(KlSocket s, int timeout_ms, char *err, size_t cap) {
+    return kl_socket_set_timeouts(s, timeout_ms, timeout_ms, err, cap);
 }
 
 void kl_socket_close(KlSocket s) {
