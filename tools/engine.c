@@ -624,7 +624,7 @@ static void stop_pids(pid_t *pids, int n) {
                 left--;
             }
         }
-        if (left > 0) usleep(100 * 1000);
+        if (left > 0) kl_sleep_ms(100);
     }
     for (int i = 0; i < n; i++) {
         if (reaped[i]) continue;
@@ -829,7 +829,7 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
             child_registry_write(path);
             return 0;
         }
-        usleep(100 * 1000);
+        kl_sleep_ms(100);
     }
     if (cancelled) fprintf(stderr, "engine: load cancelled for %s\n", path);
     stop_pids(pids, np);

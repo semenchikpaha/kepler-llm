@@ -303,7 +303,7 @@ int kepler_cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
     run_save(&r);
 
     // Wait for the server to survive model loading; report the log tail on failure.
-    for (int i = 0; i < 30 && alive(pid); i++) usleep(100 * 1000);
+    for (int i = 0; i < 30 && alive(pid); i++) kl_sleep_ms(100);
     if (!alive(pid)) {
         char pathj[1200];
         run_path(name, pathj, sizeof pathj);
@@ -648,7 +648,7 @@ static int stop_grace_ms(void) {
 }
 
 static int wait_exit_ms(pid_t pid, int ms) {
-    for (int i = 0; i < ms / 100 && alive(pid); i++) usleep(100 * 1000);
+    for (int i = 0; i < ms / 100 && alive(pid); i++) kl_sleep_ms(100);
     return !alive(pid);
 }
 
@@ -849,7 +849,7 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
 
         int started = 0;
         for (int i = 0; i < 80 && alive(pid); i++) {
-            usleep(100 * 1000);
+            kl_sleep_ms(100);
             if (engine_running(&er)) { started = 1; break; }
         }
         if (!started) {

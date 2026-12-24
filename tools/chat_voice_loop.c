@@ -137,7 +137,6 @@ static void hf_voice_partial(void *ctx, const char *text) {
 // to silent waiting for the rest of this reply.
 static int hf_wait_speech(Chat *c, char **barge_heard) {
     if (barge_heard) *barge_heard = NULL;
-    struct timespec ts = { 0, 50 * 1000 * 1000 };
     int use_barge = hf_barge_active(c);
     int ru = hf_ru(c);
     for (;;) {
@@ -147,7 +146,7 @@ static int hf_wait_speech(Chat *c, char **barge_heard) {
         }
         if (!hf_speak_busy_fn()) return 0;
         if (!use_barge) {
-            nanosleep(&ts, NULL);
+            kl_sleep_ms(50);
             continue;
         }
         HfBarge b = {0};
@@ -736,8 +735,7 @@ static void *hfbg_thread_fn(void *arg) {
         if (queued) {
             // Wait for the main thread to dispatch the pending phrase so a
             // new capture cannot overlap its turn or playback.
-            struct timespec ts = { 0, 20 * 1000 * 1000 };
-            nanosleep(&ts, NULL);
+            kl_sleep_ms(20);
             continue;
         }
         int ru = hfbg_ru(&cfg);

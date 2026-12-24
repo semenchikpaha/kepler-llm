@@ -633,8 +633,7 @@ int chat_speak_stop(void) {
 // --speak-auto), where main must not exit before the child has played the
 // reply; the interactive REPL never waits.
 void chat_speak_wait(void) {
-    struct timespec ts = { 0, 50 * 1000 * 1000 };
-    while (chat_speak_busy()) nanosleep(&ts, NULL);
+    while (chat_speak_busy()) kl_sleep_ms(50);
 }
 
 int chat_speak_busy(void) {

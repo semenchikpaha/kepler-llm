@@ -103,8 +103,7 @@ static void *spinner_fn(void *arg) {
         int busy = u->busy;
         pthread_mutex_unlock(&u->mtx);
         if (!busy) break;
-        struct timespec ts = { 0, 80 * 1000 * 1000 };
-        nanosleep(&ts, NULL);
+        kl_sleep_ms(80);
         cui_render(u);
     }
     return NULL;

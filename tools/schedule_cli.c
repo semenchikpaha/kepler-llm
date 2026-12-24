@@ -895,10 +895,12 @@ static void daemon_sleep(long long seconds) {
     while (!g_sched_stop && remain_ms > 0) {
         long long chunk = remain_ms;
         if (hb_ms > 0 && chunk > hb_ms) chunk = hb_ms;
-        struct timespec ts;
-        ts.tv_sec = (time_t)(chunk / 1000);
-        ts.tv_nsec = (long)((chunk % 1000) * 1000000L);
-        while (!g_sched_stop && nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+        long long waited = 0;
+        while (!g_sched_stop && waited < chunk) {
+            int step = (chunk - waited) > 100 ? 100 : (int)(chunk - waited);
+            kl_sleep_ms(step);
+            waited += step;
+        }
         if (g_sched_stop) break;
         remain_ms -= chunk;
         if (hb_ms > 0 && remain_ms > 0) sd_notify_send("WATCHDOG=1");
