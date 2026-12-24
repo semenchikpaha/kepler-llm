@@ -70,3 +70,5 @@ jobs:
           sudo apt-get install -y gcc-mingw-w64-x86-64
       - name: MinGW syntax check
         run: make mingw-check
+      - name: MinGW production link
+        run: make mingw-build

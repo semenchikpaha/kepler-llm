@@ -108,26 +108,26 @@
   `kl_temp_dir_create`, `kl_file_*`, `kl_socket_*`); POSIX-only
   интеграционные обвязки (`fork/exec`/shell/raw sockets: `test_chatd`,
   `test_agent_tools`, `test_mcp`, `test_engine_*` и др.) под `_WIN32`
-  собираются как явный `SKIP`. `make mingw-check` (и джоба
-  `windows-mingw` в CI) проверяет `-fsyntax-only -Werror` всех `src/`,
-  `tools/` и `tests/test_*.c` через MinGW-w64. Остаются Linux-only
-  инструменты: рабочий стол, голосовой ввод и системные уведомления без
-  Windows-бэкенда возвращают ошибку, а не падают.
+  собираются как явный `SKIP`. `make mingw-check` (джоба `windows-mingw`
+  в CI) проверяет `-fsyntax-only -Werror` всех `src/`, `tools/` и
+  `tests/test_*.c` через MinGW-w64; `make mingw-build` тем же компилятором
+  собирает и линкует `build/mingw/{kepler,chat,serve,engine_worker}.exe`.
+  Остаются Linux-only инструменты: рабочий стол, голосовой ввод и
+  системные уведомления без Windows-бэкенда возвращают ошибку, а не падают.
 
   Что нужно:
 
-  1. Настоящая сборка и линковка CPU-пути под MinGW или MSVC (сейчас CI
-     делает только syntax-check). Для MinGW ближе всего текущий GCC-код;
-     для MSVC отдельно нужен слой совместимости под
+  1. Сборка и линковка CPU-пути под MSVC (MinGW уже собирает четыре
+     основных `.exe`). Для MSVC отдельно нужен слой совместимости под
      `__attribute__((target))`, интринсики, `__asm__` и `typeof` в
      CPU/GPU-ядрах.
-  2. Довести Windows-ветки `kl_platform.c` и тесты от `-fsyntax-only` до
+  2. Довести Windows-ветки `kl_platform.c` и тесты от кросс-сборки до
      реального запуска: `tests/test_platform`, `tests/run_tests.py fast` и
      smoke-сценарий `kepler doctor` → CPU-инференс → `kepler serve`/`chat`;
      при необходимости вернуть Windows-реализации POSIX-only обвязок
      (локальные сокеты/пайпы, процессы) вместо `SKIP`.
-  3. Добавить Windows-джоб в CI для сборки, `test-fast` и smoke-теста (на
-     данный момент есть только `windows-mingw` syntax-check).
+  3. Добавить запуск Windows-тестов и smoke-теста в CI (на данный момент
+     `windows-mingw` делает syntax-check и кросс-линковку, но не запуск).
   4. Явно отключить или адаптировать Linux-only инструменты (рабочий стол,
      `/proc`, сигналы, termios/raw TTY, голосовые устройства), чтобы
      неподдерживаемая функция давала понятную ошибку, а не падала.

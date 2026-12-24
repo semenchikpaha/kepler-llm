@@ -126,7 +126,7 @@ TEST_PROGS := $(patsubst tests/%.c,tests/%,$(wildcard tests/test_*.c)) \
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
 
-.PHONY: all tests test-fast test kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test install-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx mingw-check
+.PHONY: all tests test-fast test kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test install-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx mingw-check mingw-build
 
 all: kernels $(TOOLS) $(PLUGINS)
 
@@ -754,3 +754,78 @@ mingw-check:
 	done; \
 	if [ $$fail -ne 0 ]; then echo "mingw-check: FAILED"; exit 1; fi; \
 	echo "mingw-check: $(words $(MINGW_SRCS)) files OK"
+
+# Actual cross-compilation and link of representative production binaries.
+# Objects live under build/mingw so they never mix with the host build.
+MINGW_DIR       := build/mingw
+MINGW_CFLAGS    := -O2 -g -msse4.1 -Iinclude -Itools -Isrc -Wall -Wextra \
+                   -Wno-unused-parameter -Wno-format-truncation -Werror \
+                   -DKEPLER_VERSION='"$(LIB_VERSION)"'
+MINGW_LDLIBS    := -lws2_32 -lshell32 -lpsapi -luserenv -ladvapi32 \
+                   -lole32 -luuid -lwinmm -lm
+MINGW_CHAT_SRCS := tools/chat.c tools/chat_engine.c tools/chat_core.c \
+                   tools/chat_session.c tools/chat_resume.c tools/chat_tui.c \
+                   tools/chat_panel.c tools/chat_load.c tools/chat_async.c \
+                   tools/chat_tabs.c tools/chat_turn.c tools/chat_prompt.c \
+                   tools/chat_cmd.c tools/chat_update.c tools/chat_daemon.c \
+                   tools/oneshot.c tools/chat_voice.c \
+                   tools/chat_voice_preview.c tools/chat_voice_loop.c \
+                   tools/chat_speak.c
+MINGW_SERVE_SRCS := tools/serve.c tools/serve_chat.c tools/serve_audio.c \
+                    tools/serve_image.c tools/serve_queue.c tools/serve_http.c
+MINGW_CORE_OBJS   := $(addprefix $(MINGW_DIR)/,$(OBJ_CORE))
+MINGW_MODEL_OBJS  := $(addprefix $(MINGW_DIR)/,$(OBJ_MODEL))
+MINGW_KEPLER_OBJS := $(addprefix $(MINGW_DIR)/,$(DEBUG_OBJ) $(SESSIONS_OBJ) \
+    $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) \
+    $(QUEUE_CLI_OBJ) $(CHATD_CLI_OBJ) tools/schedule_speak.o \
+    src/agent_memory.o src/agent_schedule.o src/agent_queue.o \
+    src/agent_planner.o src/agent_web.o src/agent_interrupt.o \
+    $(CHATCFG_OBJ) $(TOOLPOLICY_OBJ) src/agent_desktop_dir.o \
+    tools/chat_engine.o src/audio_output.o $(SESSIONLOG_OBJ) \
+    $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o \
+    src/vision_gemma4.o src/vision_gemma4_gpu.o)
+MINGW_CHAT_OBJS := $(addprefix $(MINGW_DIR)/,$(LINEEDIT_OBJ) $(AGENT_OBJ) \
+    $(TOOLPOLICY_OBJ) $(CHATCFG_OBJ) $(CHATUI_OBJ) $(MCP_OBJ) \
+    $(SESSIONLOG_OBJ) $(UPDATE_OBJ) $(VISIONFIND_OBJ) src/tool_guard.o \
+    $(REMOTE_OBJ) src/session_tabs.o src/audio_capture.o src/audio_output.o)
+
+$(MINGW_DIR)/src/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(MINGW_CC) $(MINGW_CFLAGS) -c -o $@ $<
+
+$(MINGW_DIR)/tools/%.o: tools/%.c
+	@mkdir -p $(dir $@)
+	$(MINGW_CC) $(MINGW_CFLAGS) -c -o $@ $<
+
+$(MINGW_DIR)/kepler.exe: tools/kepler.c tools/kepler_runs.c tools/kepler_pull.c \
+                         tools/kepler_voice.c $(MINGW_KEPLER_OBJS) $(MINGW_CORE_OBJS)
+	@mkdir -p $(dir $@)
+	$(MINGW_CC) $(MINGW_CFLAGS) -o $@ tools/kepler.c tools/kepler_runs.c \
+	    tools/kepler_pull.c tools/kepler_voice.c $(MINGW_KEPLER_OBJS) \
+	    $(MINGW_CORE_OBJS) $(MINGW_LDLIBS)
+
+$(MINGW_DIR)/chat.exe: $(MINGW_CHAT_SRCS) $(MINGW_MODEL_OBJS) \
+                       $(MINGW_CORE_OBJS) $(MINGW_CHAT_OBJS)
+	@mkdir -p $(dir $@)
+	$(MINGW_CC) $(MINGW_CFLAGS) -o $@ $(MINGW_CHAT_SRCS) \
+	    $(MINGW_MODEL_OBJS) $(MINGW_CORE_OBJS) $(MINGW_CHAT_OBJS) \
+	    $(MINGW_LDLIBS)
+
+$(MINGW_DIR)/serve.exe: $(MINGW_SERVE_SRCS) $(MINGW_MODEL_OBJS) \
+                        $(MINGW_CORE_OBJS)
+	@mkdir -p $(dir $@)
+	$(MINGW_CC) $(MINGW_CFLAGS) -o $@ $(MINGW_SERVE_SRCS) \
+	    $(MINGW_MODEL_OBJS) $(MINGW_CORE_OBJS) \
+	    $(addprefix $(MINGW_DIR)/,$(VISIONFIND_OBJ)) $(MINGW_LDLIBS)
+
+$(MINGW_DIR)/engine_worker.exe: tools/engine_worker.c \
+                                $(MINGW_DIR)/src/engine_worker.o \
+                                $(MINGW_MODEL_OBJS) $(MINGW_CORE_OBJS)
+	@mkdir -p $(dir $@)
+	$(MINGW_CC) $(MINGW_CFLAGS) -o $@ tools/engine_worker.c \
+	    $(MINGW_DIR)/src/engine_worker.o $(MINGW_MODEL_OBJS) \
+	    $(MINGW_CORE_OBJS) $(MINGW_LDLIBS)
+
+mingw-build: $(MINGW_DIR)/kepler.exe $(MINGW_DIR)/chat.exe \
+             $(MINGW_DIR)/serve.exe $(MINGW_DIR)/engine_worker.exe
+	@echo "mingw-build: production binaries OK"
