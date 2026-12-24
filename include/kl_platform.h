@@ -142,6 +142,12 @@ int  kl_process_exists(long pid);
 // POSIX), `hard` 1 forces it (SIGKILL / TerminateProcess). Returns 0 when the
 // request was delivered or the process is already gone, -1 on failure.
 int  kl_process_terminate(long pid, int hard);
+// Stable identifier for one process instance (start time), used to detect a
+// recycled pid. Returns a positive opaque value, or 0 when unavailable.
+unsigned long long kl_process_start_id(long pid);
+// Resident set size of a process in MiB (rounded to the nearest MiB), or 0
+// when the process is gone or not inspectable.
+long long kl_process_rss_mb(long pid);
 
 // Absolute path of the running executable, or -1 when it cannot be resolved
 // (the caller may fall back to argv[0]). No shell, no PATH search.

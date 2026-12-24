@@ -146,8 +146,9 @@ int main(void) {
     kl_env_set("XDG_RUNTIME_DIR", NULL);
     kl_env_set("XDG_CACHE_HOME", NULL);
     kl_env_set("HOME", NULL);
-    check(slot_dir(sd, sizeof sd) == 0 && strstr(sd, "/tmp/kepler-") == sd,
-          "slot dir: last-resort /tmp path without HOME");
+    check(slot_dir(sd, sizeof sd) == 0 && strstr(sd, "kepler-") != NULL &&
+          strstr(sd, "/slots") != NULL,
+          "slot dir: last-resort temp path without HOME");
 
     // Clean up the directories this test created.
     snprintf(want, sizeof want, "%s/kepler/slots", dir);

@@ -56,42 +56,8 @@ static void clean_tag(const char *in, char *out, size_t cap) {
     if (!j) snprintf(out, cap, "slot");
 }
 
-// Field 22 of /proc/<pid>/stat: the boot-relative start time. Two processes
-// that share a pid have different start times, so a recycled pid does not
-// keep an old slot alive.
 static unsigned long long proc_start_of(int pid) {
-    if (pid <= 0) return 0;
-#if defined(_WIN32)
-    (void)pid;
-    return 0;
-#else
-    char path[64];
-    snprintf(path, sizeof path, "/proc/%d/stat", pid);
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    char buf[1024];
-    size_t n = fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    buf[n] = 0;
-    char *close_paren = strrchr(buf, ')');
-    if (!close_paren) return 0;
-    char *p = close_paren + 1;
-    // After "comm)" the first token is the state letter; the numeric fields
-    // are ppid (4), ... starttime (22), so starttime is the 19th number.
-    while (*p == ' ') p++;
-    while (*p && *p != ' ') p++;         // skip the state
-    unsigned long long v = 0;
-    for (int field = 4; field <= 22; field++) {
-        while (*p == ' ') p++;
-        if (!*p) return 0;
-        char *end = NULL;
-        v = strtoull(p, &end, 10);
-        if (end == p) return 0;
-        p = end;
-        if (field == 22) return v;
-    }
-    return 0;
-#endif
+    return pid > 0 ? kl_process_start_id(pid) : 0;
 }
 
 static int pid_alive(int pid) {
@@ -257,23 +223,7 @@ int slot_list(Slot *out, int max, int clean, char *err, size_t errcap) {
 }
 
 long long slot_rss_mb(int pid) {
-    if (pid <= 0) return 0;
-#if defined(_WIN32)
-    (void)pid;
-    return 0;
-#else
-    char path[64];
-    snprintf(path, sizeof path, "/proc/%d/statm", pid);
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    unsigned long size = 0, resident = 0;
-    int got = fscanf(f, "%lu %lu", &size, &resident);
-    fclose(f);
-    if (got != 2) return 0;
-    long page = kl_platform_page_size();
-    if (page <= 0) return 0;
-    return (long long)((double)resident * page / (1024.0 * 1024.0) + 0.5);
-#endif
+    return kl_process_rss_mb(pid);
 }
 
 long long slot_file_mb(const char *path) {

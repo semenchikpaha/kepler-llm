@@ -29,6 +29,7 @@
 #include <io.h>
 #include <malloc.h>
 #include <process.h>
+#include <psapi.h>
 #include <sys/stat.h>
 #else
 #include <arpa/inet.h>
@@ -658,6 +659,85 @@ int kl_process_terminate(long pid, int hard) {
 #else
     if (kill((pid_t)pid, hard ? SIGKILL : SIGTERM) == 0) return 0;
     return errno == ESRCH ? 0 : -1;
+#endif
+}
+
+unsigned long long kl_process_start_id(long pid) {
+    if (pid <= 0) return 0;
+#if defined(_WIN32)
+    HANDLE h;
+    int self = (DWORD)pid == GetCurrentProcessId();
+    if (self)
+        h = GetCurrentProcess();
+    else
+        h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return 0;
+    FILETIME creation, exit_time, kernel_time, user_time;
+    BOOL ok = GetProcessTimes(h, &creation, &exit_time, &kernel_time,
+                              &user_time);
+    if (!self) CloseHandle(h);
+    if (!ok) return 0;
+    return ((unsigned long long)creation.dwHighDateTime << 32) |
+           (unsigned long long)creation.dwLowDateTime;
+#else
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%ld/stat", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char *close_paren = strrchr(buf, ')');
+    if (!close_paren) return 0;
+    char *p = close_paren + 1;
+    // After "comm)" the first token is the state letter; starttime is field
+    // 22, i.e. the 19th number after the command name.
+    while (*p == ' ') p++;
+    while (*p && *p != ' ') p++;
+    unsigned long long v = 0;
+    for (int field = 4; field <= 22; field++) {
+        while (*p == ' ') p++;
+        if (!*p) return 0;
+        char *end = NULL;
+        v = strtoull(p, &end, 10);
+        if (end == p) return 0;
+        p = end;
+        if (field == 22) return v;
+    }
+    return 0;
+#endif
+}
+
+long long kl_process_rss_mb(long pid) {
+    if (pid <= 0) return 0;
+#if defined(_WIN32)
+    int self = (DWORD)pid == GetCurrentProcessId();
+    HANDLE h;
+    if (self)
+        h = GetCurrentProcess();
+    else
+        h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                        FALSE, (DWORD)pid);
+    if (!h) return 0;
+    PROCESS_MEMORY_COUNTERS pmc;
+    memset(&pmc, 0, sizeof pmc);
+    BOOL ok = GetProcessMemoryInfo(h, &pmc, sizeof pmc);
+    if (!self) CloseHandle(h);
+    if (!ok) return 0;
+    return (long long)((pmc.WorkingSetSize + (1u << 20) - 1) >> 20);
+#else
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%ld/statm", pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    unsigned long size = 0, resident = 0;
+    int got = fscanf(f, "%lu %lu", &size, &resident);
+    fclose(f);
+    if (got != 2) return 0;
+    long page = kl_platform_page_size();
+    if (page <= 0) return 0;
+    return (long long)((double)resident * page / (1024.0 * 1024.0) + 0.5);
 #endif
 }
 
