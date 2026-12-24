@@ -597,6 +597,10 @@ int  kl_file_lock_write(void *lock, const void *data, size_t n,
 typedef int (*KlAtomicWriteFn)(FILE *f, void *ctx);
 int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
                          char *err, size_t cap);
+// Same atomic replacement, but creates the sibling temp file with `mode`
+// POSIX permission bits from the first byte (ignored on Windows).
+int kl_write_file_atomic_mode(const char *path, KlAtomicWriteFn write,
+                              void *ctx, int mode, char *err, size_t cap);
 // Convenience form for an in-memory buffer. Creates a sibling temp file with
 // `mode` (POSIX permission bits; ignored on Windows), flushes/syncs it and
 // renames it over `path`. Returns 0 or -1 with a reason in err.

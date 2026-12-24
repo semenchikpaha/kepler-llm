@@ -1415,6 +1415,14 @@ int main(void) {
     check(kl_write_file_atomic("", atomic_ok, NULL, aerr, sizeof aerr) == -1 &&
           kl_write_file_atomic(apath, NULL, NULL, aerr, sizeof aerr) == -1,
           "atomic write rejects bad arguments");
+    check(kl_write_file_atomic_mode(apath, atomic_ok, (void *)"secret", 0600,
+                                    aerr, sizeof aerr) == 0,
+          "atomic write with an explicit mode succeeds");
+    {
+        struct stat mst;
+        check(stat(apath, &mst) == 0 && (mst.st_mode & 0777) == 0600,
+              "atomic mode write applies the requested permissions");
+    }
     unlink(apath);
 
     // Time seam: known epoch round-trips through UTC and local conversions.

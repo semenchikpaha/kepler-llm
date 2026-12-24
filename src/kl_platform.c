@@ -954,19 +954,16 @@ int kl_file_lock_write(void *lock, const void *data, size_t n,
 #endif
 }
 
-int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
-                         char *err, size_t cap) {
+static int atomic_write_impl(const char *path, KlAtomicWriteFn write,
+                             void *ctx, int mode, int use_mode,
+                             char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (!path || !*path || !write) {
         if (err && cap) snprintf(err, cap, "%s", "invalid atomic-write argument");
         return -1;
     }
     static unsigned counter;
-#if defined(_WIN32)
-    unsigned long pid = (unsigned long)_getpid();
-#else
-    unsigned long pid = (unsigned long)getpid();
-#endif
+    unsigned long pid = (unsigned long)kl_process_id();
     unsigned seq = ++counter;
     size_t plen = strlen(path);
     size_t tcap = plen + 48;
@@ -976,8 +973,24 @@ int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
         return -1;
     }
     snprintf(tmp, tcap, "%s.tmp.%lu.%u", path, pid, seq);
-    FILE *f = fopen(tmp, "wb");
+#if defined(_WIN32)
+    int fd = _open(tmp, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY,
+                   _S_IREAD | _S_IWRITE);
+    FILE *f = fd >= 0 ? _fdopen(fd, "wb") : NULL;
+#else
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC,
+                  use_mode ? (mode_t)mode : (mode_t)0666);
+    FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
+#endif
     if (!f) {
+        if (fd >= 0) {
+#if defined(_WIN32)
+            _close(fd);
+#else
+            close(fd);
+#endif
+            unlink(tmp);
+        }
         if (err && cap) snprintf(err, cap, "open %s: %s", tmp,
                                  strerror(errno));
         free(tmp);
@@ -1016,6 +1029,16 @@ int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
 #endif
     free(tmp);
     return 0;
+}
+
+int kl_write_file_atomic(const char *path, KlAtomicWriteFn write, void *ctx,
+                         char *err, size_t cap) {
+    return atomic_write_impl(path, write, ctx, 0, 0, err, cap);
+}
+
+int kl_write_file_atomic_mode(const char *path, KlAtomicWriteFn write,
+                              void *ctx, int mode, char *err, size_t cap) {
+    return atomic_write_impl(path, write, ctx, mode, 1, err, cap);
 }
 
 int kl_write_file_atomic_bytes(const char *path, const void *data, size_t len,
