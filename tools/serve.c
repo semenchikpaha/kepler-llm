@@ -29,8 +29,6 @@
 #include <stdarg.h>
 #include <math.h>
 #include <limits.h>
-#include <sys/stat.h>
-#include <dirent.h>
 #include <pthread.h>
 
 #ifndef PORT
@@ -55,18 +53,9 @@ int g_status = 0;             // HTTP status of the last reply, for logs
 SlotPool *g_pool;
 
 static long long mem_available_mb(void) {
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (!f) return -1;
-    char line[256];
-    long long kb = -1;
-    while (fgets(line, sizeof line, f)) {
-        if (!strncmp(line, "MemAvailable:", 13)) {
-            kb = strtoll(line + 13, NULL, 10);
-            break;
-        }
-    }
-    fclose(f);
-    return kb >= 0 ? kb / 1024 : -1;
+    KlPlatformMemory mem;
+    if (kl_platform_memory(&mem) != 0) return -1;
+    return (long long)(mem.available_bytes / (1024ULL * 1024ULL));
 }
 
 static long long env_budget_mb(const char *name, long long fallback) {

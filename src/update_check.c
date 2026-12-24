@@ -9,9 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #define FETCH_TIMEOUT_MS  8000
 #define INSTALL_TIMEOUT_MS (5 * 60 * 1000)
@@ -305,8 +303,9 @@ static int detect_prefix(char *out, size_t cap) {
             }
         }
     }
-    const char *home = getenv("HOME");
-    if (!home || !*home) home = ".";
+    char home[4096];
+    if (kl_platform_home_dir(home, sizeof home) != 0 || !home[0])
+        snprintf(home, sizeof home, ".");
     snprintf(out, cap, "%s/.local", home);
     return 0;
 }
@@ -332,8 +331,9 @@ int update_install(const char *version, char *err, size_t errcap) {
     char prefix[2048];
     detect_prefix(prefix, sizeof prefix);
 
-    char tmp[] = "/tmp/kepler-update-XXXXXX";
-    if (!mkdtemp(tmp)) {
+    char tmp[1024], terr[128] = "";
+    if (kl_temp_dir_create("kepler-update", tmp, sizeof tmp,
+                           terr, sizeof terr) != 0) {
         if (err && errcap) snprintf(err, errcap, "cannot create a temporary directory");
         return -1;
     }
@@ -348,8 +348,8 @@ int update_install(const char *version, char *err, size_t errcap) {
     if (rc != 0 || write_file(script, body, strlen(body)) != 0) {
         if (rc == 0 && err && errcap)
             snprintf(err, errcap, "cannot write the installer");
-        unlink(script);
-        rmdir(tmp);
+        kl_file_remove(script, NULL, 0);
+        kl_dir_remove(tmp, NULL, 0);
         return -1;
     }
 
@@ -376,8 +376,8 @@ int update_install(const char *version, char *err, size_t errcap) {
     char perr[160] = "";
     if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) {
         if (err && errcap) snprintf(err, errcap, "cannot start the installer");
-        unlink(script);
-        rmdir(tmp);
+        kl_file_remove(script, NULL, 0);
+        kl_dir_remove(tmp, NULL, 0);
         return -1;
     }
     int ok = !res.timed_out && res.exit_code == 0;
@@ -397,7 +397,7 @@ int update_install(const char *version, char *err, size_t errcap) {
                                                   : l ? line : "installer failed");
     }
     kl_process_result_free(&res);
-    unlink(script);
-    rmdir(tmp);
+    kl_file_remove(script, NULL, 0);
+    kl_dir_remove(tmp, NULL, 0);
     return ok ? 0 : -1;
 }
