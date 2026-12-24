@@ -13,9 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
-#include <unistd.h>
 
 // ---- small helpers ---------------------------------------------------------
 
@@ -70,17 +68,17 @@ static void lines_free(char **v, int n) {
 static int lines_write(const char *path, char *const *v, int n) {
     if (!path || !*path) return -1;
     if (n <= 0) {
-        if (remove(path) != 0 && errno != ENOENT) return -1;
+        if (kl_file_remove(path, NULL, 0) != 0) return -1;
         return 0;
     }
     char tmp[PATH_MAX + 32];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid()) >=
+    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)kl_process_id()) >=
         (int)sizeof tmp) return -1;
     FILE *f = fopen(tmp, "w");
     if (!f) return -1;
     for (int i = 0; i < n; i++) esc_put(f, v[i]);
-    if (fclose(f) != 0) { remove(tmp); return -1; }
-    if (rename(tmp, path) != 0) { remove(tmp); return -1; }
+    if (fclose(f) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
+    if (kl_file_rename(tmp, path) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
     return 0;
 }
 
@@ -150,7 +148,7 @@ int session_tabs_save(const SessionTabSet *s) {
     if (s->n <= 0) active = -1;
     else if (active < 0 || active >= s->n) active = 0;
     char tmp[PATH_MAX + 32];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", file, (long)getpid()) >=
+    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", file, (long)kl_process_id()) >=
         (int)sizeof tmp) return -1;
     FILE *f = fopen(tmp, "w");
     if (!f) return -1;
@@ -159,8 +157,8 @@ int session_tabs_save(const SessionTabSet *s) {
         fputs("tab=", f);
         esc_put(f, s->tab[i].path);
     }
-    if (fclose(f) != 0) { remove(tmp); return -1; }
-    if (rename(tmp, file) != 0) { remove(tmp); return -1; }
+    if (fclose(f) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
+    if (kl_file_rename(tmp, file) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
     return 0;
 }
 
@@ -485,8 +483,8 @@ static int allow_path(const char *journal, char *out, size_t cap) {
 int session_park_pending(const char *journal) {
     char path[PATH_MAX];
     if (session_park_path(journal, path, sizeof path) != 0) return 0;
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    KlFileInfo fi;
+    return kl_file_info(path, &fi) == 0 && fi.regular && fi.size > 0;
 }
 
 int session_park_save(const char *journal, const SessionPark *p) {
@@ -494,7 +492,7 @@ int session_park_save(const char *journal, const SessionPark *p) {
     char path[PATH_MAX];
     if (session_park_path(journal, path, sizeof path) != 0) return -1;
     char tmp[PATH_MAX + 32];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid()) >=
+    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)kl_process_id()) >=
         (int)sizeof tmp) return -1;
     FILE *f = fopen(tmp, "w");
     if (!f) return -1;
@@ -502,8 +500,8 @@ int session_park_save(const char *journal, const SessionPark *p) {
     fputs("args=", f); esc_put(f, p->args);
     fputs("message=", f); esc_put(f, p->message);
     fprintf(f, "since=%lld\n", p->since);
-    if (fclose(f) != 0) { remove(tmp); return -1; }
-    if (rename(tmp, path) != 0) { remove(tmp); return -1; }
+    if (fclose(f) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
+    if (kl_file_rename(tmp, path) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
     return 0;
 }
 
@@ -540,21 +538,21 @@ int session_park_load(const char *journal, SessionPark *p) {
 int session_park_clear(const char *journal) {
     char path[PATH_MAX];
     if (session_park_path(journal, path, sizeof path) != 0) return -1;
-    if (remove(path) != 0 && errno != ENOENT) return -1;
+    if (kl_file_remove(path, NULL, 0) != 0) return -1;
     return 0;
 }
 
 int session_allow_pending(const char *journal) {
     char path[PATH_MAX];
     if (allow_path(journal, path, sizeof path) != 0) return 0;
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    KlFileInfo fi;
+    return kl_file_info(path, &fi) == 0 && fi.regular && fi.size > 0;
 }
 
 int session_allow_clear(const char *journal) {
     char path[PATH_MAX];
     if (allow_path(journal, path, sizeof path) != 0) return -1;
-    if (remove(path) != 0 && errno != ENOENT) return -1;
+    if (kl_file_remove(path, NULL, 0) != 0) return -1;
     return 0;
 }
 
@@ -564,14 +562,14 @@ int session_park_approve(const char *journal) {
     char path[PATH_MAX];
     if (allow_path(journal, path, sizeof path) != 0) return -1;
     char tmp[PATH_MAX + 32];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid()) >=
+    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)kl_process_id()) >=
         (int)sizeof tmp) return -1;
     FILE *f = fopen(tmp, "w");
     if (!f) return -1;
     fputs("tool=", f);
     esc_put(f, p.tool);
-    if (fclose(f) != 0) { remove(tmp); return -1; }
-    if (rename(tmp, path) != 0) { remove(tmp); return -1; }
+    if (fclose(f) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
+    if (kl_file_rename(tmp, path) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
     session_park_clear(journal);
     return 1;
 }
