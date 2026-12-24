@@ -348,8 +348,11 @@ void save_chat(Chat *c, const char *path) {
     char def[64];
     if (!*path) {
         time_t t = time(NULL);
-        struct tm *g = localtime(&t);
-        strftime(def, sizeof def, "chat-%Y%m%d-%H%M%S.json", g);
+        struct tm g;
+        if (kl_time_local(t, &g) == 0)
+            strftime(def, sizeof def, "chat-%Y%m%d-%H%M%S.json", &g);
+        else
+            snprintf(def, sizeof def, "chat.json");
         path = def;
     }
     FILE *f = fopen(path, "w");

@@ -16,9 +16,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
 
 #define CHATD_PROTO_VERSION 1
 #define CHATD_LINE_MAX (1024 * 1024)
@@ -49,8 +46,8 @@ static inline int chatd_default_socket(const char *explicit_path,
             else
                 n = snprintf(out, cap, "kepler-chatd.sock");
 #else
-            n = snprintf(out, cap, "/tmp/kepler-chatd-%lu.sock",
-                         (unsigned long)getuid());
+            n = snprintf(out, cap, "/tmp/kepler-chatd-%ld.sock",
+                         kl_process_uid());
 #endif
         }
     }

@@ -154,8 +154,11 @@ static void prefix_prune(const char *dir, int keep) {
 
 static void iso8601(char *buf, size_t cap) {
     time_t t = time(NULL);
-    struct tm *g = gmtime(&t);
-    strftime(buf, cap, "%Y-%m-%dT%H:%M:%SZ", g);
+    struct tm g;
+    if (kl_time_utc(t, &g) == 0)
+        strftime(buf, cap, "%Y-%m-%dT%H:%M:%SZ", &g);
+    else
+        snprintf(buf, cap, "1970-01-01T00:00:00Z");
 }
 
 // {"logit_bias":{"1234":5.0,"Paris":-2}} — numeric keys are token ids,

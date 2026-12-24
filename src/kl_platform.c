@@ -561,7 +561,7 @@ static int app_dir_posix(KllmAppDir which, const char *app, char *out,
     }
     if (which == KLLM_APPDIR_CACHE) {
         char base[256];
-        snprintf(base, sizeof base, "/tmp/%s-%ld", app, (long)getuid());
+        snprintf(base, sizeof base, "/tmp/%s-%ld", app, kl_process_uid());
         int n = snprintf(out, cap, "%s", base);
         return n > 0 && (size_t)n < cap ? 0 : -1;
     }
