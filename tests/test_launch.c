@@ -2,6 +2,7 @@
 // The pure helpers need no GPU; hardware-dependent checks are skipped cleanly
 // when no CUDA device is available.
 #include "gpu.h"
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -161,7 +162,7 @@ int main(void) {
     snprintf(pdir, sizeof pdir, "%s/prof-a", dir);
     snprintf(pdir2, sizeof pdir2, "%s/prof-b", dir);
     snprintf(pbad, sizeof pbad, "%s/prof-bad", dir);
-    mkdir(pdir, 0700); mkdir(pdir2, 0700); mkdir(pbad, 0700);
+    kl_dir_create_p(pdir, 0700, NULL, 0); kl_dir_create_p(pdir2, 0700, NULL, 0); kl_dir_create_p(pbad, 0700, NULL, 0);
     snprintf(pfile, sizeof pfile, "%s/gtx.json", pdir);
     put(pfile,
         "{\"schema\": 1, \"id\": \"gtx-880m\","
@@ -378,7 +379,7 @@ int main(void) {
         // rows; a later autotune cache still wins because it is loaded after.
         char ovdir[1200], ovfile[1300];
         snprintf(ovdir, sizeof ovdir, "%s/overlay-current", dir);
-        mkdir(ovdir, 0700);
+        kl_dir_create_p(ovdir, 0700, NULL, 0);
         snprintf(ovfile, sizeof ovfile, "%s/card.json", ovdir);
         const char *ov_id = strcmp(cur.profile, "generic")
                           ? cur.profile : "test-overlay";

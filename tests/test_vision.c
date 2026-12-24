@@ -9,6 +9,7 @@
 // patch*merge, finite and repeatable embeddings, and a difference between two
 // different images (a constant encoder would otherwise look healthy).
 #include "vision.h"
+#include "kl_platform.h"
 #include "vision_find.h"
 #include "onnx_gpu.h"
 
@@ -90,10 +91,10 @@ static void mkdirs(const char *path) {
     for (char *p = buf + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
-        mkdir(buf, 0700);
+        kl_dir_create_p(buf, 0700, NULL, 0);
         *p = '/';
     }
-    mkdir(buf, 0700);
+    kl_dir_create_p(buf, 0700, NULL, 0);
 }
 
 // kepler.json handling needs no model: a wrong kind must be refused before

@@ -6,6 +6,7 @@
 // checks pin the shared rule, including the awkward cases (absolute names,
 // a file in the cwd, a manifest override).
 #include "model_dir.h"
+#include "kl_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,10 +32,10 @@ static void mkdirs(const char *path) {
     for (char *p = buf + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
-        mkdir(buf, 0755);
+        kl_dir_create_p(buf, 0755, NULL, 0);
         *p = '/';
     }
-    mkdir(buf, 0755);
+    kl_dir_create_p(buf, 0755, NULL, 0);
 }
 
 static void touch_model(const char *dir, const char *name) {

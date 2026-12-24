@@ -7,6 +7,7 @@
 // are exercised.
 #define _POSIX_C_SOURCE 200809L
 #include "chat_internal.h"
+#include "kl_platform.h"
 #include "audio_capture.h"
 #include <limits.h>
 #include <stdio.h>
@@ -121,8 +122,8 @@ int main(void) {
     char bin[PATH_MAX], pcm[PATH_MAX], queue[PATH_MAX], asr[PATH_MAX], empty[PATH_MAX];
     snprintf(bin, sizeof bin, "%s/bin", dir);
     snprintf(empty, sizeof empty, "%s/empty", dir);
-    mkdir(bin, 0755);
-    mkdir(empty, 0755);
+    kl_dir_create_p(bin, 0755, NULL, 0);
+    kl_dir_create_p(empty, 0755, NULL, 0);
     snprintf(pcm, sizeof pcm, "%s/speech.raw", dir);
     snprintf(queue, sizeof queue, "%s/queue.txt", dir);
     snprintf(asr, sizeof asr, "%s/asr.sh", dir);
@@ -318,7 +319,7 @@ int main(void) {
     // microphone failure (which would disable hands-free).
     char slowbin[PATH_MAX];
     snprintf(slowbin, sizeof slowbin, "%s/slowbin", dir);
-    mkdir(slowbin, 0755);
+    kl_dir_create_p(slowbin, 0755, NULL, 0);
     char slowarec[PATH_MAX];
     snprintf(slowarec, sizeof slowarec, "%s/arecord", slowbin);
     const char *slow_script =
@@ -384,7 +385,7 @@ int main(void) {
     // the end-to-end hands-free path.
     char scheddir[PATH_MAX];
     snprintf(scheddir, sizeof scheddir, "%s/schedule", dir);
-    check(mkdir(scheddir, 0700) == 0, "schedule: temporary store created");
+    check(kl_dir_create_p(scheddir, 0700, NULL, 0) == 0, "schedule: temporary store created");
     setenv("KEPLER_SCHEDULE_DIR", scheddir, 1);
     setenv("TZ", "UTC", 1);
     tzset();

@@ -5,6 +5,7 @@
 // duplicate kind, an empty field, a kind missing from the family table, or a
 // wrapper that no longer passes the registered defaults through.
 #include "pipelines.h"
+#include "kl_platform.h"
 
 #include "families.h"
 #include "model_dir.h"
@@ -33,10 +34,10 @@ static void mkdirs(const char *path) {
     for (char *p = buf + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
-        mkdir(buf, 0755);
+        kl_dir_create_p(buf, 0755, NULL, 0);
         *p = '/';
     }
-    mkdir(buf, 0755);
+    kl_dir_create_p(buf, 0755, NULL, 0);
 }
 
 int main(void) {

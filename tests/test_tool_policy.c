@@ -2,6 +2,7 @@
 // No model, no terminal: pure rule evaluation and chat.conf roundtrip.
 #define _POSIX_C_SOURCE 200809L
 #include "tool_policy.h"
+#include "kl_platform.h"
 #include "agent_tools.h"
 #include "chat_config.h"
 #include <limits.h>
@@ -95,7 +96,7 @@ int main(void) {
     if (!mkdtemp(home)) { perror("mkdtemp"); return 1; }
     char desk[PATH_MAX], dpath[PATH_MAX];
     snprintf(desk, sizeof desk, "%s/Desktop", home);
-    mkdir(desk, 0755);
+    kl_dir_create_p(desk, 0755, NULL, 0);
     setenv("HOME", home, 1);
     unsetenv("XDG_CONFIG_HOME");
 
@@ -212,8 +213,8 @@ int main(void) {
     snprintf(mk, sizeof mk, "%s/kepler", cfgdir);
     char mk2[PATH_MAX];
     snprintf(mk2, sizeof mk2, "%s", cfgdir);
-    mkdir(mk2, 0755);
-    mkdir(mk, 0755);
+    kl_dir_create_p(mk2, 0755, NULL, 0);
+    kl_dir_create_p(mk, 0755, NULL, 0);
     setenv("XDG_CONFIG_HOME", cfgdir, 1);
     unsetenv("KLLM_CHAT_CONFIG");
     unsetenv("KLLM_CHAT_SYS_CONFIG");

@@ -1,14 +1,12 @@
 // test_sessions_cli.c — scan/export/delete of saved chat journals.
 #include "../tools/sessions_cli.h"
 #include "session_log.h"
+#include "kl_platform.h"
 
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 static int fails;
 static void ok(int cond, const char *what) {
@@ -17,19 +15,22 @@ static void ok(int cond, const char *what) {
 }
 
 static int put(const char *path, const char *text) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return -1;
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
     size_t n = strlen(text);
-    ssize_t w = write(fd, text, n);
-    close(fd);
-    return w == (ssize_t)n ? 0 : -1;
+    size_t w = fwrite(text, 1, n, f);
+    int rc = fclose(f);
+    return w == n && rc == 0 ? 0 : -1;
 }
 
 int main(void) {
-    char tmpl[] = "/tmp/kepler-sessions-XXXXXX";
-    char *dir = mkdtemp(tmpl);
-    if (!dir) { perror("mkdtemp"); return 1; }
-    setenv("KLLM_CHAT_LOG_DIR", dir, 1);
+    char dir[PATH_MAX];
+    char err[256] = "";
+    if (kl_temp_dir_create("kepler-sessions", dir, sizeof dir, err, sizeof err) != 0) {
+        fprintf(stderr, "%s\n", err);
+        return 1;
+    }
+    kl_env_set("KLLM_CHAT_LOG_DIR", dir);
 
     char a[1024], b[1024];
     snprintf(a, sizeof a, "%s/chat-20261216-120000-1.jsonl", dir);
@@ -48,10 +49,7 @@ int main(void) {
     ok(put(side, "snapshot") == 0, "write snapshot sidecar");
 
     // Make the second journal strictly newer so the sort is deterministic.
-    struct timespec ts[2];
-    ts[0].tv_sec = ts[1].tv_sec = time(NULL) + 10;
-    ts[0].tv_nsec = ts[1].tv_nsec = 0;
-    utimensat(AT_FDCWD, b, ts, 0);
+    kl_file_set_mtime(b, (long long)time(NULL) + 10);
 
     SessionRow *v = NULL;
     int n = sessions_scan(&v);
@@ -85,17 +83,17 @@ int main(void) {
        "export keeps meta and every message");
 
     ok(n == 2 && sessions_delete(v[ai].id) == 0, "delete removes the session");
-    ok(access(a, F_OK) != 0, "journal file is gone");
+    ok(!kl_file_exists(a), "journal file is gone");
     snprintf(side, sizeof side, "%s.meta", a);
-    ok(access(side, F_OK) != 0, "meta sidecar is gone");
+    ok(!kl_file_exists(side), "meta sidecar is gone");
     snprintf(side, sizeof side, "%s.kv", a);
-    ok(access(side, F_OK) != 0, "snapshot sidecar is gone");
+    ok(!kl_file_exists(side), "snapshot sidecar is gone");
 
     free(v);
-    unlink(b);
+    kl_file_remove(b, NULL, 0);
     snprintf(side, sizeof side, "%s/export.json", dir);
-    unlink(side);
-    rmdir(dir);
+    kl_file_remove(side, NULL, 0);
+    kl_dir_remove(dir, NULL, 0);
 
     printf("\nsessions_cli: passed (%d failures)\n", fails);
     return fails ? 1 : 0;

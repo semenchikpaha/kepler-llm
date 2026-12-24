@@ -1,5 +1,6 @@
 // test_update_check — version parsing/comparison and release parsing, no network.
 #include "update_check.h"
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,7 +77,7 @@ int main(void) {
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     char bin[512], curl[560];
     snprintf(bin, sizeof bin, "%s/bin", dir);
-    mkdir(bin, 0755);
+    kl_dir_create_p(bin, 0755, NULL, 0);
     snprintf(curl, sizeof curl, "%s/curl", bin);
     // Write more than one pipe buffer and exit at once: the parent must drain
     // everything after the child is gone, not just the first 4 KB block.

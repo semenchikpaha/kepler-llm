@@ -4,8 +4,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 static int fails;
 
@@ -70,8 +68,8 @@ int main(void) {
 
     // Socket framing roundtrip, including empty payload and two back-to-back
     // frames in one stream.
-    int sv[2];
-    int sp = socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    KlSocket sv[2];
+    int sp = kl_socket_pair_local(sv, err, sizeof err);
     check(sp == 0, "create socketpair");
     if (sp != 0) return 1;
     const char *msg = "hello worker";
@@ -96,13 +94,13 @@ int main(void) {
           rp && memcmp(rp, "bad\xff", 4) == 0, "read binary payload intact");
     free(rp);
     rp = NULL;
-    close(sv[0]);
+    kl_socket_close(sv[0]);
     check(erpc_read_frame(sv[1], &rh, &rp, err, sizeof err) == 0 && rp == NULL,
           "clean EOF between frames returns 0");
-    close(sv[1]);
+    kl_socket_close(sv[1]);
 
     // Rejections and truncation on the read side.
-    sp = socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    sp = kl_socket_pair_local(sv, err, sizeof err);
     check(sp == 0, "second socketpair");
     check(erpc_write_frame(sv[0], 1, 0, 1, msg, ERPC_MAX_PAYLOAD + 1u, err, sizeof err) == -1 &&
           strstr(err, "maximum") != NULL, "writer rejects oversized payload");
@@ -110,25 +108,27 @@ int main(void) {
           strstr(err, "missing") != NULL, "writer rejects missing payload pointer");
 
     // A truncated header (5 bytes then EOF) is an error, not a clean EOF.
-    check(write(sv[0], "KRPC\x01", 5) == 5, "write partial header");
-    close(sv[0]);
+    check(kl_socket_write(sv[0], "KRPC\x01", 5, err, sizeof err) == 5,
+          "write partial header");
+    kl_socket_close(sv[0]);
     check(erpc_read_frame(sv[1], &rh, &rp, err, sizeof err) == -1 &&
           strstr(err, "truncated frame header") != NULL, "truncated header is reported");
-    close(sv[1]);
+    kl_socket_close(sv[1]);
 
-    sp = socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    sp = kl_socket_pair_local(sv, err, sizeof err);
     check(sp == 0, "third socketpair");
     // Valid header claiming 100 bytes, then only 3 bytes and EOF.
     unsigned char hdr[ERPC_HEADER_BYTES];
     ErpcHeader ph = { .type = 1, .version = ERPC_VERSION, .payload_len = 100 };
     erpc_encode_header(&ph, hdr, err, sizeof err);
-    check(write(sv[0], hdr, sizeof hdr) == (ssize_t)sizeof hdr &&
-          write(sv[0], "abc", 3) == 3, "write header and partial payload");
-    close(sv[0]);
+    check(kl_socket_write(sv[0], hdr, sizeof hdr, err, sizeof err) == (long)sizeof hdr &&
+          kl_socket_write(sv[0], "abc", 3, err, sizeof err) == 3,
+          "write header and partial payload");
+    kl_socket_close(sv[0]);
     check(erpc_read_frame(sv[1], &rh, &rp, err, sizeof err) == -1 &&
           strstr(err, "truncated frame payload") != NULL && rp == NULL,
           "truncated payload is reported and freed");
-    close(sv[1]);
+    kl_socket_close(sv[1]);
 
     printf(fails ? "test_engine_rpc: %d FAILED\n" : "test_engine_rpc: all checks passed\n", fails);
     return fails ? 1 : 0;

@@ -179,6 +179,9 @@ int  kl_file_chmod(const char *path, int mode);
 // Size in bytes and modification time (Unix seconds) of an existing file.
 int  kl_file_size(const char *path, unsigned long long *out);
 int  kl_file_mtime(const char *path, long long *out);
+// Set the modification time of an existing file (Unix seconds). Used for
+// deterministic ordering in session/artifact tests; returns 0 or -1.
+int  kl_file_set_mtime(const char *path, long long mtime_sec);
 
 // File metadata without leaking struct stat/off_t. Following the final symlink
 // and no-follow variants are reported separately. Returns 0 if the path exists

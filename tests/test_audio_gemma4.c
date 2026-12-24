@@ -5,6 +5,7 @@
 // finite/repeatable embeddings and token geometry; setting KEPLER_AUDIO_REF
 // to a llama.cpp reference dump additionally checks numerical parity.
 #include "audio.h"
+#include "kl_platform.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -32,10 +33,10 @@ static void mkdirs(const char *path) {
     for (char *p = buf + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
-        mkdir(buf, 0700);
+        kl_dir_create_p(buf, 0700, NULL, 0);
         *p = '/';
     }
-    mkdir(buf, 0700);
+    kl_dir_create_p(buf, 0700, NULL, 0);
 }
 
 static int all_finite(const float *p, size_t n) {

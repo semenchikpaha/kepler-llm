@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include "kl_platform.h"
 
 static int fails;
 static void ok(int cond, const char *what) {
@@ -68,16 +69,7 @@ static const char *out_body(const char *out) {
 }
 
 static int mkdir_p(const char *path) {
-    char tmp[PATH_MAX];
-    snprintf(tmp, sizeof tmp, "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/') continue;
-        *p = 0;
-        if (mkdir(tmp, 0755) != 0 && access(tmp, F_OK) != 0) return -1;
-        *p = '/';
-    }
-    if (mkdir(tmp, 0755) != 0 && access(tmp, F_OK) != 0) return -1;
-    return 0;
+    return kl_dir_create_p(path, 0755, NULL, 0);
 }
 
 static int write_file(const char *path, const char *data) {

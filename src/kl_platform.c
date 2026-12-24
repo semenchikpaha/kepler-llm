@@ -1971,6 +1971,29 @@ int kl_file_mtime(const char *path, long long *out) {
 #endif
 }
 
+int kl_file_set_mtime(const char *path, long long mtime_sec) {
+    if (!path || !*path) return -1;
+#if defined(_WIN32)
+    HANDLE h = CreateFileA(path, FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    ULONGLONG ticks = ((ULONGLONG)mtime_sec + 11644473600ULL) * 10000000ULL;
+    FILETIME ft;
+    ft.dwLowDateTime = (DWORD)(ticks & 0xffffffffu);
+    ft.dwHighDateTime = (DWORD)(ticks >> 32);
+    int rc = SetFileTime(h, NULL, NULL, &ft) ? 0 : -1;
+    CloseHandle(h);
+    return rc;
+#else
+    struct timespec ts[2];
+    ts[0].tv_sec = (time_t)mtime_sec;
+    ts[0].tv_nsec = 0;
+    ts[1] = ts[0];
+    return utimensat(AT_FDCWD, path, ts, 0) == 0 ? 0 : -1;
+#endif
+}
+
 int kl_temp_file_create(const char *tag, const char *suffix,
                         char *path, size_t path_cap,
                         char *err, size_t err_cap) {

@@ -8,6 +8,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #include <limits.h>
+#include "kl_platform.h"
 
 static int fails;
 static void ok(int cond, const char *what) {
@@ -57,7 +58,7 @@ int main(void) {
     if (!chat) chat = "./tools/chat";
     // A few checks run the binary from another directory, so resolve it now.
     static char chat_abs[4096];
-    if (realpath(chat, chat_abs)) chat = chat_abs;
+    if (kl_path_real(chat, chat_abs, sizeof chat_abs) == 0) chat = chat_abs;
     const char *model = getenv("KLLM_TEST_MODEL");
 
     // Argument validation needs no model at all: these exit before loading.
@@ -120,7 +121,7 @@ int main(void) {
             snprintf(pidfile, sizeof pidfile, "%s/pid", dir);
             snprintf(conf, sizeof conf, "%s/chat.conf", dir);
             snprintf(ofmdir, sizeof ofmdir, "%s/ofm", dir);
-            mkdir(ofmdir, 0700);
+            kl_dir_create_p(ofmdir, 0700, NULL, 0);
             FILE *sf = fopen(script, "w");
             if (sf) {
                 fputs("import http.server,json,sys\n"
@@ -341,7 +342,7 @@ int main(void) {
 
     // Policy reaches the tool loop without touching chat.conf: an allow rule
     // runs the call with no TTY prompt, a deny rule blocks it.
-    mkdir("/tmp/kllm-pol-agent", 0755);
+    kl_dir_create_p("/tmp/kllm-pol-agent", 0755, NULL, 0);
     snprintf(cmd, sizeof cmd,
              "cd /tmp/kllm-pol-agent && printf 'Run the shell command echo hi "
              "using run_command, then answer briefly.\\n/exit\\n' | "

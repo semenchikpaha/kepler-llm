@@ -1275,6 +1275,7 @@ int main(void) {
               "local socket pair rejects a missing output");
 
         // Local datagram send seam: deliver one state line to a bound socket.
+#if !defined(_WIN32)
         char dpath[220];
         snprintf(dpath, sizeof dpath, "/tmp/kepler-dgram-test-%ld.sock",
                  (long)getpid());
@@ -1303,6 +1304,12 @@ int main(void) {
         check(kl_socket_local_dgram_send("/no/such/kepler-dgram.sock", "x", 1,
                                          serr, sizeof serr) == -1 && serr[0],
               "datagram seam reports a missing target");
+#else
+        serr[0] = 0;
+        check(kl_socket_local_dgram_send("/no/such/kepler-dgram.sock", "x", 1,
+                                         serr, sizeof serr) == -1 && serr[0],
+              "datagram seam reports a missing target");
+#endif
     }
 
     // Thread seam: start, idempotent join, handle free and bad arguments.

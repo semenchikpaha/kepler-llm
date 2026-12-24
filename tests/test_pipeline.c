@@ -5,6 +5,7 @@
 // checkpoint must be addable by putting kepler.json beside it, and a wrong
 // kind or a missing graph must fail before any model bytes are touched.
 #include "pipeline.h"
+#include "kl_platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +39,7 @@ int main(void) {
 
     // 1. Directory with a manifest naming a custom graph file.
     snprintf(dir, sizeof dir, "%s/a", td);
-    mkdir(dir, 0700);
+    kl_dir_create_p(dir, 0700, NULL, 0);
     snprintf(q, sizeof q, "%s/kepler.json", dir);
     put_file(q, "{\"kind\":\"tts\",\"graph\":\"voice.onnx\"}\n");
     snprintf(q, sizeof q, "%s/voice.onnx", dir);
@@ -56,7 +57,7 @@ int main(void) {
 
     // 2. No manifest: the first default that exists wins, else the second.
     snprintf(dir, sizeof dir, "%s/b", td);
-    mkdir(dir, 0700);
+    kl_dir_create_p(dir, 0700, NULL, 0);
     snprintf(q, sizeof q, "%s/model.onnx", dir);
     put_file(q, "x");
     rc = pipeline_resolve(&pl, "tts", dir, NULL, "model.onnx", "model_zero.onnx",
@@ -67,7 +68,7 @@ int main(void) {
     pipeline_close(&pl);
 
     snprintf(dir, sizeof dir, "%s/c", td);
-    mkdir(dir, 0700);
+    kl_dir_create_p(dir, 0700, NULL, 0);
     snprintf(q, sizeof q, "%s/model_zero.onnx", dir);
     put_file(q, "x");
     rc = pipeline_resolve(&pl, "tts", dir, NULL, "model.onnx", "model_zero.onnx",
@@ -79,7 +80,7 @@ int main(void) {
 
     // 3. A file argument is used as is; a sibling manifest is still checked.
     snprintf(dir, sizeof dir, "%s/f", td);
-    mkdir(dir, 0700);
+    kl_dir_create_p(dir, 0700, NULL, 0);
     snprintf(q, sizeof q, "%s/file.onnx", dir);
     put_file(q, "x");
     snprintf(want, sizeof want, "%s/file.onnx", dir);
@@ -106,7 +107,7 @@ int main(void) {
 
     // 5. The env override selects the manifest path.
     snprintf(dir, sizeof dir, "%s/d", td);
-    mkdir(dir, 0700);
+    kl_dir_create_p(dir, 0700, NULL, 0);
     snprintf(q, sizeof q, "%s/other.json", dir);
     put_file(q, "{\"kind\":\"tts\",\"graph\":\"m.onnx\"}\n");
     snprintf(q, sizeof q, "%s/m.onnx", dir);
@@ -135,7 +136,7 @@ int main(void) {
     // 7. The registry supplies the same defaults without repeating them at
     // every adapter, and an unlisted kind fails before any file is touched.
     snprintf(dir, sizeof dir, "%s/g", td);
-    mkdir(dir, 0700);
+    kl_dir_create_p(dir, 0700, NULL, 0);
     snprintf(q, sizeof q, "%s/model_zero.onnx", dir);
     put_file(q, "x");
     rc = pipeline_resolve_kind(&pl, "tts", dir, err, sizeof err);
@@ -145,7 +146,7 @@ int main(void) {
     pipeline_close(&pl);
 
     snprintf(dir, sizeof dir, "%s/h", td);
-    mkdir(dir, 0700);
+    kl_dir_create_p(dir, 0700, NULL, 0);
     snprintf(q, sizeof q, "%s/v4_ctc.int8.onnx", dir);
     put_file(q, "x");
     rc = pipeline_resolve_kind(&pl, "asr", dir, err, sizeof err);

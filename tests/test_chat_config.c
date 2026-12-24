@@ -1,5 +1,6 @@
 // test_chat_config — layered chat settings, no model and no terminal needed.
 #include "chat_config.h"
+#include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +20,7 @@ static void mkparents(const char *path) {
     for (char *p = tmp + 1; *p; p++) {
         if (*p != '/') continue;
         *p = 0;
-        mkdir(tmp, 0755);
+        kl_dir_create_p(tmp, 0755, NULL, 0);
         *p = '/';
     }
 }
