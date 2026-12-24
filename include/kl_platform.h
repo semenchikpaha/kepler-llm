@@ -85,8 +85,13 @@ int kl_path_find_exe(const char *name, char *out, size_t cap);
 // paths are rejected as absent. remove returns 0 when the file/symlink was
 // removed or was already missing, -1 with a reason on a real failure.
 int  kl_file_exists(const char *path);
+int  kl_file_exists_nofollow(const char *path);
 int  kl_file_readable(const char *path);
 int  kl_file_regular(const char *path);
+int  kl_file_regular_nofollow(const char *path);
+// Size in bytes and modification time (Unix seconds) of an existing file.
+int  kl_file_size(const char *path, unsigned long long *out);
+int  kl_file_mtime(const char *path, long long *out);
 int  kl_file_remove(const char *path, char *err, size_t cap);
 // Create an empty, uniquely named file under the platform temp directory.
 // `tag` is the stable basename prefix, `suffix` includes the leading dot.

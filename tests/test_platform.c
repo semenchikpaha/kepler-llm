@@ -65,6 +65,8 @@ int main(void) {
                              tdir, kl_process_id()) > 0;
         check(built, "file seam test path resolves under the temp dir");
         if (built) {
+            unsigned long long fsz = 0;
+            long long fmt = 0;
             kl_file_remove(fpath, NULL, 0);
             check(kl_file_exists(fpath) == 0 && kl_file_readable(fpath) == 0,
                   "file seam reports a missing path as absent");
@@ -72,8 +74,15 @@ int main(void) {
             int wrote = ff && fputs("x", ff) >= 0;
             if (ff) fclose(ff);
             check(wrote && kl_file_exists(fpath) == 1 &&
-                  kl_file_readable(fpath) == 1,
+                  kl_file_readable(fpath) == 1 &&
+                  kl_file_exists_nofollow(fpath) == 1 &&
+                  kl_file_regular_nofollow(fpath) == 1,
                   "file seam sees a created readable file");
+            fsz = 0;
+            fmt = 0;
+            check(kl_file_size(fpath, &fsz) == 0 && fsz == 1 &&
+                  kl_file_mtime(fpath, &fmt) == 0 && fmt > 0,
+                  "file metadata probes report size and mtime");
             check(kl_file_remove(fpath, ferr, sizeof ferr) == 0 &&
                   kl_file_exists(fpath) == 0,
                   "file remove deletes the file");
@@ -86,6 +95,13 @@ int main(void) {
             check(kl_file_regular(fpath) == 0 &&
                   kl_file_regular("/") == 0,
                   "regular-file probe rejects missing paths and directories");
+            fsz = 99;
+            fmt = 0;
+            check(kl_file_size(fpath, &fsz) == -1 &&
+                  kl_file_mtime(fpath, &fmt) == -1 &&
+                  kl_file_exists_nofollow(fpath) == 0 &&
+                  kl_file_regular_nofollow(fpath) == 0,
+                  "file metadata probes reject missing paths");
             char tpath[768] = "", terr[128] = "";
             int trc = kl_temp_file_create("kepler-test", ".tmp", tpath,
                                           sizeof tpath, terr, sizeof terr);

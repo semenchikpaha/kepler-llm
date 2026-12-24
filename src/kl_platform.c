@@ -788,6 +788,16 @@ int kl_file_exists(const char *path) {
 #endif
 }
 
+int kl_file_exists_nofollow(const char *path) {
+    if (!path || !*path) return 0;
+#if defined(_WIN32)
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#else
+    struct stat st;
+    return lstat(path, &st) == 0;
+#endif
+}
+
 int kl_file_readable(const char *path) {
     if (!path || !*path) return 0;
 #if defined(_WIN32)
@@ -805,6 +815,52 @@ int kl_file_regular(const char *path) {
 #else
     struct stat st;
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+int kl_file_regular_nofollow(const char *path) {
+    if (!path || !*path) return 0;
+#if defined(_WIN32)
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES &&
+           !(a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+#else
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+int kl_file_size(const char *path, unsigned long long *out) {
+    if (out) *out = 0;
+    if (!path || !*path || !out) return -1;
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return -1;
+    *out = ((unsigned long long)d.nFileSizeHigh << 32) | d.nFileSizeLow;
+    return 0;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    *out = (unsigned long long)st.st_size;
+    return 0;
+#endif
+}
+
+int kl_file_mtime(const char *path, long long *out) {
+    if (out) *out = 0;
+    if (!path || !*path || !out) return -1;
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return -1;
+    ULONGLONG ft = ((ULONGLONG)d.ftLastWriteTime.dwHighDateTime << 32) |
+                   d.ftLastWriteTime.dwLowDateTime;
+    *out = (long long)(ft / 10000000ULL) - 11644473600LL;
+    return 0;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    *out = (long long)st.st_mtime;
+    return 0;
 #endif
 }
 
