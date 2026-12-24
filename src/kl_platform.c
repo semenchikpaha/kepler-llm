@@ -838,6 +838,18 @@ int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
     }
 }
 
+int kl_socket_local_dgram_send(const char *path, const void *data, size_t n,
+                               char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path || (!data && n)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid datagram arguments");
+        return -1;
+    }
+    if (err && cap)
+        snprintf(err, cap, "%s", "local datagram sockets are unavailable");
+    return -1;
+}
+
 int kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
                            char *err, size_t cap) {
     if (err && cap) err[0] = 0;
@@ -1120,6 +1132,53 @@ int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
         nanosleep(&ts, NULL);
     }
+}
+
+int kl_socket_local_dgram_send(const char *path, const void *data, size_t n,
+                               char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!path || !*path || (!data && n)) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid datagram arguments");
+        return -1;
+    }
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    size_t len = strlen(path);
+    socklen_t alen;
+    if (path[0] == '@') {
+        if (len > sizeof sa.sun_path) {
+            if (err && cap) snprintf(err, cap, "%s", "socket path too long");
+            return -1;
+        }
+        sa.sun_path[0] = '\0';
+        memcpy(sa.sun_path + 1, path + 1, len - 1);
+        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len);
+    } else {
+        if (len >= sizeof sa.sun_path) {
+            if (err && cap) snprintf(err, cap, "%s", "socket path too long");
+            return -1;
+        }
+        memcpy(sa.sun_path, path, len + 1);
+        alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+    }
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        if (err && cap) snprintf(err, cap, "socket failed: %s",
+                                 strerror(errno));
+        return -1;
+    }
+    ssize_t sent;
+    do {
+        sent = sendto(fd, data, n, MSG_NOSIGNAL, (struct sockaddr *)&sa, alen);
+    } while (sent < 0 && errno == EINTR);
+    int e = errno;
+    close(fd);
+    if (sent < 0) {
+        if (err && cap) snprintf(err, cap, "sendto %s: %s", path, strerror(e));
+        return -1;
+    }
+    return 0;
 }
 
 int kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
@@ -2251,6 +2310,30 @@ int kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
     return 0;
 }
 
+int kl_pipe_create(KlPipe *read_end, KlPipe *write_end, int nonblocking,
+                   char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (read_end) *read_end = KL_PIPE_INVALID;
+    if (write_end) *write_end = KL_PIPE_INVALID;
+    if (!read_end || !write_end) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid pipe arguments");
+        return -1;
+    }
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof sa);
+    sa.nLength = sizeof sa;
+    HANDLE r = NULL, w = NULL;
+    if (!CreatePipe(&r, &w, &sa, 0)) {
+        if (err && cap) snprintf(err, cap, "CreatePipe failed: %lu",
+                                 (unsigned long)GetLastError());
+        return -1;
+    }
+    (void)nonblocking;   // kl_pipe_poll uses PeekNamedPipe, not FIONBIO
+    *read_end = (KlPipe)(uintptr_t)r;
+    *write_end = (KlPipe)(uintptr_t)w;
+    return 0;
+}
+
 long kl_pipe_read(KlPipe p, void *buf, size_t n) {
     if (p == KL_PIPE_INVALID || !buf) return -1;
     if (n == 0) return 0;
@@ -3153,6 +3236,32 @@ int kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
     }
     if (envp) { for (char **x = envp; *x; x++) free(*x); free(envp); }
     child->pid = (long)pid;
+    return 0;
+}
+
+int kl_pipe_create(KlPipe *read_end, KlPipe *write_end, int nonblocking,
+                   char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (read_end) *read_end = KL_PIPE_INVALID;
+    if (write_end) *write_end = KL_PIPE_INVALID;
+    if (!read_end || !write_end) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid pipe arguments");
+        return -1;
+    }
+    int pfd[2] = { -1, -1 };
+    if (pipe(pfd) != 0) {
+        if (err && cap) snprintf(err, cap, "pipe failed: %s", strerror(errno));
+        return -1;
+    }
+    for (int i = 0; i < 2; i++) {
+        int fd = pfd[i];
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (nonblocking && fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        int fdfl = fcntl(fd, F_GETFD, 0);
+        if (fdfl >= 0) fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+    }
+    *read_end = (KlPipe)pfd[0];
+    *write_end = (KlPipe)pfd[1];
     return 0;
 }
 

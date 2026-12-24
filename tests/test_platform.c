@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #endif
@@ -589,6 +590,31 @@ int main(void) {
               perr[0], "pipe process spawn rejects a missing argv");
     }
 
+    // Standalone wake pipe seam: non-blocking creation, poll/read/write/close.
+    {
+        KlPipe rp = KL_PIPE_INVALID, wp = KL_PIPE_INVALID;
+        char pe[256] = "";
+        check(kl_pipe_create(&rp, &wp, 1, pe, sizeof pe) == 0 &&
+              rp != KL_PIPE_INVALID && wp != KL_PIPE_INVALID,
+              "standalone pipe creates a readable and writable end");
+        if (rp != KL_PIPE_INVALID && wp != KL_PIPE_INVALID) {
+            check(kl_pipe_poll(rp, 0) == 0, "standalone pipe starts idle");
+            check(kl_pipe_write(wp, "w", 1) == 1,
+                  "standalone pipe accepts a wake byte");
+            check(kl_pipe_poll(rp, 100) == 1, "standalone pipe poll wakes");
+            char wb = 0;
+            check(kl_pipe_read(rp, &wb, 1) == 1 && wb == 'w',
+                  "standalone pipe returns the wake byte");
+        }
+        KlPipe badw = KL_PIPE_INVALID;
+        pe[0] = 0;
+        check(kl_pipe_create(NULL, &badw, 0, pe, sizeof pe) == -1 && pe[0] &&
+              badw == KL_PIPE_INVALID,
+              "standalone pipe rejects a missing read endpoint");
+        if (rp != KL_PIPE_INVALID) kl_pipe_close(rp);
+        if (wp != KL_PIPE_INVALID) kl_pipe_close(wp);
+    }
+
 #if !defined(_WIN32)
     // Detached process seam: new session, log redirection, returned pid and
     // no zombie left as a waitable child.
@@ -882,6 +908,36 @@ int main(void) {
         check(kl_socket_poll(NULL, 1, 0, serr, sizeof serr) == -1 && serr[0],
               "socket poll rejects missing items");
         kl_socket_close(KL_SOCKET_INVALID);
+
+        // Local datagram send seam: deliver one state line to a bound socket.
+        char dpath[220];
+        snprintf(dpath, sizeof dpath, "/tmp/kepler-dgram-test-%ld.sock",
+                 (long)getpid());
+        unlink(dpath);
+        int dg = socket(AF_UNIX, SOCK_DGRAM, 0);
+        struct sockaddr_un dsa;
+        memset(&dsa, 0, sizeof dsa);
+        dsa.sun_family = AF_UNIX;
+        snprintf(dsa.sun_path, sizeof dsa.sun_path, "%s", dpath);
+        int bound = dg >= 0 &&
+                    bind(dg, (struct sockaddr *)&dsa, sizeof dsa) == 0;
+        serr[0] = 0;
+        check(bound &&
+              kl_socket_local_dgram_send(dpath, "READY=1", 7, serr,
+                                         sizeof serr) == 0,
+              "datagram seam sends a state line");
+        if (bound) {
+            char dbuf[32] = "";
+            ssize_t dn = recv(dg, dbuf, sizeof dbuf - 1, 0);
+            check(dn == 7 && !memcmp(dbuf, "READY=1", 7),
+                  "datagram seam delivers the exact payload");
+        }
+        if (dg >= 0) close(dg);
+        unlink(dpath);
+        serr[0] = 0;
+        check(kl_socket_local_dgram_send("/no/such/kepler-dgram.sock", "x", 1,
+                                         serr, sizeof serr) == -1 && serr[0],
+              "datagram seam reports a missing target");
     }
 
     // Thread seam: start, idempotent join, handle free and bad arguments.

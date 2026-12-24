@@ -234,6 +234,12 @@ typedef struct {
 // kl_pipe_* on the endpoints. Returns 0 on success, -1 with err on failure.
 int  kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
                             char *err, size_t cap);
+// Create a standalone anonymous byte pipe (e.g. a wake pipe for a supervisor
+// loop). `nonblocking` requests non-blocking reads/writes where supported;
+// polling via kl_pipe_poll remains the portable readiness check. Both ends
+// start as KL_PIPE_INVALID on failure.
+int  kl_pipe_create(KlPipe *read_end, KlPipe *write_end, int nonblocking,
+                    char *err, size_t cap);
 // Read up to n bytes: >0 bytes read, 0 on clean EOF, -1 on error. Retries
 // EINTR. Write sends all bytes unless the pipe breaks (returns -1, SIGPIPE
 // suppressed). Poll waits up to timeout_ms and returns 1 when readable or
@@ -266,6 +272,12 @@ typedef int KlSocket;
 
 int  kl_socket_tcp_connect(KlSocket *out, const char *host, int port,
                            int timeout_ms, char *err, size_t cap);
+// Send one best-effort local datagram to a Unix-domain socket path, with
+// "@abstract" names supported on POSIX (used for sd_notify-style state
+// messages). Windows has no AF_UNIX datagram path here, so it reports an
+// explicit error; callers generally only invoke this when a socket is set.
+int  kl_socket_local_dgram_send(const char *path, const void *data, size_t n,
+                                char *err, size_t cap);
 int  kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
                              char *err, size_t cap);
 int  kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
