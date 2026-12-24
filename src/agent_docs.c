@@ -15,15 +15,12 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/stat.h>
 #include <time.h>
-#include <unistd.h>
 
 #define DOC_MAX_BYTES   (1024 * 1024)
 #define DOC_MAX_OUTPUT  (16 * 1024 * 1024)
@@ -1095,23 +1092,16 @@ done:
 
 
 static int write_atomic(const char *path, const void *data, size_t n, char **err) {
-    char tmpl[4096];
-    if (snprintf(tmpl, sizeof tmpl, "%s.tmpXXXXXX", path) >= (int)sizeof tmpl) {
-        if (err) *err = strdup("ERROR: path too long");
-        return -1;
-    }
-    int fd = mkstemp(tmpl);
-    if (fd < 0) {
-        if (err) *err = kl_asprintf("ERROR: cannot create %s: %s", path, strerror(errno));
-        return -1;
-    }
-    fchmod(fd, 0644);
-    int bad = kl_write_all(fd, data, n);
-    if (close(fd) != 0) bad = 1;
-    if (!bad && rename(tmpl, path) != 0) bad = 1;
-    if (bad) {
-        unlink(tmpl);
-        if (err) *err = kl_asprintf("ERROR: cannot write %s: %s", path, strerror(errno));
+    char werr[256] = "";
+    if (kl_write_file_atomic_bytes(path, data, n, 0644, werr, sizeof werr) != 0) {
+        if (err) {
+            if (strstr(werr, "create"))
+                *err = kl_asprintf("ERROR: cannot create %s: %s", path,
+                                   werr[0] ? werr : "I/O error");
+            else
+                *err = kl_asprintf("ERROR: cannot write %s: %s", path,
+                                   werr[0] ? werr : "I/O error");
+        }
         return -1;
     }
     return 0;
