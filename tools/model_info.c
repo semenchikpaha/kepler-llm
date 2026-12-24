@@ -13,12 +13,11 @@
 #include "manifest.h"
 #include "manifest_schema.h"
 #include "model_dir.h"
+#include "kl_platform.h"
 
-#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 static void list_families(void) {
     printf("%-8s %-12s %-13s %-34s %s\n", "kind", "family", "status",
@@ -34,8 +33,7 @@ static int check_file(const char *dir, const char *name, int verbose) {
     if (!name || !*name) return 0;
     char p[1024];
     model_side_path(dir, name, p, sizeof p);
-    struct stat st;
-    if (stat(p, &st) == 0) {
+    if (kl_file_exists(p)) {
         if (verbose) printf("  file %-10s %s\n", name, p);
         return 1;
     }
@@ -132,21 +130,20 @@ static int scan(const char *root, int depth) {
     int bad = 0;
     char p[1024];
     snprintf(p, sizeof p, "%s/kepler.json", root);
-    struct stat st;
-    if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) bad += inspect(root, 0);
+    if (kl_file_regular(p)) bad += inspect(root, 0);
     if (depth >= 6) return bad;
 
-    DIR *d = opendir(root);
-    if (!d) return bad;
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
-        if (e->d_name[0] == '.') continue;
+    KlDirList list;
+    if (kl_dir_list(root, NULL, 0, &list, NULL, 0) != 0) return bad;
+    for (size_t i = 0; i < list.count; i++) {
+        const char *name = list.names[i];
+        if (name[0] == '.') continue;
         char sub[1024];
-        snprintf(sub, sizeof sub, "%s/%s", root, e->d_name);
-        if (lstat(sub, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        snprintf(sub, sizeof sub, "%s/%s", root, name);
+        if (!kl_file_directory_nofollow(sub)) continue;
         bad += scan(sub, depth + 1);
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     return bad;
 }
 

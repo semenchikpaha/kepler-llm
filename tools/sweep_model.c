@@ -7,11 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 static const struct { const char *n; int R, W; } CFG[] = {
     {"1:2",1,2},{"2:2",2,2},{"2:4",2,4},{"4:2",4,2},{"4:4",4,4},
@@ -39,6 +34,36 @@ static void json_puts(FILE *f, const char *s) {
     fputc('"', f);
 }
 
+typedef struct {
+    const Best *best;
+    int nb;
+    GpuCacheIdentity id;
+} CacheWriteCtx;
+
+static int cache_write(FILE *f, void *ctx) {
+    const CacheWriteCtx *c = ctx;
+    const GpuCacheIdentity *id = &c->id;
+    fprintf(f, "{\n  \"schema\": %d,\n  \"platform\": ", id->schema);
+    json_puts(f, id->platform);
+    fprintf(f, ",\n  \"gpu\": ");
+    json_puts(f, id->gpu);
+    fprintf(f, ",\n  \"pci\": ");
+    json_puts(f, id->pci);
+    fprintf(f, ",\n  \"sm\": %d,\n  \"n_sm\": %d,\n  \"driver\": %d,\n  \"kernel_hash\": ",
+            id->sm, id->n_sm, id->driver);
+    json_puts(f, id->kernel_hash);
+    fprintf(f, ",\n  \"profile\": ");
+    json_puts(f, id->profile);
+    fprintf(f, ",\n  \"rules\": [\n");
+    for (int i = 0; i < c->nb; i++) {
+        fprintf(f, "    {\"fmt\": \"%s\", \"M\": %d, \"K\": %d, \"R\": %d, \"W\": %d}%s\n",
+                qf_name(c->best[i].f), c->best[i].M, c->best[i].K,
+                c->best[i].R, c->best[i].W, i + 1 < c->nb ? "," : "");
+    }
+    fprintf(f, "  ]\n}\n");
+    return ferror(f) ? -1 : 0;
+}
+
 static int write_cache(const Best *best, int nb) {
     char path[1024];
     if (gpu_autotune_path(path, sizeof path)) {
@@ -64,32 +89,10 @@ static int write_cache(const Best *best, int nb) {
     char lerr[256];
     void *lock = kl_file_lock(lockpath, 1, 0, lerr, sizeof lerr);
     if (!lock) { fprintf(stderr, "autotune cache lock: %s\n", lerr); return -1; }
-    char tmp[1100];
-    snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
-    FILE *f = fopen(tmp, "wb");
-    if (!f) { perror(tmp); kl_file_unlock(lock); return -1; }
-    fprintf(f, "{\n  \"schema\": %d,\n  \"platform\": ", id.schema);
-    json_puts(f, id.platform);
-    fprintf(f, ",\n  \"gpu\": ");
-    json_puts(f, id.gpu);
-    fprintf(f, ",\n  \"pci\": ");
-    json_puts(f, id.pci);
-    fprintf(f, ",\n  \"sm\": %d,\n  \"n_sm\": %d,\n  \"driver\": %d,\n  \"kernel_hash\": ",
-            id.sm, id.n_sm, id.driver);
-    json_puts(f, id.kernel_hash);
-    fprintf(f, ",\n  \"profile\": ");
-    json_puts(f, id.profile);
-    fprintf(f, ",\n  \"rules\": [\n");
-    for (int i = 0; i < nb; i++) {
-        fprintf(f, "    {\"fmt\": \"%s\", \"M\": %d, \"K\": %d, \"R\": %d, \"W\": %d}%s\n",
-                qf_name(best[i].f), best[i].M, best[i].K, best[i].R, best[i].W,
-                i + 1 < nb ? "," : "");
-    }
-    fprintf(f, "  ]\n}\n");
-    int bad = fflush(f) || fsync(fileno(f)) || ferror(f) || fclose(f);
-    if (bad || rename(tmp, path)) {
-        perror("write autotune cache");
-        unlink(tmp);
+    CacheWriteCtx c = { best, nb, id };
+    char werr[256] = "";
+    if (kl_write_file_atomic(path, cache_write, &c, werr, sizeof werr) != 0) {
+        fprintf(stderr, "write autotune cache: %s\n", werr);
         kl_file_unlock(lock);
         return -1;
     }

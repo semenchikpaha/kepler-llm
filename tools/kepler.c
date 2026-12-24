@@ -40,23 +40,13 @@
 #include "model_dir.h"
 #include "kl_util.h"
 #include "net_util.h"
-#include <arpa/inet.h>
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
-#include <unistd.h>
 
 static char g_exe[4096];
 int g_json;
@@ -273,12 +263,12 @@ static int cmd_models(const KeplerConfig *c, const char *filter) {
 char *kepler_resolve_model(const KeplerConfig *c, const char *arg, int pick) {
     scan_models(c);
     if (arg && strchr(arg, '/')) {
-        if (access(arg, R_OK) == 0) return strdup(arg);
+        if (kl_file_readable(arg)) return strdup(arg);
         fprintf(stderr, "kepler: no such file: %s\n", arg);
         return NULL;
     }
     if (!arg) {
-        if (c->model[0] && access(c->model, R_OK) == 0) return strdup(c->model);
+        if (c->model[0] && kl_file_readable(c->model)) return strdup(c->model);
         if (c->model[0]) {
             for (int i = 0; i < g_nmodels; i++)
                 if (!strcmp(g_models[i].name, c->model)) return strdup(g_models[i].path);
@@ -302,7 +292,7 @@ char *kepler_resolve_model(const KeplerConfig *c, const char *arg, int pick) {
     if (!pick) return NULL;
     if (!g_nmodels) { fprintf(stderr, "kepler: no models in %s\n", c->model_dir); return NULL; }
     print_models(c);
-    if (!isatty(fileno(stdin))) {
+    if (!kl_term_is_tty(KL_STDIO_IN)) {
         fprintf(stderr, "kepler: model argument required when stdin is not a tty\n");
         return NULL;
     }
@@ -325,7 +315,7 @@ static int cmd_info(const KeplerConfig *c0, const char *arg) {
     const char *ge = getenv("KLLM_GPU_LAYERS");
     if (ge && *ge) cbuf.n_gpu_layers = atoi(ge);
     const KeplerConfig *c = &cbuf;
-    char *path = kepler_resolve_model(c, arg, arg == NULL && isatty(fileno(stdin)));
+    char *path = kepler_resolve_model(c, arg, arg == NULL && kl_term_is_tty(KL_STDIO_IN));
     if (!path) return 1;
     if (cbuf.ctx <= 0) {
         cbuf.ctx = 0;
@@ -432,7 +422,7 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
     KeplerConfig kc = *c0;
     const char *ge = getenv("KLLM_GPU_LAYERS");
     if (ge && *ge) kc.n_gpu_layers = atoi(ge);
-    char *path = kepler_resolve_model(&kc, arg, arg == NULL && isatty(fileno(stdin)));
+    char *path = kepler_resolve_model(&kc, arg, arg == NULL && kl_term_is_tty(KL_STDIO_IN));
     if (!path && arg) return 1;      // a model was named but not found
     if (path && kc.ctx <= 0) {
         kc.ctx = 0;

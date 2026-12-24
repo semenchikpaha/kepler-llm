@@ -5,13 +5,13 @@
 // not grow with CLI formatting helpers.
 #include "oneshot.h"
 #include "kl_util.h"
+#include "kl_platform.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 void oneshot_json_escape(FILE *f, const char *s) { kl_json_fput(f, s); }
 
@@ -27,7 +27,7 @@ char *oneshot_prepend(const char *context, const char *question) {
 int oneshot_check_files(const char *const *files, int nfiles,
                         char *err, size_t errcap) {
     for (int i = 0; i < nfiles; i++) {
-        if (access(files[i], R_OK) != 0) {
+        if (!kl_file_readable(files[i])) {
             if (err && errcap) snprintf(err, errcap, "--file: cannot open %s: %s",
                                         files[i], strerror(errno));
             return -1;
@@ -42,7 +42,7 @@ char *oneshot_attach(const char *text, const char *const *files, int nfiles,
     char *parts[32];
     int np = 0;
     for (int i = 0; i < nfiles && np < 32; i++) {
-        if (access(files[i], R_OK) != 0) {
+        if (!kl_file_readable(files[i])) {
             if (err && errcap) snprintf(err, errcap, "--file: cannot open %s: %s",
                                         files[i], strerror(errno));
             goto fail;

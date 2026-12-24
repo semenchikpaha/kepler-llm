@@ -9,17 +9,11 @@
 #include "kl_util.h"
 #include "net_util.h"
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
-#include <unistd.h>
 
 static char g_dir[512];
 
@@ -85,19 +79,16 @@ static void run_save(const Run *r) {
 typedef void (*RunVisit)(const char *path, const Run *r, void *ctx);
 
 static void for_each_run(RunVisit fn, void *ctx) {
-    DIR *d = opendir(g_dir);
-    if (!d) return;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        size_t l = strlen(e->d_name);
-        if (l < 6 || strcmp(e->d_name + l - 5, ".json")) continue;
+    KlDirList list;
+    if (kl_dir_list(g_dir, ".json", 0, &list, NULL, 0) != 0) return;
+    for (size_t i = 0; i < list.count; i++) {
         char path[1200];
-        snprintf(path, sizeof path, "%s/%s", g_dir, e->d_name);
+        snprintf(path, sizeof path, "%s/%s", g_dir, list.names[i]);
         Run r;
         if (run_load(path, &r)) continue;
         fn(path, &r, ctx);
     }
-    closedir(d);
+    kl_dir_list_free(&list);
 }
 
 static void list_run_cb(const char *path, const Run *r, void *ctx) {
@@ -298,7 +289,7 @@ int kepler_cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
         free(path);
         return 1;
     }
-    pid_t pid = (pid_t)dpid;
+    int pid = (int)dpid;
     r.pid = pid;
     run_save(&r);
 
@@ -307,7 +298,7 @@ int kepler_cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
     if (!alive(pid)) {
         char pathj[1200];
         run_path(name, pathj, sizeof pathj);
-        unlink(pathj);
+        kl_file_remove(pathj, NULL, 0);
         fprintf(stderr, "kepler: %s failed to start\n", name);
         tail_log(r.log);
         fprintf(stderr, "(full log: %s)\n", r.log);
@@ -640,7 +631,7 @@ static int stop_grace_ms(void) {
     return sec * 1000;
 }
 
-static int wait_exit_ms(pid_t pid, int ms) {
+static int wait_exit_ms(int pid, int ms) {
     for (int i = 0; i < ms / 100 && alive(pid); i++) kl_sleep_ms(100);
     return !alive(pid);
 }
@@ -655,7 +646,7 @@ static void kill_engine_child(const char *path, const Run *r, void *ctx) {
             kl_process_terminate(r->pid, 1);
         }
     }
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
 }
 
 static int engine_stop_wait(int quiet) {
@@ -669,7 +660,7 @@ static int engine_stop_wait(int quiet) {
     }
     char p[600];
     engine_path(p, sizeof p);
-    unlink(p);
+    kl_file_remove(p, NULL, 0);
     // The engine may have been killed before it could unload its child.
     for_each_run(kill_engine_child, NULL);
     if (!quiet) printf("stopped engine (pid %d)\n", r.pid);
@@ -691,7 +682,7 @@ static void stop_one(const char *name) {
     } else {
         printf("%s was not running\n", r.name);
     }
-    unlink(path);
+    kl_file_remove(path, NULL, 0);
 }
 
 static void stop_all_cb(const char *path, const Run *r, void *ctx) {
@@ -838,7 +829,7 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
                     derr[0] ? derr : "unknown error");
             return 1;
         }
-        pid_t pid = (pid_t)dpid;
+        int pid = (int)dpid;
 
         int started = 0;
         for (int i = 0; i < 80 && alive(pid); i++) {
@@ -913,9 +904,8 @@ int kepler_cmd_ps(void) {
         printf("%-28s %-8d %-6d %s\n", "engine", er.pid, er.port, "running");
         printf("    log:   %s/engine.log\n", g_dir);
     }
-    DIR *d = opendir(g_dir);
     int n = 0;
-    if (d) { closedir(d); n = list_runs(); }
+    if (kl_file_directory(g_dir)) n = list_runs();
     Slot sv[64];
     char se[256];
     int ns = slot_list(sv, 64, 1, se, sizeof se);
@@ -997,7 +987,7 @@ int kepler_cmd_stop(const char *name) {
     for (int i = 0; i < n; i++)
         printf("  %2d) %-28s pid=%-7d port=%-6d%s\n", i + 1, items[i].name,
                items[i].pid, items[i].port, items[i].is_engine ? "  (engine)" : "");
-    if (!isatty(fileno(stdin))) {
+    if (!kl_term_is_tty(KL_STDIO_IN)) {
         printf("pick with `kepler stop <name>`, `kepler stop all` or `kepler stop engine`\n");
         return 0;
     }

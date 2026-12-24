@@ -260,7 +260,7 @@ tools/vad_probe: tools/vad_probe.c $(OBJ_CORE) src/audio_capture.o
 tools/engine_worker: tools/engine_worker.c src/engine_worker.o $(OBJ_MODEL) $(OBJ_CORE)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-tools/model_info: tools/model_info.c src/manifest.o src/families.o src/model_dir.o src/manifest_schema.o
+tools/model_info: tools/model_info.c src/manifest.o src/families.o src/model_dir.o src/manifest_schema.o src/kl_platform.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/tts_native: tools/tts_native.c src/slots.o src/tts.o src/tts_text.o src/tts_silero.o src/tts_silero_text.o src/pipeline.o src/pipelines.o src/manifest.o src/families.o src/model_dir.o src/audio_capture.o src/audio_output.o src/onnx.o src/onnx_exec.o src/onnx_exec_cpu.o src/onnx_exec_cpu_shape.o src/onnx_exec_gpu.o src/onnx_gpu.o src/gpu.o src/gpu_tune.o src/resolved_plan.o src/op_registry.o src/format_contracts.o src/device_provider.o src/kl_platform.o src/kl_device.o src/qfmt.o src/qfmt_gemv.o src/cpu_isa.o src/gguf.o src/par.o src/gemm_f32.o src/backend_ops.o

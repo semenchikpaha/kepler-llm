@@ -16,7 +16,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 static const char *home_dir(void) {
     const char *h = getenv("HOME");
@@ -106,7 +105,7 @@ static int cmd_paths(const KeplerConfig *c, int json) {
         return 0;
     }
     for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
-        int missing = rows[i].file && access(rows[i].value, R_OK) != 0;
+        int missing = rows[i].file && !kl_file_readable(rows[i].value);
         printf("%-14s %s%s\n", rows[i].key, rows[i].value,
                missing ? "  (missing)" : "");
     }
@@ -115,7 +114,7 @@ static int cmd_paths(const KeplerConfig *c, int json) {
 
 static int cmd_config(const KeplerConfig *c, int json) {
     const char *path = kc_path()[0] ? kc_path() : "";
-    int exists = path[0] && access(path, R_OK) == 0;
+    int exists = path[0] && kl_file_readable(path);
     char *text = NULL;
     size_t tn = 0;
     FILE *mem = open_memstream(&text, &tn);
