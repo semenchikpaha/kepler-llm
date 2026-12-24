@@ -15,15 +15,12 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #define CDP_DEFAULT_URL          "http://127.0.0.1:9222"
@@ -304,14 +301,14 @@ static void host_header(const char *host, const char *port, char *out,
 // ---- sockets ---------------------------------------------------------------
 
 typedef struct {
-    int fd;
+    KlSocket fd;
     long long deadline;
     unsigned char buf[8192];
     size_t pos, n;
     int eof;
 } Sock;
 
-static void sock_init(Sock *s, int fd, long long deadline) {
+static void sock_init(Sock *s, KlSocket fd, long long deadline) {
     memset(s, 0, sizeof *s);
     s->fd = fd;
     s->deadline = deadline;
@@ -324,26 +321,18 @@ static int sock_fill(Sock *s) {
     for (;;) {
         long long left = s->deadline - kllm_mono_ms();
         if (left <= 0) return -1;
-        struct pollfd p = { s->fd, POLLIN, 0 };
-        int pr = poll(&p, 1, left > 250 ? 250 : (int)left);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
+        KlSocketPoll p = { s->fd, KL_SOCKET_POLL_READ, 0 };
+        int pr = kl_socket_poll(&p, 1, left > 250 ? 250 : (int)left, NULL, 0);
+        if (pr < 0) return -1;
         if (pr == 0) continue;
-        if (p.revents & (POLLIN | POLLHUP | POLLERR)) {
-            ssize_t r = read(s->fd, s->buf, sizeof s->buf);
-            if (r > 0) {
-                s->n = (size_t)r;
-                s->pos = 0;
-                return 0;
-            }
-            if (r == 0) {
-                s->eof = 1;
-                return -1;
-            }
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-                continue;
+        long r = kl_socket_read(s->fd, s->buf, sizeof s->buf, NULL, 0);
+        if (r > 0) {
+            s->n = (size_t)r;
+            s->pos = 0;
+            return 0;
+        }
+        if (r == 0) {
+            s->eof = 1;
             return -1;
         }
         return -1;
@@ -379,118 +368,59 @@ static int sock_getline(Sock *s, char *out, size_t cap) {
     }
 }
 
-static int sock_write_all(int fd, const void *buf, size_t n,
+static int sock_write_all(KlSocket fd, const void *buf, size_t n,
                           long long deadline) {
     const unsigned char *p = buf;
     while (n) {
         long long left = deadline - kllm_mono_ms();
         if (left <= 0) return -1;
-        struct pollfd pf = { fd, POLLOUT, 0 };
-        int pr = poll(&pf, 1, left > 250 ? 250 : (int)left);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
+        KlSocketPoll pf = { fd, KL_SOCKET_POLL_WRITE, 0 };
+        int pr = kl_socket_poll(&pf, 1, left > 250 ? 250 : (int)left, NULL, 0);
+        if (pr < 0) return -1;
         if (pr == 0) continue;
-        if (!(pf.revents & POLLOUT)) {
-            if (pf.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+        if (!(pf.revents & KL_SOCKET_POLL_WRITE)) {
+            if (pf.revents & (KL_SOCKET_POLL_ERR | KL_SOCKET_POLL_HUP))
+                return -1;
             continue;
         }
-        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
+        long w = kl_socket_write(fd, p, n, NULL, 0);
         if (w > 0) {
             p += w;
             n -= (size_t)w;
             continue;
         }
-        if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
-            continue;
         return -1;
     }
     return 0;
 }
 
-static int connect_one(const struct addrinfo *a, long long deadline,
-                       int *err_out) {
-    int s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
-    if (s < 0) {
-        *err_out = errno;
-        return -1;
-    }
-    int fl = fcntl(s, F_GETFL, 0);
-    if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) < 0) {
-        *err_out = errno;
-        close(s);
-        return -1;
-    }
-    int rc = connect(s, a->ai_addr, a->ai_addrlen);
-    if (rc < 0 && errno == EINPROGRESS) {
-        for (;;) {
-            long long left = deadline - kllm_mono_ms();
-            if (left <= 0) {
-                *err_out = ETIMEDOUT;
-                close(s);
-                return -1;
-            }
-            struct pollfd p = { s, POLLOUT, 0 };
-            int pr = poll(&p, 1, left > 250 ? 250 : (int)left);
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                *err_out = errno;
-                close(s);
-                return -1;
-            }
-            if (pr == 0) continue;
-            int so = 0;
-            socklen_t sl = sizeof so;
-            if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so, &sl) < 0) {
-                *err_out = errno;
-                close(s);
-                return -1;
-            }
-            if (so) {
-                *err_out = so;
-                close(s);
-                return -1;
-            }
-            rc = 0;
-            break;
-        }
-    } else if (rc < 0) {
-        *err_out = errno;
-        close(s);
-        return -1;
-    }
-    return s;
-}
-
-static int tcp_connect(const char *host, const char *port, long long deadline,
-                       const char *what, char **err) {
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo *ai = NULL;
-    int g = getaddrinfo(host, port, &hints, &ai);
-    if (g != 0) {
-        return set_err(err, "ERROR: browser: cannot resolve %s %s:%s: %s",
-                       what, host, port, gai_strerror(g));
-    }
-    int fd = -1;
-    int last_errno = 0;
-    for (struct addrinfo *a = ai; a; a = a->ai_next) {
-        int e = 0;
-        int s = connect_one(a, deadline, &e);
-        if (s >= 0) { fd = s; break; }
-        last_errno = e;
-    }
-    freeaddrinfo(ai);
-    if (fd < 0) {
+static KlSocket tcp_connect(const char *host, const char *port,
+                            long long deadline, const char *what, char **err) {
+    char *end = NULL;
+    long pv = port ? strtol(port, &end, 10) : 0;
+    if (!port || end == port || *end || pv <= 0 || pv > 65535)
+        return set_err(err, "ERROR: browser: cannot connect to %s %s:%s: "
+                            "invalid port (start Chromium/Chrome with "
+                            "--remote-debugging-port=%s or set KEPLER_CDP_URL)",
+                       what, host, port ? port : "", port ? port : "");
+    long long left = deadline - kllm_mono_ms();
+    if (left <= 0)
+        return set_err(err, "ERROR: browser: cannot connect to %s %s:%s: "
+                            "timed out (start Chromium/Chrome with "
+                            "--remote-debugging-port=%s or set KEPLER_CDP_URL)",
+                       what, host, port, port);
+    KlSocket fd = KL_SOCKET_INVALID;
+    char serr[200] = "";
+    if (kl_socket_tcp_connect(&fd, host, (int)pv, (int)left, serr,
+                              sizeof serr) != 0) {
+        if (!strncmp(serr, "resolve ", 8))
+            return set_err(err, "ERROR: browser: cannot resolve %s %s:%s: %s",
+                           what, host, port, serr);
         return set_err(err,
                        "ERROR: browser: cannot connect to %s %s:%s: %s "
                        "(start Chromium/Chrome with --remote-debugging-port="
                        "%s or set KEPLER_CDP_URL)",
-                       what, host, port,
-                       strerror(last_errno ? last_errno : ECONNREFUSED),
+                       what, host, port, serr[0] ? serr : "connect failed",
                        port);
     }
     return fd;
@@ -666,8 +596,8 @@ static int http_read_body(Sock *s, const HttpHead *h, size_t max,
 static int cdp_http_get(const CdpEndpoint *ep, const char *path, size_t max,
                         char **body, size_t *blen, char **err) {
     long long deadline = kllm_mono_ms() + CDP_TIMEOUT_MS;
-    int fd = tcp_connect(ep->host, ep->port, deadline, "CDP endpoint", err);
-    if (fd < 0) return -1;
+    KlSocket fd = tcp_connect(ep->host, ep->port, deadline, "CDP endpoint", err);
+    if (fd == KL_SOCKET_INVALID) return -1;
     Sock s;
     sock_init(&s, fd, deadline);
     char hh[128], req[512];
@@ -677,23 +607,23 @@ static int cdp_http_get(const CdpEndpoint *ep, const char *path, size_t max,
                       "Connection: close\r\n\r\n", path, hh);
     if (rn <= 0 || rn >= (int)sizeof req ||
         sock_write_all(fd, req, (size_t)rn, deadline) != 0) {
-        close(fd);
+        kl_socket_close(fd);
         return set_err(err, "ERROR: browser: cannot send request to CDP "
                             "endpoint %s", ep->base);
     }
     HttpHead h;
     if (http_head_read(&s, &h, 200, "CDP endpoint", err) != 0) {
-        close(fd);
+        kl_socket_close(fd);
         return -1;
     }
     int rc = http_read_body(&s, &h, max, body, blen, "CDP endpoint", err);
-    close(fd);
+    kl_socket_close(fd);
     return rc;
 }
 
 // ---- WebSocket client ------------------------------------------------------
 
-static int ws_send_frame(int fd, int opcode, const unsigned char *payload,
+static int ws_send_frame(KlSocket fd, int opcode, const unsigned char *payload,
                          size_t len, long long deadline) {
     unsigned char hdr[14];
     size_t hn = 0;
@@ -728,13 +658,13 @@ static int ws_open(const CdpEndpoint *ep, const char *ws_url, Sock *s,
     CdpWsUrl ws;
     if (parse_ws_url(ws_url, ep, &ws, err) != 0) return -1;
     long long deadline = kllm_mono_ms() + CDP_TIMEOUT_MS;
-    int fd = tcp_connect(ws.host, ws.port, deadline, "CDP websocket", err);
-    if (fd < 0) return -1;
+    KlSocket fd = tcp_connect(ws.host, ws.port, deadline, "CDP websocket", err);
+    if (fd == KL_SOCKET_INVALID) return -1;
     sock_init(s, fd, deadline);
 
     unsigned char raw[16];
     if (random_bytes(raw, sizeof raw) != 0) {
-        close(fd);
+        kl_socket_close(fd);
         return set_err(err, "ERROR: browser: cannot read /dev/urandom");
     }
     char key[32], accept[64];
@@ -756,16 +686,16 @@ static int ws_open(const CdpEndpoint *ep, const char *ws_url, Sock *s,
                       ws.path, hh, key);
     if (rn <= 0 || rn >= (int)sizeof req ||
         sock_write_all(fd, req, (size_t)rn, deadline) != 0) {
-        close(fd);
+        kl_socket_close(fd);
         return set_err(err, "ERROR: browser: cannot send websocket handshake");
     }
     HttpHead h;
     if (http_head_read(s, &h, 101, "CDP websocket handshake", err) != 0) {
-        close(fd);
+        kl_socket_close(fd);
         return -1;
     }
     if (!h.accept[0] || strcmp(h.accept, accept) != 0) {
-        close(fd);
+        kl_socket_close(fd);
         return set_err(err, "ERROR: browser: browser websocket handshake "
                             "returned an invalid Sec-WebSocket-Accept");
     }
@@ -939,7 +869,7 @@ static int cdp_send(const CdpEndpoint *ep, const char *ws_url,
     if (bad || ws_send_frame(s.fd, 1, (const unsigned char *)req.p, req.n,
                              s.deadline) != 0) {
         kl_buf_free(&req);
-        close(s.fd);
+        kl_socket_close(s.fd);
         return set_err(err, "ERROR: browser: cannot send %s", method);
     }
     kl_buf_free(&req);
@@ -948,14 +878,14 @@ static int cdp_send(const CdpEndpoint *ep, const char *ws_url,
         char *msg = NULL;
         size_t mn = 0;
         if (ws_read_message(&s, &msg, &mn, err) != 0) {
-            close(s.fd);
+            kl_socket_close(s.fd);
             return -1;
         }
         KlJsonCur root = { msg, msg + mn };
         kl_json_ws(&root);
         if (root.p >= root.e || *root.p != '{') {
             free(msg);
-            close(s.fd);
+            kl_socket_close(s.fd);
             return set_err(err, "ERROR: browser: malformed CDP response");
         }
         KlJsonCur idv;
@@ -972,13 +902,13 @@ static int cdp_send(const CdpEndpoint *ep, const char *ws_url,
                              emsg ? emsg : "CDP request failed");
             free(emsg);
             free(msg);
-            close(s.fd);
+            kl_socket_close(s.fd);
             return rc;
         }
         KlJsonCur resv;
         if (!kl_json_member(root, "result", &resv)) {
             free(msg);
-            close(s.fd);
+            kl_socket_close(s.fd);
             return set_err(err, "ERROR: browser: incomplete CDP response");
         }
         char *res = malloc((size_t)(resv.e - resv.p) + 1);
@@ -987,14 +917,14 @@ static int cdp_send(const CdpEndpoint *ep, const char *ws_url,
             res[resv.e - resv.p] = 0;
         }
         free(msg);
-        close(s.fd);
+        kl_socket_close(s.fd);
         if (!res)
             return set_err(err, "ERROR: browser: out of memory");
         if (result_out) *result_out = res;
         else free(res);
         return 0;
     }
-    close(s.fd);
+    kl_socket_close(s.fd);
     return set_err(err, "ERROR: browser: no response to %s", method);
 }
 
@@ -1022,7 +952,7 @@ static int cdp_eval_ex(const CdpEndpoint *ep, const char *ws_url,
         if (ws_send_frame(s.fd, 1, (const unsigned char *)enable,
                           sizeof enable - 1, s.deadline) != 0) {
             kl_buf_free(&params);
-            close(s.fd);
+            kl_socket_close(s.fd);
             return set_err(err, "ERROR: browser: cannot send Log.enable");
         }
     }
@@ -1034,7 +964,7 @@ static int cdp_eval_ex(const CdpEndpoint *ep, const char *ws_url,
     if (bad || ws_send_frame(s.fd, 1, (const unsigned char *)req.p, req.n,
                              s.deadline) != 0) {
         kl_buf_free(&req);
-        close(s.fd);
+        kl_socket_close(s.fd);
         return set_err(err, "ERROR: browser: cannot send Runtime.evaluate");
     }
     kl_buf_free(&req);
@@ -1047,7 +977,7 @@ static int cdp_eval_ex(const CdpEndpoint *ep, const char *ws_url,
         size_t mn = 0;
         if (ws_read_message(&s, &msg, &mn, err) != 0) {
             kl_buf_free(&logbuf);
-            close(s.fd);
+            kl_socket_close(s.fd);
             return -1;
         }
         KlJsonCur root = { msg, msg + mn };
@@ -1055,7 +985,7 @@ static int cdp_eval_ex(const CdpEndpoint *ep, const char *ws_url,
         if (root.p >= root.e || *root.p != '{') {
             kl_buf_free(&logbuf);
             free(msg);
-            close(s.fd);
+            kl_socket_close(s.fd);
             return set_err(err, "ERROR: browser: malformed CDP response");
         }
         char *method = json_member_dup(root, "method");
@@ -1109,20 +1039,20 @@ static int cdp_eval_ex(const CdpEndpoint *ep, const char *ws_url,
             free(emsg);
             kl_buf_free(&logbuf);
             free(msg);
-            close(s.fd);
+            kl_socket_close(s.fd);
             return rc;
         }
         KlJsonCur resv, inner, valv;
         if (!kl_json_member(root, "result", &resv)) {
             kl_buf_free(&logbuf);
             free(msg);
-            close(s.fd);
+            kl_socket_close(s.fd);
             return set_err(err, "ERROR: browser: incomplete CDP response");
         }
         if (kl_json_member(resv, "exceptionDetails", &inner)) {
             kl_buf_free(&logbuf);
             free(msg);
-            close(s.fd);
+            kl_socket_close(s.fd);
             return set_err(err, "ERROR: browser: page script threw an "
                                 "exception");
         }
@@ -1130,7 +1060,7 @@ static int cdp_eval_ex(const CdpEndpoint *ep, const char *ws_url,
             !kl_json_member(inner, "value", &valv)) {
             kl_buf_free(&logbuf);
             free(msg);
-            close(s.fd);
+            kl_socket_close(s.fd);
             return set_err(err, "ERROR: browser: page returned no text "
                                 "value");
         }
@@ -1138,7 +1068,7 @@ static int cdp_eval_ex(const CdpEndpoint *ep, const char *ws_url,
         kl_json_ws(&vs);
         char *value = (vs.p < vs.e && *vs.p == '"') ? kl_json_str(&vs) : NULL;
         free(msg);
-        close(s.fd);
+        kl_socket_close(s.fd);
         if (!value) {
             kl_buf_free(&logbuf);
             return set_err(err, "ERROR: browser: malformed page evaluation "
@@ -1158,7 +1088,7 @@ static int cdp_eval_ex(const CdpEndpoint *ep, const char *ws_url,
         return 0;
     }
     kl_buf_free(&logbuf);
-    close(s.fd);
+    kl_socket_close(s.fd);
     return set_err(err, "ERROR: browser: no response to Runtime.evaluate");
 }
 
