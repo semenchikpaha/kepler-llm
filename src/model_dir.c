@@ -2,12 +2,11 @@
 #include "model_dir.h"
 
 #include "families.h"
+#include "kl_platform.h"
 
-#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 static int model_entry_cmp(const void *a, const void *b) {
     return strcmp(((const ModelEntry *)a)->name, ((const ModelEntry *)b)->name);
@@ -15,21 +14,21 @@ static int model_entry_cmp(const void *a, const void *b) {
 
 int model_scan_dir(const char *dir, ModelEntry *out, int max) {
     if (!dir || !*dir || !out || max <= 0) return 0;
-    DIR *d = opendir(dir);
-    if (!d) return 0;
+    KlDirList list;
+    if (kl_dir_list(dir, ".gguf", 0, &list, NULL, 0) != 0) return 0;
     int n = 0;
-    struct dirent *e;
-    while ((e = readdir(d)) && n < max) {
-        size_t l = strlen(e->d_name);
-        if (l < 6 || strcmp(e->d_name + l - 5, ".gguf")) continue;
+    for (size_t i = 0; i < list.count && n < max; i++) {
+        const char *name = list.names[i];
+        size_t l = strlen(name);
+        if (l < 6) continue;
         ModelEntry *m = &out[n++];
-        snprintf(m->name, sizeof m->name, "%s", e->d_name);
-        snprintf(m->path, sizeof m->path, "%s/%s", dir, e->d_name);
+        snprintf(m->name, sizeof m->name, "%s", name);
+        snprintf(m->path, sizeof m->path, "%s/%s", dir, name);
         m->name[l - 5] = 0;
-        struct stat st;
-        m->size = stat(m->path, &st) == 0 ? (unsigned long long)st.st_size : 0;
+        KlFileInfo fi;
+        m->size = kl_file_info(m->path, &fi) == 0 ? fi.size : 0;
     }
-    closedir(d);
+    kl_dir_list_free(&list);
     qsort(out, (size_t)n, sizeof *out, model_entry_cmp);
     return n;
 }
@@ -42,13 +41,11 @@ void model_name_of_path(const char *path, char *out, size_t cap) {
 }
 
 int model_is_dir(const char *path) {
-    struct stat st;
-    return path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    return path && kl_file_directory(path);
 }
 
 int model_exists(const char *path) {
-    struct stat st;
-    return path && stat(path, &st) == 0;
+    return path && kl_file_exists(path);
 }
 
 // Copy the parent directory of `path` (with trailing slash) into out.
@@ -147,8 +144,8 @@ int model_find_installed(const char *kind, const char *const *preferred,
                          char *out, size_t cap) {
     if (!kind || !*kind || !out || cap == 0) return 0;
     out[0] = 0;
-    const char *home = getenv("HOME");
-    if (!home || !*home) return 0;
+    char home[4096];
+    if (kl_platform_home_dir(home, sizeof home) != 0) return 0;
     const char *dg = default_graph ? default_graph : "model.onnx";
     const char *fk = file_key ? file_key : "graph";
     char base[1024];
@@ -177,15 +174,15 @@ int model_find_installed(const char *kind, const char *const *preferred,
         return 1;
     }
 
-    DIR *dp = opendir(base);
-    if (!dp) return 0;
+    KlDirList list;
+    if (kl_dir_list(base, NULL, 0, &list, NULL, 0) != 0) return 0;
     char **names = NULL;
     size_t n = 0, cap_n = 0;
-    struct dirent *e;
-    while ((e = readdir(dp)) != NULL) {
-        if (e->d_name[0] == '.') continue;
+    for (size_t li = 0; li < list.count; li++) {
+        const char *name = list.names[li];
+        if (name[0] == '.') continue;
         char sub[1024];
-        if (snprintf(sub, sizeof sub, "%s/%s", base, e->d_name) >=
+        if (snprintf(sub, sizeof sub, "%s/%s", base, name) >=
             (int)sizeof sub)
             continue;
         if (!model_is_dir(sub)) continue;
@@ -196,23 +193,11 @@ int model_find_installed(const char *kind, const char *const *preferred,
             names = p;
             cap_n = nc;
         }
-        names[n] = strdup(e->d_name);
+        names[n] = strdup(name);
         if (!names[n]) break;
         n++;
     }
-    closedir(dp);
-
-    // Lexicographic order makes discovery deterministic across filesystems
-    // and readdir implementations.
-    for (size_t i = 1; i < n; i++) {
-        char *key = names[i];
-        size_t j = i;
-        while (j > 0 && strcmp(names[j - 1], key) > 0) {
-            names[j] = names[j - 1];
-            j--;
-        }
-        names[j] = key;
-    }
+    kl_dir_list_free(&list);
 
     int found = 0;
     for (size_t i = 0; i < n && !found; i++) {
