@@ -6,16 +6,15 @@
 // bounded so a query from $HOME or / stays fast and deterministic: sorted
 // results, depth 16, 50000 visited entries, 2000 recorded matches.
 #include "agent_tools_internal.h"
+#include "kl_platform.h"
 #include "kl_util.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -101,16 +100,16 @@ static int skip_pseudo_top(const char *root, int depth, const char *name) {
 
 static void find_walk(FindCtx *cx, const char *abs, const char *rel, int depth) {
     if (cx->hit_match_cap || cx->hit_visit_cap) return;
-    DIR *d = opendir(abs);
-    if (!d) {
+    KlDirList list;
+    if (kl_dir_list(abs, NULL, 0, &list, NULL, 0) != 0) {
         cx->skipped++;
         return;
     }
-    struct dirent *de;
-    while ((de = readdir(d))) {
+    for (size_t li = 0; li < list.count; li++) {
+        const char *name = list.names[li];
         if (cx->hit_match_cap || cx->hit_visit_cap) break;
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        if (skip_pseudo_top(cx->root, depth, de->d_name)) continue;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        if (skip_pseudo_top(cx->root, depth, name)) continue;
         if (cx->visited >= FIND_MAX_VISITED) {
             cx->hit_visit_cap = 1;
             break;
@@ -119,26 +118,26 @@ static void find_walk(FindCtx *cx, const char *abs, const char *rel, int depth) 
         char child_abs[PATH_MAX];
         int alen;
         if (abs[0] == '/' && abs[1] == 0)
-            alen = snprintf(child_abs, sizeof child_abs, "/%s", de->d_name);
+            alen = snprintf(child_abs, sizeof child_abs, "/%s", name);
         else
-            alen = snprintf(child_abs, sizeof child_abs, "%s/%s", abs, de->d_name);
+            alen = snprintf(child_abs, sizeof child_abs, "%s/%s", abs, name);
         if (alen < 0 || alen >= (int)sizeof child_abs) continue;
         char *child_rel = NULL;
         if (!rel || !*rel) {
-            child_rel = strdup(de->d_name);
+            child_rel = strdup(name);
         } else {
-            size_t rl = strlen(rel), nl = strlen(de->d_name);
+            size_t rl = strlen(rel), nl = strlen(name);
             child_rel = malloc(rl + 1 + nl + 1);
             if (child_rel) {
                 memcpy(child_rel, rel, rl);
                 child_rel[rl] = '/';
-                memcpy(child_rel + rl + 1, de->d_name, nl + 1);
+                memcpy(child_rel + rl + 1, name, nl + 1);
             }
         }
         if (!child_rel) continue;
-        struct stat st;
-        if (lstat(child_abs, &st) != 0) { free(child_rel); continue; }
-        int isdir = S_ISDIR(st.st_mode);
+        KlFileInfo fi;
+        if (kl_file_info(child_abs, &fi) != 0) { free(child_rel); continue; }
+        int isdir = fi.directory_nofollow;
         char *folded = fold_utf8_dup(child_rel);
         if (folded && strstr(folded, cx->query_folded)) {
             int rc = find_add(cx, child_rel, isdir);
@@ -150,7 +149,7 @@ static void find_walk(FindCtx *cx, const char *abs, const char *rel, int depth) 
             find_walk(cx, child_abs, child_rel, depth + 1);
         free(child_rel);
     }
-    closedir(d);
+    kl_dir_list_free(&list);
 }
 
 static int out_add(char **buf, size_t *len, size_t *cap, const char *s) {
@@ -184,13 +183,14 @@ int agent_find_files(const char *path, const char *query, int limit,
     }
     if (limit <= 0) limit = 20;
     if (limit > 200) limit = 200;
-    struct stat st;
-    if (stat(path, &st) != 0) {
+    KlFileInfo fi;
+    if (kl_file_info(path, &fi) != 0) {
+        int e = errno;
         *out = kl_asprintf("ERROR: cannot open directory %s: %s", path,
-                           strerror(errno));
+                           strerror(e));
         return -1;
     }
-    if (!S_ISDIR(st.st_mode)) {
+    if (!fi.directory) {
         *out = kl_asprintf("ERROR: %s is not a directory", path);
         return -1;
     }
@@ -335,26 +335,14 @@ static char *clean_line(const char *p, size_t len) {
     return s;
 }
 
-static void grep_file(GrepCtx *g, const char *abs, const char *rel,
-                      const struct stat *st) {
-    if (!S_ISREG(st->st_mode)) return;
-    if (st->st_size <= 0 || st->st_size > GREP_MAX_FILE) return;
-    FILE *f = fopen(abs, "rb");
-    if (!f) return;
-    struct stat fst;
-    if (fstat(fileno(f), &fst) != 0 || !S_ISREG(fst.st_mode) ||
-        fst.st_size <= 0 || fst.st_size > GREP_MAX_FILE) {
-        fclose(f);
+static void grep_file(GrepCtx *g, const char *abs, const char *rel) {
+    char *buf = NULL;
+    size_t size = 0;
+    char rerr[128] = "";
+    if (kl_file_read_all(abs, GREP_MAX_FILE, 0, &buf, &size,
+                         rerr, sizeof rerr) != 0)
         return;
-    }
-    size_t size = (size_t)fst.st_size;
-    char *buf = malloc(size + 1);
-    if (!buf) { fclose(f); return; }
-    size_t got = fread(buf, 1, size, f);
-    fclose(f);
-    if (got != size) { free(buf); return; }
-    buf[size] = 0;
-    if (memchr(buf, 0, size)) { free(buf); return; }   // binary file
+    if (size == 0 || memchr(buf, 0, size)) { free(buf); return; }
     int lineno = 0;
     char *p = buf;
     char *end = buf + size;
@@ -387,17 +375,17 @@ static void grep_file(GrepCtx *g, const char *abs, const char *rel,
 
 static void grep_walk(GrepCtx *g, const char *abs, const char *rel, int depth) {
     if (g->hit_match_cap || g->hit_visit_cap) return;
-    DIR *d = opendir(abs);
-    if (!d) {
+    KlDirList list;
+    if (kl_dir_list(abs, NULL, 0, &list, NULL, 0) != 0) {
         g->skipped++;
         return;
     }
-    struct dirent *de;
-    while ((de = readdir(d))) {
+    for (size_t li = 0; li < list.count; li++) {
+        const char *name = list.names[li];
         if (g->hit_match_cap || g->hit_visit_cap) break;
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        if (skip_pseudo_top(g->root, depth, de->d_name)) continue;
-        if (!strcmp(de->d_name, ".git")) continue;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        if (skip_pseudo_top(g->root, depth, name)) continue;
+        if (!strcmp(name, ".git")) continue;
         if (g->visited >= FIND_MAX_VISITED) {
             g->hit_visit_cap = 1;
             break;
@@ -406,34 +394,35 @@ static void grep_walk(GrepCtx *g, const char *abs, const char *rel, int depth) {
         char child_abs[PATH_MAX];
         int alen;
         if (abs[0] == '/' && abs[1] == 0)
-            alen = snprintf(child_abs, sizeof child_abs, "/%s", de->d_name);
+            alen = snprintf(child_abs, sizeof child_abs, "/%s", name);
         else
-            alen = snprintf(child_abs, sizeof child_abs, "%s/%s", abs, de->d_name);
+            alen = snprintf(child_abs, sizeof child_abs, "%s/%s", abs, name);
         if (alen < 0 || alen >= (int)sizeof child_abs) continue;
         char *child_rel = NULL;
         if (!rel || !*rel) {
-            child_rel = strdup(de->d_name);
+            child_rel = strdup(name);
         } else {
-            size_t rl = strlen(rel), nl = strlen(de->d_name);
+            size_t rl = strlen(rel), nl = strlen(name);
             child_rel = malloc(rl + 1 + nl + 1);
             if (child_rel) {
                 memcpy(child_rel, rel, rl);
                 child_rel[rl] = '/';
-                memcpy(child_rel + rl + 1, de->d_name, nl + 1);
+                memcpy(child_rel + rl + 1, name, nl + 1);
             }
         }
         if (!child_rel) continue;
-        struct stat st;
-        if (lstat(child_abs, &st) != 0) { free(child_rel); continue; }
-        if (S_ISDIR(st.st_mode)) {
+        KlFileInfo fi;
+        if (kl_file_info(child_abs, &fi) != 0) { free(child_rel); continue; }
+        if (fi.directory_nofollow) {
             if (depth + 1 < FIND_MAX_DEPTH)
                 grep_walk(g, child_abs, child_rel, depth + 1);
-        } else if (S_ISREG(st.st_mode)) {
-            grep_file(g, child_abs, child_rel, &st);
+        } else if (fi.regular_nofollow && fi.size > 0 &&
+                   fi.size <= GREP_MAX_FILE) {
+            grep_file(g, child_abs, child_rel);
         }
         free(child_rel);
     }
-    closedir(d);
+    kl_dir_list_free(&list);
 }
 
 static int cmp_grep(const void *a, const void *b) {
@@ -455,13 +444,14 @@ int agent_search_text(const char *path, const char *query, int limit,
     }
     if (limit <= 0) limit = 20;
     if (limit > 200) limit = 200;
-    struct stat st;
-    if (stat(path, &st) != 0) {
+    KlFileInfo fi;
+    if (kl_file_info(path, &fi) != 0) {
+        int e = errno;
         *out = kl_asprintf("ERROR: cannot open directory %s: %s", path,
-                           strerror(errno));
+                           strerror(e));
         return -1;
     }
-    if (!S_ISDIR(st.st_mode)) {
+    if (!fi.directory) {
         *out = kl_asprintf("ERROR: %s is not a directory", path);
         return -1;
     }
