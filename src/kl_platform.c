@@ -57,6 +57,43 @@ long kl_process_id(void) {
 #endif
 }
 
+int kl_random_bytes(void *out, size_t n) {
+    if (!out && n) return -1;
+    unsigned char *p = out;
+    size_t got = 0;
+#if defined(_WIN32)
+    typedef void *BCRYPT_ALG_HANDLE;
+    typedef LONG NTSTATUS;
+    typedef NTSTATUS (WINAPI *BCryptGenRandomFn)(BCRYPT_ALG_HANDLE, PUCHAR,
+                                                 ULONG, ULONG);
+    HMODULE mod = LoadLibraryA("bcrypt.dll");
+    if (!mod) return -1;
+    BCryptGenRandomFn gen = (BCryptGenRandomFn)(void *)
+        GetProcAddress(mod, "BCryptGenRandom");
+    int rc = -1;
+    while (gen && got < n) {
+        ULONG chunk = (n - got) > 0x10000u ? 0x10000u : (ULONG)(n - got);
+        if (gen(NULL, p + got, chunk, 0x00000002u) != 0) break;
+        got += chunk;
+    }
+    if (gen && got == n) rc = 0;
+    FreeLibrary(mod);
+    return rc;
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return -1;
+    while (got < n) {
+        ssize_t r = read(fd, p + got, n - got);
+        if (r > 0) { got += (size_t)r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
+#endif
+}
+
 void kl_sleep_ms(int ms) {
     if (ms <= 0) return;
 #if defined(_WIN32)

@@ -48,6 +48,16 @@ int main(void) {
                    !strcmp(name, "macos") || !strcmp(name, "unknown")),
           "platform name is one of the documented ids");
     check(kl_process_id() > 0, "process id is positive");
+    {
+        unsigned char rb[32] = {0}, rb2[32] = {0};
+        check(kl_random_bytes(rb, sizeof rb) == 0 &&
+              memcmp(rb, rb2, sizeof rb) != 0,
+              "random seam fills bytes from the OS source");
+        check(kl_random_bytes(rb, 0) == 0,
+              "random seam accepts an empty request");
+        check(kl_random_bytes(NULL, 4) == -1,
+              "random seam rejects a missing buffer");
+    }
     check(kl_process_exists(kl_process_id()) == 1,
           "process liveness probe sees the current process");
     check(kl_process_exists(0) == 0 && kl_process_exists(-1) == 0,

@@ -44,6 +44,10 @@ int kl_platform_tmp_dir(char *out, size_t cap);
 
 // Process id of the current process (for scratch/lock names and diagnostics).
 long kl_process_id(void);
+// Fill `out` with `n` cryptographically strong random bytes (nonces/keys for
+// WebSocket handshakes, temporary names). Returns 0 on success or -1 when the
+// OS random source is unavailable; `out == NULL` with `n > 0` is rejected.
+int kl_random_bytes(void *out, size_t n);
 // Sleep the calling thread for at least `ms` milliseconds (negative/zero is a
 // no-op). Used by cold process supervision; hot GPU loops never call this.
 void kl_sleep_ms(int ms);

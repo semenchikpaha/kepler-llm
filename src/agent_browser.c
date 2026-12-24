@@ -14,14 +14,12 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <unistd.h>
 
 #define CDP_DEFAULT_URL          "http://127.0.0.1:9222"
 #define CDP_TIMEOUT_MS           8000
@@ -47,20 +45,6 @@ static int set_err(char **err, const char *fmt, ...) {
     return -1;
 }
 
-static int random_bytes(unsigned char *out, size_t n) {
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd < 0) return -1;
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = read(fd, out + got, n - got);
-        if (r > 0) { got += (size_t)r; continue; }
-        if (r < 0 && errno == EINTR) continue;
-        close(fd);
-        return -1;
-    }
-    close(fd);
-    return 0;
-}
 
 static size_t b64_encode(const unsigned char *in, size_t n, char *out) {
     static const char tbl[] =
@@ -640,7 +624,7 @@ static int ws_send_frame(KlSocket fd, int opcode, const unsigned char *payload,
             hdr[hn++] = (unsigned char)((uint64_t)len >> (i * 8));
     }
     unsigned char mask[4];
-    if (random_bytes(mask, 4) != 0) return -1;
+    if (kl_random_bytes(mask, 4) != 0) return -1;
     memcpy(hdr + hn, mask, 4);
     hn += 4;
     if (sock_write_all(fd, hdr, hn, deadline) != 0) return -1;
@@ -663,9 +647,9 @@ static int ws_open(const CdpEndpoint *ep, const char *ws_url, Sock *s,
     sock_init(s, fd, deadline);
 
     unsigned char raw[16];
-    if (random_bytes(raw, sizeof raw) != 0) {
+    if (kl_random_bytes(raw, sizeof raw) != 0) {
         kl_socket_close(fd);
-        return set_err(err, "ERROR: browser: cannot read /dev/urandom");
+        return set_err(err, "ERROR: browser: cannot generate random bytes");
     }
     char key[32], accept[64];
     b64_encode(raw, sizeof raw, key);
