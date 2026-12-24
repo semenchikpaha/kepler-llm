@@ -77,10 +77,6 @@ static void sl_add(StrList *l, const char *s) {
     if (d) l->v[l->n++] = d;
 }
 
-static int cmp_str(const void *a, const void *b) {
-    return strcmp(*(char *const *)a, *(char *const *)b);
-}
-
 static int is_mmproj_name(const char *name) {
     size_t n = strlen(name);
     if (n < 11 || strcmp(name + n - 5, ".gguf")) return 0;

@@ -12,12 +12,10 @@
 #include "gguf.h"
 #include "qfmt.h"
 #include "kl_platform.h"
-#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #if defined(__SANITIZE_ADDRESS__)
 #define HAVE_ASAN 1
@@ -59,15 +57,12 @@ static size_t make_fixture(uint8_t *b) {
     return o;
 }
 
-static int write_file(int fd, const uint8_t *b, size_t n) {
-    if (ftruncate(fd, (off_t)n)) return -1;
-    size_t off = 0;
-    while (off < n) {
-        ssize_t w = pwrite(fd, b + off, n - off, (off_t)off);
-        if (w <= 0) return -1;
-        off += (size_t)w;
-    }
-    return 0;
+static int write_file(const char *path, const uint8_t *b, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int bad = n && fwrite(b, 1, n, f) != n;
+    if (fclose(f) != 0) bad = 1;
+    return bad ? -1 : 0;
 }
 
 // What gguf_open promises: every tensor starts and ends inside the mapping.
@@ -99,15 +94,18 @@ static int validate(const GgufFile *g) {
 }
 
 int main(void) {
-    char path[] = "/tmp/kllm_fuzz_XXXXXX";
-    int fd = mkstemp(path);
-    if (fd < 0) { perror("mkstemp"); return 1; }
+    char path[512], ferr[128] = "";
+    if (kl_temp_file_create("kllm_fuzz", "", path, sizeof path,
+                            ferr, sizeof ferr) != 0) {
+        fprintf(stderr, "fuzz: %s\n", ferr);
+        return 1;
+    }
 
     uint8_t base[512], buf[512];
     size_t base_n = make_fixture(base);
 
     // Sanity: the fixture itself must be accepted.
-    if (write_file(fd, base, base_n)) { perror("write"); return 1; }
+    if (write_file(path, base, base_n)) { perror("write"); return 1; }
     GgufFile g;
     if (gguf_open(&g, path) || validate(&g)) {
         fprintf(stderr, "fuzz: fixture rejected\n");
@@ -135,7 +133,7 @@ int main(void) {
     for (size_t n = 0; n < base_n && !bad; n++) {
         cases++;
         fail_buf = base; fail_n = n;
-        if (write_file(fd, base, n)) { bad = 1; break; }
+        if (write_file(path, base, n)) { bad = 1; break; }
         if (gguf_open(&g, path) == 0) {
             accepted++;
             if (validate(&g)) bad = 1;
@@ -163,7 +161,7 @@ int main(void) {
             }
         }
         fail_buf = buf; fail_n = n;
-        if (write_file(fd, buf, n)) { bad = 1; break; }
+        if (write_file(path, buf, n)) { bad = 1; break; }
         if (gguf_open(&g, path) == 0) {
             accepted++;
             if (validate(&g)) bad = 1;
@@ -176,17 +174,16 @@ int main(void) {
     kl_stderr_restore(saved_err);
 
     if (bad) {
-        char keep[] = "/tmp/kllm_fuzz_fail.gguf";
-        int kfd = open(keep, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (kfd >= 0) { write_file(kfd, fail_buf, fail_n); close(kfd); }
+        const char *keep = "/tmp/kllm_fuzz_fail.gguf";
+        kl_write_file_atomic_bytes(keep, fail_buf, fail_n, 0600, NULL, 0);
         fprintf(stderr, "fuzz: FAIL after %llu cases (saved /tmp/kllm_fuzz_fail.gguf)\n",
                 (unsigned long long)cases);
-        close(fd); unlink(path);
+        kl_file_remove(path, NULL, 0);
         return 1;
     }
 
     printf("fuzz: %llu cases, %llu accepted, 0 crashes\n",
            (unsigned long long)cases, (unsigned long long)accepted);
-    close(fd); unlink(path);
+    kl_file_remove(path, NULL, 0);
     return 0;
 }

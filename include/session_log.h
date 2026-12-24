@@ -13,8 +13,8 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
+#include "kl_platform.h"
 
 typedef struct SessionLog SessionLog;
 
@@ -106,10 +106,11 @@ static inline int slog_is_journal_name(const char *name) {
 // Size in MiB of the KV snapshot beside `journal`, 0 when absent.
 static inline long slog_snap_mb(const char *journal) {
     char kv[PATH_MAX + 4];
-    struct stat st;
+    KlFileInfo fi;
+    if (!journal) return 0;
     if (snprintf(kv, sizeof kv, "%s.kv", journal) < (int)sizeof kv &&
-        stat(kv, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0)
-        return (long)((st.st_size + 1048575) / 1048576);
+        kl_file_info(kv, &fi) == 0 && fi.regular && fi.size > 0)
+        return (long)((fi.size + 1048575) / 1048576);
     return 0;
 }
 

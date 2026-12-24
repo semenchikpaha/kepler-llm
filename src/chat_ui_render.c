@@ -3,15 +3,14 @@
 #include "chat_ui_internal.h"
 #include "clocksub.h"
 #include "kl_util.h"
+#include "kl_platform.h"
 
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <time.h>
-#include <unistd.h>
 
 #define C_RESET  "\x1b[0m"
 #define C_DIM    "\x1b[2m"
@@ -31,10 +30,10 @@
 // ---- small helpers --------------------------------------------------------
 
 static void get_size(ChatUI *u) {
-    struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
-        u->w = ws.ws_col;
-        u->h = ws.ws_row;
+    int cols = 0, rows = 0;
+    if (kl_term_size(&cols, &rows) == 0 && cols > 0 && rows > 0) {
+        u->w = cols;
+        u->h = rows;
     } else {
         u->w = 80;
         u->h = 24;

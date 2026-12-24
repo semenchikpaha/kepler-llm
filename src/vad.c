@@ -15,8 +15,8 @@
 #include "pipeline.h"
 #include "pipelines.h"
 #include "slots.h"
+#include "kl_platform.h"
 
-#include <glob.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -47,20 +47,25 @@ struct VadEngine {
 };
 
 static const char *hf_snapshot(const char *file, char *buf, size_t cap) {
-    const char *home = getenv("HOME");
-    if (!home || !*home) return NULL;
-    char pat[512];
-    if (snprintf(pat, sizeof pat,
+    char home[512], base[512];
+    if (kl_platform_home_dir(home, sizeof home) != 0) return NULL;
+    if (snprintf(base, sizeof base,
                  "%s/.cache/huggingface/hub/models--istupakov--gigaam-vad-onnx/"
-                 "snapshots/*/%s", home, file) >= (int)sizeof pat)
+                 "snapshots", home) >= (int)sizeof base)
         return NULL;
-    glob_t g;
+    KlDirList list;
+    if (kl_dir_list(base, NULL, 0, &list, NULL, 0) != 0) return NULL;
     const char *found = NULL;
-    if (glob(pat, 0, NULL, &g) == 0 && g.gl_pathc > 0) {
-        snprintf(buf, cap, "%s", g.gl_pathv[0]);
+    for (size_t i = 0; i < list.count && !found; i++) {
+        char cand[512];
+        if (snprintf(cand, sizeof cand, "%s/%s/%s", base, list.names[i],
+                     file) >= (int)sizeof cand)
+            continue;
+        if (!kl_file_regular(cand)) continue;
+        snprintf(buf, cap, "%s", cand);
         found = buf;
     }
-    globfree(&g);
+    kl_dir_list_free(&list);
     return found;
 }
 
