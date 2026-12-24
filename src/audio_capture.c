@@ -4,24 +4,17 @@
 #include "kl_util.h"
 #include "wav_util.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
 
 struct AudioCapture {
-    pid_t pid;
-    int fd;
+    long pid;
+    KlPipe fd;
     int rate;
 };
 
@@ -71,110 +64,132 @@ static int resolve_default_sink(char *out, size_t cap) {
     return ok;
 }
 
-static pid_t spawn_capture(int rate, int *out_fd) {
-    // Resolve the loopback target before forking: the child must only exec.
+// Choose the capture argv in the parent: no helper code runs after fork, the
+// platform seam only sets up the stdout pipe and execs the backend.
+static int choose_capture(int rate, const char **av, char *rbuf, size_t rcap,
+                          char *dev, size_t dcap, char *mon, size_t mcap) {
     const char *src0 = getenv("KEPLER_AUDIO_SRC");
     int have_arec = have_exe("arecord");
     int have_parec = have_exe("parec");
     int have_pwrec = have_exe("pw-record");
     int want_monitor = src0 && !strcmp(src0, "@DEFAULT_MONITOR@");
-    char mon[64] = {0};
+    mon[0] = 0;
     if (want_monitor && !have_parec) {
-        if (!have_pwrec || resolve_default_sink(mon, sizeof mon)) {
+        if (!have_pwrec || resolve_default_sink(mon, mcap)) {
             set_err("no loopback source: install parec or wpctl, or pass "
                     "KEPLER_AUDIO_SRC=pw:NODE");
             return -1;
         }
     }
-
-    int fds[2];
-    if (pipe(fds)) { set_err("pipe: %s", strerror(errno)); return -1; }
-    pid_t pid = fork();
-    if (pid < 0) { set_err("fork: %s", strerror(errno)); close(fds[0]); close(fds[1]); return -1; }
-    if (pid == 0) {
-        setpgid(0, 0);
-        close(fds[0]);
-        dup2(fds[1], STDOUT_FILENO);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
-        close(fds[1]);
-        char rbuf[32];
-        snprintf(rbuf, sizeof rbuf, "%d", rate);
-        // KEPLER_AUDIO_SRC selects another input:
-        //   alsa:DEV      -> arecord -D DEV
-        //   pw:NODE       -> pw-record --target NODE
-        //   @DEFAULT_MONITOR@ -> parec --device=@DEFAULT_MONITOR@ when parec
-        //                        exists, else pw-record at the default sink
-        //   anything else -> parec --device, pw-record --target, arecord -D
-        //                    in that order (Pulse names, then PipeWire nodes).
-        // Without a source the historical arecord-first order stays.
-        const char *src = src0;
-        char dev[512];
-        if (src && *src && strncmp(src, "alsa:", 5) && strncmp(src, "pw:", 3))
-            snprintf(dev, sizeof dev, "--device=%s", src);
-        if (src && !strncmp(src, "alsa:", 5)) {
-            if (have_arec)
-                execlp("arecord", "arecord", "-q", "-D", src + 5, "-f", "S16_LE",
-                       "-r", rbuf, "-c", "1", "-t", "raw", (char *)NULL);
-            _exit(127);
+    snprintf(rbuf, rcap, "%d", rate);
+    // KEPLER_AUDIO_SRC selects another input:
+    //   alsa:DEV      -> arecord -D DEV
+    //   pw:NODE       -> pw-record --target NODE
+    //   @DEFAULT_MONITOR@ -> parec --device=@DEFAULT_MONITOR@ when parec
+    //                        exists, else pw-record at the default sink
+    //   anything else -> parec --device, pw-record --target, arecord -D
+    //                    in that order (Pulse names, then PipeWire nodes).
+    // Without a source the historical arecord-first order stays.
+    dev[0] = 0;
+    if (src0 && *src0 && strncmp(src0, "alsa:", 5) && strncmp(src0, "pw:", 3))
+        snprintf(dev, dcap, "--device=%s", src0);
+    int n = 0;
+    if (src0 && !strncmp(src0, "alsa:", 5)) {
+        if (have_arec) {
+            av[n++] = "arecord"; av[n++] = "-q"; av[n++] = "-D";
+            av[n++] = src0 + 5; av[n++] = "-f"; av[n++] = "S16_LE";
+            av[n++] = "-r"; av[n++] = rbuf; av[n++] = "-c"; av[n++] = "1";
+            av[n++] = "-t"; av[n++] = "raw";
         }
-        if (src && !strncmp(src, "pw:", 3)) {
-            if (have_pwrec)
-                execlp("pw-record", "pw-record", "--target", src + 3,
-                       "--rate", rbuf, "--channels", "1", "--format", "s16",
-                       "--raw", "-", (char *)NULL);
-            _exit(127);
+    } else if (src0 && !strncmp(src0, "pw:", 3)) {
+        if (have_pwrec) {
+            av[n++] = "pw-record"; av[n++] = "--target"; av[n++] = src0 + 3;
+            av[n++] = "--rate"; av[n++] = rbuf; av[n++] = "--channels";
+            av[n++] = "1"; av[n++] = "--format"; av[n++] = "s16";
+            av[n++] = "--raw"; av[n++] = "-";
         }
-        if (want_monitor) {
-            if (have_parec)
-                execlp("parec", "parec", "--device=@DEFAULT_MONITOR@",
-                       "--format=s16le", "--rate", rbuf, "--channels", "1",
-                       "--raw", (char *)NULL);
-            if (have_pwrec)
-                execlp("pw-record", "pw-record", "--target", mon,
-                       "--rate", rbuf, "--channels", "1", "--format", "s16",
-                       "--raw", "-", (char *)NULL);
-            _exit(127);
+    } else if (want_monitor) {
+        if (have_parec) {
+            av[n++] = "parec"; av[n++] = "--device=@DEFAULT_MONITOR@";
+            av[n++] = "--format=s16le"; av[n++] = "--rate"; av[n++] = rbuf;
+            av[n++] = "--channels"; av[n++] = "1"; av[n++] = "--raw";
+        } else if (have_pwrec) {
+            av[n++] = "pw-record"; av[n++] = "--target"; av[n++] = mon;
+            av[n++] = "--rate"; av[n++] = rbuf; av[n++] = "--channels";
+            av[n++] = "1"; av[n++] = "--format"; av[n++] = "s16";
+            av[n++] = "--raw"; av[n++] = "-";
         }
-        if (src && *src) {
-            if (have_parec)
-                execlp("parec", "parec", dev, "--format=s16le", "--rate", rbuf,
-                       "--channels", "1", "--raw", (char *)NULL);
-            if (have_pwrec)
-                execlp("pw-record", "pw-record", "--target", src,
-                       "--rate", rbuf, "--channels", "1", "--format", "s16",
-                       "--raw", "-", (char *)NULL);
-            if (have_arec)
-                execlp("arecord", "arecord", "-q", "-D", src, "-f", "S16_LE",
-                       "-r", rbuf, "-c", "1", "-t", "raw", (char *)NULL);
-            _exit(127);
+    } else if (src0 && *src0) {
+        if (have_parec) {
+            av[n++] = "parec"; av[n++] = dev; av[n++] = "--format=s16le";
+            av[n++] = "--rate"; av[n++] = rbuf; av[n++] = "--channels";
+            av[n++] = "1"; av[n++] = "--raw";
+        } else if (have_pwrec) {
+            av[n++] = "pw-record"; av[n++] = "--target"; av[n++] = src0;
+            av[n++] = "--rate"; av[n++] = rbuf; av[n++] = "--channels";
+            av[n++] = "1"; av[n++] = "--format"; av[n++] = "s16";
+            av[n++] = "--raw"; av[n++] = "-";
+        } else if (have_arec) {
+            av[n++] = "arecord"; av[n++] = "-q"; av[n++] = "-D";
+            av[n++] = src0; av[n++] = "-f"; av[n++] = "S16_LE";
+            av[n++] = "-r"; av[n++] = rbuf; av[n++] = "-c"; av[n++] = "1";
+            av[n++] = "-t"; av[n++] = "raw";
         }
-        if (have_arec)
-            execlp("arecord", "arecord", "-q", "-f", "S16_LE", "-r", rbuf,
-                   "-c", "1", "-t", "raw", (char *)NULL);
-        if (have_parec)
-            execlp("parec", "parec", "--format=s16le", "--rate", rbuf,
-                   "--channels", "1", "--raw", (char *)NULL);
-        if (have_pwrec)
-            execlp("pw-record", "pw-record", "--rate", rbuf, "--channels", "1",
-                   "--format", "s16", "--raw", "-", (char *)NULL);
-        _exit(127);
+    } else if (have_arec) {
+        av[n++] = "arecord"; av[n++] = "-q"; av[n++] = "-f"; av[n++] = "S16_LE";
+        av[n++] = "-r"; av[n++] = rbuf; av[n++] = "-c"; av[n++] = "1";
+        av[n++] = "-t"; av[n++] = "raw";
+    } else if (have_parec) {
+        av[n++] = "parec"; av[n++] = "--format=s16le"; av[n++] = "--rate";
+        av[n++] = rbuf; av[n++] = "--channels"; av[n++] = "1";
+        av[n++] = "--raw";
+    } else if (have_pwrec) {
+        av[n++] = "pw-record"; av[n++] = "--rate"; av[n++] = rbuf;
+        av[n++] = "--channels"; av[n++] = "1"; av[n++] = "--format";
+        av[n++] = "s16"; av[n++] = "--raw"; av[n++] = "-";
     }
-    setpgid(pid, pid);
-    close(fds[1]);
-    *out_fd = fds[0];
-    return pid;
+    av[n] = NULL;
+    if (!n) {
+        set_err("no audio capture backend (install alsa-utils, pulseaudio-utils or pipewire-utils)");
+        return -1;
+    }
+    return 0;
+}
+
+static long spawn_capture(int rate, KlPipe *out_fd) {
+    // Resolve the loopback target before spawning: the child must only exec.
+    char rbuf[32], dev[512], mon[64];
+    const char *av[24];
+    if (choose_capture(rate, av, rbuf, sizeof rbuf, dev, sizeof dev,
+                       mon, sizeof mon) != 0)
+        return -1;
+    KlPipeSpec spec = { 0 };
+    spec.argv = av;
+    spec.process_group = 1;
+    spec.pipe_stdout = 1;
+    spec.discard_stderr = 1;
+    KlPipeChild child;
+    char perr[128] = "";
+    if (kl_process_spawn_pipes(&spec, &child, perr, sizeof perr) != 0) {
+        set_err("%s", perr[0] ? perr : "could not start audio capture backend");
+        return -1;
+    }
+    *out_fd = child.out;
+    return child.pid;
 }
 
 AudioCapture *audio_capture_open(int rate) {
     if (rate <= 0) rate = 16000;
-    int fd = -1;
-    pid_t pid = spawn_capture(rate, &fd);
-    if (pid < 0) return NULL;
-    // Wait briefly for the child to fail (missing backend); a live capture
-    // keeps producing data.
+    KlPipe fd = KL_PIPE_INVALID;
+    long pid = spawn_capture(rate, &fd);
+    if (pid <= 0) return NULL;
     AudioCapture *cap = calloc(1, sizeof *cap);
-    if (!cap) { close(fd); kill(-pid, SIGKILL); waitpid(pid, NULL, 0); return NULL; }
+    if (!cap) {
+        kl_pipe_close(fd);
+        kl_process_terminate_group(pid, 1);
+        kl_process_wait_pid(pid, NULL);
+        return NULL;
+    }
     cap->pid = pid;
     cap->fd = fd;
     cap->rate = rate;
@@ -183,15 +198,18 @@ AudioCapture *audio_capture_open(int rate) {
 
 void audio_capture_close(AudioCapture *cap) {
     if (!cap) return;
-    if (cap->fd >= 0) close(cap->fd);
+    if (cap->fd != KL_PIPE_INVALID) {
+        kl_pipe_close(cap->fd);
+        cap->fd = KL_PIPE_INVALID;
+    }
     if (cap->pid > 0) {
-        kill(-cap->pid, SIGTERM);
-        int st;
-        if (waitpid(cap->pid, &st, WNOHANG) == 0) {
-            usleep(100 * 1000);
-            if (waitpid(cap->pid, &st, WNOHANG) == 0) {
-                kill(-cap->pid, SIGKILL);
-                waitpid(cap->pid, &st, 0);
+        int st = 0;
+        kl_process_terminate_group(cap->pid, 0);
+        if (kl_process_try_wait(cap->pid, &st) == 0) {
+            kl_sleep_ms(100);
+            if (kl_process_try_wait(cap->pid, &st) == 0) {
+                kl_process_terminate_group(cap->pid, 1);
+                kl_process_wait_pid(cap->pid, &st);
             }
         }
     }
@@ -199,7 +217,7 @@ void audio_capture_close(AudioCapture *cap) {
 }
 
 int audio_capture_read(AudioCapture *cap, short *buf, int frames, int timeout_ms) {
-    if (!cap || cap->fd < 0 || frames <= 0) return -1;
+    if (!cap || cap->fd == KL_PIPE_INVALID || frames <= 0) return -1;
     size_t want = (size_t)frames * sizeof(short);
     size_t got = 0;
     long long deadline = kl_mono_ms() + (timeout_ms > 0 ? timeout_ms : 0);
@@ -211,26 +229,11 @@ int audio_capture_read(AudioCapture *cap, short *buf, int frames, int timeout_ms
         } else {
             left = 0;
         }
-        struct pollfd pfd = { cap->fd, POLLIN, 0 };
-        int pr = poll(&pfd, 1, (int)left);
+        int pr = kl_pipe_poll(cap->fd, (int)left);
         if (pr == 0) break;
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (pfd.revents & POLLNVAL) return -1;
-        // POLLHUP with pending bytes is normal when the backend closes after
-        // writing: drain what it left before reporting the end of stream.
-        if (!(pfd.revents & (POLLIN | POLLHUP))) {
-            if (pfd.revents & POLLERR) return got ? (int)(got / sizeof(short)) : -1;
-            continue;
-        }
-        ssize_t r = read(cap->fd, (char *)buf + got, want - got);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            return -1;
-        }
+        if (pr < 0) return -1;
+        long r = kl_pipe_read(cap->fd, (char *)buf + got, want - got);
+        if (r < 0) return -1;
         if (r == 0) return got ? (int)(got / sizeof(short)) : -1;
         got += (size_t)r;
     }
