@@ -17,6 +17,7 @@
 #include <io.h>
 #include <process.h>
 #else
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -1817,6 +1818,109 @@ void kl_socket_close(KlSocket s) {
     if (s != KL_SOCKET_INVALID) close((int)s);
 }
 #endif
+
+// ---- network addresses ----------------------------------------------------
+
+int kl_ip_parse(const char *text, int *family, unsigned char out[16]) {
+    if (!text || !*text || !out) return -1;
+    unsigned char tmp[16];
+#if defined(_WIN32)
+    if (socket_ensure_init(NULL, 0)) return -1;
+    if (InetPtonA(AF_INET, text, tmp) == 1) {
+        if (family) *family = KL_ADDR_IPV4;
+        memcpy(out, tmp, 4);
+        return 0;
+    }
+    if (InetPtonA(AF_INET6, text, tmp) == 1) {
+        if (family) *family = KL_ADDR_IPV6;
+        memcpy(out, tmp, 16);
+        return 0;
+    }
+#else
+    if (inet_pton(AF_INET, text, tmp) == 1) {
+        if (family) *family = KL_ADDR_IPV4;
+        memcpy(out, tmp, 4);
+        return 0;
+    }
+    if (inet_pton(AF_INET6, text, tmp) == 1) {
+        if (family) *family = KL_ADDR_IPV6;
+        memcpy(out, tmp, 16);
+        return 0;
+    }
+#endif
+    return -1;
+}
+
+int kl_ip_format(int family, const void *bytes, char *out, size_t cap) {
+    if (!bytes || !out || cap < 2) return -1;
+#if defined(_WIN32)
+    if (socket_ensure_init(NULL, 0)) return -1;
+    if (family == KL_ADDR_IPV4)
+        return InetNtopA(AF_INET, (PVOID)bytes, out, (DWORD)cap) ? 0 : -1;
+    if (family == KL_ADDR_IPV6)
+        return InetNtopA(AF_INET6, (PVOID)bytes, out, (DWORD)cap) ? 0 : -1;
+#else
+    if (family == KL_ADDR_IPV4)
+        return inet_ntop(AF_INET, bytes, out, (socklen_t)cap) ? 0 : -1;
+    if (family == KL_ADDR_IPV6)
+        return inet_ntop(AF_INET6, bytes, out, (socklen_t)cap) ? 0 : -1;
+#endif
+    return -1;
+}
+
+int kl_host_resolve(const char *host, KlHostAddr *out, int max, int *count,
+                    char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!host || !*host || !out || max <= 0 || !count) {
+        if (err && cap) snprintf(err, cap, "%s", "invalid resolve arguments");
+        return -1;
+    }
+    *count = 0;
+#if defined(_WIN32)
+    if (socket_ensure_init(err, cap)) return -1;
+#endif
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, NULL, &hints, &res);
+    if (gai != 0) {
+        if (err && cap)
+#if defined(_WIN32)
+            snprintf(err, cap, "resolve %s failed: %s", host, gai_strerrorA(gai));
+#else
+            snprintf(err, cap, "resolve %s failed: %s", host, gai_strerror(gai));
+#endif
+        return -1;
+    }
+    int n = 0;
+    for (struct addrinfo *ai = res; ai && n < max; ai = ai->ai_next) {
+        if (ai->ai_family == AF_INET &&
+            ai->ai_addrlen >= sizeof(struct sockaddr_in)) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)ai->ai_addr;
+            out[n].family = KL_ADDR_IPV4;
+            memset(out[n].bytes, 0, sizeof out[n].bytes);
+            memcpy(out[n].bytes, &sin->sin_addr, 4);
+            n++;
+        } else if (ai->ai_family == AF_INET6 &&
+                   ai->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ai->ai_addr;
+            out[n].family = KL_ADDR_IPV6;
+            memcpy(out[n].bytes, &sin6->sin6_addr, 16);
+            n++;
+        }
+    }
+    freeaddrinfo(res);
+    *count = n;
+    if (n == 0) {
+        if (err && cap) snprintf(err, cap, "resolve %s: no addresses", host);
+        return -1;
+    }
+    return 0;
+}
+
+
 
 // ---- threads --------------------------------------------------------------
 #if defined(_WIN32)

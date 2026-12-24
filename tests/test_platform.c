@@ -261,6 +261,40 @@ int main(void) {
     check(kl_platform_tmp_dir(NULL, 0) == -1 && kl_platform_self_exe(NULL, 0) == -1,
           "bad temp/exe arguments are rejected");
 
+    // Address seam: literal parse/format and hostname resolution.
+    {
+        int fam = 0;
+        unsigned char b[16] = {0};
+        char txt[64] = "";
+        check(kl_ip_parse("127.0.0.1", &fam, b) == 0 && fam == KL_ADDR_IPV4 &&
+              b[0] == 127 && b[3] == 1,
+              "address seam parses IPv4 literals");
+        check(kl_ip_format(fam, b, txt, sizeof txt) == 0 &&
+              !strcmp(txt, "127.0.0.1"),
+              "address seam formats IPv4 literals");
+        check(kl_ip_parse("::1", &fam, b) == 0 && fam == KL_ADDR_IPV6 &&
+              kl_ip_format(fam, b, txt, sizeof txt) == 0 &&
+              !strcmp(txt, "::1"),
+              "address seam parses and formats IPv6 literals");
+        check(kl_ip_parse("not-an-ip", &fam, b) == -1 &&
+              kl_ip_format(KL_ADDR_IPV4, b, txt, 2) == -1 &&
+              kl_ip_parse(NULL, &fam, b) == -1,
+              "address seam rejects malformed literals");
+        KlHostAddr addrs[8];
+        int cnt = 0;
+        char herr[256] = "";
+        check(kl_host_resolve("localhost", addrs, 8, &cnt, herr,
+                              sizeof herr) == 0 && cnt > 0 &&
+              (addrs[0].family == KL_ADDR_IPV4 ||
+               addrs[0].family == KL_ADDR_IPV6),
+              "address seam resolves localhost");
+        cnt = -1;
+        check(kl_host_resolve("localhost", NULL, 8, &cnt, herr, sizeof herr) == -1 &&
+              kl_host_resolve("localhost", addrs, 0, &cnt, herr, sizeof herr) == -1 &&
+              kl_host_resolve(NULL, addrs, 8, &cnt, herr, sizeof herr) == -1,
+              "address seam rejects invalid resolve arguments");
+    }
+
     // Dynamic-library seam: concrete loader errors and a real symbol lookup.
     char dl_err[256] = "untouched";
     check(kl_dl_open("", dl_err, sizeof dl_err) == NULL && dl_err[0] &&

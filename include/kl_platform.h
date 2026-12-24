@@ -348,6 +348,22 @@ int  kl_socket_set_timeouts(KlSocket s, int recv_ms, int send_ms,
                             char *err, size_t cap);
 void kl_socket_close(KlSocket s);
 
+// ---- network addresses ----------------------------------------------------
+// IP literals and hostname resolution without exposing POSIX socket types.
+// Families are KL_ADDR_IPV4 / KL_ADDR_IPV6; bytes are network byte order.
+#define KL_ADDR_IPV4 4
+#define KL_ADDR_IPV6 6
+int  kl_ip_parse(const char *text, int *family, unsigned char out[16]);
+int  kl_ip_format(int family, const void *bytes, char *out, size_t cap);
+typedef struct {
+    int           family;
+    unsigned char bytes[16];
+} KlHostAddr;
+// Resolve `host` into up to `max` addresses (IPv4/IPv6, no port filtering).
+// Returns 0 and sets *count, or -1 with a concrete reason in err.
+int  kl_host_resolve(const char *host, KlHostAddr *out, int max, int *count,
+                     char *err, size_t cap);
+
 // Long-lived supervised child connected to the parent by a fresh local stream
 // socket pair. `argv` is NULL-terminated; `env_set`/`env_unset` behave like
 // KlProcessSpec. The seam appends the child endpoint descriptor to argv as
