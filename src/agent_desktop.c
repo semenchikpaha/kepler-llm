@@ -1052,6 +1052,8 @@ static int win32_windows(WinEntry **out, int *count) {
     *count = e.n;
     return 0;
 }
+#endif
+
 static int hypr_windows(WinEntry **out, int *count) {
     *out = NULL;
     *count = 0;
