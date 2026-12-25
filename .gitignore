@@ -43,6 +43,7 @@ __pycache__/
 dist/
 build/
 *.tar.gz
+*.zip
 SHA256SUMS
 lib/
 

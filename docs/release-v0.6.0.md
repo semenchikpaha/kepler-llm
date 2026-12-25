@@ -6,6 +6,24 @@ v0.6.0 follows v0.5.0 with a portable platform layer, native Windows builds and
 test coverage in CI, Win32 desktop tools, GPU prefill optimizations and a broad
 set of parser, IPC and release-safety fixes. The project remains a 0.x preview.
 
+## Windows preview archive (reports requested)
+
+This release also ships a preliminary `kepler-llm-windows-x86_64.zip` (x64,
+MinGW-w64) next to the Linux tarball: `bin/` with the five executables and
+`libwinpthread-1.dll`, `kernels/`, `data/`, `VERSION`, `LICENSE` and
+`README-WINDOWS.md`. Unpack it preserving that layout and run
+`bin\kepler.exe doctor`; details and limits are in the bundled readme.
+
+The Windows build is a **preview**: CI links it, runs the 80-check fast suite
+under Wine and native MSVC, and smoke-tests the extracted archive, but it has
+not yet been tried on a broad set of real Windows machines. **Please send a
+report even if it works:** Windows version (`winver`), CPU, GPU and NVIDIA
+driver, the command you ran, full output/error and `kepler.exe doctor`
+output (add `set KLLM_KERNELS_DEBUG=1` for model/GPU load issues). Post it to
+GitHub Issues or the MAX community chat. There is no installer or
+self-update yet; delete the folder to uninstall and unpack a newer archive
+to update.
+
 ## Portable platform layer
 
 - `include/kl_platform.h` and `src/kl_platform.c` centralize paths, app
@@ -96,6 +114,9 @@ set of parser, IPC and release-safety fixes. The project remains a 0.x preview.
   and `git diff --check` are clean.
 - `make release-tarball` builds `kepler-llm-linux-x86_64.tar.gz` whose
   `VERSION` and pkg-config metadata report `0.6.0`.
+- `make windows-release-archive` builds `kepler-llm-windows-x86_64.zip` with
+  the five MinGW executables, `libwinpthread-1.dll`, PTX kernels, data and
+  `README-WINDOWS.md`; CI smoke-tests the extracted archive under Wine.
 
 ## Install
 
@@ -110,16 +131,18 @@ make -j"$(nproc)" && make install
 kepler chat
 ```
 
-The prebuilt archive remains `kepler-llm-linux-x86_64.tar.gz` with
-`SHA256SUMS`. Windows binaries are built and tested in CI from source; a
-prebuilt Windows archive and installation guide are not part of this release.
+The prebuilt Linux archive remains `kepler-llm-linux-x86_64.tar.gz`, shipped
+with `SHA256SUMS` together with the preliminary
+`kepler-llm-windows-x86_64.zip`. Windows users unpack the zip, keep `bin/`,
+`kernels/` and `data/` together, run `bin\kepler.exe doctor`, and see
+`README-WINDOWS.md` for quick start and the report template.
 
 ## Known limits
 
-- No ready Windows archive or installer yet, so Windows self-update reports a
-  clear unsupported error. Brightness depends on WMI support, media status on
-  PowerShell/WinRT SMTC, notifications need Explorer, and volume needs an audio
-  render endpoint.
+- The Windows archive is a preview without an installer or self-update
+  (Windows self-update reports a clear unsupported error); report real-machine
+  results. Brightness depends on WMI support, media status on PowerShell/WinRT
+  SMTC, notifications need Explorer, and volume needs an audio render endpoint.
 - GPU validation remains centered on Kepler (`sm_30`); AMD, Intel and Apple
   GPUs are not supported.
 - Models and voice/vision packages are not bundled in the archive;

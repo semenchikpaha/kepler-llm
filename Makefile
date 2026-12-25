@@ -126,7 +126,7 @@ TEST_PROGS := $(patsubst tests/%.c,tests/%,$(wildcard tests/test_*.c)) \
 OPS_PTX := kernels/ops.ptx
 ONNX_PTX := kernels/onnx.ptx
 
-.PHONY: all tests test-fast test kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test install-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx mingw-check mingw-build mingw-test-build
+.PHONY: all tests test-fast test kernels _kernels kernel-packs lint-packs clean benchmark perf-baseline perf-gate perf-audio-baseline perf-audio-gate perf-vision-baseline perf-vision-gate conform conform-audio conform-onnx conform-ops conform-vision test lint fuzz memcheck lib smoke python-test pull-test install-test serve-test serve-tools-test chat-soak serve-soak install uninstall drift ref baseline avx mingw-check mingw-build mingw-test-build windows-release-archive
 
 all: kernels $(TOOLS) $(PLUGINS)
 
@@ -717,6 +717,37 @@ release-tarball: all lib
 	printf '%s\n' '$(LIB_VERSION)' > $(RELDIR)/VERSION
 	tar czf $(RELNAME).tar.gz -C build $(RELNAME)
 	@ls -lh $(RELNAME).tar.gz
+
+# Preliminary Windows x64 archive: the five production executables, the MinGW
+# runtime DLL they link against, and the PTX kernels / data files resolved
+# relative to the executables (bin/../kernels and bin/../data). Built by the
+# release workflow and the windows-mingw CI job.
+WINDOWS_RELNAME ?= kepler-llm-windows-x86_64
+WINDOWS_RELDIR  ?= build/$(WINDOWS_RELNAME)
+WINDOWS_ZIP     ?= $(WINDOWS_RELNAME).zip
+
+windows-release-archive: kernels mingw-build
+	rm -rf $(WINDOWS_RELDIR) $(WINDOWS_ZIP)
+	mkdir -p $(WINDOWS_RELDIR)/bin $(WINDOWS_RELDIR)/kernels $(WINDOWS_RELDIR)/data
+	@for b in kepler chat serve engine engine_worker; do \
+	    cp "$(MINGW_DIR)/$$b.exe" "$(WINDOWS_RELDIR)/bin/$$b.exe" || exit 1; \
+	done
+	@dll=$$($(MINGW_CC) -print-file-name=libwinpthread-1.dll); \
+	  if [ ! -f "$$dll" ]; then \
+	    echo "windows-release-archive: missing libwinpthread-1.dll ($$dll)" >&2; \
+	    exit 1; \
+	  fi; \
+	  cp "$$dll" "$(WINDOWS_RELDIR)/bin/libwinpthread-1.dll"
+	cp kernels/*.ptx $(WINDOWS_RELDIR)/kernels/
+	@for d in kernels/sm_*; do \
+	    test -d "$$d" || continue; \
+	    mkdir -p "$(WINDOWS_RELDIR)/$$d" && cp "$$d"/*.ptx "$(WINDOWS_RELDIR)/$$d/" || exit 1; \
+	done
+	cp -r data/. $(WINDOWS_RELDIR)/data/
+	cp LICENSE contrib/windows/README-WINDOWS.md $(WINDOWS_RELDIR)/
+	printf '%s\n' '$(LIB_VERSION)' > $(WINDOWS_RELDIR)/VERSION
+	cd build && $(PY) -m zipfile -c ../$(WINDOWS_ZIP) $(WINDOWS_RELNAME)
+	@ls -lh $(WINDOWS_ZIP)
 
 uninstall:
 	rm -f $(PREFIX)/bin/kepler $(PREFIX)/bin/chat $(PREFIX)/bin/serve \

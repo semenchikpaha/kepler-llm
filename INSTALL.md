@@ -5,10 +5,10 @@
 > [docs/beginner.ru.md](docs/beginner.ru.md).
 
 kepler-llm is a small C engine with hand-written PTX kernels. Release builds
-produce a prebuilt Linux x86-64 archive; the installer uses it when available
-and otherwise builds from source (which generates PTX for your target GPU and
-compiles the C runtime). You do **not** need the CUDA toolkit, `nvcc`, Vulkan
-or a C++ compiler.
+produce a prebuilt Linux x86-64 archive and a preliminary Windows x64 archive;
+the Linux installer uses the prebuilt when available and otherwise builds from
+source (which generates PTX for your target GPU and compiles the C runtime).
+You do **not** need the CUDA toolkit, `nvcc`, Vulkan or a C++ compiler.
 
 > **Experimental status.** The engine works and its forward pass is verified
 > against llama.cpp, but it is not a product: the CLI/API may change and only
@@ -100,6 +100,32 @@ installing do not).
 
 If you run `./install.sh` from inside a checkout, it builds that checkout
 instead of downloading a second copy.
+
+## Windows (preview archive)
+
+Releases include a preliminary x64 Windows archive,
+`kepler-llm-windows-x86_64.zip`, built with MinGW-w64. It is a **preview**:
+CI builds it, runs the model-free suite and smoke tests under Wine, and runs
+native MSVC tests, but it has not been tried on a wide range of real Windows
+machines yet.
+
+Unpack the archive preserving `bin\`, `kernels\` and `data\`, then from
+PowerShell:
+
+```powershell
+cd kepler-llm-windows-x86_64
+.\bin\kepler.exe doctor
+.\bin\kepler.exe chat C:\models\model.gguf
+```
+
+`bin\` contains `kepler.exe`, `chat.exe`, `serve.exe`, `engine.exe`,
+`engine_worker.exe` and the required `libwinpthread-1.dll`. There is no
+installer or self-update yet: delete the folder to uninstall and unpack a
+newer archive to update. Models and voice/vision packages are downloaded
+separately, as on Linux. The archive includes `README-WINDOWS.md` with limits
+and the report template; please send Windows launch reports (version, CPU,
+GPU/driver, exact command, full output and `kepler.exe doctor`) to GitHub
+Issues or the MAX community chat.
 
 ## Get a model
 

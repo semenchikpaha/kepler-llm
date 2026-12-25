@@ -15,6 +15,12 @@
   `waveIn`/`waveOut`, уведомления и события планировщика через Win32
   (`Shell_NotifyIconW`, Toolhelp32/`GetSystemPowerStatus`/
   `GetAdaptersAddresses`); `self-update` на Windows даёт явную ошибку.
+- Windows-архив: `make windows-release-archive` собирает предварительный
+  `kepler-llm-windows-x86_64.zip` (пять `.exe`, `libwinpthread-1.dll`,
+  PTX-ядра, `data/`, `README-WINDOWS.md`), релизный workflow прикладывает
+  его к GitHub Release, а `windows-mingw` в CI распаковывает архив и гоняет
+  smoke под Wine; в v0.6.0 архив помечен как preview и просит присылать
+  отчёты о запуске на реальных Windows-машинах.
 - CPU/Windows: CPUID-детект ISA под MSVC, SSE4.1 `qfmt` и
   `MatMulInteger`, AVX/AVX2-ядра `gemm_f32`, `qfmt`, `forward_cpu.c` и
   `onnx_exec_cpu*.c` через out-of-line `__declspec(noinline)`-хелперы

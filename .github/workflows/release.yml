@@ -14,16 +14,20 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
-      - name: Build prebuilt archive
+      - name: Build prebuilt archives
         run: |
           make -j"$(nproc)" release-tarball
-          sha256sum kepler-llm-linux-*.tar.gz > SHA256SUMS
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+          make -j"$(nproc)" windows-release-archive
+          sha256sum kepler-llm-linux-*.tar.gz kepler-llm-windows-*.zip > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@v6
         with:
           name: prebuilt
           path: |
             kepler-llm-linux-*.tar.gz
+            kepler-llm-windows-*.zip
             SHA256SUMS
           if-no-files-found: error
 
@@ -69,12 +73,12 @@ jobs:
               --notes-file "$notes" \
               $prerelease $latest
             gh release upload "$TAG" --clobber \
-              kepler-llm-linux-*.tar.gz SHA256SUMS
+              kepler-llm-linux-*.tar.gz kepler-llm-windows-*.zip SHA256SUMS
           else
             gh release create "$TAG" \
               --title "$title" \
               --notes-file "$notes" \
               $prerelease $latest \
               --verify-tag \
-              kepler-llm-linux-*.tar.gz SHA256SUMS
+              kepler-llm-linux-*.tar.gz kepler-llm-windows-*.zip SHA256SUMS
           fi

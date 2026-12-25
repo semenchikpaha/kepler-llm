@@ -74,6 +74,8 @@ jobs:
         run: make mingw-check
       - name: MinGW production link
         run: make mingw-build
+      - name: MinGW Windows release archive
+        run: make windows-release-archive
       - name: MinGW test suite link
         run: make mingw-test-build
       - name: Install Wine
@@ -97,6 +99,16 @@ jobs:
           export WINEDLLOVERRIDES="mscoree,mshtml="
           WINE=/usr/lib/wine/wine64
           xvfb-run -a python3 tests/win_smoke.py --wine "$WINE"
+      - name: MinGW archive smoke (Wine)
+        run: |
+          export WINEDEBUG=-all
+          export WINEPREFIX="$RUNNER_TEMP/wine"
+          export WINEDLLOVERRIDES="mscoree,mshtml="
+          WINE=/usr/lib/wine/wine64
+          rm -rf build/win-archive-test
+          python3 -m zipfile -e kepler-llm-windows-x86_64.zip build/win-archive-test
+          xvfb-run -a python3 tests/win_smoke.py --wine "$WINE" \
+            --build-dir build/win-archive-test/kepler-llm-windows-x86_64/bin
 
   # Native Windows toolchain check. The MinGW job above already builds and
   # runs on Wine; this one keeps the MSVC C11 path compiling too (no `__int128`,
