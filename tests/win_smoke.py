@@ -57,6 +57,10 @@ def main():
         if args.wine:
             env.setdefault("WINEDEBUG", "-all")
             env.setdefault("WINEDLLOVERRIDES", "mscoree,mshtml=")
+            # Wine decodes Unix argv/environment into UTF-16 using the Unix
+            # locale, so the Unicode-path checks below need a UTF-8 locale.
+            env["LANG"] = "C.UTF-8"
+            env["LC_ALL"] = "C.UTF-8"
         if env_extra:
             env.update(env_extra)
         return env
@@ -70,8 +74,8 @@ def main():
         try:
             proc = subprocess.run(
                 cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, errors="replace",
-                timeout=args.timeout,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                errors="replace", timeout=args.timeout,
             )
             return proc.returncode, proc.stdout
         except subprocess.TimeoutExpired:
@@ -218,10 +222,38 @@ def main():
         check(rc == 0 and os.path.isfile(space_conf) and "wrote " in out,
               "kepler config init handles spaces in paths")
 
+        cyr_rel_conf = rel + "/кириллица папка/мой конф.conf"
+        cyr_conf = os.path.join(tmp, "кириллица папка", "мой конф.conf")
+        cyr_env = {"KEPLER_CONFIG": cyr_rel_conf}
+        rc, out = run_exe("kepler", ["config", "init"], cyr_env)
+        check(rc == 0 and os.path.isfile(cyr_conf) and "wrote " in out and
+              "кириллица папка" in out,
+              "kepler config init handles Cyrillic paths")
+        rc_set, out_set = run_exe(
+            "kepler", ["config", "set", "model.ctx", "4096"], cyr_env)
+        rc_show, show = run_exe("kepler", ["config", "show"], cyr_env)
+        body = ""
+        if os.path.isfile(cyr_conf):
+            with open(cyr_conf, encoding="utf-8", errors="replace") as f:
+                body = f.read()
+        check(rc_set == 0 and rc_show == 0 and
+              "model.ctx = 4096" in out_set and "ctx = 4096" in show and
+              "ctx = 4096" in body,
+              "kepler config set/show persist Cyrillic config paths")
+
         models_dir = os.path.join(tmp, "models")
         tiny_host = os.path.join(models_dir, "tiny-qwen35.gguf")
         rel_tiny = rel + "/models/tiny-qwen35.gguf"
         write_tiny_qwen35(tiny_host)
+        cyr_models_dir = os.path.join(tmp, "модели")
+        tiny_cyr_host = os.path.join(cyr_models_dir, "крошка.gguf")
+        rel_tiny_cyr = rel + "/модели/крошка.gguf"
+        write_tiny_qwen35(tiny_cyr_host)
+
+        rc, out = run_exe("kepler", ["doctor", rel_tiny_cyr])
+        check(rc == 0 and "qwen35" in out and "model:" in out and
+              "CPU" in out,
+              "kepler doctor reads a Cyrillic model path on CPU")
 
         rc, out = run_exe("kepler", ["doctor", rel_tiny])
         check(rc == 0 and "qwen35" in out and "model:" in out and
@@ -249,8 +281,30 @@ def main():
               hit[0].get("supported") is True,
               "kepler models --json scans and plans the synthetic model")
 
+        cyr_models_env = {"KEPLER_CONFIG": rel + "/cyr-models.conf"}
+        rc_init, _ = run_exe("kepler", ["config", "init"], cyr_models_env)
+        rc_dir, _ = run_exe(
+            "kepler", ["config", "set", "model.dir", rel + "/модели"],
+            cyr_models_env)
+        rc, out = run_exe("kepler", ["models", "--json"], cyr_models_env)
+        cyr_models = None
+        if rc == 0:
+            try:
+                cyr_models = json.loads(out.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                cyr_models = None
+        cyr_listed = []
+        if isinstance(cyr_models, dict) and \
+                isinstance(cyr_models.get("models"), list):
+            cyr_listed = [m for m in cyr_models["models"]
+                          if isinstance(m, dict)]
+        cyr_hit = [m for m in cyr_listed if m.get("name") == "крошка"]
+        check(rc_init == 0 and rc_dir == 0 and rc == 0 and
+              len(cyr_hit) == 1 and cyr_hit[0].get("arch") == "qwen35",
+              "kepler models --json scans a Cyrillic model directory")
+
         rc, out = run_exe(
-            "chat", ["--model", rel_tiny, "-p", "hi", "-q", "--raw",
+            "chat", ["--model", rel_tiny_cyr, "-p", "hi", "-q", "--raw",
                      "--n-gpu-layers", "0", "--ctx", "256", "-n", "1",
                      "--format", "json"],
             {"KLLM_CPU": "1", "KLLM_CHAT_PREFIX": "0"})
@@ -285,12 +339,13 @@ def main():
         try:
             if os.path.isfile(os.path.join(ROOT, serve_exe)):
                 serve_cmd = (([args.wine] if args.wine else []) + [serve_exe] +
-                             ["--model", rel_tiny, "--host", args.serve_bind,
-                              "--port", str(port), "--ctx", "256"])
+                             ["--model", rel_tiny_cyr, "--host",
+                              args.serve_bind, "--port", str(port),
+                              "--ctx", "256"])
                 serve_env = make_env({
                     "KLLM_CPU": "1",
                     "KLLM_PREFIX_DIR": "off",
-                    "KEPLER_CONFIG": rel + "/serve.conf",
+                    "KEPLER_CONFIG": rel + "/кириллица папка/serve.conf",
                 })
                 serve_proc = subprocess.Popen(
                     serve_cmd, cwd=ROOT, env=serve_env,
