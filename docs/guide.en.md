@@ -717,10 +717,17 @@ see a gap, open an issue or ask in the chat.
 |---|---|---|
 | Other NVIDIA GPUs | the `sm_XX` target is probed through `libcuda`; only Kepler `sm_30` is tested in depth | run `kepler doctor`, `make test-fast` and a model on Maxwell/Pascal/Turing/Ampere; send the card, driver, OS and result |
 | Windows | the port builds and passes 80 checks in CI (MinGW/Wine, MSVC), a preview archive in releases, with Win32 desktop tools | run reports from real Windows machines, installer and self-update, remaining POSIX test harnesses |
+| Other backends and platforms | the GPU path is NVIDIA only (`libcuda` + PTX), with `include/device_provider.h` as the seam; a CPU path exists | AMD GPU (ROCm/HIP), CPU optimizations, NPU, Apple Silicon/Mac, new runtimes; PRs with a skeleton, manifest and tests are welcome |
 | Other models | Qwen3.5 and experimental Gemma 4 | new families (Onyx, Llama, Mistral, dense Qwen3 and others), `kepler.json` manifests, logit tests |
 | Chat, agent, API | TUI, chat/agent/plan modes, MCP, OpenAI/Ollama API | bug reports, tests, tools, TUI and documentation improvements |
 | Voice and vision | TTS/ASR, hands-free, Qwen3.5-VL and Gemma 4 vision preview | testing on more hardware, new ONNX models and operators |
 | No code needed | — | run reports, benchmarks, README/docs fixes, translations, questions and examples |
+
+Send a PR with any useful contribution — from a new backend (AMD GPU, CPU,
+NPU, Mac) or model to a bug fix, optimization, chat improvement or docs. We
+will review the commits and run the tests, then merge if everything is fine
+or suggest what to tweak and merge after the fixes; see
+[CONTRIBUTING.md](../CONTRIBUTING.md) for details.
 
 Not there yet: a Windows installer or self-update, GPU providers besides
 NVIDIA (the provider seam for AMD/Intel/Apple is already in

@@ -114,11 +114,15 @@ make install
 
 ## Помочь проекту
 
-Нужны отчёты с других NVIDIA GPU и с реальных Windows-машин, тесты на новых
-моделях, баг-репорты, правки документации и переводы. Начать проще всего с
-`kepler doctor` и отчёта в [issues](https://github.com/semenchikpaha/kepler-llm/issues)
-или [чате MAX](https://max.ru/join/thrZ7gxAAC96pGKUqR_1bMNo417DUMh7VZRB-PrJiSY).
-Правила и чек-лист — в [CONTRIBUTING.md](CONTRIBUTING.md).
+Проект открыт для любых полезных PR: новый бэкенд (AMD GPU, CPU, NPU, Mac),
+модель или формат, исправление ошибки, оптимизация, улучшение чата, CLI,
+API, инструментов, тестов или документации. Не нужно быть экспертом по
+CUDA — присылайте то, что хочется сделать: мы разберём коммиты и прогоним
+тесты, а если всё в порядке — вольём или поможем поправить и вольём.
+Также очень нужны отчёты с других NVIDIA GPU и с реальных Windows-машин
+(начните с `kepler doctor` и [issues](https://github.com/semenchikpaha/kepler-llm/issues)
+или [чата MAX](https://max.ru/join/thrZ7gxAAC96pGKUqR_1bMNo417DUMh7VZRB-PrJiSY)).
+Подробности, правила и чек-лист — в [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Участники и лицензия
 

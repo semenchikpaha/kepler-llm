@@ -117,12 +117,16 @@ make install
 
 ## Help the project
 
-Reports from other NVIDIA GPUs and from real Windows machines, tests on new
-models, bug reports, documentation fixes and translations are all useful.
-The easiest start is `kepler doctor` and a report in [GitHub
+The project is open to any useful PR: a new backend (AMD GPU, CPU, NPU, Mac),
+a model or format, a bug fix, an optimization, or an improvement to the
+chat, CLI, API, tools, tests or documentation. You do not need to be a CUDA
+expert — send what you would like to build: we will review the commits and
+run the tests, then merge if everything is fine or help polish it and merge.
+Reports from other NVIDIA GPUs and from real Windows machines are also very
+welcome (the easiest start is `kepler doctor` and [GitHub
 Issues](https://github.com/semenchikpaha/kepler-llm/issues) or the [MAX
-community chat](https://max.ru/join/thrZ7gxAAC96pGKUqR_1bMNo417DUMh7VZRB-PrJiSY).
-Rules and a checklist are in [CONTRIBUTING.md](CONTRIBUTING.md).
+community chat](https://max.ru/join/thrZ7gxAAC96pGKUqR_1bMNo417DUMh7VZRB-PrJiSY)).
+Details, rules and a checklist are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Contributors and license
 
