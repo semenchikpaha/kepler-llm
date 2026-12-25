@@ -1052,7 +1052,6 @@ static int win32_windows(WinEntry **out, int *count) {
     *count = e.n;
     return 0;
 }
-#else
 static int hypr_windows(WinEntry **out, int *count) {
     *out = NULL;
     *count = 0;
@@ -1159,7 +1158,6 @@ static int x11_windows(WinEntry **out, int *count) {
     free(ids);
     return 0;
 }
-#endif
 
 static WinEntry *win_find(WinEntry *ws, int n, const char *match) {
     for (int i = 0; i < n; i++)
@@ -1237,6 +1235,7 @@ int agent_desktop_window(const char *action, const char *match,
         return -1;
     }
 #if defined(_WIN32)
+    {
     if (!strcmp(action, "next") || !strcmp(action, "prev")) {
         if (err) *err = strdup("window next/prev is not supported on Windows; "
                                "use focus with a title match");
@@ -1297,6 +1296,7 @@ int agent_desktop_window(const char *action, const char *match,
     if (out)
         *out = kl_asprintf("%s %s.", is_focus ? "Focused" : "Closed", name);
     return 0;
+    }
 #endif
     int hypr = has_wayland() && have_exe("hyprctl");
     const char *disp = getenv("DISPLAY");
