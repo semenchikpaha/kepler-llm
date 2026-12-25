@@ -143,8 +143,10 @@
   (`test_kepler_cpp` пропускается как в MinGW). Слой совместимости
   `include/kl_compat.h` и `include/kl_atomic.h` убирает GNU-only расширения
   (`__attribute__`, `typeof`, `__int128`, VLA, GNU atomics) из переносимого
-  кода; AVX/AVX2-ядра под MSVC пока отключаются (работает
-  SSE2/скалярный fallback).
+  кода. Под MSVC работает CPUID-детект ISA (`src/cpu_isa.c` через
+  `__cpuidex`/`_xgetbv`) и включены SSE4.1-ядра квантованного GEMV и
+  репака `qfmt`; AVX/AVX2-ядра (`__attribute__((target))`, `__asm__`)
+  пока отключаются — работает SSE2/скалярный fallback.
   В MinGW-сборке пути, argv и окружение трактуются как UTF-8:
   `include/kl_win_paths.h` (форс-инклюд) переводит `fopen`/`remove`/`rename`/
   `getenv` на широкие вызовы, `src/kl_platform.c` использует W-API и
@@ -154,20 +156,24 @@
   `kepler.conf`, `chat.conf` и `mcp.conf` — из `%APPDATA%\kepler`,
   каталоги `sessions`, `runs`, `engine.json`, память/очередь/расписание
   агента, кэш web/prefix/slots и голосовые пакеты — из
-  `%LOCALAPPDATA%\kepler` (с подкаталогами `cache`, `state`). Остаются
-  Linux-only инструменты: рабочий стол (кроме Win32-буфера обмена), голосовой
-  ввод и системные уведомления без Windows-бэкенда возвращают ошибку, а не
-  падают; `run_command` под Windows запускает `cmd.exe /c`, а
-  `tests/test_agent_portable` проверяет это, обмен текстом через буфер обмена
-  и явные ошибки остальных desktop-инструментов.
+  `%LOCALAPPDATA%\kepler` (с подкаталогами `cache`, `state`). На Windows
+  работают буфер обмена и управление окнами через Win32: `active_window`
+  (`GetForegroundWindow`, класс/заголовок/геометрия, `source: win32`),
+  `window list/focus/close` (`EnumWindows`, `SetForegroundWindow`,
+  `PostMessage(WM_CLOSE)`); `window next/prev` и остальные desktop-инструменты
+  (открытие URL, уведомления, громкость, медиа, яркость, скриншоты, ввод с
+  клавиатуры) возвращают явную ошибку. Голосовой ввод без Windows-бэкенда
+  тоже возвращает ошибку, а не падает; `run_command` под Windows запускает
+  `cmd.exe /c`, а `tests/test_agent_portable` проверяет это, обмен текстом
+  через буфер обмена, Win32-окна и явные ошибки остальных инструментов.
 
   Что нужно:
 
-  1. SIMD-ядра под MSVC: сборка, smoke и fast-набор уже зелёные в CI
-     (`windows-msvc`), но AVX/AVX2-ветки и часть ядер (`__asm__`,
-     `__attribute__((target))`) под MSVC отключены — нужны MSVC-варианты
-     или явные интринсик-реализации, чтобы догнать производительность
-     MinGW/GCC.
+  1. AVX/AVX2-ядра под MSVC: SSE4.1-ядра уже работают, но AVX/AVX2-ветки
+     и часть ядер (`__asm__`, `__attribute__((target))`) под MSVC отключены.
+     Нужны отдельные translation units с `/arch:AVX`/`/arch:AVX2` (или
+     безопасные интринсик-реализации с runtime-диспетчем), чтобы догнать
+     производительность MinGW/GCC без риска VEX-инструкций на старых CPU.
   2. Прогнать end-to-end сценарий `kepler doctor` → CPU-инференс →
      `kepler serve`/`chat` под Wine; при необходимости вернуть
      Windows-реализации POSIX-only обвязок (AF_UNIX-локальные сокеты и
