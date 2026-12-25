@@ -218,7 +218,7 @@ def main():
 
     libs = ["ws2_32.lib", "shell32.lib", "user32.lib", "gdi32.lib",
             "psapi.lib", "userenv.lib", "advapi32.lib", "ole32.lib",
-            "uuid.lib", "winmm.lib"]
+            "uuid.lib", "winmm.lib", "iphlpapi.lib"]
     for name, srcs in specs.items():
         exe = os.path.join(OUT, name + ".exe")
         objs = [win_main_obj] + [obj_path(s) for s in srcs]

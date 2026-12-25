@@ -11,6 +11,17 @@
 // CLI/agent edits cannot drop each other's changes.
 #include "kl_platform.h"
 #include "agent_tools_internal.h"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+#include <iphlpapi.h>
+#endif
 #include "kl_json.h"
 #include "kl_util.h"
 
@@ -685,9 +696,120 @@ static int event_probe(const char *spec, char out[SCHED_EVENT_SIG_MAX],
         return -1;
     }
 #if defined(_WIN32)
-    (void)kind; (void)arg; (void)out;
-    if (why && whycap)
-        snprintf(why, whycap, "system event sources are not supported on Windows");
+    if (kind == SCHED_EV_PROC) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) {
+            if (why && whycap) snprintf(why, whycap, "cannot list processes");
+            return -1;
+        }
+        wchar_t want[32], want_exe[40];
+        size_t wn = strlen(arg);
+        if (wn + 5 > sizeof want / sizeof want[0]) {
+            CloseHandle(snap);
+            if (why && whycap) snprintf(why, whycap, "process name is too long");
+            return -1;
+        }
+        for (size_t i = 0; i < wn; i++) want[i] = (wchar_t)(unsigned char)arg[i];
+        want[wn] = 0;
+        for (size_t i = 0; i < wn; i++) want_exe[i] = want[i];
+        if (wn < 4 || _wcsicmp(want + wn - 4, L".exe") != 0) {
+            want_exe[wn] = L'.'; want_exe[wn + 1] = L'e';
+            want_exe[wn + 2] = L'x'; want_exe[wn + 3] = L'e';
+            want_exe[wn + 4] = 0;
+        } else {
+            want_exe[wn] = 0;
+        }
+        int running = 0;
+        PROCESSENTRY32W pe;
+        memset(&pe, 0, sizeof pe);
+        pe.dwSize = sizeof pe;
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (_wcsicmp(pe.szExeFile, want) == 0 ||
+                    _wcsicmp(pe.szExeFile, want_exe) == 0) {
+                    running = 1;
+                    break;
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+        snprintf(out, SCHED_EVENT_SIG_MAX, "%s", running ? "running" : "stopped");
+        return 0;
+    }
+    if (kind == SCHED_EV_POWER) {
+        SYSTEM_POWER_STATUS ps;
+        memset(&ps, 0, sizeof ps);
+        if (!GetSystemPowerStatus(&ps)) {
+            if (why && whycap) snprintf(why, whycap, "cannot read AC power status");
+            return -1;
+        }
+        if (ps.ACLineStatus == 255) {
+            if (why && whycap) snprintf(why, whycap, "AC power status is unknown");
+            return -1;
+        }
+        snprintf(out, SCHED_EVENT_SIG_MAX, "%s",
+                 ps.ACLineStatus == 1 ? "online" : "offline");
+        return 0;
+    }
+    if (kind == SCHED_EV_NET) {
+        ULONG size = 15000;
+        IP_ADAPTER_ADDRESSES *aa = NULL;
+        DWORD rc = ERROR_SUCCESS;
+        for (int tries = 0; tries < 3; tries++) {
+            IP_ADAPTER_ADDRESSES *nb = malloc(size);
+            if (!nb) {
+                if (why && whycap) snprintf(why, whycap, "out of memory");
+                return -1;
+            }
+            ULONG sz = size;
+            rc = GetAdaptersAddresses(AF_UNSPEC,
+                                      GAA_FLAG_SKIP_ANYCAST |
+                                      GAA_FLAG_SKIP_MULTICAST |
+                                      GAA_FLAG_SKIP_DNS_SERVER,
+                                      NULL, nb, &sz);
+            if (rc == NO_ERROR) { aa = nb; break; }
+            free(nb);
+            if (rc != ERROR_BUFFER_OVERFLOW) break;
+            size = sz;
+        }
+        if (!aa) {
+            if (why && whycap)
+                snprintf(why, whycap, "cannot read network interfaces (error %lu)",
+                         (unsigned long)rc);
+            return -1;
+        }
+        int found = 0, up = 0;
+        for (IP_ADAPTER_ADDRESSES *a = aa; a; a = a->Next) {
+            int match = 0;
+            if (a->AdapterName && !_stricmp(a->AdapterName, arg)) match = 1;
+            if (!match && a->FriendlyName) {
+                char fn[256];
+                int n = WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1,
+                                            fn, sizeof fn, NULL, NULL);
+                if (n > 0 && !_stricmp(fn, arg)) match = 1;
+            }
+            if (!match && a->Description) {
+                char ds[256];
+                int n = WideCharToMultiByte(CP_UTF8, 0, a->Description, -1,
+                                            ds, sizeof ds, NULL, NULL);
+                if (n > 0 && !_stricmp(ds, arg)) match = 1;
+            }
+            if (match) {
+                found = 1;
+                up = a->OperStatus == IfOperStatusUp;
+                break;
+            }
+        }
+        free(aa);
+        if (!found) {
+            if (why && whycap)
+                snprintf(why, whycap, "network interface %s is unavailable", arg);
+            return -1;
+        }
+        snprintf(out, SCHED_EVENT_SIG_MAX, "%s", up ? "up" : "down");
+        return 0;
+    }
+    if (why && whycap) snprintf(why, whycap, "unsupported event source");
     return -1;
 #else
     if (kind == SCHED_EV_PROC) {
@@ -1470,22 +1592,30 @@ oom:
 
 // ---- desktop notification ---------------------------------------------------
 
+#if !defined(_WIN32)
 static int have_exe(const char *name) {
     return kl_path_find_exe(name, NULL, 0) == 0;
 }
+#endif
 
-// 0 sent, 1 notify-send unavailable, 2 notify-send failed. Title and message
-// are passed as argv after `--`, never through a shell.
+// 0 sent, 1 backend unavailable, 2 sending failed. On Linux title and message
+// are passed as argv after `--`, never through a shell. On Windows the shared
+// agent notification path uses a hidden tray window + Shell_NotifyIconW.
 static int sched_notify(const char *title, const char *message, char *err,
                         size_t errcap) {
     if (err && errcap) err[0] = 0;
 #if defined(_WIN32)
-    (void)title;
-    (void)message;
-    if (err) snprintf(err, errcap,
-                      "desktop notifications are not supported on Windows yet");
-    return 1;
-#endif
+    char *werr = NULL;
+    if (agent_desktop_notify(title, message, &werr) == 0) return 0;
+    int rc = 2;
+    if (werr && (strstr(werr, "could not show a Windows notification") ||
+                 strstr(werr, "could not create the notification window")))
+        rc = 1;
+    if (err)
+        snprintf(err, errcap, "%s", werr ? werr : "Windows notification failed");
+    free(werr);
+    return rc;
+#else
     if (!have_exe("notify-send")) {
         if (err) snprintf(err, errcap, "notify-send is not installed or not on PATH");
         return 1;
@@ -1533,6 +1663,7 @@ static int sched_notify(const char *title, const char *message, char *err,
     }
     kl_process_result_free(&res);
     return 2;
+#endif
 }
 
 // ---- output formatting ------------------------------------------------------
