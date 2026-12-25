@@ -65,6 +65,32 @@ static long long platform_mono_ms(void);
 #endif
 
 #if defined(_WIN32)
+static void win_socket_noinherit(SOCKET s) {
+    if (s != INVALID_SOCKET)
+        SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+}
+#else
+static int fd_set_cloexec(int fd) {
+    int fl = fcntl(fd, F_GETFD, 0);
+    if (fl < 0) return -1;
+    return fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
+
+static int pipe_cloexec(int p[2]) {
+    if (pipe(p) != 0) return -1;
+    if (fd_set_cloexec(p[0]) != 0 || fd_set_cloexec(p[1]) != 0) {
+        int e = errno;
+        close(p[0]);
+        close(p[1]);
+        p[0] = p[1] = -1;
+        errno = e;
+        return -1;
+    }
+    return 0;
+}
+#endif
+
+#if defined(_WIN32)
 // ---- UTF-8 <-> UTF-16 path/environment seam -------------------------------
 // Internal strings are UTF-8; Win32 wide APIs are the only reliable way to
 // open paths containing non-ASCII characters (Cyrillic, emoji, non-ASCII
@@ -2914,7 +2940,7 @@ FILE *kl_file_open_append(const char *path, int mode, int create,
         return NULL;
     }
 #if defined(_WIN32)
-    int flags = _O_WRONLY | _O_APPEND | _O_BINARY;
+    int flags = _O_WRONLY | _O_APPEND | _O_BINARY | _O_NOINHERIT;
     if (create) flags |= _O_CREAT;
     wchar_t *wpath = win_utf8_to_wide(path);
     int fd = wpath ? _wopen(wpath, flags, _S_IREAD | _S_IWRITE) : -1;
@@ -2932,9 +2958,18 @@ FILE *kl_file_open_append(const char *path, int mode, int create,
 #else
     int flags = O_WRONLY | O_APPEND;
     if (create) flags |= O_CREAT;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
     int fd = open(path, flags, (mode_t)mode);
     if (fd < 0) {
         if (err && cap) snprintf(err, cap, "open %s: %s", path, strerror(errno));
+        return NULL;
+    }
+    if (fd_set_cloexec(fd) != 0) {
+        int e = errno;
+        close(fd);
+        if (err && cap) snprintf(err, cap, "open %s: %s", path, strerror(e));
         return NULL;
     }
     FILE *f = fdopen(fd, "a");
@@ -3119,6 +3154,7 @@ int kl_socket_tcp_connect(KlSocket *out, const char *host, int port,
             last_err = WSAGetLastError();
             continue;
         }
+        win_socket_noinherit(s);
         u_long nonblock = 1;
         ioctlsocket(s, FIONBIO, &nonblock);
         int rc = connect(s, ai->ai_addr, (int)ai->ai_addrlen);
@@ -3202,6 +3238,7 @@ int kl_socket_tcp_listen(KlSocket *out, const char *host, int port,
             last_err = WSAGetLastError();
             continue;
         }
+        win_socket_noinherit(s);
         int one = 1;
 #ifdef SO_EXCLUSIVEADDRUSE
         setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
@@ -3309,6 +3346,7 @@ int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
                     return -1;
                 }
             } else if (connect(s, (struct sockaddr *)&sa, sizeof sa) == 0) {
+                win_socket_noinherit(s);
                 *out = (KlSocket)s;
                 return 0;
             } else {
@@ -3376,6 +3414,7 @@ int kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
     win_delete_file(path);
     SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s != INVALID_SOCKET) {
+        win_socket_noinherit(s);
         if (bind(s, (struct sockaddr *)&sa, sizeof sa) == 0 &&
             listen(s, backlog > 0 ? backlog : 16) == 0) {
             *out = (KlSocket)s;
@@ -3417,6 +3456,7 @@ int kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap) {
     for (;;) {
         SOCKET s = accept((SOCKET)listener, NULL, NULL);
         if (s != INVALID_SOCKET) {
+            win_socket_noinherit(s);
             *out = (KlSocket)s;
             return 0;
         }
@@ -3633,6 +3673,11 @@ int kl_socket_tcp_connect(KlSocket *out, const char *host, int port,
             last_err = errno;
             continue;
         }
+        if (fd_set_cloexec(fd) != 0) {
+            last_err = errno;
+            close(fd);
+            continue;
+        }
         int flags = fcntl(fd, F_GETFL, 0);
         if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
         int rc;
@@ -3714,8 +3759,11 @@ int kl_socket_tcp_listen(KlSocket *out, const char *host, int port,
             last_err = errno;
             continue;
         }
-        int fdfl = fcntl(fd, F_GETFD, 0);
-        if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+        if (fd_set_cloexec(fd) != 0) {
+            last_err = errno;
+            close(fd);
+            continue;
+        }
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         if (bind(fd, ai->ai_addr, ai->ai_addrlen) != 0 ||
@@ -3770,6 +3818,13 @@ int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
                                      strerror(errno));
             return -1;
         }
+        if (fd_set_cloexec(fd) != 0) {
+            int e = errno;
+            close(fd);
+            if (err && cap) snprintf(err, cap, "socket failed: %s",
+                                     strerror(e));
+            return -1;
+        }
         if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) {
             *out = (KlSocket)fd;
             return 0;
@@ -3801,8 +3856,14 @@ int kl_socket_pair_local(KlSocket out[2], char *err, size_t cap) {
         return -1;
     }
     for (int i = 0; i < 2; i++) {
-        int fdfl = fcntl(sv[i], F_GETFD, 0);
-        if (fdfl >= 0) fcntl(sv[i], F_SETFD, fdfl | FD_CLOEXEC);
+        if (fd_set_cloexec(sv[i]) != 0) {
+            int e = errno;
+            if (i == 1) close(sv[1]);
+            close(sv[0]);
+            if (err && cap) snprintf(err, cap, "socketpair failed: %s",
+                                     strerror(e));
+            return -1;
+        }
         out[i] = (KlSocket)sv[i];
     }
     return 0;
@@ -3836,10 +3897,16 @@ int kl_socket_local_dgram_send(const char *path, const void *data, size_t n,
         memcpy(sa.sun_path, path, len + 1);
         alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
     }
-    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
     if (fd < 0) {
         if (err && cap) snprintf(err, cap, "socket failed: %s",
                                  strerror(errno));
+        return -1;
+    }
+    if (fd_set_cloexec(fd) != 0) {
+        int e = errno;
+        close(fd);
+        if (err && cap) snprintf(err, cap, "socket failed: %s", strerror(e));
         return -1;
     }
     ssize_t sent;
@@ -3877,6 +3944,12 @@ int kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
         if (err && cap) snprintf(err, cap, "socket failed: %s", strerror(errno));
         return -1;
     }
+    if (fd_set_cloexec(fd) != 0) {
+        int e = errno;
+        close(fd);
+        if (err && cap) snprintf(err, cap, "socket failed: %s", strerror(e));
+        return -1;
+    }
     if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0 ||
         listen(fd, backlog > 0 ? backlog : 16) != 0) {
         int e = errno;
@@ -3900,8 +3973,13 @@ int kl_socket_accept(KlSocket listener, KlSocket *out, char *err, size_t cap) {
     for (;;) {
         int fd = accept((int)listener, NULL, NULL);
         if (fd >= 0) {
-            int fdfl = fcntl(fd, F_GETFD, 0);
-            if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+            if (fd_set_cloexec(fd) != 0) {
+                int e = errno;
+                close(fd);
+                if (err && cap)
+                    snprintf(err, cap, "accept failed: %s", strerror(e));
+                return -1;
+            }
             *out = (KlSocket)fd;
             return 0;
         }
@@ -5454,6 +5532,7 @@ static int platform_socket_pair(KlSocket out[2], char *err, size_t cap) {
         if (err && cap) snprintf(err, cap, "socket failed: %d", WSAGetLastError());
         return -1;
     }
+    win_socket_noinherit(l);
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
@@ -5474,6 +5553,7 @@ static int platform_socket_pair(KlSocket out[2], char *err, size_t cap) {
         return -1;
     }
     SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (c != INVALID_SOCKET) win_socket_noinherit(c);
     if (c == INVALID_SOCKET || connect(c, (struct sockaddr *)&a, alen) != 0) {
         if (err && cap) snprintf(err, cap, "socket pair connect failed: %d",
                                  WSAGetLastError());
@@ -5489,6 +5569,7 @@ static int platform_socket_pair(KlSocket out[2], char *err, size_t cap) {
         closesocket(c);
         return -1;
     }
+    win_socket_noinherit(s);
     out[0] = c;
     out[1] = s;
     return 0;
@@ -5630,12 +5711,18 @@ int kl_child_wait(KlChild *child, int timeout_ms) {
 
 void kl_child_terminate(KlChild *child, int hard) {
     (void)hard;
-    if (child && !child->exited && child->process)
-        TerminateProcess(child->process, 1);
+    if (!child || child->exited || !child->process) return;
+    TerminateProcess(child->process, 1);
+    if (WaitForSingleObject(child->process, 5000) == WAIT_OBJECT_0)
+        child->exited = 1;
 }
 
 void kl_child_free(KlChild *child) {
     if (!child) return;
+    if (!child->exited && child->process) {
+        TerminateProcess(child->process, 1);
+        (void)WaitForSingleObject(child->process, 5000);
+    }
     if (child->process) CloseHandle(child->process);
     free(child);
 }
@@ -5797,12 +5884,12 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     int pfd[2] = { -1, -1 }, sfd[2] = { -1, -1 };
     int errp[2] = { -1, -1 }, inpipe[2] = { -1, -1 };
     int bad = 0;
-    if (pipe(errp) != 0) bad = 1;
+    if (pipe_cloexec(errp) != 0) bad = 1;
     if (!bad && !spec->inherit_stdio) {
-        if (pipe(pfd) != 0) bad = 1;
-        else if (split && pipe(sfd) != 0) bad = 1;
+        if (pipe_cloexec(pfd) != 0) bad = 1;
+        else if (split && pipe_cloexec(sfd) != 0) bad = 1;
         else if (spec->stdin_data && spec->stdin_len &&
-                 pipe(inpipe) != 0) bad = 1;
+                 pipe_cloexec(inpipe) != 0) bad = 1;
     }
     if (bad) {
         if (err && cap) snprintf(err, cap, "pipe failed: %s", strerror(errno));
@@ -5819,8 +5906,6 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
         if (split) cap_buf_free(&errcap);
         return -1;
     }
-    fcntl(errp[0], F_SETFD, FD_CLOEXEC);
-    fcntl(errp[1], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
     if (pid < 0) {
         int e = errno;
@@ -6146,26 +6231,56 @@ int kl_process_start(const KlProcSpec *spec, long *pid_out,
         if (err && cap) snprintf(err, cap, "%s", "out of memory");
         return -1;
     }
+    int errp[2] = { -1, -1 };
+    if (pipe_cloexec(errp) != 0) {
+        int e = errno;
+        if (envp) { for (char **p = envp; *p; p++) free(*p); free(envp); }
+        if (err && cap) snprintf(err, cap, "pipe failed: %s", strerror(e));
+        return -1;
+    }
     pid_t pid = fork();
     if (pid < 0) {
         int e = errno;
+        close(errp[0]);
+        close(errp[1]);
         if (envp) { for (char **p = envp; *p; p++) free(*p); free(envp); }
         if (err && cap) snprintf(err, cap, "fork failed: %s", strerror(e));
         return -1;
     }
     if (pid == 0) {
+        close(errp[0]);
         if (spec->process_group) setpgid(0, 0);
         if (spec->close_extra_fds) {
             long maxfd = sysconf(_SC_OPEN_MAX);
             if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
-            for (int fd = 3; fd < maxfd; fd++) close(fd);
+            for (int fd = 3; fd < maxfd; fd++) {
+                if (fd != errp[1]) close(fd);
+            }
         }
         if (envp) environ = envp;
         execvp(spec->argv[0], (char *const *)spec->argv);
+        int e = errno;
+        ssize_t w = write(errp[1], &e, sizeof e);
+        (void)w;
         _exit(127);
     }
     if (spec->process_group) setpgid(pid, pid);
+    close(errp[1]);
+    int exec_errno = 0;
+    ssize_t en;
+    do en = read(errp[0], &exec_errno, sizeof exec_errno);
+    while (en < 0 && errno == EINTR);
+    close(errp[0]);
     if (envp) { for (char **p = envp; *p; p++) free(*p); free(envp); }
+    if (en != 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        if (en != (ssize_t)sizeof exec_errno) exec_errno = EIO;
+        if (err && cap)
+            snprintf(err, cap, "cannot run %s: %s", spec->argv[0],
+                     strerror(exec_errno));
+        return -1;
+    }
     if (pid_out) *pid_out = (long)pid;
     return 0;
 }
@@ -6225,16 +6340,19 @@ int kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
         if (err && cap) snprintf(err, cap, "%s", "out of memory");
         return -1;
     }
-    int pin[2] = { -1, -1 }, pout[2] = { -1, -1 };
+    int pin[2] = { -1, -1 }, pout[2] = { -1, -1 }, errp[2] = { -1, -1 };
     int bad = 0;
-    if (spec->pipe_stdin && pipe(pin) != 0) bad = 1;
-    if (!bad && spec->pipe_stdout && pipe(pout) != 0) bad = 1;
+    if (pipe_cloexec(errp) != 0) bad = 1;
+    if (!bad && spec->pipe_stdin && pipe_cloexec(pin) != 0) bad = 1;
+    if (!bad && spec->pipe_stdout && pipe_cloexec(pout) != 0) bad = 1;
     if (bad) {
         int e = errno;
         if (pin[0] >= 0) close(pin[0]);
         if (pin[1] >= 0) close(pin[1]);
         if (pout[0] >= 0) close(pout[0]);
         if (pout[1] >= 0) close(pout[1]);
+        if (errp[0] >= 0) close(errp[0]);
+        if (errp[1] >= 0) close(errp[1]);
         if (envp) { for (char **x = envp; *x; x++) free(*x); free(envp); }
         if (err && cap) snprintf(err, cap, "pipe failed: %s", strerror(e));
         return -1;
@@ -6246,20 +6364,23 @@ int kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
         if (pin[1] >= 0) close(pin[1]);
         if (pout[0] >= 0) close(pout[0]);
         if (pout[1] >= 0) close(pout[1]);
+        close(errp[0]); close(errp[1]);
         if (envp) { for (char **x = envp; *x; x++) free(*x); free(envp); }
         if (err && cap) snprintf(err, cap, "fork failed: %s", strerror(e));
         return -1;
     }
     if (pid == 0) {
+        close(errp[0]);
+        int exec_fail = 0;
         if (spec->process_group) setpgid(0, 0);
         if (spec->pipe_stdin) {
             close(pin[1]);
-            if (dup2(pin[0], STDIN_FILENO) < 0) _exit(127);
+            if (dup2(pin[0], STDIN_FILENO) < 0) { exec_fail = errno; goto child_fail; }
             if (pin[0] > STDERR_FILENO) close(pin[0]);
         }
         if (spec->pipe_stdout) {
             close(pout[0]);
-            if (dup2(pout[1], STDOUT_FILENO) < 0) _exit(127);
+            if (dup2(pout[1], STDOUT_FILENO) < 0) { exec_fail = errno; goto child_fail; }
             if (pout[1] > STDERR_FILENO) close(pout[1]);
         }
         if (spec->discard_stderr) {
@@ -6272,21 +6393,47 @@ int kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
         if (spec->close_extra_fds) {
             long maxfd = sysconf(_SC_OPEN_MAX);
             if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
-            for (int fd = 3; fd < maxfd; fd++) close(fd);
+            for (int fd = 3; fd < maxfd; fd++) {
+                if (fd != errp[1]) close(fd);
+            }
         }
         if (envp) environ = envp;
         execvp(spec->argv[0], (char *const *)spec->argv);
+        exec_fail = errno;
+child_fail:
+        if (exec_fail) {
+            ssize_t w = write(errp[1], &exec_fail, sizeof exec_fail);
+            (void)w;
+        }
         _exit(127);
     }
+    close(errp[1]);
     if (spec->process_group) setpgid(pid, pid);
+    int exec_errno = 0;
+    ssize_t en;
+    do en = read(errp[0], &exec_errno, sizeof exec_errno);
+    while (en < 0 && errno == EINTR);
+    close(errp[0]);
+    if (en != 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        if (pin[0] >= 0) close(pin[0]);
+        if (pin[1] >= 0) close(pin[1]);
+        if (pout[0] >= 0) close(pout[0]);
+        if (pout[1] >= 0) close(pout[1]);
+        if (envp) { for (char **x = envp; *x; x++) free(*x); free(envp); }
+        if (en != (ssize_t)sizeof exec_errno) exec_errno = EIO;
+        if (err && cap)
+            snprintf(err, cap, "cannot run %s: %s", spec->argv[0],
+                     strerror(exec_errno));
+        return -1;
+    }
     if (spec->pipe_stdin) {
         close(pin[0]);
-        fcntl(pin[1], F_SETFD, FD_CLOEXEC);
         child->in = pin[1];
     }
     if (spec->pipe_stdout) {
         close(pout[1]);
-        fcntl(pout[0], F_SETFD, FD_CLOEXEC);
         child->out = pout[0];
     }
     if (envp) { for (char **x = envp; *x; x++) free(*x); free(envp); }
@@ -6304,16 +6451,22 @@ int kl_pipe_create(KlPipe *read_end, KlPipe *write_end, int nonblocking,
         return -1;
     }
     int pfd[2] = { -1, -1 };
-    if (pipe(pfd) != 0) {
+    if (pipe_cloexec(pfd) != 0) {
         if (err && cap) snprintf(err, cap, "pipe failed: %s", strerror(errno));
         return -1;
     }
     for (int i = 0; i < 2; i++) {
         int fd = pfd[i];
-        int fl = fcntl(fd, F_GETFL, 0);
-        if (nonblocking && fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-        int fdfl = fcntl(fd, F_GETFD, 0);
-        if (fdfl >= 0) fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+        if (nonblocking) {
+            int fl = fcntl(fd, F_GETFL, 0);
+            if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+                int e = errno;
+                close(pfd[0]); close(pfd[1]);
+                if (err && cap)
+                    snprintf(err, cap, "pipe setup failed: %s", strerror(e));
+                return -1;
+            }
+        }
     }
     *read_end = (KlPipe)pfd[0];
     *write_end = (KlPipe)pfd[1];
@@ -6394,7 +6547,7 @@ KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
         if (err && cap) snprintf(err, cap, "%s", "out of memory");
         return NULL;
     }
-    int sv[2];
+    int sv[2] = { -1, -1 }, errp[2] = { -1, -1 };
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
         if (err && cap) snprintf(err, cap, "socketpair failed: %s",
                                  strerror(errno));
@@ -6405,10 +6558,26 @@ KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
         }
         return NULL;
     }
+    if (fd_set_cloexec(sv[0]) != 0 || fd_set_cloexec(sv[1]) != 0 ||
+        pipe_cloexec(errp) != 0) {
+        int e = errno;
+        close(sv[0]); close(sv[1]);
+        if (errp[0] >= 0) close(errp[0]);
+        if (errp[1] >= 0) close(errp[1]);
+        free(argv);
+        if (envp) {
+            for (char **e2 = envp; *e2; e2++) free(*e2);
+            free(envp);
+        }
+        if (err && cap) snprintf(err, cap, "child setup failed: %s",
+                                 strerror(e));
+        return NULL;
+    }
     pid_t pid = fork();
     if (pid < 0) {
         int e = errno;
         close(sv[0]); close(sv[1]);
+        close(errp[0]); close(errp[1]);
         free(argv);
         if (envp) {
             for (char **e = envp; *e; e++) free(*e);
@@ -6419,19 +6588,48 @@ KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
     }
     if (pid == 0) {
         close(sv[0]);
+        close(errp[0]);
+        int exec_fail = 0;
         if (sv[1] != 3) {
-            if (dup2(sv[1], 3) < 0) _exit(127);
-            close(sv[1]);
+            if (dup2(sv[1], 3) < 0) exec_fail = errno;
+            else close(sv[1]);
+        } else {
+            int fl = fcntl(3, F_GETFD, 0);
+            if (fl < 0 || fcntl(3, F_SETFD, fl & ~FD_CLOEXEC) != 0)
+                exec_fail = errno;
         }
-        if (envp) execve(argv[0], argv, envp);
-        else execv(argv[0], argv);
+        if (!exec_fail) {
+            if (envp) execve(argv[0], argv, envp);
+            else execv(argv[0], argv);
+            exec_fail = errno;
+        }
+        if (exec_fail) {
+            ssize_t w = write(errp[1], &exec_fail, sizeof exec_fail);
+            (void)w;
+        }
         _exit(127);
     }
     close(sv[1]);
+    close(errp[1]);
+    int exec_errno = 0;
+    ssize_t en;
+    do en = read(errp[0], &exec_errno, sizeof exec_errno);
+    while (en < 0 && errno == EINTR);
+    close(errp[0]);
     free(argv);
     if (envp) {
         for (char **e = envp; *e; e++) free(*e);
         free(envp);
+    }
+    if (en != 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        close(sv[0]);
+        if (en != (ssize_t)sizeof exec_errno) exec_errno = EIO;
+        if (err && cap)
+            snprintf(err, cap, "cannot run %s: %s", spec->argv[0],
+                     strerror(exec_errno));
+        return NULL;
     }
     KlChild *ch = calloc(1, sizeof *ch);
     if (!ch) {
@@ -6485,9 +6683,24 @@ int kl_child_wait(KlChild *child, int timeout_ms) {
 void kl_child_terminate(KlChild *child, int hard) {
     if (!child || child->exited) return;
     kill(child->pid, hard ? SIGKILL : SIGTERM);
+    int st = 0;
+    pid_t r;
+    if (hard) {
+        do r = waitpid(child->pid, &st, 0); while (r < 0 && errno == EINTR);
+    } else {
+        do r = waitpid(child->pid, &st, WNOHANG); while (r < 0 && errno == EINTR);
+    }
+    if (r == child->pid) { child->exited = 1; child->status = st; }
 }
 
 void kl_child_free(KlChild *child) {
+    if (!child) return;
+    if (!child->exited && child->pid > 0) {
+        kill(child->pid, SIGKILL);
+        int st = 0;
+        while (waitpid(child->pid, &st, 0) < 0 && errno == EINTR) {}
+        child->exited = 1;
+    }
     free(child);
 }
 #endif
@@ -6563,9 +6776,10 @@ int kl_dir_list(const char *path, const char *suffix, int regular_only,
     }
     size_t n = 0, acap = 0;
     char **names = NULL;
+    int oom = 0;
     do {
         char *nm = win_wide_to_utf8_alloc(fd.cFileName);
-        if (!nm) break;
+        if (!nm) { oom = 1; break; }
         if (!strcmp(nm, ".") || !strcmp(nm, "..")) {
             free(nm);
             continue;
@@ -6582,10 +6796,16 @@ int kl_dir_list(const char *path, const char *suffix, int regular_only,
             continue;
         }
         if (n == acap) {
-            size_t na = acap ? acap * 2 : 16;
+            size_t na = acap ? (acap > SIZE_MAX / 2 ? SIZE_MAX : acap * 2) : 16;
+            if (na <= acap || na > SIZE_MAX / sizeof(char *)) {
+                free(nm);
+                oom = 1;
+                break;
+            }
             char **nn = realloc(names, na * sizeof *nn);
             if (!nn) {
                 free(nm);
+                oom = 1;
                 break;
             }
             names = nn; acap = na;
@@ -6593,6 +6813,12 @@ int kl_dir_list(const char *path, const char *suffix, int regular_only,
         names[n++] = nm;
     } while (FindNextFileW(h, &fd));
     FindClose(h);
+    if (oom) {
+        for (size_t i = 0; i < n; i++) free(names[i]);
+        free(names);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
 #else
     DIR *d = opendir(path);
     if (!d) {
@@ -6602,6 +6828,7 @@ int kl_dir_list(const char *path, const char *suffix, int regular_only,
     }
     size_t n = 0, acap = 0;
     char **names = NULL;
+    int oom = 0;
     struct dirent *e;
     while ((e = readdir(d))) {
         const char *nm = e->d_name;
@@ -6617,16 +6844,26 @@ int kl_dir_list(const char *path, const char *suffix, int regular_only,
                 continue;
         }
         if (n == acap) {
-            size_t na = acap ? acap * 2 : 16;
+            size_t na = acap ? (acap > SIZE_MAX / 2 ? SIZE_MAX : acap * 2) : 16;
+            if (na <= acap || na > SIZE_MAX / sizeof(char *)) {
+                oom = 1;
+                break;
+            }
             char **nn = realloc(names, na * sizeof *nn);
-            if (!nn) break;
+            if (!nn) { oom = 1; break; }
             names = nn; acap = na;
         }
         names[n] = strdup(nm);
-        if (!names[n]) break;
+        if (!names[n]) { oom = 1; break; }
         n++;
     }
     closedir(d);
+    if (oom) {
+        for (size_t i = 0; i < n; i++) free(names[i]);
+        free(names);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
 #endif
     if (n > 1) qsort(names, n, sizeof *names, dir_name_cmp);
     out->names = names;
