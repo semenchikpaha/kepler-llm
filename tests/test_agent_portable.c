@@ -243,9 +243,9 @@ int main(void) {
         kl_env_set("KEPLER_SCHEDULE_DIR", sdir);
         long long sid = 0;
         char *so = NULL, *se = NULL;
-        int src = agent_schedule_add_event("T", "m", "proc:kepler-no-such-proc",
+        int src = agent_schedule_add_event("T", "m", "proc:klp_nosuch",
                                            time(NULL), &sid, 1, &so, &se);
-        check(src == 0 && sid > 0 && so && has(so, "kepler-no-such-proc"),
+        check(src == 0 && sid > 0 && so && has(so, "klp_nosuch"),
               "schedule: Win32 process event source is accepted");
         free(so); free(se); so = se = NULL;
         if (sid > 0) {
