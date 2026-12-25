@@ -942,6 +942,7 @@ int agent_desktop_open(const char *target, char **err) {
 
 // ---- volume ----------------------------------------------------------------
 
+#if !defined(_WIN32)
 static int vol_get_wp(int *pct, int *muted, char **err) {
     char *r = NULL;
     char *av[] = { "wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@", NULL };
@@ -998,6 +999,7 @@ static int vol_get_pa(int *pct, int *muted, char **err) {
     return 0;
 }
 
+#endif
 #if defined(_WIN32)
 typedef struct {
     IMMDeviceEnumerator *en;
