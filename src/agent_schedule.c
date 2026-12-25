@@ -1592,29 +1592,128 @@ oom:
 
 // ---- desktop notification ---------------------------------------------------
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+typedef struct {
+    HWND hwnd;
+} SchedNotifyCleanup;
+
+static DWORD WINAPI sched_notify_cleanup(LPVOID arg) {
+    SchedNotifyCleanup *c = (SchedNotifyCleanup *)arg;
+    if (c) {
+        Sleep(10000);
+        NOTIFYICONDATAW nid;
+        memset(&nid, 0, sizeof nid);
+        nid.cbSize = sizeof nid;
+        nid.hWnd = c->hwnd;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        DestroyWindow(c->hwnd);
+        free(c);
+    }
+    return 0;
+}
+
+static int sched_win32_notify(const char *title, const char *message,
+                              char *err, size_t errcap) {
+    if (!title || !*title) title = "Kepler";
+    if (!message) message = "";
+    int nt = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, title, -1,
+                                 NULL, 0);
+    int nm = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, message, -1,
+                                 NULL, 0);
+    if (nt <= 0 || nm <= 0) {
+        if (err) snprintf(err, errcap, "notification text is not valid UTF-8");
+        return 2;
+    }
+    wchar_t *wt = malloc((size_t)nt * sizeof(wchar_t));
+    wchar_t *wm = malloc((size_t)nm * sizeof(wchar_t));
+    if (!wt || !wm) {
+        free(wt); free(wm);
+        if (err) snprintf(err, errcap, "out of memory");
+        return 2;
+    }
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, title, -1, wt, nt);
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, message, -1, wm, nm);
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"KeplerSchedNotify";
+    RegisterClassW(&wc);
+    HWND hw = CreateWindowExW(0, wc.lpszClassName, L"Kepler", WS_OVERLAPPED,
+                              0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
+    if (!hw) {
+        free(wt); free(wm);
+        if (err) snprintf(err, errcap, "could not create the notification window");
+        return 1;
+    }
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof nid);
+    nid.cbSize = sizeof nid;
+    nid.hWnd = hw;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_TIP;
+    nid.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32516));
+    lstrcpynW(nid.szTip, L"Kepler", 64);
+    int rc = 0;
+    if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
+        rc = 1;
+    } else {
+        nid.uFlags = NIF_INFO;
+        lstrcpynW(nid.szInfoTitle, wt, 64);
+        lstrcpynW(nid.szInfo, wm, 256);
+        nid.dwInfoFlags = NIIF_INFO;
+        if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+            NOTIFYICONDATAW del;
+            memset(&del, 0, sizeof del);
+            del.cbSize = sizeof del;
+            del.hWnd = hw;
+            del.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &del);
+            rc = 1;
+        }
+    }
+    free(wt);
+    free(wm);
+    if (rc != 0) {
+        DestroyWindow(hw);
+        if (err) snprintf(err, errcap,
+                          "could not show a Windows notification (is Explorer running?)");
+        return 1;
+    }
+    SchedNotifyCleanup *c = malloc(sizeof *c);
+    if (c) {
+        c->hwnd = hw;
+        HANDLE th = CreateThread(NULL, 0, sched_notify_cleanup, c, 0, NULL);
+        if (th) {
+            CloseHandle(th);
+            return 0;
+        }
+        free(c);
+    }
+    NOTIFYICONDATAW del;
+    memset(&del, 0, sizeof del);
+    del.cbSize = sizeof del;
+    del.hWnd = hw;
+    del.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &del);
+    DestroyWindow(hw);
+    return 0;
+}
+#else
 static int have_exe(const char *name) {
     return kl_path_find_exe(name, NULL, 0) == 0;
 }
 #endif
 
 // 0 sent, 1 backend unavailable, 2 sending failed. On Linux title and message
-// are passed as argv after `--`, never through a shell. On Windows the shared
-// agent notification path uses a hidden tray window + Shell_NotifyIconW.
+// are passed as argv after `--`, never through a shell. On Windows a hidden
+// tray window uses Shell_NotifyIconW, as the agent notify tool does.
 static int sched_notify(const char *title, const char *message, char *err,
                         size_t errcap) {
     if (err && errcap) err[0] = 0;
 #if defined(_WIN32)
-    char *werr = NULL;
-    if (agent_desktop_notify(title, message, &werr) == 0) return 0;
-    int rc = 2;
-    if (werr && (strstr(werr, "could not show a Windows notification") ||
-                 strstr(werr, "could not create the notification window")))
-        rc = 1;
-    if (err)
-        snprintf(err, errcap, "%s", werr ? werr : "Windows notification failed");
-    free(werr);
-    return rc;
+    return sched_win32_notify(title, message, err, errcap);
 #else
     if (!have_exe("notify-send")) {
         if (err) snprintf(err, errcap, "notify-send is not installed or not on PATH");
