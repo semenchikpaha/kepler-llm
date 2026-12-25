@@ -7,9 +7,14 @@
 #include "kl_util.h"
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -180,10 +185,224 @@ int agent_capture_url(const char *url, const char *path) {
     return run_py_script(py, g_playwright_py, args);
 }
 
+#if defined(_WIN32)
+// ---- Win32 GDI capture with a minimal stored-deflate PNG encoder -----------
+
+typedef struct {
+    unsigned char *p;
+    size_t n, cap;
+    int oom;
+} ShotBuf;
+
+static void sb_reserve(ShotBuf *b, size_t extra) {
+    if (b->oom || b->n + extra <= b->cap) return;
+    size_t cap = b->cap ? b->cap : 4096;
+    while (cap < b->n + extra) {
+        if (cap > SIZE_MAX / 2) { b->oom = 1; return; }
+        cap *= 2;
+    }
+    unsigned char *np = realloc(b->p, cap);
+    if (!np) { b->oom = 1; return; }
+    b->p = np;
+    b->cap = cap;
+}
+
+static void sb_bytes(ShotBuf *b, const void *data, size_t n) {
+    sb_reserve(b, n);
+    if (b->oom) return;
+    memcpy(b->p + b->n, data, n);
+    b->n += n;
+}
+
+static void sb_u32be(ShotBuf *b, uint32_t v) {
+    unsigned char x[4] = { (unsigned char)(v >> 24), (unsigned char)(v >> 16),
+                           (unsigned char)(v >> 8), (unsigned char)v };
+    sb_bytes(b, x, 4);
+}
+
+static uint32_t sb_crc32(const unsigned char *data, size_t n, uint32_t crc) {
+    static uint32_t table[256];
+    static int init = 0;
+    if (!init) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++)
+                c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        init = 1;
+    }
+    for (size_t i = 0; i < n; i++)
+        crc = table[(crc ^ data[i]) & 0xff] ^ (crc >> 8);
+    return crc;
+}
+
+static void sb_chunk(ShotBuf *b, const char type[4],
+                     const unsigned char *data, size_t len) {
+    if (b->oom || len > 0xffffffffu) { b->oom = 1; return; }
+    sb_u32be(b, (uint32_t)len);
+    size_t start = b->n;
+    sb_bytes(b, type, 4);
+    if (len) sb_bytes(b, data, len);
+    if (b->oom) return;
+    uint32_t crc = sb_crc32(b->p + start, 4 + len, 0xffffffffu) ^ 0xffffffffu;
+    sb_u32be(b, crc);
+}
+
+static uint32_t sb_adler32(const unsigned char *data, size_t n) {
+    uint32_t a = 1, b = 0;
+    while (n) {
+        size_t k = n > 5552 ? 5552 : n;
+        n -= k;
+        while (k--) { a += *data++; b += a; }
+        a %= 65521u;
+        b %= 65521u;
+    }
+    return (b << 16) | a;
+}
+
+// Encode top-down RGB24 pixels as a PNG using uncompressed DEFLATE blocks.
+// The agent screenshot path is latency-sensitive, and stored blocks keep the
+// writer dependency-free and small while producing a standard PNG.
+static int win_write_png(const char *path, int width, int height,
+                         const unsigned char *rgb) {
+    if (width <= 0 || height <= 0) return -1;
+    size_t stride = (size_t)width * 3;
+    if ((size_t)height > SIZE_MAX / (stride + 1)) return -1;
+    size_t raw_n = (size_t)height * (stride + 1);
+    unsigned char *raw = malloc(raw_n);
+    if (!raw) return -1;
+    for (int y = 0; y < height; y++) {
+        unsigned char *dst = raw + (size_t)y * (stride + 1);
+        dst[0] = 0;  // filter None
+        memcpy(dst + 1, rgb + (size_t)y * stride, stride);
+    }
+    ShotBuf zb = { 0 };
+    unsigned char zhdr[2] = { 0x78, 0x01 };
+    sb_bytes(&zb, zhdr, 2);
+    size_t off = 0;
+    while (off < raw_n) {
+        size_t block = raw_n - off;
+        if (block > 65535) block = 65535;
+        int last = off + block == raw_n;
+        unsigned char bh[5];
+        bh[0] = last ? 0x01 : 0x00;
+        bh[1] = (unsigned char)(block & 0xff);
+        bh[2] = (unsigned char)((block >> 8) & 0xff);
+        uint16_t nlen = (uint16_t)~block;
+        bh[3] = (unsigned char)(nlen & 0xff);
+        bh[4] = (unsigned char)((nlen >> 8) & 0xff);
+        sb_bytes(&zb, bh, 5);
+        sb_bytes(&zb, raw + off, block);
+        off += block;
+    }
+    sb_u32be(&zb, sb_adler32(raw, raw_n));
+    free(raw);
+    if (zb.oom) { free(zb.p); return -1; }
+
+    ShotBuf png = { 0 };
+    static const unsigned char sig[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    sb_bytes(&png, sig, 8);
+    unsigned char ihdr[13];
+    ihdr[0] = (unsigned char)(width >> 24);
+    ihdr[1] = (unsigned char)(width >> 16);
+    ihdr[2] = (unsigned char)(width >> 8);
+    ihdr[3] = (unsigned char)width;
+    ihdr[4] = (unsigned char)(height >> 24);
+    ihdr[5] = (unsigned char)(height >> 16);
+    ihdr[6] = (unsigned char)(height >> 8);
+    ihdr[7] = (unsigned char)height;
+    ihdr[8] = 8;  // bit depth
+    ihdr[9] = 2;  // colour type RGB
+    ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    sb_chunk(&png, "IHDR", ihdr, sizeof ihdr);
+    sb_chunk(&png, "IDAT", zb.p, zb.n);
+    sb_chunk(&png, "IEND", NULL, 0);
+    free(zb.p);
+    if (png.oom) { free(png.p); return -1; }
+    char werr[256] = "";
+    int rc = kl_write_file_atomic_bytes(path, png.p, png.n, 0600,
+                                        werr, sizeof werr);
+    free(png.p);
+    return rc == 0 ? 0 : -1;
+}
+
+static int win_capture_rect(const char *path, int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return -1;
+    HDC screen = GetDC(NULL);
+    if (!screen) return -1;
+    HDC mem = CreateCompatibleDC(screen);
+    if (!mem) { ReleaseDC(NULL, screen); return -1; }
+    HBITMAP bmp = CreateCompatibleBitmap(screen, w, h);
+    if (!bmp) {
+        DeleteDC(mem);
+        ReleaseDC(NULL, screen);
+        return -1;
+    }
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BOOL copied = BitBlt(mem, 0, 0, w, h, screen, x, y,
+                         SRCCOPY | CAPTUREBLT);
+    SelectObject(mem, old);
+    int rc = -1;
+    if (copied) {
+        BITMAPINFOHEADER bih;
+        memset(&bih, 0, sizeof bih);
+        bih.biSize = sizeof bih;
+        bih.biWidth = w;
+        bih.biHeight = -h;
+        bih.biPlanes = 1;
+        bih.biBitCount = 32;
+        bih.biCompression = BI_RGB;
+        size_t bgra_n = (size_t)w * (size_t)h * 4;
+        unsigned char *bgra = malloc(bgra_n);
+        unsigned char *rgb = bgra ? malloc((size_t)w * (size_t)h * 3) : NULL;
+        if (bgra && rgb &&
+            GetDIBits(mem, bmp, 0, (UINT)h, bgra,
+                      (BITMAPINFO *)&bih, DIB_RGB_COLORS) == h) {
+            for (size_t i = 0, n = (size_t)w * (size_t)h; i < n; i++) {
+                rgb[i * 3 + 0] = bgra[i * 4 + 2];
+                rgb[i * 3 + 1] = bgra[i * 4 + 1];
+                rgb[i * 3 + 2] = bgra[i * 4 + 0];
+            }
+            rc = win_write_png(path, w, h, rgb);
+        }
+        free(bgra);
+        free(rgb);
+    }
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(NULL, screen);
+    return rc;
+}
+
+// Capture the whole virtual desktop (active == 0) or the foreground window's
+// rectangle (active != 0) into `path` as a PNG.
+int agent_capture_windows(const char *path, int active) {
+    if (!path || !*path) return -1;
+    if (active) {
+        HWND hw = GetForegroundWindow();
+        if (!hw) return -1;
+        RECT rc;
+        if (!GetWindowRect(hw, &rc)) return -1;
+        return win_capture_rect(path, rc.left, rc.top,
+                                rc.right - rc.left, rc.bottom - rc.top);
+    }
+    int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (w <= 0 || h <= 0) {
+        x = y = 0;
+        w = GetSystemMetrics(SM_CXSCREEN);
+        h = GetSystemMetrics(SM_CYSCREEN);
+    }
+    return win_capture_rect(path, x, y, w, h);
+}
+#endif
+
 int agent_capture_desktop(const char *path) {
 #if defined(_WIN32)
-    (void)path;
-    return -1;
+    return agent_capture_windows(path, 0);
 #endif
     const char *way = getenv("WAYLAND_DISPLAY");
     char *p = (char *)path;
@@ -255,7 +474,7 @@ int agent_tool_screenshot(const char *args, char **out) {
                                  : active && fall_err
                                      ? fall_err
 #if defined(_WIN32)
-                                     : "desktop screenshots are not supported on Windows yet";
+                                     : "Win32 desktop capture failed (is an interactive desktop session running?)";
 #else
                                      : "no screenshot backend worked (install grim/gnome-screenshot, or python3-gi for the GNOME portal)";
 #endif

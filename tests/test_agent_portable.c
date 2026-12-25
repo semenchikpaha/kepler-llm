@@ -73,9 +73,15 @@ int main(void) {
     free(out);
     out = NULL;
 
-    rc = agent_tool_run("notify", "{\"body\":\"hi\"}", &out);
-    check(rc == -1 && has(out, "not supported on Windows"),
-          "notify: explains notifications are unsupported on Windows");
+    rc = agent_tool_run("notify", "{\"title\":\"x\",\"body\":\"\"}", &out);
+    check(rc == -1 && has(out, "non-empty body"),
+          "notify: rejects an empty notification body");
+    free(out);
+    out = NULL;
+
+    rc = agent_tool_run("notify", "{\"title\":\"Kepler\",\"body\":\"portable test\"}", &out);
+    check((rc == 0) || (rc == -1 && has(out, "could not show a Windows notification")),
+          "notify: uses Win32 Shell_NotifyIcon or reports a concrete failure");
     free(out);
     out = NULL;
 
@@ -131,27 +137,56 @@ int main(void) {
     free(out);
     out = NULL;
 
+    rc = agent_tool_run("volume", "{\"action\":\"bogus\"}", &out);
+    check(rc == -1 && has(out, "unsupported volume action"),
+          "volume: unsupported actions report a concrete error");
+    free(out);
+    out = NULL;
+
     rc = agent_tool_run("volume", "{\"action\":\"get\"}", &out);
-    check(rc == -1 && has(out, "not supported on Windows"),
-          "volume: explains audio volume control is unsupported on Windows");
+    check((rc == 0 && has(out, "Volume:")) ||
+          (rc == -1 && has(out, "could not open the default Windows audio output")),
+          "volume: reads Core Audio volume or reports a concrete failure");
     free(out);
     out = NULL;
 
     rc = agent_tool_run("player", "{\"action\":\"status\"}", &out);
-    check(rc == -1 && has(out, "not supported on Windows"),
-          "player: explains media control is unsupported on Windows");
+    check(rc == -1 && has(out, "media status is not available on Windows"),
+          "player: status explains that Windows media keys cannot query playback");
+    free(out);
+    out = NULL;
+
+    rc = agent_tool_run("player", "{\"action\":\"bogus\"}", &out);
+    check(rc == -1 && has(out, "unsupported media action"),
+          "player: unsupported actions report a concrete error");
+    free(out);
+    out = NULL;
+
+    rc = agent_tool_run("brightness", "{\"action\":\"bogus\"}", &out);
+    check(rc == -1 && has(out, "unsupported brightness action"),
+          "brightness: unsupported actions report a concrete error");
     free(out);
     out = NULL;
 
     rc = agent_tool_run("brightness", "{\"action\":\"get\"}", &out);
-    check(rc == -1 && has(out, "not supported on Windows"),
-          "brightness: explains brightness control is unsupported on Windows");
+    check((rc == 0 && has(out, "Brightness:")) ||
+          (rc == -1 && (has(out, "could not read the screen brightness") ||
+                        has(out, "no brightness backend available"))),
+          "brightness: reads WMI brightness or reports a concrete failure");
+    free(out);
+    out = NULL;
+
+    rc = agent_tool_run("screenshot", "{\"target\":\"bogus\"}", &out);
+    check(rc == -1 && has(out, "screenshot target must be"),
+          "screenshot: invalid targets are rejected before capture");
     free(out);
     out = NULL;
 
     rc = agent_tool_run("screenshot", "{\"target\":\"desktop\"}", &out);
-    check(rc == -1 && has(out, "not supported on Windows") && has(out, "screenshot"),
-          "screenshot: explains desktop capture is unsupported on Windows");
+    check((rc == 0 && has(out, "Screenshot saved to")) ||
+          (rc == -1 && (has(out, "Win32 desktop capture failed") ||
+                        has(out, "no screenshot backend worked"))),
+          "screenshot: Win32 desktop capture succeeds or reports a concrete failure");
     free(out);
     out = NULL;
 

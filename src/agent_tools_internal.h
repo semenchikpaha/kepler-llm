@@ -16,6 +16,9 @@ int agent_tool_screenshot(const char *args, char **out);
 // voice-context paths.
 int agent_capture_desktop(const char *path);
 int agent_capture_url(const char *url, const char *path);
+#if defined(_WIN32)
+int agent_capture_windows(const char *path, int active);
+#endif
 
 // Native desktop helpers (agent_desktop.c).
 int agent_desktop_active_window(char **out);

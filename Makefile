@@ -765,7 +765,7 @@ MINGW_CFLAGS    := -O2 -g -msse4.1 -Iinclude -Itools -Isrc -Wall -Wextra \
                    -include include/kl_win_paths.h \
                    -D__USE_MINGW_ANSI_STDIO=1 \
                    -DKEPLER_VERSION='"$(LIB_VERSION)"'
-MINGW_LDLIBS    := -lws2_32 -lshell32 -lpsapi -luserenv -ladvapi32 \
+MINGW_LDLIBS    := -lws2_32 -lshell32 -lgdi32 -lpsapi -luserenv -ladvapi32 \
                    -lole32 -luuid -lwinmm -lm
 MINGW_CHAT_SRCS := tools/chat.c tools/chat_engine.c tools/chat_core.c \
                    tools/chat_session.c tools/chat_resume.c tools/chat_tui.c \

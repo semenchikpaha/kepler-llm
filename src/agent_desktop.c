@@ -23,6 +23,9 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <shellapi.h>
+#include <objbase.h>
+#include <mmdeviceapi.h>
+#include <endpointvolume.h>
 #endif
 
 #ifndef PATH_MAX
@@ -385,7 +388,9 @@ int agent_desktop_capture_active(const char *path, int *fell_back, char **err) {
         return -1;
     }
 #if defined(_WIN32)
-    if (err) *err = strdup("desktop window capture is not supported on Windows yet");
+    if (agent_capture_windows(path, 1) == 0 && file_ok(path)) return 0;
+    if (err) *err = strdup("could not capture the foreground window "
+                           "(is an interactive desktop session running?)");
     return -1;
 #endif
     ActiveWin w;
@@ -993,18 +998,60 @@ static int vol_get_pa(int *pct, int *muted, char **err) {
     return 0;
 }
 
-// Read or change the default audio output volume. Uses wpctl (PipeWire)
-// when present, otherwise pactl (PulseAudio). The result is a short status
-// line in *out; *err carries a concrete reason on failure.
+#if defined(_WIN32)
+typedef struct {
+    IMMDeviceEnumerator *en;
+    IAudioEndpointVolume *ep;
+    int com_init;
+} WinVol;
+
+static void win_vol_close(WinVol *v) {
+    if (v->ep) v->ep->lpVtbl->Release(v->ep);
+    if (v->en) v->en->lpVtbl->Release(v->en);
+    if (v->com_init) CoUninitialize();
+    memset(v, 0, sizeof *v);
+}
+
+// Open the default render endpoint and its master volume interface.
+static int win_vol_open(WinVol *v) {
+    static const CLSID clsid_mmde = {
+        0xbcde0395, 0xe52f, 0x467c,
+        { 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e }
+    };
+    static const IID iid_en = {
+        0xa95664d2, 0x9614, 0x4f35,
+        { 0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6 }
+    };
+    static const IID iid_ep = {
+        0x5cdf2c82, 0x841e, 0x4546,
+        { 0x97, 0x22, 0x0c, 0xf7, 0x40, 0x78, 0x22, 0x9a }
+    };
+    memset(v, 0, sizeof *v);
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (hr == S_OK || hr == S_FALSE) v->com_init = 1;
+    else if (hr != RPC_E_CHANGED_MODE) return -1;
+    hr = CoCreateInstance(&clsid_mmde, NULL, CLSCTX_ALL, &iid_en,
+                          (void **)&v->en);
+    if (FAILED(hr) || !v->en) { win_vol_close(v); return -1; }
+    IMMDevice *dev = NULL;
+    hr = v->en->lpVtbl->GetDefaultAudioEndpoint(v->en, eRender, eConsole, &dev);
+    if (FAILED(hr) || !dev) { win_vol_close(v); return -1; }
+    hr = dev->lpVtbl->Activate(dev, &iid_ep, CLSCTX_ALL, NULL,
+                               (void **)&v->ep);
+    dev->lpVtbl->Release(dev);
+    if (FAILED(hr) || !v->ep) { win_vol_close(v); return -1; }
+    return 0;
+}
+#endif
+
+// Read or change the default audio output volume. Uses Core Audio on Windows,
+// wpctl (PipeWire) when present, otherwise pactl (PulseAudio). The result is
+// a short status line in *out; *err carries a concrete reason on failure.
 int agent_desktop_volume(const char *action, int percent, int step,
                          char **out, char **err) {
     if (out) *out = NULL;
     if (err) *err = NULL;
     if (!action || !*action) action = "get";
-#if defined(_WIN32)
-    if (err) *err = strdup("audio volume control is not supported on Windows yet");
-    return -1;
-#endif
     int wp = have_exe("wpctl"), pa = !wp && have_exe("pactl");
     if (!wp && !pa) {
         if (err) *err = strdup("no volume backend available (install wpctl "
@@ -1035,6 +1082,60 @@ int agent_desktop_volume(const char *action, int percent, int step,
                                     action);
         return -1;
     }
+#if defined(_WIN32)
+    {
+        WinVol wv;
+        if (win_vol_open(&wv) != 0) {
+            if (err) *err = strdup("could not open the default Windows audio "
+                                   "output (is an audio device present?)");
+            return -1;
+        }
+        HRESULT hr = S_OK;
+        float win_level = 0.0f;
+        BOOL win_mute = FALSE;
+        if (mode) {
+            hr = wv.ep->lpVtbl->GetMasterVolumeLevelScalar(wv.ep, &win_level);
+            if (SUCCEEDED(hr))
+                hr = wv.ep->lpVtbl->GetMute(wv.ep, &win_mute);
+        }
+        if (SUCCEEDED(hr) && mode == 1) {
+            win_level = (float)percent / 100.0f;
+            if (win_level < 0.0f) win_level = 0.0f;
+            if (win_level > 1.0f) win_level = 1.0f;
+            hr = wv.ep->lpVtbl->SetMasterVolumeLevelScalar(wv.ep, win_level, NULL);
+        } else if (SUCCEEDED(hr) && mode == 2) {
+            float delta = (float)step / 100.0f;
+            win_level += action[0] == 'u' ? delta : -delta;
+            if (win_level < 0.0f) win_level = 0.0f;
+            if (win_level > 1.0f) win_level = 1.0f;
+            hr = wv.ep->lpVtbl->SetMasterVolumeLevelScalar(wv.ep, win_level, NULL);
+        } else if (SUCCEEDED(hr) && mode == 3) {
+            BOOL want = !strcmp(action, "mute") ? TRUE :
+                        !strcmp(action, "unmute") ? FALSE : !win_mute;
+            hr = wv.ep->lpVtbl->SetMute(wv.ep, want, NULL);
+        }
+        if (SUCCEEDED(hr)) {
+            hr = wv.ep->lpVtbl->GetMasterVolumeLevelScalar(wv.ep, &win_level);
+            if (SUCCEEDED(hr))
+                hr = wv.ep->lpVtbl->GetMute(wv.ep, &win_mute);
+        }
+        win_vol_close(&wv);
+        if (FAILED(hr)) {
+            if (err) *err = kl_asprintf("Windows audio volume %s failed "
+                                        "(HRESULT 0x%08lx)",
+                                        mode ? action : "get",
+                                        (unsigned long)hr);
+            return -1;
+        }
+        int win_pct = (int)(win_level * 100.0f + 0.5f);
+        if (win_pct < 0) win_pct = 0;
+        if (win_pct > 100) win_pct = 100;
+        if (out)
+            *out = kl_asprintf("Volume: %d%%%s", win_pct,
+                               win_mute ? " (muted)" : " (unmuted)");
+        return 0;
+    }
+#endif
     if (mode && wp) {
         char val[32];
         int rc;
@@ -1600,7 +1701,31 @@ int agent_desktop_window(const char *action, const char *match,
 
 // ---- notifications ---------------------------------------------------------
 
-// Show a desktop notification through notify-send. The title and body are
+#if defined(_WIN32)
+typedef struct {
+    HWND hwnd;
+} WinNotifyCleanup;
+
+static DWORD WINAPI win_notify_cleanup(LPVOID arg) {
+    WinNotifyCleanup *c = (WinNotifyCleanup *)arg;
+    if (c) {
+        Sleep(10000);
+        NOTIFYICONDATAW nid;
+        memset(&nid, 0, sizeof nid);
+        nid.cbSize = sizeof nid;
+        nid.hWnd = c->hwnd;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        DestroyWindow(c->hwnd);
+        free(c);
+    }
+    return 0;
+}
+#endif
+
+// Show a desktop notification through Win32 Shell_NotifyIcon on Windows and
+// notify-send on Linux. The title and body are passed as argv (after --),
+// never through a shell. The title and body are
 // passed as argv (after --), never through a shell.
 int agent_desktop_notify(const char *title, const char *body, char **err) {
     if (err) *err = NULL;
@@ -1610,8 +1735,86 @@ int agent_desktop_notify(const char *title, const char *body, char **err) {
     }
     if (!title || !*title) title = "Kepler";
 #if defined(_WIN32)
-    if (err) *err = strdup("desktop notifications are not supported on Windows yet");
-    return -1;
+    {
+        wchar_t win_wt[256], win_wb[1024];
+        int win_tn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, title, -1,
+                                         win_wt, 256);
+        int win_bn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, body, -1,
+                                         win_wb, 1024);
+        if (win_tn <= 0 || win_bn <= 0) {
+            if (err) *err = strdup("notification text is not valid UTF-8 or is too long");
+            return -1;
+        }
+        WNDCLASSW win_wc;
+        memset(&win_wc, 0, sizeof win_wc);
+        win_wc.lpfnWndProc = DefWindowProcW;
+        win_wc.hInstance = GetModuleHandleW(NULL);
+        win_wc.lpszClassName = L"KeplerNotifyWindow";
+        RegisterClassW(&win_wc);
+        HWND win_hw = CreateWindowExW(0, win_wc.lpszClassName, L"Kepler",
+                                      WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL,
+                                      win_wc.hInstance, NULL);
+        if (!win_hw) {
+            if (err) *err = strdup("could not create the notification window");
+            return -1;
+        }
+        NOTIFYICONDATAW win_nid;
+        memset(&win_nid, 0, sizeof win_nid);
+        win_nid.cbSize = sizeof win_nid;
+        win_nid.hWnd = win_hw;
+        win_nid.uID = 1;
+        win_nid.uFlags = NIF_ICON | NIF_TIP;
+        win_nid.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32516));
+        lstrcpynW(win_nid.szTip, L"Kepler", 64);
+        if (!Shell_NotifyIconW(NIM_ADD, &win_nid)) {
+            DestroyWindow(win_hw);
+            if (err) *err = strdup("could not show a Windows notification "
+                                   "(is Explorer running?)");
+            return -1;
+        }
+        win_nid.uFlags = NIF_INFO;
+        lstrcpynW(win_nid.szInfoTitle, win_wt, 64);
+        lstrcpynW(win_nid.szInfo, win_wb, 256);
+        win_nid.dwInfoFlags = NIIF_INFO;
+        if (!Shell_NotifyIconW(NIM_MODIFY, &win_nid)) {
+            NOTIFYICONDATAW win_del;
+            memset(&win_del, 0, sizeof win_del);
+            win_del.cbSize = sizeof win_del;
+            win_del.hWnd = win_hw;
+            win_del.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &win_del);
+            DestroyWindow(win_hw);
+            if (err) *err = strdup("could not show a Windows notification "
+                                   "(is Explorer running?)");
+            return -1;
+        }
+        WinNotifyCleanup *win_c = malloc(sizeof *win_c);
+        if (win_c) {
+            HANDLE th;
+            win_c->hwnd = win_hw;
+            th = CreateThread(NULL, 0, win_notify_cleanup, win_c, 0, NULL);
+            if (th) CloseHandle(th);
+            else {
+                NOTIFYICONDATAW win_del;
+                memset(&win_del, 0, sizeof win_del);
+                win_del.cbSize = sizeof win_del;
+                win_del.hWnd = win_hw;
+                win_del.uID = 1;
+                Shell_NotifyIconW(NIM_DELETE, &win_del);
+                DestroyWindow(win_hw);
+                free(win_c);
+            }
+        } else {
+            NOTIFYICONDATAW win_del;
+            memset(&win_del, 0, sizeof win_del);
+            win_del.cbSize = sizeof win_del;
+            win_del.hWnd = win_hw;
+            win_del.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &win_del);
+            DestroyWindow(win_hw);
+        }
+        return 0;
+    }
 #endif
     if (!have_exe("notify-send")) {
         if (err) *err = strdup("no notification sender available "
@@ -1668,10 +1871,6 @@ int agent_desktop_brightness(const char *action, int percent, int step,
     if (out) *out = NULL;
     if (err) *err = NULL;
     if (!action || !*action) action = "get";
-#if defined(_WIN32)
-    if (err) *err = strdup("screen brightness control is not supported on Windows yet");
-    return -1;
-#endif
     int mode = 0;   // 0 get, 1 set, 2 up/down
     if (!strcmp(action, "get")) {
         mode = 0;
@@ -1692,6 +1891,70 @@ int agent_desktop_brightness(const char *action, int percent, int step,
                                     "(use get, set, up or down)", action);
         return -1;
     }
+#if defined(_WIN32)
+    {
+        if (!have_exe("powershell")) {
+            if (err) *err = strdup("no brightness backend available "
+                                   "(PowerShell is required for WMI brightness on Windows)");
+            return -1;
+        }
+        const char *win_get =
+            "$ErrorActionPreference='Stop';"
+            "$b=Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness "
+            "| Select-Object -First 1;"
+            "if($null -eq $b){exit 2};"
+            "[Console]::Write([int]$b.CurrentBrightness)";
+        int win_cur = -1;
+        {
+            char win_cmd[64];
+            char *av[] = { "powershell", "-NoProfile", "-NonInteractive",
+                           "-Command", (char *)win_get, NULL };
+            char *ret = NULL;
+            if (run_argv(av, NULL, 0, 6000, &ret, 64) == 0 && ret) {
+                trim_tail(ret);
+                char *end = NULL;
+                long v = strtol(ret, &end, 10);
+                if (end != ret && v >= 0 && v <= 100) win_cur = (int)v;
+            }
+            free(ret);
+            if (win_cur < 0) {
+                if (err) *err = strdup("could not read the screen brightness "
+                                       "(WMI brightness is unavailable on this display)");
+                return -1;
+            }
+            if (mode) {
+                int target = percent;
+                if (mode == 2)
+                    target = win_cur + (action[0] == 'u' ? step : -step);
+                if (target < 0) target = 0;
+                if (target > 100) target = 100;
+                snprintf(win_cmd, sizeof win_cmd,
+                         "$ErrorActionPreference='Stop';"
+                         "$m=Get-CimInstance -Namespace root/WMI "
+                         "-ClassName WmiMonitorBrightnessMethods "
+                         "| Select-Object -First 1;"
+                         "if($null -eq $m){exit 2};"
+                         "Invoke-CimMethod -InputObject $m -MethodName "
+                         "WmiSetBrightness -Arguments @{Timeout=[uint32]1;"
+                         "Brightness=[byte]%d} | Out-Null;"
+                         "[Console]::Write(%d)", target, target);
+                char *wav[] = { "powershell", "-NoProfile", "-NonInteractive",
+                                "-Command", win_cmd, NULL };
+                char *wret = NULL;
+                int wrc = run_argv(wav, NULL, 0, 8000, &wret, 64);
+                free(wret);
+                if (wrc != 0) {
+                    if (err) *err = strdup("could not set the screen brightness "
+                                           "(WMI brightness is unavailable or was refused)");
+                    return -1;
+                }
+                win_cur = target;
+            }
+        }
+        if (out) *out = kl_asprintf("Brightness: %d%%", win_cur);
+        return 0;
+    }
+#endif
     if (!have_exe("brightnessctl")) {
         if (err) *err = strdup("no brightness backend available "
                                "(install brightnessctl)");
@@ -1777,8 +2040,26 @@ int agent_desktop_player(const char *action, char **out, char **err) {
         return -1;
     }
 #if defined(_WIN32)
-    if (err) *err = strdup("media player control is not supported on Windows yet");
-    return -1;
+    {
+        if (!strcmp(action, "status")) {
+            if (err) *err = strdup("media status is not available on Windows "
+                                   "(play/pause/next/previous/stop use media keys)");
+            return -1;
+        }
+        WORD win_vk = 0;
+        if (!strcmp(action, "play") || !strcmp(action, "pause") ||
+            !strcmp(action, "play-pause")) win_vk = VK_MEDIA_PLAY_PAUSE;
+        else if (!strcmp(action, "next")) win_vk = VK_MEDIA_NEXT_TRACK;
+        else if (!strcmp(action, "previous")) win_vk = VK_MEDIA_PREV_TRACK;
+        else win_vk = VK_MEDIA_STOP;
+        if (!win_send_vk(win_vk, 1, 1) || !win_send_vk(win_vk, 0, 1)) {
+            if (err) *err = strdup("could not send media key (is an interactive "
+                                   "desktop session running?)");
+            return -1;
+        }
+        if (out) *out = kl_asprintf("Media: %s sent.", action);
+        return 0;
+    }
 #endif
     if (!have_exe("playerctl")) {
         if (err) *err = strdup("no media player controller available "

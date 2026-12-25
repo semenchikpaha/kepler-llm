@@ -160,18 +160,23 @@
   каталоги `sessions`, `runs`, `engine.json`, память/очередь/расписание
   агента, кэш web/prefix/slots и голосовые пакеты — из
   `%LOCALAPPDATA%\kepler` (с подкаталогами `cache`, `state`). На Windows
-  работают буфер обмена, управление окнами и ввод через Win32:
+  работают буфер обмена, окна, ввод, звук и снимки экрана через Win32:
   `active_window` (`GetForegroundWindow`, класс/заголовок/геометрия,
   `source: win32`), `window list/focus/close` (`EnumWindows`,
   `SetForegroundWindow`, `PostMessage(WM_CLOSE)`), `open` (`ShellExecuteW`),
-  `type_text`, `press_key` и `mouse` (`SendInput`: Unicode/клавиши и
-  перемещение/клики/колесо). `window next/prev`, уведомления, громкость,
-  медиа, яркость и скриншоты возвращают явную ошибку. Голосовой ввод без
-  Windows-бэкенда тоже
-  возвращает ошибку, а не падает; `run_command` под Windows запускает
-  `cmd.exe /c`, а `tests/test_agent_portable` проверяет это, обмен текстом
-  через буфер обмена, Win32-окна, ошибки `open`/`press_key` и явные ошибки
-  остальных инструментов.
+  `type_text`, `press_key`, `mouse` и медиа-клавиши (`SendInput`: Unicode,
+  именованные клавиши, перемещение/клики/колесо, play/pause/next/previous/
+  stop), громкость (Core Audio: get/set/up/down/mute/unmute/toggle),
+  уведомления (`Shell_NotifyIconW` с временным треем), яркость (PowerShell
+  + WMI `WmiMonitorBrightness`/`WmiMonitorBrightnessMethods`), скриншоты
+  рабочего стола и активного окна (`BitBlt`/`GetDIBits` + встроенный PNG-
+  писатель со stored deflate, без внешних утилит). Явную ошибку возвращают
+  `window next/prev`, `player status` (управление идёт медиа-клавишами, а
+  запрос состояния Windows-бэкенда не имеет), голосовой ввод без
+  Windows-бэкенда, self-update и системные источники событий планировщика;
+  `run_command` под Windows запускает `cmd.exe /c`, а
+  `tests/test_agent_portable` проверяет обмен текстом через буфер обмена,
+  Win32-окна, ошибки/invalid-аргументы и допустимые исходы desktop-инструментов.
 
   Что нужно:
 
@@ -186,9 +191,12 @@
      Windows-реализации POSIX-only обвязок (AF_UNIX-локальные сокеты и
      т. п.) вместо `SKIP`, а также shell-обвязку `update_install`
      (сейчас её проверки под Windows пропускаются).
-  3. Явно отключить или адаптировать Linux-only инструменты (рабочий стол,
-     `/proc`, сигналы, termios/raw TTY, голосовые устройства), чтобы
-     неподдерживаемая функция давала понятную ошибку, а не падала.
+  3. Оставшиеся Linux-only места: `window next/prev`, `player status`,
+     голосовой ввод/захват звука, self-update, системные источники событий
+     планировщика и уведомления планировщика (сейчас `unavailable`) —
+     должны давать понятную ошибку, а не падать (инструменты рабочего стола
+     уже закрыты Win32-реализациями выше). Терминал/raw TTY и сигналы
+     проверены тестами платформенного шва.
   4. После зелёного CPU-пути — `kepler pull`/`kepler use`, шрифты/PDF и
      остальные Linux-only мелочи, `kepler chat` в Windows Terminal.
      CUDA-путь через `nvcuda.dll` можно проверять только на машине с
