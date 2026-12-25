@@ -416,9 +416,15 @@ int main(int argc, char **argv) {
               !strcmp(d, "/"), "dirname keeps the root");
         check(kl_path_dirname("model.gguf", d, sizeof d) == 0 &&
               !strcmp(d, "."), "dirname of a bare name is the cwd");
+#if defined(_WIN32)
+        check(kl_platform_exe_sibling("/kepler", "chat", sib, sizeof sib) == 0 &&
+              !strcmp(sib, "/chat.exe"),
+              "sibling helper does not double the root separator");
+#else
         check(kl_platform_exe_sibling("/kepler", "chat", sib, sizeof sib) == 0 &&
               !strcmp(sib, "/chat"),
               "sibling helper does not double the root separator");
+#endif
 #if defined(_WIN32)
         check(kl_path_dirname("C:\\a\\b\\model.gguf", d, sizeof d) == 0 &&
               !strcmp(d, "C:\\a\\b"), "Windows dirname accepts backslashes");
