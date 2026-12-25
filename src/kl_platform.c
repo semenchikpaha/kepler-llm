@@ -260,11 +260,23 @@ typedef struct WinEnvCache {
 
 static WinEnvCache *g_win_env_cache;
 static CRITICAL_SECTION g_win_env_cs;
-static int g_win_env_cs_ready;
+static volatile LONG g_win_env_lock_state;
 
-static void __attribute__((constructor)) win_env_cache_init(void) {
-    InitializeCriticalSection(&g_win_env_cs);
-    g_win_env_cs_ready = 1;
+// Lazy one-time init instead of a GCC constructor: MSVC has no portable
+// constructor attribute, and Win32 interlocked state works on MinGW too.
+static void win_env_lock(void) {
+    if (InterlockedCompareExchange(&g_win_env_lock_state, 1, 0) == 0) {
+        InitializeCriticalSection(&g_win_env_cs);
+        InterlockedExchange(&g_win_env_lock_state, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_win_env_lock_state, 2, 2) != 2)
+            Sleep(1);
+    }
+    EnterCriticalSection(&g_win_env_cs);
+}
+
+static void win_env_unlock(void) {
+    LeaveCriticalSection(&g_win_env_cs);
 }
 
 static char *win_query_env(const char *name) {
@@ -313,7 +325,7 @@ static void win_env_cache_forget_locked(const char *name) {
 
 char *kl_win_getenv(const char *name) {
     if (!name || !*name) return NULL;
-    if (g_win_env_cs_ready) EnterCriticalSection(&g_win_env_cs);
+    win_env_lock();
     char *hit = NULL;
     for (WinEnvCache *e = g_win_env_cache; e; e = e->next) {
         if (!_stricmp(e->name, name)) {
@@ -322,7 +334,7 @@ char *kl_win_getenv(const char *name) {
         }
     }
     if (hit) {
-        if (g_win_env_cs_ready) LeaveCriticalSection(&g_win_env_cs);
+        win_env_unlock();
         return hit;
     }
     char *val = win_query_env(name);
@@ -339,7 +351,7 @@ char *kl_win_getenv(const char *name) {
             free(nm);
         }
     }
-    if (g_win_env_cs_ready) LeaveCriticalSection(&g_win_env_cs);
+    win_env_unlock();
     return val;
 }
 
@@ -685,9 +697,9 @@ int kl_env_set(const char *name, const char *value) {
     free(wn);
     free(wv);
     if (!ok) return -1;
-    if (g_win_env_cs_ready) EnterCriticalSection(&g_win_env_cs);
+    win_env_lock();
     win_env_cache_forget_locked(name);
-    if (g_win_env_cs_ready) LeaveCriticalSection(&g_win_env_cs);
+    win_env_unlock();
     return 0;
 #else
     return (value ? setenv(name, value, 1) : unsetenv(name)) == 0 ? 0 : -1;
