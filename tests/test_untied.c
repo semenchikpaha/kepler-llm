@@ -110,8 +110,8 @@ static void check_model(const char *gate, int expect_gate, int expect_fail) {
     FILE *f = fopen(path, "wb");
     if (!f) { printf("  FAIL open %s\n", path); fails++; return; }
 
-    const int E = 32, F = 64, V = 8, HD = 32, NH = 1, NKV = 1;
-    const int QD = NH * HD * 2, KD = NKV * HD;
+    enum { E = 32, F = 64, V = 8, HD = 32, NH = 1, NKV = 1 };
+    enum { QD = NH * HD * 2, KD = NKV * HD };
 
     T t[32]; int n = 0;
 #define ADD_T(name_, nd_, d0, d1, type_, M_, K_) do { \

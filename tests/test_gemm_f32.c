@@ -27,6 +27,23 @@ static int close_enough(const float *got, const float *want, int n) {
     return 1;
 }
 
+enum { PG_CM = 48, PG_CK = 64, PG_CN = 48, PG_CL = 12 };
+typedef struct { int seed; int ok; } ParGemmJob;
+static float g_pa[2][PG_CM * PG_CK], g_pb[2][PG_CK * PG_CN];
+static float g_pc[2][PG_CM * PG_CN], g_pw[2][PG_CM * PG_CN];
+
+static void *par_gemm_worker(void *arg) {
+    ParGemmJob *jb = arg;
+    for (int r = 0; r < PG_CL; r++) {
+        gemm_f32_nn(g_pa[jb->seed], PG_CM, PG_CK, g_pb[jb->seed], PG_CN,
+                    g_pc[jb->seed], NULL);
+        for (int i = 0; i < PG_CM * PG_CN; i++)
+            if (fabs((double)g_pc[jb->seed][i] - (double)g_pw[jb->seed][i]) > 1e-6)
+                jb->ok = 0;
+    }
+    return NULL;
+}
+
 int main(void) {
     const int M = 37, K = 19, N = 23;   // deliberately not multiples of the tiles
     float *A = malloc((size_t)M * K * sizeof *A);
@@ -124,32 +141,18 @@ int main(void) {
     // (for example VAD and streaming ASR in hands-free chat). The jobs must
     // stay isolated and produce the same result as a single-threaded call.
     {
-        enum { CM = 48, CK = 64, CN = 48, CL = 12 };
-        typedef struct { int seed; int ok; } ParJob;
-        static float PA[2][CM * CK], PB[2][CK * CN], PC[2][CM * CN], PW[2][CM * CN];
         for (int t = 0; t < 2; t++) {
-            for (int m = 0; m < CM; m++)
-                for (int k = 0; k < CK; k++)
-                    PA[t][m * CK + k] = val(m + t * 7, k);
-            for (int k = 0; k < CK; k++)
-                for (int n = 0; n < CN; n++)
-                    PB[t][k * CN + n] = val(k + t * 5 + 3, n);
-            gemm_f32_nn(PA[t], CM, CK, PB[t], CN, PW[t], NULL);
+            for (int m = 0; m < PG_CM; m++)
+                for (int k = 0; k < PG_CK; k++)
+                    g_pa[t][m * PG_CK + k] = val(m + t * 7, k);
+            for (int k = 0; k < PG_CK; k++)
+                for (int n = 0; n < PG_CN; n++)
+                    g_pb[t][k * PG_CN + n] = val(k + t * 5 + 3, n);
+            gemm_f32_nn(g_pa[t], PG_CM, PG_CK, g_pb[t], PG_CN, g_pw[t], NULL);
         }
-        ParJob jobs[2] = { {0, 1}, {1, 1} };
-        void *par_gemm(void *arg) {
-            ParJob *jb = arg;
-            for (int r = 0; r < CL; r++) {
-                gemm_f32_nn(PA[jb->seed], CM, CK, PB[jb->seed], CN,
-                            PC[jb->seed], NULL);
-                for (int i = 0; i < CM * CN; i++)
-                    if (fabs((double)PC[jb->seed][i] - (double)PW[jb->seed][i]) > 1e-6)
-                        jb->ok = 0;
-            }
-            return NULL;
-        }
-        KlThread *th0 = kl_thread_start(par_gemm, &jobs[0], NULL, 0);
-        KlThread *th1 = kl_thread_start(par_gemm, &jobs[1], NULL, 0);
+        ParGemmJob jobs[2] = { {0, 1}, {1, 1} };
+        KlThread *th0 = kl_thread_start(par_gemm_worker, &jobs[0], NULL, 0);
+        KlThread *th1 = kl_thread_start(par_gemm_worker, &jobs[1], NULL, 0);
         int made = th0 != NULL && th1 != NULL;
         if (th0) { kl_thread_join(th0, NULL, 0); kl_thread_free(th0); }
         if (th1) { kl_thread_join(th1, NULL, 0); kl_thread_free(th1); }

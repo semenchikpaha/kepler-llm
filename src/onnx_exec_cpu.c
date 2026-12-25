@@ -4343,6 +4343,7 @@ static void prepdft_one_avx(const float *row, int H, int rr, float himax,
 }
 #endif
 
+#ifdef KLLM_HAVE_AVX_KERNELS
 __attribute__((target("avx")))
 static void prepdft_one_sse(const float *row, int H, int rr, float himax,
                             float *vre, float *vim) {
@@ -4369,6 +4370,7 @@ static void prepdft_one_sse(const float *row, int H, int rr, float himax,
     *vre = _mm_cvtss_f32(_mm_mul_ps(ve, vco));
     *vim = _mm_cvtss_f32(_mm_mul_ps(ve, vsi));
 }
+#endif
 
 static void prepdft_one_fix(const IstftPrepDftJob *j, int kind,
                             const float *row, int rr,

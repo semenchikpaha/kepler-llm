@@ -50,7 +50,7 @@ static void unpack_q8_row(const unsigned char *row, int KVH, int D,
 }
 
 int main(void) {
-    const int KVH = 2, H = 4, D = 8, GROUP = H / KVH;
+    enum { KVH = 2, H = 4, D = 8, GROUP = H / KVH };
     const int BPB = 4;
     const int rowf = KVH * D;
     PagedAttnSpec spec = { .n_head = H, .n_kv_head = KVH, .head_dim = D };

@@ -13,13 +13,13 @@ static void check(int ok, const char *what) {
 
 static void row_fill(KvPool *p, int id, int tok, unsigned char v) {
     size_t rb = kv_pool_row_bytes(p);
-    unsigned char *d = kv_pool_block_data(p, id);
+    unsigned char *d = (unsigned char *)kv_pool_block_data(p, id);
     memset(d + (size_t)tok * rb, v, rb);
 }
 
 static int row_is(KvPool *p, int id, int tok, unsigned char v) {
     size_t rb = kv_pool_row_bytes(p);
-    unsigned char *d = kv_pool_block_data(p, id) + (size_t)tok * rb;
+    unsigned char *d = (unsigned char *)kv_pool_block_data(p, id) + (size_t)tok * rb;
     for (size_t i = 0; i < rb; i++) if (d[i] != v) return 0;
     return 1;
 }

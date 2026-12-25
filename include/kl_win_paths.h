@@ -11,6 +11,9 @@
 #if defined(_WIN32)
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(_MSC_VER)
+#include <io.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {

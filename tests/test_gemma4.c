@@ -66,8 +66,8 @@ int main(void) {
     FILE *f = fopen(path, "wb");
     if (!f) { printf("FAIL open %s\n", path); return 1; }
 
-    const int E = 32, V = 32, L = 2, H = 1, KVH = 1, PLE = 16;
-    const int HDF = 64, HDS = 32;
+    enum { E = 32, V = 32, L = 2, H = 1, KVH = 1, PLE = 16 };
+    enum { HDF = 64, HDS = 32 };
     const uint32_t ff[2] = { 32, 64 };
     const uint8_t pat[2] = { 1, 0 };
 

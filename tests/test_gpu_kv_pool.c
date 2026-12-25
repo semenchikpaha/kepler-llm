@@ -306,7 +306,7 @@ int main(void) {
           "CPU pool reports no device arena");
     kv_pool_free(cpu);
 
-    const size_t RB = 8, PB = 4 * RB; // 4 tokens/page, 32-byte page
+    enum { RB = 8, PB = 4 * RB }; // 4 tokens/page, 32-byte page
     KvPool *g = kv_pool_new_gpu(4, 8, RB);
     check(g != NULL && kv_pool_is_gpu(g) && kv_pool_device_base(g) != 0 &&
           kv_pool_free_blocks(g) == 8 && kv_pool_total_bytes(g) == 256,
