@@ -1251,7 +1251,7 @@ static int q_exec_impl(char *const *argv, long long timeout_s, int split,
     char perr[160] = "";
     if (kl_process_run_capture(&spec, &res, perr, sizeof perr) != 0) {
         *error = kl_asprintf("ERROR: %s", perr[0] ? perr : "cannot run command");
-        return *error ? 0 : -1;
+        return -1;
     }
     char *ob = q_tail_text(res.out, res.out_len, res.truncated);
     char *eb = split ? q_tail_text(res.err_out, res.err_out_len,
@@ -1633,16 +1633,10 @@ static int q_exec_agent(char *const *argv, long long timeout_s,
 static char *resolve_chat_bin(void) {
     const char *env = getenv("KEPLER_CHAT_BIN");
     if (env && *env) return strdup(env);
-    char exe[PATH_MAX];
-    if (kl_platform_self_exe(exe, sizeof exe) == 0) {
-        char *slash = strrchr(exe, '/');
-        if (slash) {
-            *slash = 0;
-            char *cand = kl_asprintf("%s/chat", exe);
-            if (cand && kl_path_find_exe(cand, NULL, 0) == 0) return cand;
-            free(cand);
-        }
-    }
+    char cand[PATH_MAX];
+    if (kl_platform_sibling_path("chat", cand, sizeof cand) == 0 &&
+        kl_path_find_exe(cand, NULL, 0) == 0)
+        return strdup(cand);
     return strdup("chat");
 }
 

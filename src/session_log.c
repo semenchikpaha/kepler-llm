@@ -276,7 +276,9 @@ int slog_append_path(const char *path, const char *role, const char *text) {
     char oerr[128] = "";
     FILE *af = kl_file_open_append(path, 0600, 1, oerr, sizeof oerr);
     if (!af) goto done;
-    if (fwrite(b.p, 1, b.n, af) == b.n && fclose(af) == 0) rc = 0;
+    size_t wrote = fwrite(b.p, 1, b.n, af);
+    int close_rc = fclose(af);
+    if (wrote == b.n && close_rc == 0) rc = 0;
 done:
     kl_buf_free(&b);
     return rc;

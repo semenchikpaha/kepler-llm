@@ -206,7 +206,20 @@ static int http_read_response(Hr *r, int need_body, HttpReply *p, char **err) {
         if (!strcasecmp(line, "content-type")) {
             free(p->ctype); p->ctype = strdup(v);
         } else if (!strcasecmp(line, "content-length")) {
-            p->clen = strtoll(v, NULL, 10);
+            char *end = NULL;
+            errno = 0;
+            long long clen = strtoll(v, &end, 10);
+            if (end == v || errno || clen < 0 ||
+                (*end && *end != ' ' && *end != '\t')) {
+                *err = strdup("bad Content-Length header");
+                goto fail;
+            }
+            while (*end == ' ' || *end == '\t') end++;
+            if (*end) {
+                *err = strdup("bad Content-Length header");
+                goto fail;
+            }
+            p->clen = clen;
         } else if (!strcasecmp(line, "transfer-encoding")) {
             free(p->te); p->te = strdup(v);
         } else if (!strcasecmp(line, "mcp-session-id")) {
@@ -252,14 +265,34 @@ static KlSocket http_connect(Server *s, long deadline, char **err) {
 }
 
 static int http_send_all(KlSocket fd, const char *p, size_t n, long deadline) {
-    (void)deadline;
     while (n) {
+        if (poll_until(fd, KL_SOCKET_POLL_WRITE, deadline)) return -1;
         long w = kl_socket_write(fd, p, n, NULL, 0);
         if (w <= 0) return -1;
         p += w;
         n -= (size_t)w;
     }
     return 0;
+}
+
+static int header_value_safe(const char *s) {
+    if (!s) return 1;
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c < 0x20 || c == 0x7f) return 0;
+    }
+    return 1;
+}
+
+static char *http_cursor_params(const char *cursor) {
+    if (!cursor || !*cursor) return strdup("{}");
+    KlBuf b = {0};
+    if (kl_buf_s(&b, "{\"cursor\":") || kl_json_quote(&b, cursor) ||
+        kl_buf_c(&b, '}')) {
+        kl_buf_free(&b);
+        return NULL;
+    }
+    return b.p;
 }
 
 // Parse one SSE event buffer. Returns 0 when it is not our reply, 1 on a
@@ -348,6 +381,11 @@ int mcp_http_rpc(Server *s, const char *method, const char *params,
                     params ? ",\"params\":" : "", params ? params : "");
     if (!msg) return -1;
 
+    if (!header_value_safe(s->session) || !header_value_safe(s->proto)) {
+        free(msg);
+        if (result) *result = strdup("invalid MCP session/protocol header");
+        return -1;
+    }
     char *hosthdr = http_host_header(s);
     char *sess = s->session ? kl_asprintf("Mcp-Session-Id: %s\r\n", s->session) : strdup("");
     char *proto = s->proto ? kl_asprintf("MCP-Protocol-Version: %s\r\n", s->proto) : strdup("");
@@ -435,6 +473,7 @@ int mcp_http_rpc(Server *s, const char *method, const char *params,
 // must never delay exit, so failures are ignored and the wait is short.
 void mcp_http_delete(Server *s) {
     if (!s->http || !s->session) return;
+    if (!header_value_safe(s->session) || !header_value_safe(s->proto)) return;
     long deadline = kllm_mono_ms() + mcp_env_ms("KLLM_MCP_DELETE_MS", 500);
     char *ce = NULL;
     KlSocket fd = http_connect(s, deadline, &ce);
@@ -526,9 +565,14 @@ int mcp_http_start(Server *s) {
     }
     KlJsonCur r = { res, res + strlen(res) };
     char *pv = mcp_member_str(r, "protocolVersion");
+    free(res);
+    if (pv && !header_value_safe(pv)) {
+        free(pv);
+        if (!s->err) s->err = strdup("server sent an invalid protocolVersion");
+        return -1;
+    }
     if (pv) { free(s->proto); s->proto = pv; }
     else if (!s->proto) s->proto = strdup("2025-03-26");
-    free(res);
 
     if (mcp_http_rpc(s, "notifications/initialized", NULL,
                  mcp_env_ms("KLLM_MCP_INIT_MS", MCP_INIT_MS), 0, NULL)) {
@@ -538,8 +582,7 @@ int mcp_http_start(Server *s) {
 
     char *cursor = NULL;
     for (int page = 0; page < 64; page++) {
-        char *params = cursor && *cursor
-            ? kl_asprintf("{\"cursor\":\"%s\"}", cursor) : strdup("{}");
+        char *params = http_cursor_params(cursor);
         free(cursor);
         cursor = NULL;
         if (!params) { s->err = strdup("out of memory"); return -1; }

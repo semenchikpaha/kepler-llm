@@ -227,8 +227,14 @@ static int srv_start(Server *s) {
 
     char *cursor = NULL;
     for (int page = 0; page < 64; page++) {
-        char *params = cursor && *cursor
-            ? kl_asprintf("{\"cursor\":\"%s\"}", cursor) : strdup("{}");
+        char *params = NULL;
+        if (cursor && *cursor) {
+            char *ec = json_escape(cursor);
+            params = ec ? kl_asprintf("{\"cursor\":\"%s\"}", ec) : NULL;
+            free(ec);
+        } else {
+            params = strdup("{}");
+        }
         free(cursor);
         cursor = NULL;
         if (!params) { s->err = strdup("out of memory"); return -1; }
