@@ -835,8 +835,15 @@ $(MINGW_DIR)/engine_worker.exe: tools/engine_worker.c \
 	    $(MINGW_DIR)/tools/win_main.o $(MINGW_DIR)/src/engine_worker.o \
 	    $(MINGW_MODEL_OBJS) $(MINGW_CORE_OBJS) $(MINGW_LDLIBS)
 
+$(MINGW_DIR)/engine.exe: tools/engine.c tools/net_util.h \
+                         $(MINGW_DIR)/tools/win_main.o $(MINGW_CORE_OBJS)
+	@mkdir -p $(dir $@)
+	$(MINGW_CC) $(MINGW_CFLAGS) -o $@ tools/engine.c \
+	    $(MINGW_DIR)/tools/win_main.o $(MINGW_CORE_OBJS) $(MINGW_LDLIBS)
+
 mingw-build: $(MINGW_DIR)/kepler.exe $(MINGW_DIR)/chat.exe \
-             $(MINGW_DIR)/serve.exe $(MINGW_DIR)/engine_worker.exe
+             $(MINGW_DIR)/serve.exe $(MINGW_DIR)/engine.exe \
+             $(MINGW_DIR)/engine_worker.exe
 	@echo "mingw-build: production binaries OK"
 
 # Cross-link the combined C test binary. Running it on Windows/Wine is still

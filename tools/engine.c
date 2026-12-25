@@ -660,6 +660,7 @@ static int child_ready(int port) {
     return 1;
 }
 
+static char g_self_exe[1024];
 static char g_self_dir[1024];
 
 // Pick a free port near the engine port that is not already assigned to an
@@ -692,7 +693,10 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
     if (want > ENG_MAX_WORKERS) want = ENG_MAX_WORKERS;
 
     char bin[1200], ctx_s[16];
-    snprintf(bin, sizeof bin, "%s/serve", g_self_dir);
+    if (kl_platform_exe_sibling(g_self_exe, "serve", bin, sizeof bin) != 0) {
+        fprintf(stderr, "engine: cannot locate serve executable\n");
+        return -1;
+    }
     snprintf(ctx_s, sizeof ctx_s, "%d", ctx);
 
     long pids[ENG_MAX_WORKERS];
@@ -1539,7 +1543,13 @@ int main(int argc, char **argv) {
         if (e != emm && !*e && v >= 1 && v <= ENG_MAX_MODELS) g_max_models = (int)v;
     }
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--host") && i + 1 < argc) snprintf(g_host, sizeof g_host, "%s", argv[++i]);
+        if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            printf("usage: engine [--host H] [--port N] [--ctx N] [--idle SEC]"
+                   " [--max-models N] [--workers N] [--devices LIST]"
+                   " [--config F]\n");
+            return 0;
+        }
+        else if (!strcmp(argv[i], "--host") && i + 1 < argc) snprintf(g_host, sizeof g_host, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--port") && i + 1 < argc) g_kc.port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) g_kc.ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--idle") && i + 1 < argc) g_idle = atoi(argv[++i]);
@@ -1575,12 +1585,12 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "engine: unknown arg %s\n", argv[i]); return 1; }
     }
 
-    if (kl_platform_self_exe(g_self_dir, sizeof g_self_dir) != 0) {
+    if (kl_platform_self_exe(g_self_exe, sizeof g_self_exe) != 0) {
         fprintf(stderr, "engine: cannot locate my executable\n");
         return 1;
     }
     char dir[1024];
-    if (kl_path_dirname(g_self_dir, dir, sizeof dir) != 0 ||
+    if (kl_path_dirname(g_self_exe, dir, sizeof dir) != 0 ||
         !strcmp(dir, ".")) {
         fprintf(stderr, "engine: bad executable path\n");
         return 1;

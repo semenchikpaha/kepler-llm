@@ -114,7 +114,7 @@
   `#if`-ограничениями. `make mingw-check` (джоба `windows-mingw` в CI)
   проверяет `-fsyntax-only -Werror` всех `src/`, `tools/` и
   `tests/test_*.c` через MinGW-w64; `make mingw-build` тем же компилятором
-  собирает и линкует `build/mingw/{kepler,chat,serve,engine_worker}.exe`,
+  собирает и линкует `build/mingw/{kepler,chat,serve,engine,engine_worker}.exe`,
   а `make mingw-test-build` — объединённый `build/mingw/tests/testsuite.exe`.
   В CI джоба `windows-mingw` после кросс-сборки ставит Wine/Xvfb и
   запускает весь fast-набор через
@@ -148,8 +148,8 @@
 
   Что нужно:
 
-  1. Сборка и линковка CPU-пути под MSVC (MinGW уже собирает четыре
-     основных `.exe`). Для MSVC отдельно нужен слой совместимости под
+  1. Сборка и линковка CPU-пути под MSVC (MinGW уже собирает пять
+     основных `.exe`, включая `engine.exe`). Для MSVC отдельно нужен слой совместимости под
      `__attribute__((target))`, интринсики, `__asm__` и `typeof` в
      CPU/GPU-ядрах.
   2. Прогнать end-to-end сценарий `kepler doctor` → CPU-инференс →

@@ -2,8 +2,8 @@
 """Smoke-test production MinGW executables, optionally through Wine.
 
 The C suite covers the libraries and the combined test binary; this script
-exercises the built production programs (kepler.exe, chat.exe, serve.exe and
-engine_worker.exe) end to end without a model or a GPU. It is run by the
+exercises the built production programs (kepler.exe, chat.exe, serve.exe,
+engine.exe and engine_worker.exe) end to end without a model or a GPU. It is run by the
 windows-mingw CI job under Wine and can also be used locally with any Wine
 loader.
 """
@@ -426,6 +426,10 @@ def main():
     rc, out = run_exe("serve", ["--help"])
     check(rc == 0 and "OpenAI/Ollama-compatible" in out and
           "--model PATH" in out, "serve --help prints usage")
+
+    rc, out = run_exe("engine", ["--help"])
+    check(rc == 0 and "usage: engine" in out and "--port N" in out,
+          "engine --help prints usage")
 
     rc, out = run_exe("engine_worker", [])
     check(rc == 2 and "usage:" in out and "--listen" in out,
