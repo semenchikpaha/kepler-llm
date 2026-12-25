@@ -738,6 +738,10 @@ int main(int argc, char **argv) {
             char dir[600];
             snprintf(dir, sizeof dir, "%s", path);
             char *slash = strrchr(dir, '/');
+#if defined(_WIN32)
+            char *bslash = strrchr(dir, '\\');
+            if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
             if (slash) { *slash = 0; kl_mkdir_p(dir); }
             if (kc_save(&c, path)) return 1;
             printf("wrote %s\n", path);

@@ -33,7 +33,8 @@ typedef struct {
 } Slot;
 
 // Directory holding slot files. $XDG_RUNTIME_DIR/kepler/slots when set, else
-// $XDG_CACHE_HOME/kepler/slots, else ~/.cache/kepler/slots. 0 on success.
+// $XDG_CACHE_HOME/kepler/slots on POSIX or %LOCALAPPDATA%\kepler\cache\slots
+// on Windows when XDG_RUNTIME_DIR is unavailable. 0 on success.
 int slot_dir(char *out, size_t cap);
 
 // Write a descriptor for the calling process. Fills id, pid, proc_start and

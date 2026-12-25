@@ -114,9 +114,13 @@ const char *asr_default_mel(void) {
     static char buf[512];
     const char *e = getenv("KEPLER_ASR_MEL");
     if (e && *e) return e;
-    char home[512];
-    if (kl_platform_home_dir(home, sizeof home) != 0) return NULL;
-    snprintf(buf, sizeof buf, "%s/.local/share/kepler/asr/gigaam_v4_mel.f32", home);
+    char dir[512];
+    if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", dir,
+                            sizeof dir) != 0)
+        return NULL;
+    if (snprintf(buf, sizeof buf, "%s/asr/gigaam_v4_mel.f32", dir) >=
+        (int)sizeof buf)
+        return NULL;
     return buf;
 }
 

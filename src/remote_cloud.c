@@ -41,9 +41,10 @@ static int ofm_data_dir(char *out, size_t cap) {
         if (snprintf(out, cap, "%s", d) >= (int)cap) return -1;
         return 0;
     }
-    char home[PATH_MAX];
-    if (kl_platform_home_dir(home, sizeof home) != 0) return -1;
-    if (snprintf(out, cap, "%s/.local/share/ofm", home) >= (int)cap) return -1;
+    char dir[PATH_MAX];
+    if (kl_platform_app_dir(KLLM_APPDIR_DATA, "ofm", dir,
+                            sizeof dir) != 0) return -1;
+    if (snprintf(out, cap, "%s", dir) >= (int)cap) return -1;
     return 0;
 }
 

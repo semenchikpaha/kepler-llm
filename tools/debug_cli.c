@@ -88,8 +88,11 @@ static int cmd_paths(const KeplerConfig *c, int json) {
     snprintf(rows[8].value, sizeof rows[8].value, "%s", sessions);
     snprintf(rows[9].value, sizeof rows[9].value, "%s", chatc);
     snprintf(rows[10].value, sizeof rows[10].value, "%s", mcpc);
-    snprintf(rows[11].value, sizeof rows[11].value, "%s",
-             kc_path()[0] ? kc_path() : "~/.config/kepler/kepler.conf");
+    if (kc_path()[0])
+        snprintf(rows[11].value, sizeof rows[11].value, "%s", kc_path());
+    else
+        snprintf(rows[11].value, sizeof rows[11].value, "%s/kepler.conf",
+                 config);
     snprintf(rows[12].value, sizeof rows[12].value, "%s", exe);
 
     if (json) {

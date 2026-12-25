@@ -428,19 +428,11 @@ static char *queue_dir(void) {
         while (n > 1 && env[n - 1] == '/') n--;
         return kl_asprintf("%.*s", (int)n, env);
     }
-    const char *xdg = getenv("XDG_DATA_HOME");
-    if (xdg && xdg[0] == '/') {
-        size_t n = strlen(xdg);
-        while (n > 1 && xdg[n - 1] == '/') n--;
-        return kl_asprintf("%.*s/kepler/queue", (int)n, xdg);
-    }
-    char home[PATH_MAX];
-    if (kl_platform_home_dir(home, sizeof home) == 0) {
-        size_t n = strlen(home);
-        while (n > 1 && home[n - 1] == '/') n--;
-        return kl_asprintf("%.*s/.local/share/kepler/queue", (int)n, home);
-    }
-    return NULL;
+    char dir[PATH_MAX];
+    if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", dir,
+                            sizeof dir) != 0)
+        return NULL;
+    return kl_asprintf("%s/queue", dir);
 }
 
 static int q_mkdir_p(const char *dir) {

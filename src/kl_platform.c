@@ -973,7 +973,7 @@ static int app_dir_posix(KllmAppDir which, const char *app, char *out,
     };
     if ((int)which < 0 || which > KLLM_APPDIR_STATE) return -1;
     const char *xdg = getenv(env_names[which]);
-    if (xdg && *xdg) return join(out, cap, xdg, app, NULL);
+    if (xdg && xdg[0] == '/') return join(out, cap, xdg, app, NULL);
     const char *home = getenv("HOME");
     if (home && *home) {
         char base[2048];

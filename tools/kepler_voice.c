@@ -338,9 +338,11 @@ static long json_int(const char *text, const char *quoted_key, long def) {
 }
 
 static void voice_home(const char *kind, char *out, size_t cap) {
-    char home[PATH_MAX];
-    const char *h = kl_platform_home_dir(home, sizeof home) == 0 ? home : ".";
-    snprintf(out, cap, "%s/.local/share/kepler/%s", h, kind);
+    char dir[PATH_MAX];
+    if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", dir,
+                            sizeof dir) != 0)
+        snprintf(dir, sizeof dir, ".");
+    snprintf(out, cap, "%s/%s", dir, kind);
 }
 
 // Locate a support file shipped in the repository/install prefix under data/.

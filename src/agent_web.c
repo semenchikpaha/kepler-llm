@@ -2302,20 +2302,15 @@ static int web_cache_disabled(void) {
            !strcasecmp(v, "off") || !strcasecmp(v, "no");
 }
 
-// $XDG_CACHE_HOME/kepler/web, falling back to $HOME/.cache/kepler/web.
+// Platform cache root: $XDG_CACHE_HOME/kepler/web on POSIX,
+// %LOCALAPPDATA%\kepler\cache\web on Windows.
 static char *web_cache_dir(void) {
     if (web_cache_disabled()) return NULL;
-    const char *xdg = getenv("XDG_CACHE_HOME");
-    if (xdg && xdg[0] == '/') {
-        size_t n = strlen(xdg);
-        while (n > 1 && xdg[n - 1] == '/') n--;
-        return kl_asprintf("%.*s/kepler/web", (int)n, xdg);
-    }
-    char home[PATH_MAX];
-    if (kl_platform_home_dir(home, sizeof home) != 0 || home[0] != '/') return NULL;
-    size_t n = strlen(home);
-    while (n > 1 && home[n - 1] == '/') n--;
-    return kl_asprintf("%.*s/.cache/kepler/web", (int)n, home);
+    char dir[PATH_MAX];
+    if (kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", dir,
+                            sizeof dir) != 0)
+        return NULL;
+    return kl_asprintf("%s/web", dir);
 }
 
 static int web_cache_mkdir_p(const char *dir) {

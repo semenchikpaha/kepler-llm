@@ -310,6 +310,10 @@ static int mkparents(const char *path) {
     char tmp[1024];
     snprintf(tmp, sizeof tmp, "%s", path);
     char *slash = strrchr(tmp, '/');
+#if defined(_WIN32)
+    char *bslash = strrchr(tmp, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
     if (!slash || slash == tmp) return 0;
     *slash = 0;
     return kl_dir_create_p(tmp, 0755, NULL, 0);
