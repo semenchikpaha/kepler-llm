@@ -128,11 +128,13 @@
   требующие POSIX `sh` и shell-заглушек, печатают `SKIP`. После fast-набора
   CI запускает `python3 tests/win_smoke.py --wine /usr/lib/wine/wine64`:
   продуктивные `kepler.exe` (`--help`, `doctor`, `config init/set/show/path`,
-  `debug paths --json`), `chat.exe --help`, `serve.exe --help` и
-  `engine_worker.exe` без аргументов. Основные пользовательские пути на
-  Windows берутся из `kl_platform_app_dir`: `kepler.conf`, `chat.conf` и
-  `mcp.conf` — из `%APPDATA%\kepler`, каталоги `sessions`, `runs`,
-  `engine.json` и кэши — из `%LOCALAPPDATA%\kepler`. Остаются
+  запись конфига по пути с обратными слэшами, `debug paths --json`),
+  `chat.exe --help`, `serve.exe --help` и `engine_worker.exe` без аргументов.
+  Пользовательские пути на Windows берутся из `kl_platform_app_dir`:
+  `kepler.conf`, `chat.conf` и `mcp.conf` — из `%APPDATA%\kepler`,
+  каталоги `sessions`, `runs`, `engine.json`, память/очередь/расписание
+  агента, кэш web/prefix/slots и голосовые пакеты — из
+  `%LOCALAPPDATA%\kepler` (с подкаталогами `cache`, `state`). Остаются
   Linux-only инструменты: рабочий стол, голосовой ввод и системные
   уведомления без Windows-бэкенда возвращают ошибку, а не падают.
 
@@ -150,9 +152,9 @@
   3. Явно отключить или адаптировать Linux-only инструменты (рабочий стол,
      `/proc`, сигналы, termios/raw TTY, голосовые устройства), чтобы
      неподдерживаемая функция давала понятную ошибку, а не падала.
-  4. После зелёного CPU-пути — `kepler pull`/`kepler use`, оставшиеся
-     каталоги агента/голоса в `%LOCALAPPDATA%`, пути с пробелами и русскими
-     буквами, `kepler chat` в Windows Terminal. CUDA-путь через
+  4. После зелёного CPU-пути — `kepler pull`/`kepler use`, пути с
+     пробелами и русскими буквами, шрифты/PDF и остальные Linux-only
+     мелочи, `kepler chat` в Windows Terminal. CUDA-путь через
      `nvcuda.dll` можно проверять только на машине с NVIDIA GPU и
      драйвером.
 

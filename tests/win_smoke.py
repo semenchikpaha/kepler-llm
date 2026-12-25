@@ -103,6 +103,14 @@ def main():
               norm_path(paths.get("mcp_config")).startswith(config + "/") and
               norm_path(paths.get("kepler_config")).startswith(config + "/"),
               "debug paths config files live under the config directory")
+        for cmd, tail in (("memory", "memory/memory.jsonl"),
+                          ("schedule", "schedule/schedule.jsonl"),
+                          ("queue", "queue/queue.jsonl")):
+            rc, out = run_exe("kepler", [cmd, "path"])
+            val = norm_path(out.strip().splitlines()[-1] if out.strip() else "")
+            check(rc == 0 and val.startswith(data + "/") and
+                  val.endswith("/" + tail),
+                  f"kepler {cmd} path lives under the native data directory")
 
     # Exercise atomic config writes in a temporary directory under the build
     # tree. A relative path resolves identically in a host Wine prefix and in
@@ -128,6 +136,13 @@ def main():
         check(rc == 0 and rc2 == 0 and "model.ctx = 4096" in out and
               "ctx = 4096" in show and "ctx = 4096" in body,
               "kepler config set/show persist a value")
+
+        nested_win = rel.replace("/", "\\") + "\\nested\\kepler.conf"
+        nested_host = os.path.join(tmp, "nested", "kepler.conf")
+        rc, out = run_exe("kepler", ["config", "init"],
+                          {"KEPLER_CONFIG": nested_win})
+        check(rc == 0 and os.path.isfile(nested_host) and "wrote " in out,
+              "kepler config init creates parents for a backslash path")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
