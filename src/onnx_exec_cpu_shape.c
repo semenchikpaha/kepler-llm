@@ -12,9 +12,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
 #include <immintrin.h>
 #define TR_HAVE_AVX 1
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define TR_AVX_FN __attribute__((target("avx")))
+#elif defined(_MSC_VER)
+#define TR_AVX_FN __declspec(noinline)
+#else
+#define TR_AVX_FN
 #endif
 
 static const float *fp(const OtTensor *t) { return (const float *)t->data; }
@@ -118,7 +126,7 @@ static void tr2_tile(const Tr2Job *j, int b, int i0, int j0) {
 #ifdef TR_HAVE_AVX
 // 8x8 f32 tiles: eight 256-bit row loads unpack into pairs, shuffle into
 // 4-column groups and a 128-bit lane permute completes the transpose.
-__attribute__((target("avx")))
+TR_AVX_FN
 static void tr2_tile_avx(const Tr2Job *j, int b, int i0, int j0) {
     int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
     int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
@@ -207,7 +215,7 @@ typedef struct {
 #ifdef TR_HAVE_AVX
 // 4x4 double tiles: four 256-bit row loads, two unpack stages and a lane
 // permute transpose the block in registers instead of bouncing through tmp.
-__attribute__((target("avx")))
+TR_AVX_FN
 static void tr2d_tile_avx(const Tr2DJob *j, int b, int i0, int j0) {
     int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
     int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
@@ -360,7 +368,7 @@ typedef struct {
 #define TRCAST_RB 256
 
 #ifdef TR_HAVE_AVX
-__attribute__((target("avx")))
+TR_AVX_FN
 static void trcast_tile_f32_f64(const TrCastJob *j, int b, int i0, int j0) {
     int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
     int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
@@ -400,7 +408,7 @@ static void trcast_tile_f32_f64(const TrCastJob *j, int b, int i0, int j0) {
                 (double)ab[(size_t)(i0 + r) * j->cols + j0 + c];
 }
 
-__attribute__((target("avx")))
+TR_AVX_FN
 static void trcast_tile_f64_f32(const TrCastJob *j, int b, int i0, int j0) {
     int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
     int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
@@ -522,7 +530,7 @@ typedef struct {
 } SubDivTrJob;
 
 #ifdef TR_HAVE_AVX
-__attribute__((target("avx")))
+TR_AVX_FN
 static void subdivtr_tile_avx(const SubDivTrJob *j, int i0, int j0) {
     int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
     int cb = j->cols - j0 < TR2_B ? j->cols - j0 : TR2_B;
@@ -825,7 +833,7 @@ static void scaletradd_tile_scalar(const ScaleTrAddJob *j, int b, int i0,
 }
 
 #ifdef TR_HAVE_AVX
-__attribute__((target("avx")))
+TR_AVX_FN
 static void scaletradd_tile_avx(const ScaleTrAddJob *j, int b, int i0,
                                 int j0) {
     int rb = j->rows - i0 < TR2_B ? j->rows - i0 : TR2_B;
@@ -1970,7 +1978,7 @@ int ox_exec_scatter_elements(OnnxExec *x, const OnnxNode *n,
 }
 
 #ifdef TR_HAVE_AVX
-__attribute__((target("avx")))
+TR_AVX_FN
 static void col2im_overlap_avx(const float *A, float *O, int64_t N,
                                int64_t CH, int64_t L, int64_t BW,
                                int64_t W, int64_t sw) {

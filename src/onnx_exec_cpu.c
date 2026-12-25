@@ -21,9 +21,23 @@
 #define EW_SSE2 1
 #endif
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
 #include <immintrin.h>
 #define KLLM_HAVE_AVX_KERNELS 1
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define OX_AVX_FN __attribute__((target("avx")))
+#define OX_AVX_INLINE __attribute__((target("avx")))
+#elif defined(_MSC_VER)
+// MSVC has no per-function target attribute: keep AVX entry points
+// out-of-line so VEX code cannot be inlined into the SSE2 dispatcher. The
+// tiny helpers are only inlined into those noinline AVX bodies.
+#define OX_AVX_FN __declspec(noinline)
+#define OX_AVX_INLINE
+#else
+#define OX_AVX_FN
+#define OX_AVX_INLINE
 #endif
 
 static const float *fp(const OtTensor *t) { return (const float *)t->data; }
@@ -151,7 +165,7 @@ static inline __m128 un_erf_ps(__m128 x) {
 static inline __m128 un_sincos_ps(__m128 x, int want_cos);
 
 #ifdef KLLM_HAVE_AVX_KERNELS
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline __m256 un_exp_ps_avx(__m256 x) {
     const __m256 hi = _mm256_set1_ps(88.0f);
     const __m256 lo = _mm256_set1_ps(-87.0f);
@@ -178,7 +192,7 @@ static inline __m256 un_exp_ps_avx(__m256 x) {
     return _mm256_mul_ps(poly, _mm256_castsi256_ps(bits));
 }
 
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline __m256 un_erf_ps_avx(__m256 x) {
     const __m256 signmask = _mm256_set1_ps(-0.0f);
     __m256 sign = _mm256_and_ps(x, signmask);
@@ -199,7 +213,7 @@ static inline __m256 un_erf_ps_avx(__m256 x) {
     return _mm256_or_ps(_mm256_andnot_ps(signmask, y), sign);
 }
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void un_range_erf_avx(const float *va, float *vo, size_t lo, size_t hi) {
     size_t i = lo;
     for (; i + 8 <= hi; i += 8) {
@@ -221,7 +235,7 @@ static void un_range_erf_avx(const float *va, float *vo, size_t lo, size_t hi) {
     for (; i < hi; i++) vo[i] = erff(va[i]);
 }
 
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline __m256 un_sincos_ps_avx(__m256 x, int want_cos) {
     const __m256d pio2 = _mm256_set1_pd(1.57079632679489661923);
     const __m256d invpio2 = _mm256_set1_pd(0.63661977236758134308);
@@ -273,7 +287,7 @@ static inline __m256 un_sincos_ps_avx(__m256 x, int want_cos) {
     return _mm256_xor_ps(v, sign);
 }
 
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline void un_sincos2_ps_avx(__m256 x, __m256 *out_cos, __m256 *out_sin) {
     const __m256d pio2 = _mm256_set1_pd(1.57079632679489661923);
     const __m256d invpio2 = _mm256_set1_pd(0.63661977236758134308);
@@ -324,7 +338,7 @@ static inline void un_sincos2_ps_avx(__m256 x, __m256 *out_cos, __m256 *out_sin)
     *out_cos = _mm256_xor_ps(vcos, _mm256_and_ps(cnegf, _mm256_set1_ps(-0.0f)));
 }
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void un_range_tr_avx(int kind, const float *va, float *vo,
                             size_t lo, size_t hi) {
     size_t i = lo;
@@ -650,7 +664,7 @@ typedef struct {
 } CastJob;
 
 #ifdef KLLM_HAVE_AVX_KERNELS
-__attribute__((target("avx")))
+OX_AVX_FN
 static void cast_f32_f64_range_avx(const float *a, double *o, size_t lo, size_t hi) {
     size_t i = lo;
     for (; i + 8 <= hi; i += 8) {
@@ -668,7 +682,7 @@ static void cast_f32_f64_range_avx(const float *a, double *o, size_t lo, size_t 
     for (; i < hi; i++) o[i] = (double)a[i];
 }
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void cast_f64_f32_range_avx(const double *a, float *o, size_t lo, size_t hi) {
     size_t i = lo;
     for (; i + 8 <= hi; i += 8) {
@@ -836,7 +850,7 @@ static int ew_is_colvec(const OtTensor *t, const int64_t *od, int nd,
 }
 
 #ifdef KLLM_HAVE_AVX_KERNELS
-__attribute__((target("avx")))
+OX_AVX_FN
 static void ew_f32_full_avx(int kind, const float *a, const float *b,
                             float *o, size_t n) {
     size_t i = 0;
@@ -906,7 +920,7 @@ static void ew_f32_full_avx(int kind, const float *a, const float *b,
         }                                                                     \
     } while (0)
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void ew_f32_rowvec_avx(int kind, const float *mat, const float *vec,
                               float *o, size_t rows, size_t cols, int vec_left) {
     if (!vec_left) {
@@ -959,7 +973,7 @@ static void ew_f32_rowvec_avx(int kind, const float *mat, const float *vec,
         }                                                                     \
     } while (0)
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void ew_f32_colvec_avx(int kind, const float *mat, const float *vec,
                               float *o, size_t rows, size_t cols, int vec_left) {
     if (vec_left) {
@@ -981,7 +995,7 @@ static void ew_f32_colvec_avx(int kind, const float *mat, const float *vec,
 #undef EW_COL_AVX_LOOP
 #undef EW_COL_AVX_LOOP_L
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void ew_f32_scalar_avx(int kind, const float *mat, float s, float *o,
                               size_t n, int scalar_left) {
     size_t i = 0;
@@ -1321,7 +1335,7 @@ static void ew_f32_scalar(int kind, const float *mat, float s, float *o,
 // generic fallback walks an odometer with a per-element dtype switch, which
 // dominated these 277x2400 arrays.
 #ifdef KLLM_HAVE_AVX_KERNELS
-__attribute__((target("avx")))
+OX_AVX_FN
 static void ew_f64_full_avx(int kind, const double *a, const double *b,
                             double *o, size_t n) {
     size_t i = 0;
@@ -1369,7 +1383,7 @@ static void ew_f64_full_avx(int kind, const double *a, const double *b,
     }
 }
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void ew_f64_scalar_avx(int kind, const double *mat, double s,
                               double *o, size_t n, int scalar_left) {
     size_t i = 0;
@@ -2053,7 +2067,7 @@ typedef struct {
 } Gelu5Job;
 
 #ifdef KLLM_HAVE_AVX_KERNELS
-__attribute__((target("avx")))
+OX_AVX_FN
 static void gelu5_range_avx(const float *va, float *vo, size_t lo, size_t hi,
                             float divv, float addv, float mulv) {
     size_t i = lo;
@@ -2453,7 +2467,7 @@ typedef struct {
 } CmplxCatJob;
 
 #ifdef KLLM_HAVE_AVX_KERNELS
-__attribute__((target("avx")))
+OX_AVX_FN
 static void cmplxcat_row_avx(const CmplxCatJob *j, int r) {
     const float *cl = j->c + (size_t)r * j->cols;
     const float *co = j->co + (size_t)r * j->cols;
@@ -3392,7 +3406,7 @@ typedef struct {
 } IstftPrepJob;
 
 #ifdef KLLM_HAVE_AVX_KERNELS
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline void istft_prep_group(__m256 vx0, __m256 vx1, float himax,
                                     __m256 *out_re, __m256 *out_im) {
     const __m256 vhi = _mm256_set1_ps(himax);
@@ -3433,7 +3447,7 @@ static inline void istft_prep_group(__m256 vx0, __m256 vx1, float himax,
     *out_im = _mm256_mul_ps(ve, vsi);
 }
 
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline void istft_prep_store8(float *oa, float *ob,
                                      int F, int H, int out_rows,
                                      size_t idx, __m256 vr, __m256 vi) {
@@ -3456,7 +3470,7 @@ static inline void istft_prep_store8(float *oa, float *ob,
     }
 }
 
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline void istft_prep_gather8(const IstftPrepJob *j, int r, int f,
                                       float *x0, float *x1) {
     const int F = j->F, K = j->K, H = j->H;
@@ -3470,7 +3484,7 @@ static inline void istft_prep_gather8(const IstftPrepJob *j, int r, int f,
     }
 }
 
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline void istft_prep_group2(__m256 vx0a, __m256 vx1a,
                                      __m256 vx0b, __m256 vx1b,
                                      float himax,
@@ -3554,7 +3568,7 @@ static inline void istft_prep_group2(__m256 vx0a, __m256 vx1a,
     *imb = _mm256_mul_ps(veb, vsib);
 }
 
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline void istft_prep_store_chunk(const IstftPrepJob *j, int r,
                                           int f, size_t idx,
                                           __m256 vr, __m256 vi) {
@@ -3574,7 +3588,7 @@ static inline void istft_prep_store_chunk(const IstftPrepJob *j, int r,
     }
 }
 
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline void istft_prep_chunk_avx(const IstftPrepJob *j,
                                         int r, int f, size_t idx) {
     float x0[8], x1[8];
@@ -3585,7 +3599,7 @@ static inline void istft_prep_chunk_avx(const IstftPrepJob *j,
     istft_prep_store_chunk(j, r, f, idx, vr, vi);
 }
 
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline void istft_prep_chunk2_avx(const IstftPrepJob *j,
                                          int r, int f, size_t idx) {
     const int F = j->F;
@@ -3768,7 +3782,7 @@ int ox_exec_istft_prep(OnnxExec *x, const OnnxNode *const *ns,
 // the final waveform stays bit-identical.
 
 #ifdef KLLM_HAVE_AVX_KERNELS
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline void dft_cmul4(__m256d ar, __m256d ai, double br, double bi,
                              __m256d *cr, __m256d *ci) {
     __m256d vbr = _mm256_set1_pd(br), vbi = _mm256_set1_pd(bi);
@@ -3776,7 +3790,7 @@ static inline void dft_cmul4(__m256d ar, __m256d ai, double br, double bi,
     *ci = _mm256_add_pd(_mm256_mul_pd(ar, vbi), _mm256_mul_pd(ai, vbr));
 }
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void dft_fft_row4(double *re, double *im, int len, const DftCtx *c) {
     const int RN = c->N;
     int m = 1;
@@ -3912,7 +3926,7 @@ static void dft_fft_row4(double *re, double *im, int len, const DftCtx *c) {
     }
 }
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void dft_fft_unpack4(double *re, double *im, double *out, int M,
                             const DftCtx *c, int kind) {
     dft_fft_row4(re, im, M, c);
@@ -3946,7 +3960,7 @@ static void dft_fft_unpack4(double *re, double *im, double *out, int M,
     }
 }
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void dft_real_row4(const float *src, int F, int f0, double *out,
                           const DftCtx *c, int kind, double *re, double *im) {
     const int M = c->M;
@@ -3960,7 +3974,7 @@ static void dft_real_row4(const float *src, int F, int f0, double *out,
     dft_fft_unpack4(re, im, out, M, c, kind);
 }
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void istft_dft_combine4(const double *cos4, const double *sin4,
                                float *out, int F, int f0, int N, double div,
                                const float *win) {
@@ -4231,7 +4245,7 @@ typedef struct {
 } IstftPrepDftJob;
 
 #ifdef KLLM_HAVE_AVX_KERNELS
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline void prepdft_prep8(__m256 vx0, __m256 vx1, float himax,
                                  __m256 *ore, __m256 *oim) {
     const __m256 vhi = _mm256_set1_ps(himax);
@@ -4272,7 +4286,7 @@ static inline void prepdft_prep8(__m256 vx0, __m256 vx1, float himax,
     *oim = _mm256_mul_ps(ve, vsi);
 }
 
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline void prepdft_put_row4(double *ar, double *ai,
                                     double *br, double *bi,
                                     const int *perm, int R,
@@ -4289,7 +4303,7 @@ static inline void prepdft_put_row4(double *ar, double *ai,
     }
 }
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void prepdft_fill4(const IstftPrepDftJob *j, int f0,
                           double *ar, double *ai,
                           double *br, double *bi) {
@@ -4332,7 +4346,7 @@ static void prepdft_fill4(const IstftPrepDftJob *j, int f0,
     }
 }
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void prepdft_one_avx(const float *row, int H, int rr, float himax,
                             float *vre, float *vim) {
     __m256 vr, vi;
@@ -4344,7 +4358,7 @@ static void prepdft_one_avx(const float *row, int H, int rr, float himax,
 #endif
 
 #ifdef KLLM_HAVE_AVX_KERNELS
-__attribute__((target("avx")))
+OX_AVX_FN
 static void prepdft_one_sse(const float *row, int H, int rr, float himax,
                             float *vre, float *vim) {
     const __m128 signmask = _mm_set1_ps(-0.0f);
@@ -4393,7 +4407,7 @@ static void prepdft_one_fix(const IstftPrepDftJob *j, int kind,
 }
 
 #ifdef KLLM_HAVE_AVX_KERNELS
-__attribute__((target("avx")))
+OX_AVX_INLINE
 static inline void prepdft_put_one(double *ar, double *ai,
                                    double *br, double *bi,
                                    const int *perm, int R, int foff,
@@ -4409,7 +4423,7 @@ static inline void prepdft_put_one(double *ar, double *ai,
     }
 }
 
-__attribute__((target("avx")))
+OX_AVX_FN
 static void prepdft_correct4(const IstftPrepDftJob *j, int f0,
                              double *ar, double *ai,
                              double *br, double *bi) {
@@ -6096,7 +6110,7 @@ typedef struct {
 } ConvFastJob;
 
 #ifdef KLLM_HAVE_AVX_KERNELS
-__attribute__((target("avx")))
+OX_AVX_FN
 static void conv_avx_channel(const ConvFastJob *j, int64_t nn, int64_t m,
                              int64_t g) {
     const float *Wm = j->W + (size_t)m * (size_t)j->Cg * (size_t)j->K;
