@@ -1409,17 +1409,9 @@ int main(int argc, char **argv) {
         char serr[256] = "";
         char sbuf[16] = "";
         int rc = kl_socket_local_listen(&ls, spath, 4, serr, sizeof serr);
-        int af_unix_ok = rc == 0;
-#if defined(_WIN32)
-        if (rc != 0 && !strncmp(serr, "socket failed:", 14)) {
-            printf("%-62s SKIP (AF_UNIX unavailable)\n",
-                   "local socket path seam");
-            af_unix_ok = 0;
-        } else
-#endif
-        check(af_unix_ok && ls != KL_SOCKET_INVALID,
+        check(rc == 0 && ls != KL_SOCKET_INVALID,
               "local socket listen replaces a stale path and binds");
-        if (af_unix_ok) {
+        if (rc == 0) {
             rc = kl_socket_local_connect(&cs, spath, 500, serr, sizeof serr);
             check(rc == 0 && cs != KL_SOCKET_INVALID,
                   "local socket connect reaches the listener");

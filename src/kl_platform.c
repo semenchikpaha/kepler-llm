@@ -2682,6 +2682,45 @@ int kl_socket_tcp_listen(KlSocket *out, const char *host, int port,
     return -1;
 }
 
+// Where AF_UNIX is unavailable (notably older Wine), local stream endpoints
+// fall back to loopback TCP. The path file carries the port assigned to the
+// listener, so the connect/listen/accept/poll API keeps working above the
+// platform seam without exposing sockets to callers.
+#define WIN_LOCAL_TCP_TAG "KPLOCAL1 "
+
+static int win_local_write_port(const char *path, int port) {
+    char body[64];
+    int n = snprintf(body, sizeof body, "%s%d\n", WIN_LOCAL_TCP_TAG, port);
+    if (n <= 0 || n >= (int)sizeof body) return -1;
+    DeleteFileA(path);
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, body, (DWORD)n, &written, NULL);
+    CloseHandle(h);
+    return ok && written == (DWORD)n ? 0 : -1;
+}
+
+static int win_local_read_port(const char *path, int *port) {
+    HANDLE h = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    char buf[64];
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, (DWORD)(sizeof buf - 1), &got, NULL);
+    CloseHandle(h);
+    if (!ok || got == 0 || got >= sizeof buf) return -1;
+    buf[got] = 0;
+    if (strncmp(buf, WIN_LOCAL_TCP_TAG, strlen(WIN_LOCAL_TCP_TAG)) != 0)
+        return -1;
+    int p = atoi(buf + strlen(WIN_LOCAL_TCP_TAG));
+    if (p <= 0 || p > 65535) return -1;
+    if (port) *port = p;
+    return 0;
+}
+
 int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
                             char *err, size_t cap) {
     if (err && cap) err[0] = 0;
@@ -2700,22 +2739,50 @@ int kl_socket_local_connect(KlSocket *out, const char *path, int timeout_ms,
     }
     snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
     unsigned long long start = GetTickCount64();
+    int af_unix_unsupported = 0;
+    int last_err = 0;
     for (;;) {
-        SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (s == INVALID_SOCKET) {
-            socket_set_err(err, cap, "socket");
-            return -1;
+        if (!af_unix_unsupported) {
+            SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (s == INVALID_SOCKET) {
+                int e = WSAGetLastError();
+                if (e == WSAEAFNOSUPPORT || e == WSAEPROTONOSUPPORT ||
+                    e == WSAEOPNOTSUPP) {
+                    af_unix_unsupported = 1;
+                } else {
+                    if (err && cap) snprintf(err, cap, "socket failed: %d", e);
+                    return -1;
+                }
+            } else if (connect(s, (struct sockaddr *)&sa, sizeof sa) == 0) {
+                *out = (KlSocket)s;
+                return 0;
+            } else {
+                last_err = WSAGetLastError();
+                closesocket(s);
+            }
         }
-        if (connect(s, (struct sockaddr *)&sa, sizeof sa) == 0) {
-            *out = (KlSocket)s;
-            return 0;
+        if (af_unix_unsupported || last_err) {
+            int port = 0;
+            if (win_local_read_port(path, &port) == 0) {
+                KlSocket ts = KL_SOCKET_INVALID;
+                char terr[160] = "";
+                if (kl_socket_tcp_connect(&ts, "127.0.0.1", port, 500,
+                                          terr, sizeof terr) == 0) {
+                    *out = ts;
+                    return 0;
+                }
+            }
         }
-        int e = WSAGetLastError();
-        closesocket(s);
         unsigned long long elapsed = GetTickCount64() - start;
         if (timeout_ms <= 0 || elapsed >= (unsigned long long)timeout_ms) {
-            if (err && cap)
-                snprintf(err, cap, "connect %s failed: %d", path, e);
+            if (err && cap) {
+                if (last_err)
+                    snprintf(err, cap, "connect %s failed: %d", path,
+                             last_err);
+                else
+                    snprintf(err, cap, "connect %s failed: %d", path,
+                             WSAGetLastError());
+            }
             return -1;
         }
         Sleep(20);
@@ -2753,17 +2820,35 @@ int kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
     snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
     DeleteFileA(path);
     SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (s == INVALID_SOCKET) {
-        socket_set_err(err, cap, "socket");
-        return -1;
-    }
-    if (bind(s, (struct sockaddr *)&sa, sizeof sa) != 0 ||
-        listen(s, backlog > 0 ? backlog : 16) != 0) {
-        socket_set_err(err, cap, "bind/listen");
+    if (s != INVALID_SOCKET) {
+        if (bind(s, (struct sockaddr *)&sa, sizeof sa) == 0 &&
+            listen(s, backlog > 0 ? backlog : 16) == 0) {
+            *out = (KlSocket)s;
+            return 0;
+        }
         closesocket(s);
+    }
+
+    // AF_UNIX is unavailable: bind loopback TCP and record its port at path.
+    KlSocket ls = KL_SOCKET_INVALID;
+    int port = 0;
+    char terr[160] = "";
+    if (kl_socket_tcp_listen(&ls, "127.0.0.1", 0, backlog > 0 ? backlog : 16,
+                             &port, terr, sizeof terr) != 0 ||
+        port <= 0) {
+        if (err && cap)
+            snprintf(err, cap, "local socket listen %s failed: %s", path,
+                     terr[0] ? terr : "cannot allocate a port");
+        kl_socket_close(ls);
         return -1;
     }
-    *out = (KlSocket)s;
+    if (win_local_write_port(path, port) != 0) {
+        kl_socket_close(ls);
+        if (err && cap)
+            snprintf(err, cap, "cannot create local socket path: %s", path);
+        return -1;
+    }
+    *out = ls;
     return 0;
 }
 
