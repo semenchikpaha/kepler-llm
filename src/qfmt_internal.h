@@ -8,7 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__) || \
+    (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
 #include <immintrin.h>
 #define QF_HAVE_SIMD 1
 // The hot dots are pinned to an explicit target so a binary built with
@@ -17,7 +18,11 @@
 // 128-bit integer ops (same lane width, fewer register moves), which is
 // bit-identical to the SSE4.1 encoding. A 256-bit integer kernel needs AVX2
 // and is added separately; -mavx must not be mistaken for it.
-#if defined(__AVX__)
+#if defined(_MSC_VER)
+// MSVC has no per-function target attribute; SSE4.1/SSSE3 intrinsics are
+// emitted directly and dispatch guards them behind qf_isa_detect().
+#define QF_SSE41
+#elif defined(__AVX__)
 #define QF_SSE41 __attribute__((target("avx,sse4.1")))
 #else
 #define QF_SSE41 __attribute__((target("sse4.1")))
