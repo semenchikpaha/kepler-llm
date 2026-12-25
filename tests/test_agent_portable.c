@@ -64,9 +64,12 @@ int main(void) {
 #if defined(_WIN32)
     // Linux-only desktop backends must fail clearly on Windows instead of
     // looking for xdotool/notify-send/xdg-open and reporting them missing.
-    rc = agent_tool_run("open", "{\"target\":\"https://example.invalid\"}", &out);
-    check(rc == -1 && has(out, "not supported on Windows"),
-          "open: explains desktop opening is unsupported on Windows");
+    rc = agent_tool_run("open",
+                        "{\"target\":\"Z:\\\\kepler-no-such-target-xyz\"}",
+                        &out);
+    check(rc == -1 && has(out, "could not open") &&
+          !has(out, "not supported on Windows"),
+          "open: ShellExecuteW reports a concrete error for a missing target");
     free(out);
     out = NULL;
 
@@ -113,6 +116,12 @@ int main(void) {
     rc = agent_tool_run("window", "{\"action\":\"next\"}", &out);
     check(rc == -1 && has(out, "not supported on Windows"),
           "window: next explains it is unsupported on Windows");
+    free(out);
+    out = NULL;
+
+    rc = agent_tool_run("press_key", "{\"combo\":\"ctrl+nosuchkey\"}", &out);
+    check(rc == -1 && has(out, "unsupported key"),
+          "press_key: unknown key names report a concrete error");
     free(out);
     out = NULL;
 

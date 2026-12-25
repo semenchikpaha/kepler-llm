@@ -22,6 +22,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 #ifndef PATH_MAX
@@ -884,8 +885,32 @@ int agent_desktop_open(const char *target, char **err) {
         return -1;
     }
 #if defined(_WIN32)
-    if (err) *err = strdup("opening URLs or files in a desktop app is not supported on Windows yet");
-    return -1;
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, target, -1,
+                                   NULL, 0);
+    if (wlen <= 0) {
+        if (err) *err = strdup("open target is not valid UTF-8");
+        return -1;
+    }
+    wchar_t *wtarget = malloc((size_t)wlen * sizeof *wtarget);
+    if (!wtarget) {
+        if (err) *err = strdup("out of memory");
+        return -1;
+    }
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, target, -1, wtarget,
+                            wlen) != wlen) {
+        free(wtarget);
+        if (err) *err = strdup("could not convert open target to UTF-16");
+        return -1;
+    }
+    HINSTANCE sr = ShellExecuteW(NULL, L"open", wtarget, NULL, NULL,
+                                 SW_SHOWNORMAL);
+    free(wtarget);
+    if ((INT_PTR)sr <= 32) {
+        if (err) *err = kl_asprintf("could not open %s (Windows error %ld)",
+                                    target, (long)(INT_PTR)sr);
+        return -1;
+    }
+    return 0;
 #endif
     char *av[4];
     int n = 0;
