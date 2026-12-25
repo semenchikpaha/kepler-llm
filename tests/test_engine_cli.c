@@ -34,7 +34,9 @@ static void ok(int cond, const char *what) {
     if (!cond) fails++;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic ignored "-Wunused-result"
+#endif
 static char *run(const char *cmd, int *rc) {
     char tmp[] = "/tmp/kengcli-XXXXXX";
     int fd = mkstemp(tmp);

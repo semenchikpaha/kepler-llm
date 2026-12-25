@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include "kl_compat.h"
 #include "kl_platform.h"
 
 #ifndef PATH_MAX
@@ -35,7 +36,7 @@ static inline long long kl_real_ms(void) {
 }
 
 static inline const char *kl_home(void) {
-    static _Thread_local char buf[PATH_MAX];
+    static KL_THREAD_LOCAL char buf[PATH_MAX];
     if (kl_platform_home_dir(buf, sizeof buf) == 0) return buf;
     return "";
 }

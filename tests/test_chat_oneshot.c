@@ -26,7 +26,9 @@ static void ok(int cond, const char *what) {
     if (!cond) fails++;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic ignored "-Wunused-result"
+#endif
 static char *run_capture(const char *cmd, int *rc, const char *redir) {
     char tmp[] = "/tmp/k1s-XXXXXX";
     int fd = mkstemp(tmp);

@@ -17,7 +17,7 @@
 #include <string.h>
 
 static const char *home_dir(void) {
-    static _Thread_local char buf[PATH_MAX];
+    static KL_THREAD_LOCAL char buf[PATH_MAX];
     if (kl_platform_home_dir(buf, sizeof buf) == 0) return buf;
     return ".";
 }

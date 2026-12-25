@@ -3,6 +3,7 @@
 // Everything runs on the device; the host only ships the embedding and the
 // position in and pulls logits (or a single argmax index) out. The launch
 // sequence is captured into a CUDA graph once and replayed per token.
+#include "kl_compat.h"
 #include "forward_gpu_internal.h"
 
 // FFN of one layer on the CPU. Used by the priority loader when the layer's
@@ -134,8 +135,8 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
     double _t0 = kllm_now_ms();
 
     static float *xhs[GPU_MAX_SLOTS];
-    static _Thread_local int pos_src;
-    static _Thread_local int no_graph = -1;
+    static KL_THREAD_LOCAL int pos_src;
+    static KL_THREAD_LOCAL int no_graph = -1;
     int hsl = gpu_slot_current();
     if (hsl < 0 || hsl >= GPU_MAX_SLOTS) hsl = 0;
     if (!xhs[hsl]) xhs[hsl] = malloc((size_t)m->hp.n_embd * 4);
@@ -178,7 +179,7 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
                 // Capture needs its own stream; the per-shape tuner may have
                 // made that impossible in this context. Fall back to eager
                 // launches (a few % slower) instead of dying.
-                static _Thread_local int warned;
+                static KL_THREAD_LOCAL int warned;
                 if (!warned) { warned = 1; fprintf(stderr, "graphs unavailable; running eagerly\n"); }
                 no_graph = 1;
                 gpu_emit_token(m, G, S, with_head);
@@ -187,7 +188,7 @@ int gpu_run_step_x(QwModel *m, QwGpu *G, QwGpuState *S, int token,
                 // free (a 21/24-layer split on a 2 GB card is one example).
                 // Capture records work without executing it, so the state is
                 // unchanged; rerun this step eagerly instead of dying.
-                static _Thread_local int warned;
+                static KL_THREAD_LOCAL int warned;
                 if (!warned) {
                     warned = 1;
                     fprintf(stderr, "capture: %s; running eagerly\n", gpu_last_error());

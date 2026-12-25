@@ -8,7 +8,7 @@
 #ifndef KL_QUEUE_H
 #define KL_QUEUE_H
 
-#include <stdatomic.h>
+#include "kl_atomic.h"
 
 typedef struct KlQueue KlQueue;
 
@@ -35,7 +35,7 @@ void     kl_queue_free(KlQueue *q);
 // KLQ_TIMEOUT, or KLQ_CANCELED. A node must not be reused until acquire
 // returns, and acquire must not be called again before release.
 int  kl_queue_acquire(KlQueue *q, KlQueueNode *node,
-                      long long deadline_ms, const _Atomic int *cancel);
+                      long long deadline_ms, const KlAtomicInt *cancel);
 
 // Hand the slot to the next waiter, or mark the queue idle when empty.
 void kl_queue_release(KlQueue *q);

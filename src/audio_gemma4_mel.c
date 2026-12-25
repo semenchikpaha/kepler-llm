@@ -2,6 +2,7 @@
 // audio_gemma4.c): HTK mel filterbank, DFT window matrix, chunked framing
 // and log-mel spectrogram computation.
 #include "audio_internal.h"
+#include "kl_compat.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>

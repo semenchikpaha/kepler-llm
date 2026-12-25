@@ -6,6 +6,7 @@
 #include "launch_plan.h"
 #include "kernel_manifest.h"
 #include "resolved_plan.h"
+#include "kl_compat.h"
 #include "kl_platform.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -116,7 +117,7 @@ static int profile_resolve(const char *gpu_name, int sm, int n_sm,
 }
 
 const char *gpu_profile_for_device(const char *gpu_name, int sm, int n_sm) {
-    static _Thread_local char id[48];
+    static KL_THREAD_LOCAL char id[48];
     return profile_resolve(gpu_name, sm, n_sm, id, sizeof id) ? id : NULL;
 }
 

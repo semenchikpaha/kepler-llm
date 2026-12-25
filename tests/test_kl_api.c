@@ -8,8 +8,8 @@
 #include "kepler.h"
 #include "test_model.h"
 #include "gpu.h"
+#include "kl_atomic.h"
 #include "kl_platform.h"
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +38,7 @@ typedef struct {
     int                n;
     const SampleParams *sp;
     int                limit, seen;
-    _Atomic int       *started;
+    KlAtomicInt       *started;
     kl_status          rc;
 } GenJob;
 
@@ -47,7 +47,7 @@ static int on_token_job(void *ud, int id, const char *piece, int stop) {
     (void)id; (void)stop;
     if (!piece) return 1;
     j->seen++;
-    if (j->started) atomic_store(j->started, 1);
+    if (j->started) kl_atomic_store(j->started, 1);
     return j->seen >= j->limit ? 1 : 0;
 }
 
@@ -234,11 +234,11 @@ int main(int argc, char **argv) {
     // A deadline while queued returns KL_ETIMEDOUT without touching its state.
     kl_session_reset(a);
     kl_session_reset(b);
-    _Atomic int started = 0;
+    KlAtomicInt started = 0;
     GenJob longjob = { b, ids, n, &sp, 12, 0, &started, KL_EIO };
     KlThread *lt = kl_thread_start(gen_thread, &longjob, NULL, 0);
-    for (int i = 0; i < 5000 && !atomic_load(&started); i++) kl_sleep_ms(1);
-    if (!atomic_load(&started)) {
+    for (int i = 0; i < 5000 && !kl_atomic_load(&started); i++) kl_sleep_ms(1);
+    if (!kl_atomic_load(&started)) {
         printf("  FAIL long generate never produced a token\n"); fails++;
     }
     kl_session_set_timeout(a, 60);

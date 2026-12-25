@@ -1,5 +1,6 @@
 // par.c — persistent parallel-for pool (see par.h).
 #include "par.h"
+#include "kl_compat.h"
 #include "kl_platform.h"
 #include <stdint.h>
 #include <stdlib.h>
@@ -19,7 +20,7 @@ static int            g_done;
 static int            g_n;
 static void         (*g_fn)(void *, int);
 static void          *g_arg;
-static _Thread_local int g_tid;
+static KL_THREAD_LOCAL int g_tid;
 
 static int par_cpu_count(void) {
     long n = kl_platform_cpu_count();

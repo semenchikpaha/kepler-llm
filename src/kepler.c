@@ -7,6 +7,7 @@
 #include "kepler.h"
 #include "runtime.h"
 #include "gpu.h"
+#include "kl_atomic.h"
 #include "kl_queue.h"
 #include "kl_platform.h"
 #include "clocksub.h"
@@ -15,7 +16,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdatomic.h>
 #include <time.h>
 
 #ifndef KEPLER_VERSION
@@ -35,7 +35,7 @@ struct kl_model {
 struct kl_session {
     Runtime  *rt;
     kl_model *m;      // holds one reference for the session's lifetime
-    _Atomic int cancel;
+    KlAtomicInt cancel;
     int timeout_ms;
 };
 
@@ -301,14 +301,14 @@ void kl_session_free(kl_session *s) {
 
 kl_status kl_session_reset(kl_session *s) {
     if (!s) return KL_EINVAL;
-    atomic_store(&s->cancel, 0);
+    kl_atomic_store(&s->cancel, 0);
     rt_reset(s->rt);
     return KL_OK;
 }
 
 void kl_session_cancel(kl_session *s) {
     if (!s) return;
-    atomic_store(&s->cancel, 1);
+    kl_atomic_store(&s->cancel, 1);
     // A cancelled session may be waiting in the device queue; wake it now
     // instead of letting it sit until the next slice.
     kl_queue_wake(s->m->queue);
@@ -361,7 +361,7 @@ const float *kl_logits(kl_session *s) { return s ? rt_logits(s->rt) : NULL; }
 kl_status kl_generate(kl_session *s, const int *prompt, int n,
                       const SampleParams *p, kl_token_fn fn, void *ud) {
     if (!s || !prompt || n <= 0) return KL_EINVAL;
-    atomic_store(&s->cancel, 0);
+    kl_atomic_store(&s->cancel, 0);
     long long deadline = s->timeout_ms > 0 ? kllm_mono_ms() + s->timeout_ms : 0;
 
     // One device per model, one forward pass at a time. Sessions queue in
@@ -381,7 +381,7 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
     if (!p) { sp_defaults(&def); p = &def; }
 
     for (;;) {
-        if (atomic_load(&s->cancel)) { st = KL_ECANCELED; break; }
+        if (kl_atomic_load(&s->cancel)) { st = KL_ECANCELED; break; }
         if (deadline && kllm_mono_ms() >= deadline) { st = KL_ETIMEDOUT; break; }
         int id = rt_sample(s->rt, p);
         if (id < 0) { st = KL_EIO; break; }
@@ -398,7 +398,7 @@ kl_status kl_generate(kl_session *s, const int *prompt, int n,
         int rc = fn ? fn(ud, id, piece ? piece : "", stop) : 0;
         free(piece);
         if (rc || stop) break;
-        if (atomic_load(&s->cancel)) { st = KL_ECANCELED; break; }
+        if (kl_atomic_load(&s->cancel)) { st = KL_ECANCELED; break; }
         if (deadline && kllm_mono_ms() >= deadline) { st = KL_ETIMEDOUT; break; }
         if (rt_feed(s->rt, id) != 0) { st = KL_ECTX; break; }
     }

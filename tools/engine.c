@@ -17,6 +17,7 @@
 //   POST /api/kepler/default  {"model":...}  change the default model
 // Every connection runs in its own detached thread, so status and control
 // requests stay responsive while a model is loading or generating.
+#include "kl_atomic.h"
 #include "kl_platform.h"
 #include "clocksub.h"
 #include "kl_util.h"
@@ -94,7 +95,7 @@ static int   g_devices[ENG_MAX_WORKERS];
 static int   g_ndevices;
 static int   g_idle = 300;
 static char  g_default_model[512];
-static volatile int g_cancel_load;
+static KlAtomicInt g_cancel_load;
 
 static char g_host[64];
 static char g_reg[600];
@@ -763,7 +764,7 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
     int cancelled = 0;
     int failed = 0;
     while (now_ms() - t0 < 180000) {
-        if (__atomic_load_n(&g_cancel_load, __ATOMIC_RELAXED) || g_done) { cancelled = 1; break; }
+        if (kl_atomic_load(&g_cancel_load) || g_done) { cancelled = 1; break; }
         for (int i = 0; i < np; i++) {
             if (ready[i]) continue;
             int st;
@@ -833,7 +834,7 @@ static int load_model_locked(const char *path, int ctx, char *err, size_t errcap
 
     int retried = 0;
     for (;;) {
-        if (__atomic_load_n(&g_cancel_load, __ATOMIC_RELAXED) || g_done) {
+        if (kl_atomic_load(&g_cancel_load) || g_done) {
             snprintf(err, errcap, "load cancelled");
             return -1;
         }
@@ -872,7 +873,7 @@ static int load_model_locked(const char *path, int ctx, char *err, size_t errcap
 
         if (backend_start(m, path, ctx) == 0)
             return 0;
-        if (__atomic_load_n(&g_cancel_load, __ATOMIC_RELAXED) || g_done) {
+        if (kl_atomic_load(&g_cancel_load) || g_done) {
             snprintf(err, errcap, "load cancelled");
             return -1;
         }
@@ -1156,9 +1157,9 @@ static void handle_kepler_load(KlSocket c, const char *body, size_t blen) {
     int want_ctx = 0;
     json_int_field(body, blen, "ctx", &want_ctx);
     // A new explicit load cancels an older load still in progress.
-    __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
+    kl_atomic_store(&g_cancel_load, 1);
     kl_mutex_lock(ctl_mtx());
-    __atomic_store_n(&g_cancel_load, 0, __ATOMIC_RELAXED);
+    kl_atomic_store(&g_cancel_load, 0);
     int ctx = want_ctx > 1 ? want_ctx : g_kc.ctx;
     if (want_ctx > 1) g_kc.ctx = want_ctx;
     char err[1024] = "";
@@ -1196,9 +1197,9 @@ static void handle_kepler_unload(KlSocket c, const char *body, size_t blen) {
         return;
     }
     // Cancel an in-progress load instead of waiting for it to finish first.
-    __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
+    kl_atomic_store(&g_cancel_load, 1);
     kl_mutex_lock(ctl_mtx());
-    __atomic_store_n(&g_cancel_load, 0, __ATOMIC_RELAXED);
+    kl_atomic_store(&g_cancel_load, 0);
     int resident = 0, found = 0;
     char first_path[1024] = "";
     kl_mutex_lock(state_mtx());
@@ -1647,7 +1648,7 @@ int main(int argc, char **argv) {
     sd_notify_send("STOPPING=1", NULL, 0);
     if (g_reg[0]) kl_file_remove(g_reg, NULL, 0);
     kl_socket_close(g_srv);
-    __atomic_store_n(&g_cancel_load, 1, __ATOMIC_RELAXED);
+    kl_atomic_store(&g_cancel_load, 1);
     kl_mutex_lock(ctl_mtx());
     backend_stop_all();
     kl_mutex_unlock(ctl_mtx());

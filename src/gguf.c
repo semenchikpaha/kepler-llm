@@ -1,6 +1,7 @@
 // gguf.c — minimal GGUF v3 reader.
 #include "gguf.h"
 #include "qfmt.h"
+#include "kl_compat.h"
 #include "kl_platform.h"
 #include <errno.h>
 #include <limits.h>
@@ -14,9 +15,9 @@
 // malicious. `fsz` is the hard end; a single out-of-range read poisons the
 // parse (`dbad`) so the rest of gguf_open bails out instead of following a
 // wild pointer.
-static _Thread_local uint8_t *fb; static _Thread_local size_t fp, fsz;
-static _Thread_local void *last_map; static _Thread_local size_t last_map_len;
-static _Thread_local int dbad;
+static KL_THREAD_LOCAL uint8_t *fb; static KL_THREAD_LOCAL size_t fp, fsz;
+static KL_THREAD_LOCAL void *last_map; static KL_THREAD_LOCAL size_t last_map_len;
+static KL_THREAD_LOCAL int dbad;
 
 static int rd(void *p, size_t n) {
     if (dbad || n > fsz - fp) { dbad = 1; return -1; }

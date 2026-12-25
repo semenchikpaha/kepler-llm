@@ -6,6 +6,7 @@
 #include "kl_win_paths.h"
 
 #if defined(_WIN32)
+#include <string.h>
 #include <windows.h>
 #include <shellapi.h>
 

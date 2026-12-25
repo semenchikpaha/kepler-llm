@@ -19,6 +19,10 @@
 
 #define DPTR(p) ((unsigned long long)(p))
 
+// Maximum tokens in one prefill batch (scratch buffers in gpu_prefill.c and
+// the per-token position staging arrays in gpu_attn.c).
+#define BB_CAP 256
+
 // KLLM_PROF=2: sync after every stage and attribute wall time (disables graphs).
 enum { P_ATTN, P_FFN, P_GGEMV, P_GOPS, P_NORM, P_HEAD, P_N };
 extern double prof_ms[P_N];

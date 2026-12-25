@@ -5,6 +5,7 @@
 // readable with grep. Writes go to a .tmp file and are renamed into place, so
 // a reader never sees half a descriptor.
 #include "slots.h"
+#include "kl_atomic.h"
 #include "kl_platform.h"
 #include "kl_util.h"
 
@@ -105,7 +106,7 @@ static int slot_read(const char *path, Slot *s) {
 }
 
 int slot_register(Slot *s, char *err, size_t errcap) {
-    static int seq;
+    static KlAtomicInt seq;
     if (!s) return -1;
     if (err && errcap) err[0] = 0;
     char dir[SLOT_PATH_MAX];
@@ -125,7 +126,7 @@ int slot_register(Slot *s, char *err, size_t errcap) {
     s->pid = (int)kl_process_id();
     s->proc_start = proc_start_of(s->pid);
     s->started_ms = kl_real_ms();
-    int n = __sync_fetch_and_add(&seq, 1);
+    int n = kl_atomic_fetch_add(&seq, 1);
     snprintf(s->id, sizeof s->id, "%s-%d-%d", s->modality, s->pid, n);
 
     char path[SLOT_PATH_MAX + 32], tmp[SLOT_PATH_MAX + 32];

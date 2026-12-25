@@ -4,8 +4,8 @@
 // which session gets the single device next.
 #include "kl_queue.h"
 
+#include "kl_atomic.h"
 #include "kl_platform.h"
-#include <stdatomic.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -19,9 +19,9 @@ static long long mono_ms(void) {
     return kl_platform_mono_ms();
 }
 
-static atomic_int g_active, g_max_active;
+static KlAtomicInt g_active, g_max_active;
 static int        g_order[16];
-static atomic_int g_order_n;
+static KlAtomicInt g_order_n;
 
 typedef struct {
     KlQueue           *q;
@@ -30,20 +30,20 @@ typedef struct {
     int                rc;
     int                hold_ms;
     long long          deadline;
-    const atomic_int  *cancel;
+    const KlAtomicInt *cancel;
 } Worker;
 
 static void *worker(void *arg) {
     Worker *w = arg;
     w->rc = kl_queue_acquire(w->q, &w->node, w->deadline, w->cancel);
     if (w->rc != KLQ_OK) return NULL;
-    int a = atomic_fetch_add(&g_active, 1) + 1;
-    int prev = atomic_load(&g_max_active);
-    while (a > prev && !atomic_compare_exchange_weak(&g_max_active, &prev, a)) {}
-    int i = atomic_fetch_add(&g_order_n, 1);
+    int a = kl_atomic_fetch_add(&g_active, 1) + 1;
+    int prev = kl_atomic_load(&g_max_active);
+    while (a > prev && !kl_atomic_compare_exchange(&g_max_active, &prev, a)) {}
+    int i = kl_atomic_fetch_add(&g_order_n, 1);
     if (i < (int)(sizeof g_order / sizeof g_order[0])) g_order[i] = w->id;
     if (w->hold_ms > 0) kl_sleep_ms(w->hold_ms);
-    atomic_fetch_sub(&g_active, 1);
+    kl_atomic_fetch_sub(&g_active, 1);
     kl_queue_release(w->q);
     return NULL;
 }
@@ -63,7 +63,7 @@ int main(void) {
     if (!q) { printf("cannot create queue\n"); return 1; }
 
     KlQueueNode node;
-    atomic_int cancel = 0;
+    KlAtomicInt cancel = 0;
     ok(kl_queue_acquire(NULL, &node, 0, NULL) == KLQ_EINVAL, "NULL queue is EINVAL");
     ok(kl_queue_acquire(q, NULL, 0, NULL) == KLQ_EINVAL, "NULL node is EINVAL");
 
@@ -76,16 +76,16 @@ int main(void) {
 
     ok(kl_queue_acquire(q, &node, mono_ms() - 1, NULL) == KLQ_TIMEOUT,
        "already-expired deadline is TIMEOUT");
-    atomic_store(&cancel, 1);
+    kl_atomic_store(&cancel, 1);
     ok(kl_queue_acquire(q, &node, 0, &cancel) == KLQ_CANCELED,
        "pre-set cancel is CANCELED without queueing");
     ok(kl_queue_waiters(q) == 0, "rejected acquire leaves no waiter behind");
-    atomic_store(&cancel, 0);
+    kl_atomic_store(&cancel, 0);
 
     // FIFO: hold the slot, park four workers in order, then let them run.
-    atomic_store(&g_active, 0);
-    atomic_store(&g_max_active, 0);
-    atomic_store(&g_order_n, 0);
+    kl_atomic_store(&g_active, 0);
+    kl_atomic_store(&g_max_active, 0);
+    kl_atomic_store(&g_order_n, 0);
     ok(kl_queue_acquire(q, &node, 0, NULL) == KLQ_OK, "FIFO: main holds the slot");
     KlThread *th[4];
     Worker w[4];
@@ -100,9 +100,9 @@ int main(void) {
     kl_queue_release(q);
     for (int i = 0; i < 4; i++)
         if (th[i]) { kl_thread_join(th[i], NULL, 0); kl_thread_free(th[i]); }
-    ok(atomic_load(&g_order_n) == 4 && g_order[0] == 0 && g_order[1] == 1 &&
+    ok(kl_atomic_load(&g_order_n) == 4 && g_order[0] == 0 && g_order[1] == 1 &&
        g_order[2] == 2 && g_order[3] == 3, "FIFO: acquisition order is arrival order");
-    ok(atomic_load(&g_max_active) == 1, "FIFO: at most one holder at a time");
+    ok(kl_atomic_load(&g_max_active) == 1, "FIFO: at most one holder at a time");
     ok(kl_queue_waiters(q) == 0, "FIFO: queue drains");
 
     // Timeout while another caller holds the slot.
@@ -116,12 +116,12 @@ int main(void) {
     kl_queue_release(q);
 
     // Cancellation while queued; the wake makes it immediate.
-    atomic_int wcancel = 0;
+    KlAtomicInt wcancel = 0;
     Worker c = { q, {0}, 8, -1, 0, 0, &wcancel };
     ok(kl_queue_acquire(q, &node, 0, NULL) == KLQ_OK, "cancel: main holds the slot");
     KlThread *tc = kl_thread_start(worker, &c, NULL, 0);
     ok(wait_waiters(q, 1), "cancel: worker is queued");
-    atomic_store(&wcancel, 1);
+    kl_atomic_store(&wcancel, 1);
     kl_queue_wake(q);
     if (tc) { kl_thread_join(tc, NULL, 0); kl_thread_free(tc); }
     ok(c.rc == KLQ_CANCELED, "cancel: queued generate gets CANCELED");

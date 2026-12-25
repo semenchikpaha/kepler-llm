@@ -51,7 +51,7 @@ static char g_exe[4096];
 int g_json;
 
 const char *kepler_home(void) {
-    static _Thread_local char buf[4096];
+    static KL_THREAD_LOCAL char buf[4096];
     if (kl_platform_home_dir(buf, sizeof buf) == 0) return buf;
     return ".";
 }

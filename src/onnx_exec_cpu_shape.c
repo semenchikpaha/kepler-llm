@@ -2,6 +2,7 @@
 // queries/edits, gather/slice/split/concat, pad/expand/range/clip/mod,
 // constants, scatter/gather-N, cumsum and nonzero. Split from onnx_exec_cpu.c.
 #include "onnx_exec_internal.h"
+#include "kl_compat.h"
 #include "cpu_isa.h"
 #include "par.h"
 
@@ -1586,6 +1587,34 @@ int ox_exec_tile(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     return 0;
 }
 
+// Exact int64 range count without __int128 (unsupported by MSVC). The
+// magnitude fits uint64_t even when limit - start overflows int64; opposite
+// signs mean a non-positive quotient clamped to an empty range.
+static int range_count_i64(int64_t start, int64_t limit, int64_t delta,
+                           int64_t *out) {
+    int diff_neg = limit < start;
+    uint64_t mag = diff_neg ? (uint64_t)start - (uint64_t)limit
+                            : (uint64_t)limit - (uint64_t)start;
+    int dv_neg = delta < 0;
+    uint64_t dvmag = dv_neg ? (uint64_t)0 - (uint64_t)delta
+                            : (uint64_t)delta;
+    if (mag == 0 || diff_neg != dv_neg) {
+        *out = 0;
+        return 0;
+    }
+    uint64_t q = mag / dvmag;
+    if (mag % dvmag) q++;
+    if (q > (uint64_t)INT64_MAX) return -1;
+    *out = (int64_t)q;
+    return 0;
+}
+
+static int64_t range_value_i64(int64_t start, int64_t delta, int64_t i) {
+    // The result is between start and limit, so the wrap-around product plus
+    // start lands back in the int64 range.
+    return (int64_t)((uint64_t)start + (uint64_t)i * (uint64_t)delta);
+}
+
 int ox_exec_range(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *s = ox_map_find(x, n->inputs[0])->t;
     const OtTensor *l = ox_map_find(x, n->inputs[1])->t;
@@ -1598,22 +1627,14 @@ int ox_exec_range(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         int64_t start = ox_i64_at(s, 0), limit = ox_i64_at(l, 0);
         int64_t delta = ox_i64_at(d, 0);
         if (delta == 0) return ox_fail(err, cap, "range delta 0");
-        __int128 diff = (__int128)limit - (__int128)start;
-        __int128 dv = delta;
-        __int128 q = diff / dv, r = diff % dv;
-        // ceil(diff/dv): add one when the truncated remainder has the same
-        // sign as the divisor (so the exact quotient is above q).
-        __int128 cnt = q + ((r != 0 && ((diff > 0) == (dv > 0))) ? 1 : 0);
-        if (cnt < 0) cnt = 0;
-        if (cnt > (__int128)INT64_MAX)
+        int64_t count = 0;
+        if (range_count_i64(start, limit, delta, &count))
             return ox_fail(err, cap, "range length too large");
-        int64_t count = (int64_t)cnt;
         int64_t od[1] = { count };
         OtTensor *o = ox_ot_new(s->dtype, 1, od);
         if (!o) return ox_fail(err, cap, "out of memory");
         for (int64_t i = 0; i < count; i++)
-            ox_i_store(o, (size_t)i,
-                    (int64_t)((__int128)start + (__int128)i * (__int128)delta));
+            ox_i_store(o, (size_t)i, range_value_i64(start, delta, i));
         if (ox_map_put(x, n->outputs[0], o)) {
             ox_ot_release(o);
             return ox_fail(err, cap, "out of memory");
@@ -1954,7 +1975,7 @@ static void col2im_overlap_avx(const float *A, float *O, int64_t N,
                                int64_t CH, int64_t L, int64_t BW,
                                int64_t W, int64_t sw) {
     enum { CB = 32 };
-    __attribute__((aligned(32))) float tmp[CB][CB];
+    KL_ALIGN(32) float tmp[CB][CB];
     for (int64_t nn = 0; nn < N; nn++) {
         const float *An = A + (size_t)nn * (size_t)CH * (size_t)L;
         float *On = O + (size_t)nn * (size_t)W;

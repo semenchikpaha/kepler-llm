@@ -4,13 +4,13 @@
 // projections consume [B][K] and produce [B][M]. Everything inherently
 // sequential per token (conv ring, GDN scan, KV append + attention) still runs
 // token by token, in order, so the recurrent state stays exact.
+#include "kl_compat.h"
 #include "forward_gpu_internal.h"
 
 // Formats with a tiled GEMM (kernels/gemm_tile) run a full 64-token block;
 // formats without one still use the shared-memory GEMV, whose sweet spot on the
 // 63-register Kepler cap is 7. The chunking loop below keeps both correct: it
 // just slices at BB_CAP.
-#define BB_CAP 256
 // One scratch set per device slot: two slots may run stages in different
 // host threads (pipelined split), and each needs its own batch buffers.
 static BatchBuf gpu_bb_slots[GPU_MAX_SLOTS];
@@ -54,7 +54,7 @@ static float *host_vocab_row(int V) {
 
 // Runtime batch width for A/B measurements; defaults to the compiled cap.
 static int bb_cap(void) {
-    static _Thread_local int c = -1;
+    static KL_THREAD_LOCAL int c = -1;
     if (c < 0) {
         const char *v = getenv("KLLM_GBATCH_B");
         int n = v ? atoi(v) : 0;

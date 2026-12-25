@@ -6,6 +6,7 @@
 // GigaAM/T-one/Whisper-family audio graphs use, and it grows with tests that
 // compare each tensor against onnxruntime (tools/onnx_run).
 #include "onnx_exec.h"
+#include "kl_compat.h"
 #include "onnx_exec_internal.h"
 #include "backend_ops.h"
 #include "onnx_gpu.h"
@@ -48,8 +49,8 @@ typedef struct {
     void *p;
     size_t cls;
 } OtaSlot;
-static _Thread_local OtaSlot ota_pool[OTA_POOL_SLOTS];
-static _Thread_local int ota_pool_n;
+static KL_THREAD_LOCAL OtaSlot ota_pool[OTA_POOL_SLOTS];
+static KL_THREAD_LOCAL int ota_pool_n;
 
 static size_t ota_class(size_t bytes) {
     size_t c = 4096;
@@ -1226,7 +1227,8 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
     if (span) og_ev_record(sp0);
     count_uses(x);
     size_t xup0 = og_up_bytes(), xdn0 = og_dn_bytes();
-    struct { char op[24]; double sec; long n; } tab[64];
+    typedef struct { char op[24]; double sec; long n; } OxProfRow;
+    OxProfRow tab[64];
     int ntab = 0;
     for (int i = x->range_first; i < x->range_last; i++) {
         // Fuse Sub -> Div(scalar) -> Transpose -> Cast(f64->f32) in the
@@ -1974,7 +1976,7 @@ int ox_run(OnnxExec *x, char *err, size_t errcap) {
         // Insertion sort descending by time.
         for (int i = 1; i < ntab; i++) {
             for (int j = i; j > 0 && tab[j].sec > tab[j - 1].sec; j--) {
-                typeof(tab[0]) t = tab[j]; tab[j] = tab[j - 1]; tab[j - 1] = t;
+                OxProfRow t = tab[j]; tab[j] = tab[j - 1]; tab[j - 1] = t;
             }
         }
         double total = 0;

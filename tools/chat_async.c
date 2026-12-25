@@ -37,7 +37,7 @@ typedef struct ChatAsync {
     double load_t0, turn_t0;
 } ChatAsync;
 
-static _Thread_local int t_in_worker;
+static KL_THREAD_LOCAL int t_in_worker;
 
 int chat_async_in_worker(void) { return t_in_worker; }
 

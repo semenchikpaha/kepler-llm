@@ -1,5 +1,6 @@
 // model.c — load a Qwen3.5 GGUF into internal layouts.
 #include "model.h"
+#include "kl_compat.h"
 #include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,7 +60,7 @@ static int need_mat_into(QwModel *m, const char *name, QTensor *dst, int expM, i
 // block always starts at row a, so this is exact.  The attention-layer q+gate
 // fusion is interleaved per head and must NOT use this helper (see
 // mat_deinterleave_qgate).
-__attribute__((noinline)) static void mat_split(QTensor *src, QTensor *lower, QTensor *dst, int a, int b) {
+KL_NOINLINE static void mat_split(QTensor *src, QTensor *lower, QTensor *dst, int a, int b) {
     const int K = src->K, nb = src->nb;
     const size_t scb = (size_t)src->Mp * nb * 2;
     const size_t qb = (size_t)src->Mp * qf_row_bytes(src);

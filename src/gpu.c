@@ -3,6 +3,7 @@
 #include "kernel_manifest.h"
 #include "resolved_plan.h"
 #include "kl_device.h"
+#include "kl_compat.h"
 #include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,8 +83,8 @@ typedef struct {
 } GpuSlot;
 
 static GpuSlot g_slots[GPU_MAX_SLOTS];
-static _Thread_local int g_slot = 0;
-static _Thread_local int g_bound_slot = -1;
+static KL_THREAD_LOCAL int g_slot = 0;
+static KL_THREAD_LOCAL int g_bound_slot = -1;
 #define GS (&g_slots[g_slot])
 #define S0 (&g_slots[0])
 

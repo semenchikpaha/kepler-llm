@@ -4,7 +4,6 @@
 #include "idle_gate.h"
 
 #include "kl_platform.h"
-#include <stdatomic.h>
 #include <stdio.h>
 #include <time.h>
 

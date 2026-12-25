@@ -52,14 +52,14 @@ void kl_queue_free(KlQueue *q) {
 }
 
 int kl_queue_acquire(KlQueue *q, KlQueueNode *node,
-                     long long deadline_ms, const _Atomic int *cancel) {
+                     long long deadline_ms, const KlAtomicInt *cancel) {
     if (!q || !node) return KLQ_EINVAL;
     node->next = NULL;
     node->granted = 0;
     node->queued = 0;
 
     kl_mutex_lock(q->mu);
-    if (cancel && atomic_load(cancel)) {
+    if (cancel && kl_atomic_load(cancel)) {
         kl_mutex_unlock(q->mu);
         return KLQ_CANCELED;
     }
@@ -92,7 +92,7 @@ int kl_queue_acquire(KlQueue *q, KlQueueNode *node,
             kl_mutex_unlock(q->mu);
             return KLQ_OK;
         }
-        if (cancel && atomic_load(cancel)) {
+        if (cancel && kl_atomic_load(cancel)) {
             unlink_node(q, node);
             q->waiters--;
             kl_mutex_unlock(q->mu);

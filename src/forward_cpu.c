@@ -2,6 +2,8 @@
 // Purpose: prove the architecture (GDN, MRoPE, gated attention) against
 // libllama logits before moving each op to PTX.
 #include "forward.h"
+#include "kl_atomic.h"
+#include "kl_compat.h"
 #include "gpu_model.h"
 #include "gpu_ops.h"
 #include <stdio.h>
@@ -405,11 +407,11 @@ QF_AVX_FN static void avx_axpy_f(float *y, float p, const float *x, int n) {
 
 #if QF_HAVE_AVX_FN
 static int attn_simd_get(void) {
-    static int v = -2;
-    int a = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    static KlAtomicInt v = -2;
+    int a = kl_atomic_load(&v);
     if (a == -2) {
         a = qf_isa_at_least(QF_ISA_AVX) && !getenv("KLLM_CPU_NO_SIMD");
-        __atomic_store_n(&v, a, __ATOMIC_RELAXED);
+        kl_atomic_store(&v, a);
     }
     return a;
 }

@@ -8,13 +8,13 @@
 #include "schedule_speak.h"
 
 #include "audio_output.h"
+#include "kl_atomic.h"
 #include "kl_platform.h"
 #include "gpu.h"
 #include "speech_text.h"
 #include "tts.h"
 
 #include <math.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -234,14 +234,14 @@ struct SchedSpeakQueue {
     SpeakJob *head, *tail;
     int pending, cap;
     int stop, started;
-    _Atomic int cancel;
+    KlAtomicInt cancel;
     SchedSpeakFn fn;
     TtsEngine *tts;     // worker-owned warm engine (real voice only)
 };
 
 static int queue_cancelled(void *ctx) {
     SchedSpeakQueue *q = ctx;
-    return atomic_load(&q->cancel) != 0;
+    return kl_atomic_load(&q->cancel) != 0;
 }
 
 static void speak_job_free(SpeakJob *j) {
@@ -312,7 +312,7 @@ SchedSpeakQueue *schedule_speak_queue_new_ex(int max_pending, SchedSpeakFn fn) {
     }
     q->cap = max_pending > 0 ? max_pending : 16;
     q->fn = fn;
-    atomic_init(&q->cancel, 0);
+    kl_atomic_init(&q->cancel, 0);
     q->th = kl_thread_start(speak_queue_worker, q, NULL, 0);
     if (!q->th) {
         kl_cond_free(q->cv);
@@ -366,7 +366,7 @@ void schedule_speak_queue_free(SchedSpeakQueue *q) {
     if (!q) return;
     kl_mutex_lock(q->mu);
     q->stop = 1;
-    atomic_store(&q->cancel, 1);
+    kl_atomic_store(&q->cancel, 1);
     kl_cond_broadcast(q->cv);
     kl_mutex_unlock(q->mu);
     if (q->started) {

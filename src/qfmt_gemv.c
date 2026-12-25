@@ -1,6 +1,7 @@
 // qfmt_gemv.c — CPU quantized GEMV: fused dots, int8 x q8_K paths,
 // batched prefill and the shared worker pool. Split out of qfmt.c.
 #include "qfmt_internal.h"
+#include "kl_compat.h"
 #include "kl_platform.h"
 
 // ---------------------------------------------------------- thread pool
@@ -291,6 +292,7 @@ static void kq_build(const float *x, int K) {
 }
 #else
 static int g_xq_ok;
+static inline float sc2f(uint16_t h) { return qf_half2float(h); }
 #endif
 
 static float row_dot_fused(const QTensor *t, int row, const float *x) {
@@ -416,6 +418,7 @@ static float row_dot_fused(const QTensor *t, int row, const float *x) {
 // blocks go through maddubs (16 MAC/instruction) and the row accumulates in a
 // float vector, reducing once per row. Used for generation; the int16 path
 // below stays available as qf_gemv_cpu_ref and is what the tests compare to.
+#if QF_HAVE_SIMD
 QF_SSE41 static float row_dot8(const QTensor *t, int row) {
     const int K = t->K;
     const float *sh = t->scf ? t->scf + (size_t)row * t->nb : NULL;
@@ -558,7 +561,7 @@ QF_SSE41 static float row_dot8k(const QTensor *t, int row) {
 
 // Batched twin: decode each weight block once, run the identical per-row
 // integer accumulation. Per-row result is bitwise equal to row_dot8k.
-QF_SSE41 static inline __attribute__((always_inline))
+QF_SSE41 static KL_ALWAYS_INLINE
 void row_dot8k_bn(const QTensor *t, int row, const int B,
                   const int8_t *X, const float *KD, const int16_t *B32, float *yrow) {
     const int K = t->K, nb = t->nb, nsb = K / 256, M = t->M;
@@ -634,6 +637,7 @@ void row_dot8k_bn(const QTensor *t, int row, const int B,
     }
     for (int j = 0; j < B; j++) yrow[(size_t)j * M] = hsum_ps(_mm_sub_ps(facc[j], macc[j]));
 }
+#endif
 
 #if QF_HAVE_SIMD && QF_HAVE_AVX2_KERNEL
 // 256-bit version of the decode kernel. One `vpmaddubsw` handles a full
@@ -885,7 +889,8 @@ static int batch_bufs(int K, int nb, int B) {
 // accumulator chains. Only the weight block is decoded once for all B rows, so
 // each row is bitwise identical to the B=1 GEMV. B is a compile-time constant
 // at every call site below, otherwise GCC keeps the accumulators on the stack.
-static inline __attribute__((always_inline))
+#if QF_HAVE_SIMD
+static KL_ALWAYS_INLINE
 void row_dot8_bn(const QTensor *t, int row, const int B,
                  const int8_t *X, const float *S, const float *FS, float *yrow) {
     const int K = t->K, nb = t->nb, M = t->M;
@@ -969,6 +974,7 @@ void row_dot8_bn(const QTensor *t, int row, const int B,
     for (int j = 0; j < B; j++)
         yrow[(size_t)j * M] = hsum_ps(_mm_add_ps(A0[j], A1[j])) + C0[j] + C1[j];
 }
+#endif
 
 #if QF_HAVE_SIMD && QF_HAVE_AVX2_KERNEL
 // Batched AVX2 twin of row_dot8_bn. It keeps the block order and lane layout
@@ -1175,7 +1181,7 @@ QF_AVX1 static float row_dot8_avx_x(const QTensor *t, int row,
 // compile-time constant at the wrappers below: a runtime B would index the
 // ymm accumulator array dynamically and spill it to the stack, which is
 // slower than the SSE batched kernel.
-static inline __attribute__((always_inline)) QF_AVX1
+static KL_ALWAYS_INLINE QF_AVX1
 void row_dot8_bn_avx_i(const QTensor *t, int row, const int B,
                        const int8_t *X, const float *S, const float *FS,
                        float *yrow) {
@@ -1375,6 +1381,7 @@ QF_AVX1 static void row_dot8_bn_avx(const QTensor *t, int row, const int B,
 }
 #endif
 
+#if QF_HAVE_SIMD
 QF_SSE41 static void row_dot8_b2(const QTensor *t, int row,
                                  const int8_t *X, const float *S, const float *FS, float *y) {
     row_dot8_bn(t, row, 2, X, S, FS, y);
@@ -1478,25 +1485,26 @@ static void gemv_rows_b(const QTensor *t, int id, int nthr, int B,
         else             row_dot8_b8(t, r, X, S, FS, y + r);
     }
 }
+#endif
 
 static void gemv_rows(const QTensor *t, const float *x, float *y, int id, int nthr,
                       int isa) {
     int lo = id * t->Mp / nthr;
     int hi = (id + 1) * t->Mp / nthr;
+#if QF_HAVE_SIMD
+    (void)isa;
     if (g_use8) {
         if (g_use_k8) {
             for (int r = lo; r < hi; r++) y[r] = row_dot8k(t, r);
             return;
         }
-#if QF_HAVE_SIMD && QF_HAVE_AVX2_KERNEL
+#if QF_HAVE_AVX2_KERNEL
         if (isa == 2) {
             for (int r = lo; r < hi; r++) y[r] = row_dot8_avx2(t, r);
             return;
         }
-#else
-        (void)isa;
 #endif
-#if QF_HAVE_SIMD && QF_HAVE_AVX1_KERNEL
+#if QF_HAVE_AVX1_KERNEL
         if (isa == 1) {
             for (int r = lo; r < hi; r++)
                 y[r] = row_dot8_avx_x(t, r, g_x8, g_x8s, g_xsum);
@@ -1504,9 +1512,12 @@ static void gemv_rows(const QTensor *t, const float *x, float *y, int id, int nt
         }
 #endif
         for (int r = lo; r < hi; r++) y[r] = row_dot8(t, r);
-    } else {
-        for (int r = lo; r < hi; r++) y[r] = row_dot_fused(t, r, x);
+        return;
     }
+#else
+    (void)isa;
+#endif
+    for (int r = lo; r < hi; r++) y[r] = row_dot_fused(t, r, x);
 }
 
 static void *gemv_worker(void *arg) {
@@ -1524,9 +1535,14 @@ static void *gemv_worker(void *arg) {
         int B = g_pool.B;
         int isa = g_pool.isa;
         kl_mutex_unlock(g_pool.mu);
+#if QF_HAVE_SIMD
         if (B > 1) gemv_rows_b(t, id, nthr, B, y, g_pool.X, g_pool.S,
                                g_pool.U, g_pool.FS, isa);
-        else gemv_rows(t, x, y, id, nthr, isa);
+        else
+#else
+        (void)B; (void)isa;
+#endif
+        gemv_rows(t, x, y, id, nthr, isa);
         kl_mutex_lock(g_pool.mu);
         if (++g_pool.done == g_pool.nthr - 1)
             kl_cond_broadcast(g_pool.cv);
@@ -1551,10 +1567,12 @@ void qf_set_threads(int n) {
 int qf_threads(void) { return g_pool_n; }
 
 static void pool_init(void) {
+#if QF_HAVE_SIMD
     if (!g_htbl_ready) {
         for (int i = 0; i < 65536; i++) g_htbl[i] = qf_half2float((uint16_t)i);
         g_htbl_ready = 1;
     }
+#endif
     const char *e = getenv("KLLM_THREADS");
     if (e && *e) qf_set_threads(atoi(e));
     else if (g_pool_n <= 1) qf_set_threads(0);
@@ -1616,7 +1634,6 @@ static void gemv_run(const QTensor *t, const float *x, float *y, int use8) {
     }
 #else
     (void)use8;
-    g_use8 = 0;
 #endif
     // Small matrices (and the single-thread case) stay on the caller.
     if (g_pool_n <= 1 || (long long)t->Mp * t->K < 262144) {
@@ -1671,8 +1688,7 @@ static void gemv_b_dispatch(const QTensor *t, int B, float *y,
         kl_mutex_unlock(g_pool.mu);
     }
 #else
-    (void)X; (void)S; (void)U; (void)FS; (void)isa;
-    gemv_rows_b(t, 0, 1, B, y, X, S, U, FS, isa);
+    (void)t; (void)B; (void)y; (void)X; (void)S; (void)U; (void)FS; (void)isa;
 #endif
 }
 
@@ -1715,6 +1731,7 @@ int qf_act_prep(const float *x, int K, int B, int k8) {
 // Batched GEMV over the rows prepared by qf_act_prep. Returns 0 (and writes
 // nothing) when `t` cannot use the prepared int8 activations.
 int qf_gemv_cpu_b_pre(const QTensor *t, int B, float *y) {
+#if QF_HAVE_SIMD
     if (!t || !y || B < 2 || B > QF_PREFILL_CHUNK) return 0;
     if (g_actStamp != g_actGen) return 0;
     if (g_actK != t->K || g_actB != B) return 0;
@@ -1753,12 +1770,18 @@ int qf_gemv_cpu_b_pre(const QTensor *t, int B, float *y) {
         off += nb;
     }
     return 1;
+#else
+    (void)t; (void)B; (void)y;
+    return 0;
+#endif
 }
 
 void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y) {
     if (!t || !x || !y || B <= 0) return;
     if (B > QF_MAXB) B = QF_MAXB;
+#if QF_HAVE_SIMD
     g_actGen++;
+#endif
     pool_start();
 #if QF_HAVE_SIMD
     if (B > 1 && qf_host_simd() && t->fmt != QF_F32 && !getenv("KLLM_CPU_ACCURATE")) {
@@ -1795,7 +1818,9 @@ void qf_gemv_cpu_b(const QTensor *t, const float *x, int B, float *y) {
 }
 
 void qf_gemv_cpu(const QTensor *t, const float *x, float *y) {
+#if QF_HAVE_SIMD
     g_actGen++;
+#endif
     gemv_run(t, x, y, 1);
 }
 

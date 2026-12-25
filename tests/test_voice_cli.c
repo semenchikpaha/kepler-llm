@@ -29,7 +29,9 @@ static void ok(int cond, const char *what) {
     if (!cond) fails++;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic ignored "-Wunused-result"
+#endif
 static char *run(const char *fmt, ...) {
     char cmd[8192];
     va_list ap;

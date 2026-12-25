@@ -7,6 +7,7 @@
 // 8-lane AVX when the host has it).
 #include "gemm_f32.h"
 
+#include "kl_compat.h"
 #include "par.h"
 #include "cpu_isa.h"
 
@@ -243,7 +244,7 @@ static void nn_fast_accum_avx(const NnFastJob *j, int c0, int panels) {
     // Pack G column panels of the current K block contiguously so the B
     // lines do not collide in a handful of L1 sets, and walk row tiles with
     // all G panels inside so each A row tile is loaded from L3 only once.
-    __attribute__((aligned(32))) float bp[NN_FAST_G * NN_FAST_KB * NN_FAST_NR];
+    KL_ALIGN(32) float bp[NN_FAST_G * NN_FAST_KB * NN_FAST_NR];
     for (int kb = 0; kb < j->K; kb += NN_FAST_KB) {
         int kend = kb + NN_FAST_KB < j->K ? kb + NN_FAST_KB : j->K;
         for (int p = 0; p < panels; p++) {
@@ -351,7 +352,7 @@ static void nn_fast_accum_avx(const NnFastJob *j, int c0, int panels) {
 
 __attribute__((target("avx2,fma")))
 static void nn_fast_accum_avx2(const NnFastJob *j, int c0, int panels) {
-    __attribute__((aligned(32))) float bp[NN_FAST_G * NN_FAST_KB * NN_FAST_NR];
+    KL_ALIGN(32) float bp[NN_FAST_G * NN_FAST_KB * NN_FAST_NR];
     for (int kb = 0; kb < j->K; kb += NN_FAST_KB) {
         int kend = kb + NN_FAST_KB < j->K ? kb + NN_FAST_KB : j->K;
         for (int p = 0; p < panels; p++) {
@@ -457,8 +458,8 @@ static void nn_fast_accum_avx2(const NnFastJob *j, int c0, int panels) {
 
 __attribute__((target("avx")))
 static void nn_fast_partial_avx(const NnFastJob *j, int c0, int nc) {
-    __attribute__((aligned(32))) float bp[NN_FAST_KB * NN_FAST_NR];
-    __attribute__((aligned(32))) float tmp[NN_FAST_NR];
+    KL_ALIGN(32) float bp[NN_FAST_KB * NN_FAST_NR];
+    KL_ALIGN(32) float tmp[NN_FAST_NR];
     for (int kb = 0; kb < j->K; kb += NN_FAST_KB) {
         int kend = kb + NN_FAST_KB < j->K ? kb + NN_FAST_KB : j->K;
         for (int k = kb; k < kend; k++) {
@@ -550,8 +551,8 @@ static void nn_fast_partial_avx(const NnFastJob *j, int c0, int nc) {
 
 __attribute__((target("avx2,fma")))
 static void nn_fast_partial_avx2(const NnFastJob *j, int c0, int nc) {
-    __attribute__((aligned(32))) float bp[NN_FAST_KB * NN_FAST_NR];
-    __attribute__((aligned(32))) float tmp[NN_FAST_NR];
+    KL_ALIGN(32) float bp[NN_FAST_KB * NN_FAST_NR];
+    KL_ALIGN(32) float tmp[NN_FAST_NR];
     for (int kb = 0; kb < j->K; kb += NN_FAST_KB) {
         int kend = kb + NN_FAST_KB < j->K ? kb + NN_FAST_KB : j->K;
         for (int k = kb; k < kend; k++) {
@@ -766,7 +767,7 @@ static void nn64_accum_avx(const Nn64FastJob *j, int c0, int panels) {
     // Pack G column panels of the current K block contiguously: the original
     // row stride (N doubles) maps the lines to only a few L1 sets, and
     // processing several panels per row tile reuses each A row in L1.
-    __attribute__((aligned(32))) double bp[NN64_G * NN64_KB * NN64_NR];
+    KL_ALIGN(32) double bp[NN64_G * NN64_KB * NN64_NR];
     for (int kb = 0; kb < j->K; kb += NN64_KB) {
         int kend = kb + NN64_KB < j->K ? kb + NN64_KB : j->K;
         for (int p = 0; p < panels; p++) {
@@ -851,7 +852,7 @@ static void nn64_accum_avx(const Nn64FastJob *j, int c0, int panels) {
 
 __attribute__((target("avx2,fma")))
 static void nn64_accum_avx2(const Nn64FastJob *j, int c0, int panels) {
-    __attribute__((aligned(32))) double bp[NN64_G * NN64_KB * NN64_NR];
+    KL_ALIGN(32) double bp[NN64_G * NN64_KB * NN64_NR];
     for (int kb = 0; kb < j->K; kb += NN64_KB) {
         int kend = kb + NN64_KB < j->K ? kb + NN64_KB : j->K;
         for (int p = 0; p < panels; p++) {

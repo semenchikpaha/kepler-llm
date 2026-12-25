@@ -4,6 +4,7 @@
 // prep/decode sequence. The q/k/v projections themselves stay with the caller
 // (they are GEMVs, not attention), which also keeps the profile boundaries in
 // the same place as before the split.
+#include "kl_compat.h"
 #include "forward_gpu_internal.h"
 #include "paged_ops_internal.h"
 
@@ -106,12 +107,12 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb,
     QwGpuLayer *GL = &G->layers[il];
     const float scale = 1.0f / sqrtf((float)D);
     const int gt = h->output_gate_type;
-    static _Thread_local int skipd = -1;
+    static KL_THREAD_LOCAL int skipd = -1;
     if (skipd < 0) skipd = getenv("KLLM_SKIP_ATTN_DEC") != NULL;
     // Asynchronous uploads keep reading these host rows until the stream
     // reaches the kernels, so every token gets its own storage instead of a
     // reused loop local.
-    int pos_h[nb], mpos_h[nb][3];
+    int pos_h[BB_CAP], mpos_h[BB_CAP][3];
     for (int j = 0; j < nb; j++) {
         int p = pos0 + j;
         pos_h[j] = p;

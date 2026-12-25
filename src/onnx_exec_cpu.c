@@ -4,6 +4,7 @@
 // onnx_exec_cpu_shape.c; shared helpers in onnx_exec.c; device ops in
 // onnx_exec_gpu.c. See onnx_exec.c for the dispatcher and operator tables.
 #include "onnx_exec_internal.h"
+#include "kl_compat.h"
 #include "backend_ops.h"
 #include "gemm_f32.h"
 #include "cpu_isa.h"
@@ -3046,14 +3047,14 @@ typedef struct {
     int *perm;
     double *rc, *rs;
 } DftTables;
-static _Thread_local DftTables dft_tables;
+static KL_THREAD_LOCAL DftTables dft_tables;
 
 static void dft_ctx_free(DftCtx *c) {
     c->perm = NULL; c->rc = c->rs = NULL;
 }
 
 // 0 = not a DFT matrix; 1 = cos (real part); 2 = sin (imag part).
-__attribute__((optimize("no-tree-vectorize")))
+KL_NO_VECTORIZE
 static int dft_recognize(const double *B, DftCtx *ctx) {
     int N = ctx->N;
     if (N < 32) return 0;
@@ -4977,7 +4978,7 @@ void ox_mi_cache_free(OnnxExec *x) {
     x->mi_cache = NULL;
 }
 
-static const int16_t mi_ones_w[8] __attribute__((aligned(16))) = {
+static KL_ALIGN(16) const int16_t mi_ones_w[8] = {
     1, 1, 1, 1, 1, 1, 1, 1
 };
 
