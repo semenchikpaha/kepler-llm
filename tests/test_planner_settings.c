@@ -1,33 +1,19 @@
-#if defined(_WIN32)
-// POSIX-only integration harness (fork/exec/shell/sockets); the
-// Windows port tracks this test under docs/open-issues.md.
-#include <stdio.h>
-#include "kl_platform.h"
-int main(void) {
-    printf("SKIP test_planner_settings: POSIX integration harness\n");
-    return 0;
-}
-#else
 // test_planner_settings.c — browser settings form on `kepler planner --serve`.
 //
-// Drives planner_serve_conn over a socketpair with isolated config dirs:
-// rendering, CSRF, validation, saving chat.conf + kepler.conf, voice/text
-// presets and engine actions when no resident engine is running.
+// Drives planner_serve_conn over a local socket pair with isolated config
+// dirs: rendering, CSRF, validation, saving chat.conf + kepler.conf,
+// voice/text presets and engine actions when no resident engine is running.
 #include "../tools/planner_serve.h"
 #include "chat_config.h"
 #include "config.h"
+#include "kl_platform.h"
 #include "kl_util.h"
+#include "test_util.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 static int fails;
 static void check(int cond, const char *msg) {
@@ -51,6 +37,13 @@ static char *slurp(const char *path) {
     size_t got = fread(s, 1, (size_t)n, f);
     s[got] = 0;
     fclose(f);
+    // Normalize CRLF so text assertions match on Windows.
+    char *r = s, *w = s;
+    while (*r) {
+        if (*r == '\r' && r[1] == '\n') r++;
+        *w++ = *r++;
+    }
+    *w = 0;
     return s;
 }
 
@@ -60,29 +53,30 @@ static void put(const char *path, const char *data) {
 }
 
 static char *ps_http(const char *req, const char *csrf, int *handler_rc) {
-    int sv[2];
+    KlSocket sv[2];
     if (handler_rc) *handler_rc = -1;
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return NULL;
+    if (kl_socket_pair_local(sv, NULL, 0) != 0) return NULL;
     size_t len = strlen(req), off = 0;
     while (off < len) {
-        ssize_t w = write(sv[0], req + off, len - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) { close(sv[0]); close(sv[1]); return NULL; }
+        long w = kl_socket_write(sv[0], req + off, len - off, NULL, 0);
+        if (w <= 0) {
+            kl_socket_close(sv[0]); kl_socket_close(sv[1]);
+            return NULL;
+        }
         off += (size_t)w;
     }
     int rc = planner_serve_conn(sv[1], csrf, NULL);
     if (handler_rc) *handler_rc = rc;
-    shutdown(sv[1], SHUT_WR);
-    close(sv[1]);
+    kl_socket_shutdown_write(sv[1]);
+    kl_socket_close(sv[1]);
     KlBuf b = {0};
     char chunk[4096];
     for (;;) {
-        ssize_t n = read(sv[0], chunk, sizeof chunk);
-        if (n < 0) { if (errno == EINTR) continue; break; }
-        if (n == 0) break;
+        long n = kl_socket_read(sv[0], chunk, sizeof chunk, NULL, 0);
+        if (n <= 0) break;
         if (kl_buf_add(&b, chunk, (size_t)n) != 0) break;
     }
-    close(sv[0]);
+    kl_socket_close(sv[0]);
     if (!b.p) b.p = strdup("");
     return b.p;
 }
@@ -126,18 +120,22 @@ static char *get_req(const char *path) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    char dir[] = "/tmp/kepler-settings-XXXXXX";
-    if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
-    char oldcwd[PATH_MAX];
-    if (!getcwd(oldcwd, sizeof oldcwd)) oldcwd[0] = 0;
-    if (chdir(dir) != 0) { perror("chdir"); return 1; }
+    char *dir = test_mkdtemp("kepler-settings");
+    if (!dir) { perror("temp dir"); return 1; }
     char cfgdir[PATH_MAX], models[PATH_MAX], user[PATH_MAX], kconf[PATH_MAX];
+    char sysconf[PATH_MAX];
     snprintf(cfgdir, sizeof cfgdir, "%s/cfg", dir);
     snprintf(models, sizeof models, "%s/models", dir);
     snprintf(user, sizeof user, "%s/chat.conf", cfgdir);
     snprintf(kconf, sizeof kconf, "%s/kepler.conf", dir);
-    mkdir(cfgdir, 0755);
-    mkdir(models, 0755);
+    snprintf(sysconf, sizeof sysconf, "%s/nonexistent-chat-sys.conf", dir);
+    char direrr[128] = "";
+    if (kl_dir_create_p(cfgdir, 0755, direrr, sizeof direrr) != 0 ||
+        kl_dir_create_p(models, 0755, direrr, sizeof direrr) != 0) {
+        fprintf(stderr, "planner settings: %s\n", direrr);
+        test_rmtree(dir); free(dir);
+        return 1;
+    }
     char m1[PATH_MAX], m2[PATH_MAX];
     snprintf(m1, sizeof m1, "%s/Qwen3.5-2B-Q4_0-clean.gguf", models);
     snprintf(m2, sizeof m2, "%s/Tiny-0.8B-Q4_K_M.gguf", models);
@@ -156,15 +154,21 @@ int main(void) {
 
     char *old_home = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
     char *old_xdg = getenv("XDG_CONFIG_HOME") ? strdup(getenv("XDG_CONFIG_HOME")) : NULL;
+    char *old_profile = getenv("USERPROFILE") ? strdup(getenv("USERPROFILE")) : NULL;
+    char *old_appdata = getenv("APPDATA") ? strdup(getenv("APPDATA")) : NULL;
+    char *old_local = getenv("LOCALAPPDATA") ? strdup(getenv("LOCALAPPDATA")) : NULL;
     char *old_cfg = getenv("KEPLER_CONFIG") ? strdup(getenv("KEPLER_CONFIG")) : NULL;
     char *old_chatcfg = getenv("KLLM_CHAT_CONFIG") ? strdup(getenv("KLLM_CHAT_CONFIG")) : NULL;
     char *old_ep = getenv("KEPLER_ENGINE_PORT") ? strdup(getenv("KEPLER_ENGINE_PORT")) : NULL;
     char *old_sys = getenv("KLLM_CHAT_SYS_CONFIG") ? strdup(getenv("KLLM_CHAT_SYS_CONFIG")) : NULL;
     kl_env_set("HOME", dir);
+    kl_env_set("USERPROFILE", dir);
+    kl_env_set("APPDATA", cfgdir);
+    kl_env_set("LOCALAPPDATA", dir);
     kl_env_set("XDG_CONFIG_HOME", cfgdir);
     kl_env_set("KEPLER_CONFIG", kconf);
     kl_env_set("KLLM_CHAT_CONFIG", user);
-    kl_env_set("KLLM_CHAT_SYS_CONFIG", "/nonexistent/kepler-chat-sys.conf");
+    kl_env_set("KLLM_CHAT_SYS_CONFIG", sysconf);
     kl_env_set("KEPLER_ENGINE_PORT", NULL);
 
     const char *csrf = "0123456789abcdef0123456789abcdef";
@@ -202,7 +206,7 @@ int main(void) {
         char *req = post_req("/settings/save", body);
         char *resp = ps_http(req, csrf, &rc);
         free(req); free(body);
-        check(has(resp, "403 Forbidden") && access(user, F_OK) != 0,
+        check(has(resp, "403 Forbidden") && !kl_file_exists(user),
               "settings: POST without CSRF is forbidden");
         free(resp);
     }
@@ -215,7 +219,7 @@ int main(void) {
         char *resp = ps_http(req, csrf, &rc);
         free(req); kl_buf_free(&body);
         check(has(resp, "303 See Other") && has(resp, "level=error") &&
-              access(user, F_OK) != 0,
+              !kl_file_exists(user),
               "settings: invalid number is rejected without saving");
         free(resp);
     }
@@ -228,7 +232,7 @@ int main(void) {
         char *resp = ps_http(req, csrf, &rc);
         free(req); kl_buf_free(&body);
         check(has(resp, "303 See Other") && has(resp, "level=error") &&
-              access(user, F_OK) != 0,
+              !kl_file_exists(user),
               "settings: unknown model is rejected");
         free(resp);
     }
@@ -342,16 +346,16 @@ int main(void) {
 
     if (old_home) { kl_env_set("HOME", old_home); free(old_home); } else kl_env_set("HOME", NULL);
     if (old_xdg) { kl_env_set("XDG_CONFIG_HOME", old_xdg); free(old_xdg); } else kl_env_set("XDG_CONFIG_HOME", NULL);
+    if (old_profile) { kl_env_set("USERPROFILE", old_profile); free(old_profile); } else kl_env_set("USERPROFILE", NULL);
+    if (old_appdata) { kl_env_set("APPDATA", old_appdata); free(old_appdata); } else kl_env_set("APPDATA", NULL);
+    if (old_local) { kl_env_set("LOCALAPPDATA", old_local); free(old_local); } else kl_env_set("LOCALAPPDATA", NULL);
     if (old_cfg) { kl_env_set("KEPLER_CONFIG", old_cfg); free(old_cfg); } else kl_env_set("KEPLER_CONFIG", NULL);
     if (old_chatcfg) { kl_env_set("KLLM_CHAT_CONFIG", old_chatcfg); free(old_chatcfg); } else kl_env_set("KLLM_CHAT_CONFIG", NULL);
     if (old_ep) { kl_env_set("KEPLER_ENGINE_PORT", old_ep); free(old_ep); } else kl_env_set("KEPLER_ENGINE_PORT", NULL);
     if (old_sys) { kl_env_set("KLLM_CHAT_SYS_CONFIG", old_sys); free(old_sys); } else kl_env_set("KLLM_CHAT_SYS_CONFIG", NULL);
-    if (oldcwd[0]) { if (chdir(oldcwd) != 0) {} }
-    char cmd[PATH_MAX + 32];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
-    if (system(cmd) != 0) {}
+    test_rmtree(dir);
+    free(dir);
     printf("\nplanner settings: %s (%d failures)\n",
            fails ? "FAILED" : "all checks passed", fails);
     return fails ? 1 : 0;
 }
-#endif
