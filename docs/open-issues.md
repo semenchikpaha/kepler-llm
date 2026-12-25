@@ -157,15 +157,17 @@
   каталоги `sessions`, `runs`, `engine.json`, память/очередь/расписание
   агента, кэш web/prefix/slots и голосовые пакеты — из
   `%LOCALAPPDATA%\kepler` (с подкаталогами `cache`, `state`). На Windows
-  работают буфер обмена и управление окнами через Win32: `active_window`
-  (`GetForegroundWindow`, класс/заголовок/геометрия, `source: win32`),
-  `window list/focus/close` (`EnumWindows`, `SetForegroundWindow`,
-  `PostMessage(WM_CLOSE)`); `window next/prev` и остальные desktop-инструменты
-  (открытие URL, уведомления, громкость, медиа, яркость, скриншоты, ввод с
-  клавиатуры) возвращают явную ошибку. Голосовой ввод без Windows-бэкенда
-  тоже возвращает ошибку, а не падает; `run_command` под Windows запускает
+  работают буфер обмена, управление окнами и ввод через Win32:
+  `active_window` (`GetForegroundWindow`, класс/заголовок/геометрия,
+  `source: win32`), `window list/focus/close` (`EnumWindows`,
+  `SetForegroundWindow`, `PostMessage(WM_CLOSE)`), `open` (`ShellExecuteW`),
+  `type_text` и `press_key` (`SendInput`, Unicode и именованные клавиши).
+  `window next/prev`, уведомления, громкость, медиа, яркость, скриншоты и
+  мышь возвращают явную ошибку. Голосовой ввод без Windows-бэкенда тоже
+  возвращает ошибку, а не падает; `run_command` под Windows запускает
   `cmd.exe /c`, а `tests/test_agent_portable` проверяет это, обмен текстом
-  через буфер обмена, Win32-окна и явные ошибки остальных инструментов.
+  через буфер обмена, Win32-окна, ошибки `open`/`press_key` и явные ошибки
+  остальных инструментов.
 
   Что нужно:
 
