@@ -90,14 +90,29 @@ int main(void) {
     out = NULL;
 
     rc = agent_tool_run("active_window", "{}", &out);
-    check(rc == -1 && has(out, "not supported on Windows"),
-          "active_window: explains window detection is unsupported on Windows");
+    check((rc == 0 && has(out, "source: win32")) ||
+          (rc == -1 && has(out, "no foreground window")),
+          "active_window: reports the foreground window via Win32");
     free(out);
     out = NULL;
 
     rc = agent_tool_run("window", "{\"action\":\"list\"}", &out);
+    check(rc == 0 && (has(out, "No windows are open.") || has(out, "- ")),
+          "window: lists top-level windows via Win32");
+    free(out);
+    out = NULL;
+
+    rc = agent_tool_run("window",
+                        "{\"action\":\"focus\",\"match\":\"kepler-no-such-window-xyz\"}",
+                        &out);
+    check(rc == -1 && has(out, "no window matching"),
+          "window: focus reports a concrete missing-window error");
+    free(out);
+    out = NULL;
+
+    rc = agent_tool_run("window", "{\"action\":\"next\"}", &out);
     check(rc == -1 && has(out, "not supported on Windows"),
-          "window: explains window management is unsupported on Windows");
+          "window: next explains it is unsupported on Windows");
     free(out);
     out = NULL;
 

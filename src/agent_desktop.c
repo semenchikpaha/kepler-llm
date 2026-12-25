@@ -15,6 +15,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -119,6 +120,22 @@ static void trim_tail(char *s) {
         s[--n] = 0;
 }
 
+#if defined(_WIN32)
+// Convert a UTF-16 Win32 string to UTF-8, truncating on a char boundary.
+static void win_w2u(const wchar_t *w, char *out, size_t cap) {
+    if (!out || !cap) return;
+    out[0] = 0;
+    if (!w || !*w) return;
+    int need = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) return;
+    char *tmp = malloc((size_t)need);
+    if (!tmp) return;
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, tmp, need, NULL, NULL) == need)
+        snprintf(out, cap, "%s", tmp);
+    free(tmp);
+}
+#endif
+
 // ---- active window ---------------------------------------------------------
 
 typedef struct {
@@ -130,6 +147,7 @@ typedef struct {
     int have_geom;
 } ActiveWin;
 
+#if !defined(_WIN32)
 // Extract the first JSON value for a top-level key: string or [x, y].
 static int json_val_start(const char *json, const char *key, const char **out) {
     char pat[64];
@@ -277,26 +295,54 @@ static int active_x11(ActiveWin *w) {
     free(id);
     return w->title[0] || w->app[0] || w->id[0];
 }
+#endif
+
+#if defined(_WIN32)
+// Win32 foreground window: title/class from the window itself, geometry from
+// GetWindowRect, and the HWND in hex as the stable id used by window actions.
+static int active_win32(ActiveWin *w) {
+    HWND h = GetForegroundWindow();
+    if (!h) return 0;
+    wchar_t wt[512] = L"", wc[256] = L"";
+    if (GetWindowTextW(h, wt, 512) > 0) win_w2u(wt, w->title, sizeof w->title);
+    if (GetClassNameW(h, wc, 256) > 0) win_w2u(wc, w->app, sizeof w->app);
+    snprintf(w->id, sizeof w->id, "%llx",
+             (unsigned long long)(uintptr_t)h);
+    snprintf(w->wm, sizeof w->wm, "win32");
+    RECT rc;
+    if (GetWindowRect(h, &rc)) {
+        w->x = rc.left; w->y = rc.top;
+        w->w = rc.right - rc.left; w->h = rc.bottom - rc.top;
+        w->have_geom = 1;
+    }
+    return w->title[0] || w->app[0] || w->id[0];
+}
+#endif
 
 static int active_info(ActiveWin *w) {
     memset(w, 0, sizeof *w);
+#if defined(_WIN32)
+    return active_win32(w);
+#else
     if (active_hyprland(w)) return 1;
     if (active_x11(w)) return 1;
     return 0;
+#endif
 }
 
 int agent_desktop_active_window(char **out) {
     if (!out) return -1;
     *out = NULL;
-#if defined(_WIN32)
-    *out = strdup("ERROR: active window detection is not supported on Windows yet.");
-    return -1;
-#endif
     ActiveWin w;
     if (!active_info(&w)) {
+#if defined(_WIN32)
+        *out = strdup("ERROR: no foreground window (is an interactive desktop "
+                      "session running?)");
+#else
         *out = strdup("ERROR: cannot detect the active window on this desktop. "
                       "Install xdotool (X11), hyprctl (Hyprland) or capture the "
                       "full desktop instead.");
+#endif
         return -1;
     }
     DBuf b = {0};
@@ -973,6 +1019,40 @@ static void win_push(WinEntry **arr, int *count, int *cap, const WinEntry *e) {
     (*arr)[(*count)++] = *e;
 }
 
+#if defined(_WIN32)
+typedef struct {
+    WinEntry *ws;
+    int n, cap;
+} WinEnum;
+
+static BOOL CALLBACK win32_enum_proc(HWND h, LPARAM lp) {
+    WinEnum *e = (WinEnum *)lp;
+    if (e->n >= 200) return FALSE;
+    if (!IsWindowVisible(h)) return TRUE;
+    if (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+    wchar_t wt[512] = L"", wc[256] = L"";
+    int tl = GetWindowTextW(h, wt, 512);
+    int cl = GetClassNameW(h, wc, 256);
+    if (tl <= 0 && cl <= 0) return TRUE;
+    WinEntry w;
+    memset(&w, 0, sizeof w);
+    snprintf(w.addr, sizeof w.addr, "%llx",
+             (unsigned long long)(uintptr_t)h);
+    if (tl > 0) win_w2u(wt, w.title, sizeof w.title);
+    if (cl > 0) win_w2u(wc, w.cls, sizeof w.cls);
+    if (!w.title[0] && !w.cls[0]) return TRUE;
+    win_push(&e->ws, &e->n, &e->cap, &w);
+    return TRUE;
+}
+
+static int win32_windows(WinEntry **out, int *count) {
+    WinEnum e = { NULL, 0, 0 };
+    EnumWindows(win32_enum_proc, (LPARAM)&e);
+    *out = e.ws;
+    *count = e.n;
+    return 0;
+}
+#else
 static int hypr_windows(WinEntry **out, int *count) {
     *out = NULL;
     *count = 0;
@@ -1079,6 +1159,7 @@ static int x11_windows(WinEntry **out, int *count) {
     free(ids);
     return 0;
 }
+#endif
 
 static WinEntry *win_find(WinEntry *ws, int n, const char *match) {
     for (int i = 0; i < n; i++)
@@ -1156,8 +1237,66 @@ int agent_desktop_window(const char *action, const char *match,
         return -1;
     }
 #if defined(_WIN32)
-    if (err) *err = strdup("window management is not supported on Windows yet");
-    return -1;
+    if (!strcmp(action, "next") || !strcmp(action, "prev")) {
+        if (err) *err = strdup("window next/prev is not supported on Windows; "
+                               "use focus with a title match");
+        return -1;
+    }
+    if (!strcmp(action, "list")) {
+        WinEntry *ws = NULL;
+        int n = 0;
+        win32_windows(&ws, &n);
+        if (out) *out = win_list_text(ws, n, "win32");
+        free(ws);
+        return 0;
+    }
+    if (!strcmp(action, "close") && !*match) {
+        HWND h = GetForegroundWindow();
+        if (!h) {
+            if (err) *err = strdup("no active window to close");
+            return -1;
+        }
+        if (!PostMessageW(h, WM_CLOSE, 0, 0)) {
+            if (err) *err = strdup("could not close the active window");
+            return -1;
+        }
+        if (out) *out = strdup("Closed the active window.");
+        return 0;
+    }
+    WinEntry *ws = NULL;
+    int n = 0;
+    win32_windows(&ws, &n);
+    WinEntry *w = win_find(ws, n, match);
+    if (!w) {
+        if (err) *err = kl_asprintf("no window matching \"%s\"", match);
+        free(ws);
+        return -1;
+    }
+    char name[384];
+    win_name(w, name, sizeof name);
+    unsigned long long hv = 0;
+    if (sscanf(w->addr, "%llx", &hv) != 1) hv = 0;
+    free(ws);
+    HWND h = (HWND)(uintptr_t)hv;
+    if (!h || !IsWindow(h)) {
+        if (err) *err = kl_asprintf("window \"%s\" is gone", name);
+        return -1;
+    }
+    int is_focus = !strcmp(action, "focus");
+    if (is_focus) {
+        if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+        else ShowWindow(h, SW_SHOW);
+        if (!SetForegroundWindow(h)) {
+            if (err) *err = kl_asprintf("could not focus \"%s\"", name);
+            return -1;
+        }
+    } else if (!PostMessageW(h, WM_CLOSE, 0, 0)) {
+        if (err) *err = kl_asprintf("could not close \"%s\"", name);
+        return -1;
+    }
+    if (out)
+        *out = kl_asprintf("%s %s.", is_focus ? "Focused" : "Closed", name);
+    return 0;
 #endif
     int hypr = has_wayland() && have_exe("hyprctl");
     const char *disp = getenv("DISPLAY");
