@@ -111,9 +111,10 @@
   `kl_process_start_id`/`kl_process_rss_mb`, `kl_socket_*`); POSIX-only
   интеграционные обвязки (`fork/exec`/shell/raw sockets/dup2: `test_chatd`,
   `test_agent_tools`, `test_mcp`, `test_engine_*`, `test_audio`,
-  `test_memory_cli`, `test_voice_*` — 18 файлов) под `_WIN32` собираются
-  как явный `SKIP`; `test_platform` оставляет платформенные ветки под
-  `#if`-ограничениями. `make mingw-check` (джоба `windows-mingw` в CI)
+  `test_memory_cli`, `test_voice_*` — 17 файлов) под `_WIN32` собираются
+  как явный `SKIP`; `test_debug_cli` уже работает под Windows через
+  `kl_process_run_capture`. `test_platform` оставляет платформенные ветки
+  под `#if`-ограничениями. `make mingw-check` (джоба `windows-mingw` в CI)
   проверяет `-fsyntax-only -Werror` всех `src/`, `tools/` и
   `tests/test_*.c` через MinGW-w64; `make mingw-build` тем же компилятором
   собирает и линкует `build/mingw/{kepler,chat,serve,engine,engine_worker}.exe`,
@@ -197,10 +198,10 @@
      обновления. Пока готового архива нет, Windows-сборка собирается из
      исходников в CI.
   2. POSIX-only интеграционные тесты (`test_audio`, `test_schedule_cli`,
-     `test_agent_tools` и др. — 18 файлов) под Windows печатают `SKIP`;
+     `test_agent_tools` и др. — 17 файлов) под Windows печатают `SKIP`;
      нужны Windows-версии обвязок (shell/dup2/fork-подобные сценарии,
      локальные сокеты, `update_install`) или перенос проверок в портируемые
-     тесты вроде `test_agent_portable`.
+     тесты вроде `test_agent_portable`; `test_debug_cli` уже перенесён.
   3. После зелёного CPU-пути — `kepler pull`/`kepler use`, шрифты/PDF и
      остальные Linux-only мелочи, `kepler chat` в Windows Terminal.
      CUDA-путь через `nvcuda.dll` можно проверять только на машине с
