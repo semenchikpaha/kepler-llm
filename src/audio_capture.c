@@ -11,10 +11,33 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <mmsystem.h>
+#endif
+
 struct AudioCapture {
     long pid;
     KlPipe fd;
     int rate;
+#if defined(_WIN32)
+    int native;              // 1: WinMM waveIn, 0: child-process backend (AUDIO_OUT-like)
+    HWAVEIN hwi;
+    HANDLE ev;
+    WAVEHDR hdr[2];
+    short *buf[2];
+    int cap_samples;
+    int prepared[2];
+    int queued[2];
+    unsigned long long seq[2];
+    unsigned long long next_seq;
+    short *q;
+    size_t q_len;
+    size_t q_cap;
+#endif
 };
 
 static char g_err[256];
@@ -65,16 +88,11 @@ static int resolve_default_sink(char *out, size_t cap) {
 }
 #endif
 
+#if !defined(_WIN32)
 // Choose the capture argv in the parent: no helper code runs after fork, the
 // platform seam only sets up the stdout pipe and execs the backend.
 static int choose_capture(int rate, const char **av, char *rbuf, size_t rcap,
                           char *dev, size_t dcap, char *mon, size_t mcap) {
-#if defined(_WIN32)
-    (void)rate; (void)av; (void)rbuf; (void)rcap; (void)dev; (void)dcap;
-    (void)mon; (void)mcap;
-    set_err("audio capture is not available on Windows");
-    return -1;
-#else
     const char *src0 = getenv("KEPLER_AUDIO_SRC");
     int have_arec = have_exe("arecord");
     int have_parec = have_exe("parec");
@@ -161,9 +179,125 @@ static int choose_capture(int rate, const char **av, char *rbuf, size_t rcap,
         return -1;
     }
     return 0;
+}
 #endif
+
+#if defined(_WIN32)
+static int wave_append(AudioCapture *cap, const short *pcm, int n) {
+    if (n <= 0) return 0;
+    if (cap->q_len + (size_t)n > cap->q_cap) {
+        size_t want = cap->q_cap ? cap->q_cap : (size_t)cap->cap_samples * 4;
+        while (want < cap->q_len + (size_t)n) want *= 2;
+        short *nq = realloc(cap->q, want * sizeof(short));
+        if (!nq) {
+            set_err("out of memory");
+            return -1;
+        }
+        cap->q = nq;
+        cap->q_cap = want;
+    }
+    memcpy(cap->q + cap->q_len, pcm, (size_t)n * sizeof(short));
+    cap->q_len += (size_t)n;
+    return 0;
 }
 
+// Collect completed waveIn buffers into the sample queue and requeue them.
+static int wave_collect(AudioCapture *cap) {
+    for (;;) {
+        int pick = -1;
+        for (int i = 0; i < 2; i++) {
+            if (!cap->queued[i]) continue;
+            if (!(cap->hdr[i].dwFlags & WHDR_DONE)) continue;
+            if (pick < 0 || cap->seq[i] < cap->seq[pick]) pick = i;
+        }
+        if (pick < 0) break;
+        cap->queued[pick] = 0;
+        DWORD bytes = cap->hdr[pick].dwBytesRecorded;
+        int n = (int)(bytes / sizeof(short));
+        if (n > cap->cap_samples) n = cap->cap_samples;
+        if (n > 0 && wave_append(cap, cap->buf[pick], n) != 0) return -1;
+        cap->hdr[pick].dwBytesRecorded = 0;
+        cap->hdr[pick].dwBufferLength = (DWORD)(cap->cap_samples * sizeof(short));
+        cap->hdr[pick].dwFlags &= ~WHDR_DONE;
+        cap->seq[pick] = cap->next_seq++;
+        if (waveInAddBuffer(cap->hwi, &cap->hdr[pick], sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            set_err("could not requeue a Windows capture buffer");
+            return -1;
+        }
+        cap->queued[pick] = 1;
+    }
+    return 0;
+}
+
+static AudioCapture *open_native_capture(int rate) {
+    AudioCapture *cap = calloc(1, sizeof *cap);
+    if (!cap) {
+        set_err("out of memory");
+        return NULL;
+    }
+    cap->native = 1;
+    cap->rate = rate;
+    cap->fd = KL_PIPE_INVALID;
+    cap->cap_samples = rate / 10;
+    if (cap->cap_samples < 160) cap->cap_samples = 160;
+    cap->ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!cap->ev) {
+        set_err("could not create Windows capture event");
+        free(cap);
+        return NULL;
+    }
+    WAVEFORMATEX wfx;
+    memset(&wfx, 0, sizeof wfx);
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = 1;
+    wfx.nSamplesPerSec = (DWORD)rate;
+    wfx.nAvgBytesPerSec = (DWORD)rate * 2u;
+    wfx.nBlockAlign = 2;
+    wfx.wBitsPerSample = 16;
+    MMRESULT mr = waveInOpen(&cap->hwi, WAVE_MAPPER, &wfx,
+                             (DWORD_PTR)cap->ev, 0, CALLBACK_EVENT);
+    if (mr != MMSYSERR_NOERROR) {
+        CloseHandle(cap->ev);
+        free(cap);
+        set_err("could not open the Windows audio input (waveInOpen error %u)", (unsigned)mr);
+        return NULL;
+    }
+    int ok = 0;
+    for (int i = 0; i < 2; i++) {
+        cap->buf[i] = calloc((size_t)cap->cap_samples, sizeof(short));
+        if (!cap->buf[i]) break;
+        memset(&cap->hdr[i], 0, sizeof cap->hdr[i]);
+        cap->hdr[i].lpData = (LPSTR)cap->buf[i];
+        cap->hdr[i].dwBufferLength = (DWORD)(cap->cap_samples * sizeof(short));
+        if (waveInPrepareHeader(cap->hwi, &cap->hdr[i], sizeof cap->hdr[i]) !=
+            MMSYSERR_NOERROR)
+            break;
+        cap->prepared[i] = 1;
+        cap->seq[i] = cap->next_seq++;
+        if (waveInAddBuffer(cap->hwi, &cap->hdr[i], sizeof cap->hdr[i]) !=
+            MMSYSERR_NOERROR)
+            break;
+        cap->queued[i] = 1;
+        if (i == 1) ok = 1;
+    }
+    if (!ok || waveInStart(cap->hwi) != MMSYSERR_NOERROR) {
+        if (ok) waveInStop(cap->hwi);
+        waveInReset(cap->hwi);
+        for (int i = 0; i < 2; i++) {
+            if (cap->prepared[i])
+                waveInUnprepareHeader(cap->hwi, &cap->hdr[i], sizeof cap->hdr[i]);
+            free(cap->buf[i]);
+        }
+        waveInClose(cap->hwi);
+        CloseHandle(cap->ev);
+        free(cap);
+        set_err("could not start Windows audio input capture");
+        return NULL;
+    }
+    g_err[0] = 0;
+    return cap;
+}
+#else
 static long spawn_capture(int rate, KlPipe *out_fd) {
     // Resolve the loopback target before spawning: the child must only exec.
     char rbuf[32], dev[512], mon[64];
@@ -185,9 +319,13 @@ static long spawn_capture(int rate, KlPipe *out_fd) {
     *out_fd = child.out;
     return child.pid;
 }
+#endif
 
 AudioCapture *audio_capture_open(int rate) {
     if (rate <= 0) rate = 16000;
+#if defined(_WIN32)
+    return open_native_capture(rate);
+#else
     KlPipe fd = KL_PIPE_INVALID;
     long pid = spawn_capture(rate, &fd);
     if (pid <= 0) return NULL;
@@ -202,10 +340,29 @@ AudioCapture *audio_capture_open(int rate) {
     cap->fd = fd;
     cap->rate = rate;
     return cap;
+#endif
 }
 
 void audio_capture_close(AudioCapture *cap) {
     if (!cap) return;
+#if defined(_WIN32)
+    if (cap->native) {
+        if (cap->hwi) {
+            waveInStop(cap->hwi);
+            waveInReset(cap->hwi);
+            for (int i = 0; i < 2; i++) {
+                if (cap->prepared[i])
+                    waveInUnprepareHeader(cap->hwi, &cap->hdr[i], sizeof cap->hdr[i]);
+                free(cap->buf[i]);
+            }
+            waveInClose(cap->hwi);
+        }
+        if (cap->ev) CloseHandle(cap->ev);
+        free(cap->q);
+        free(cap);
+        return;
+    }
+#endif
     if (cap->fd != KL_PIPE_INVALID) {
         kl_pipe_close(cap->fd);
         cap->fd = KL_PIPE_INVALID;
@@ -224,8 +381,43 @@ void audio_capture_close(AudioCapture *cap) {
     free(cap);
 }
 
-int audio_capture_read(AudioCapture *cap, short *buf, int frames, int timeout_ms) {
-    if (!cap || cap->fd == KL_PIPE_INVALID || frames <= 0) return -1;
+#if defined(_WIN32)
+static int native_capture_read(AudioCapture *cap, short *buf, int frames,
+                               int timeout_ms) {
+    size_t want = (size_t)frames;
+    size_t got = 0;
+    long long deadline = kl_mono_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+    for (;;) {
+        if (got < want && cap->q_len > 0) {
+            size_t take = want - got;
+            if (take > cap->q_len) take = cap->q_len;
+            memcpy(buf + got, cap->q, take * sizeof(short));
+            got += take;
+            cap->q_len -= take;
+            if (cap->q_len)
+                memmove(cap->q, cap->q + take, cap->q_len * sizeof(short));
+        }
+        if (wave_collect(cap) != 0) return got ? (int)got : -1;
+        if (got >= want) break;
+        if (cap->q_len > 0) continue;
+        DWORD wait = 0;
+        if (timeout_ms > 0) {
+            long long left = deadline - kl_mono_ms();
+            if (left <= 0) break;
+            if (left > 1000) left = 1000;
+            wait = (DWORD)left;
+        }
+        DWORD wr = WaitForSingleObject(cap->ev, wait);
+        if (wr == WAIT_FAILED) return got ? (int)got : -1;
+        if (wave_collect(cap) != 0) return got ? (int)got : -1;
+        if (cap->q_len == 0 && timeout_ms <= 0) break;
+    }
+    return (int)got;
+}
+#else
+static int pipe_capture_read(AudioCapture *cap, short *buf, int frames,
+                             int timeout_ms) {
+    if (cap->fd == KL_PIPE_INVALID) return -1;
     size_t want = (size_t)frames * sizeof(short);
     size_t got = 0;
     long long deadline = kl_mono_ms() + (timeout_ms > 0 ? timeout_ms : 0);
@@ -246,6 +438,19 @@ int audio_capture_read(AudioCapture *cap, short *buf, int frames, int timeout_ms
         got += (size_t)r;
     }
     return (int)(got / sizeof(short));
+}
+#endif
+
+int audio_capture_read(AudioCapture *cap, short *buf, int frames, int timeout_ms) {
+    if (!cap || !buf || frames <= 0) return -1;
+#if defined(_WIN32)
+    if (cap->native) return native_capture_read(cap, buf, frames, timeout_ms);
+#endif
+#if defined(_WIN32)
+    return -1;
+#else
+    return pipe_capture_read(cap, buf, frames, timeout_ms);
+#endif
 }
 
 static double block_rms(const short *pcm, int n) {
