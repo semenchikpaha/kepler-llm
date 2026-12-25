@@ -117,13 +117,17 @@
   собирает и линкует `build/mingw/{kepler,chat,serve,engine_worker}.exe`,
   а `make mingw-test-build` — объединённый `build/mingw/tests/testsuite.exe`.
   В CI джоба `windows-mingw` после кросс-сборки ставит Wine/Xvfb и
-  прогоняет smoke из 59 переносимых тестов (ядра, форматы, конфиги,
-  пайплайны, чат/сессии, сэмплер, TTS/VAD и платформенный шов);
-  `test_platform` проходит полностью — process-тесты используют
-  self-helper вместо `/bin/sh`, а путь локального сокета (AF_UNIX) под
-  Wine помечается `SKIP`. Остаются Linux-only инструменты:
-  рабочий стол, голосовой ввод и системные уведомления без Windows-бэкенда
-  возвращают ошибку, а не падают.
+  запускает весь fast-набор через
+  `python3 tests/run_tests.py fast --wine /usr/lib/wine/wine64 --keep-going`
+  (78 проверок; `test_kepler_cpp` помечен `skip_windows` в
+  `tests/suites.json`, потому что C++-обёртка не входит в MinGW
+  `testsuite.exe`). `test_platform` проходит полностью — process-тесты
+  используют self-helper вместо `/bin/sh`, а путь локального сокета
+  (AF_UNIX) под Wine помечается `SKIP`. В `test_update_check` под Windows
+  остаются чистые проверки версий/парсинга, а async/install-ветки,
+  требующие POSIX `sh` и shell-заглушек, печатают `SKIP`. Остаются
+  Linux-only инструменты: рабочий стол, голосовой ввод и системные
+  уведомления без Windows-бэкенда возвращают ошибку, а не падают.
 
   Что нужно:
 
@@ -131,13 +135,14 @@
      основных `.exe`). Для MSVC отдельно нужен слой совместимости под
      `__attribute__((target))`, интринсики, `__asm__` и `typeof` в
      CPU/GPU-ядрах.
-  2. Расширить Wine-smoke на остальные переносимые fast-тесты и прогнать
-     end-to-end сценарий `kepler doctor` → CPU-инференс →
-     `kepler serve`/`chat`; при необходимости вернуть Windows-реализации
-     POSIX-only обвязок (AF_UNIX-локальные сокеты и т. п.) вместо `SKIP`.
-  3. Добавить в CI полный прогон Windows-fast-набора и smoke-теста
-     продуктивных `.exe` под Wine (сейчас `windows-mingw` запускает 59
-     тестовых бинарников и ещё не запускает `kepler.exe`).
+  2. Прогнать end-to-end сценарий `kepler doctor` → CPU-инференс →
+     `kepler serve`/`chat` под Wine; при необходимости вернуть
+     Windows-реализации POSIX-only обвязок (AF_UNIX-локальные сокеты и
+     т. п.) вместо `SKIP`, а также shell-обвязку `update_install`
+     (сейчас её проверки под Windows пропускаются).
+  3. Добавить в CI smoke-тест продуктивных `.exe` под Wine (fast-набор
+     уже идёт через `run_tests.py --wine`, но `kepler.exe` ещё не
+     запускается).
   4. Явно отключить или адаптировать Linux-only инструменты (рабочий стол,
      `/proc`, сигналы, termios/raw TTY, голосовые устройства), чтобы
      неподдерживаемая функция давала понятную ошибку, а не падала.
