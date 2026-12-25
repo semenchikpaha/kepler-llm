@@ -11,11 +11,16 @@ import argparse
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tiny_model import write_tiny_qwen35
 
 
 def norm_path(path):
@@ -31,6 +36,12 @@ def main():
                     help="directory containing the cross-built .exe files")
     ap.add_argument("--timeout", type=int, default=60,
                     help="timeout per executable invocation in seconds")
+    ap.add_argument("--serve-bind", default="127.0.0.1",
+                    help="bind address passed to serve.exe (default: 127.0.0.1)")
+    ap.add_argument("--serve-connect", default=None,
+                    help="address used to query serve.exe (default: loopback "
+                         "unless --serve-bind is 0.0.0.0; useful for a "
+                         "containerized Wine where loopback is not shared)")
     args = ap.parse_args()
 
     failures = 0
@@ -41,17 +52,21 @@ def main():
         if not ok:
             failures += 1
 
-    def run_exe(name, exe_args, env_extra=None):
-        exe = os.path.join(args.build_dir, name + ".exe")
-        if not os.path.isfile(os.path.join(ROOT, exe)):
-            return 127, f"missing {exe}"
-        cmd = ([args.wine] if args.wine else []) + [exe] + list(exe_args)
+    def make_env(env_extra=None):
         env = os.environ.copy()
         if args.wine:
             env.setdefault("WINEDEBUG", "-all")
             env.setdefault("WINEDLLOVERRIDES", "mscoree,mshtml=")
         if env_extra:
             env.update(env_extra)
+        return env
+
+    def run_exe(name, exe_args, env_extra=None):
+        exe = os.path.join(args.build_dir, name + ".exe")
+        if not os.path.isfile(os.path.join(ROOT, exe)):
+            return 127, f"missing {exe}"
+        cmd = ([args.wine] if args.wine else []) + [exe] + list(exe_args)
+        env = make_env(env_extra)
         try:
             proc = subprocess.run(
                 cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE,
@@ -196,6 +211,156 @@ def main():
         check(rc == 0 and "planner: " in out and
               "<!DOCTYPE html>" in html and "2026" in html,
               "kepler planner writes an HTML dashboard")
+
+        space_conf = os.path.join(tmp, "space dir", "my conf.conf")
+        rc, out = run_exe("kepler", ["config", "init"],
+                          {"KEPLER_CONFIG": rel + "/space dir/my conf.conf"})
+        check(rc == 0 and os.path.isfile(space_conf) and "wrote " in out,
+              "kepler config init handles spaces in paths")
+
+        models_dir = os.path.join(tmp, "models")
+        tiny_host = os.path.join(models_dir, "tiny-qwen35.gguf")
+        rel_tiny = rel + "/models/tiny-qwen35.gguf"
+        write_tiny_qwen35(tiny_host)
+
+        rc, out = run_exe("kepler", ["doctor", rel_tiny])
+        check(rc == 0 and "qwen35" in out and "model:" in out and
+              "CPU" in out,
+              "kepler doctor reads the synthetic model on CPU")
+
+        models_env = {"KEPLER_CONFIG": rel + "/models.conf"}
+        run_exe("kepler", ["config", "init"], models_env)
+        rc_set, out_set = run_exe(
+            "kepler", ["config", "set", "model.dir", rel + "/models"],
+            models_env)
+        rc, out = run_exe("kepler", ["models", "--json"], models_env)
+        models = None
+        if rc == 0:
+            try:
+                models = json.loads(out.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                models = None
+        listed = []
+        if isinstance(models, dict) and isinstance(models.get("models"), list):
+            listed = [m for m in models["models"] if isinstance(m, dict)]
+        hit = [m for m in listed if m.get("name") == "tiny-qwen35"]
+        check(rc == 0 and rc_set == 0 and len(hit) == 1 and
+              hit[0].get("arch") == "qwen35" and
+              hit[0].get("supported") is True,
+              "kepler models --json scans and plans the synthetic model")
+
+        rc, out = run_exe(
+            "chat", ["--model", rel_tiny, "-p", "hi", "-q", "--raw",
+                     "--n-gpu-layers", "0", "--ctx", "256", "-n", "1",
+                     "--format", "json"],
+            {"KLLM_CPU": "1", "KLLM_CHAT_PREFIX": "0"})
+        chat_json = None
+        if out.strip():
+            try:
+                chat_json = json.loads(out.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                chat_json = None
+        check(isinstance(chat_json, dict) and chat_json.get("exit_code") == 0 and
+              not chat_json.get("error") and
+              isinstance(chat_json.get("answer"), str) and
+              chat_json.get("gtok", 0) >= 1,
+              "chat.exe generates a token on CPU from the synthetic model")
+
+        # Production serve.exe on CPU: bind a loopback ephemeral port, wait
+        # for /api/version, then generate one token through /api/generate.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        connect_host = args.serve_connect
+        if not connect_host:
+            connect_host = ("127.0.0.1" if args.serve_bind in ("0.0.0.0", "::")
+                            else args.serve_bind)
+        serve_exe = os.path.join(args.build_dir, "serve.exe")
+        serve_log_path = os.path.join(tmp, "serve.log")
+        serve_version_ok = False
+        serve_generate_ok = False
+        serve_proc = None
+        serve_log_f = open(serve_log_path, "wb")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            if os.path.isfile(os.path.join(ROOT, serve_exe)):
+                serve_cmd = (([args.wine] if args.wine else []) + [serve_exe] +
+                             ["--model", rel_tiny, "--host", args.serve_bind,
+                              "--port", str(port), "--ctx", "256"])
+                serve_env = make_env({
+                    "KLLM_CPU": "1",
+                    "KLLM_PREFIX_DIR": "off",
+                    "KEPLER_CONFIG": rel + "/serve.conf",
+                })
+                serve_proc = subprocess.Popen(
+                    serve_cmd, cwd=ROOT, env=serve_env,
+                    stdout=serve_log_f, stderr=subprocess.STDOUT)
+                version_data = None
+                deadline = time.time() + 20
+                while time.time() < deadline and serve_proc.poll() is None:
+                    try:
+                        with opener.open(
+                                f"http://{connect_host}:{port}/api/version",
+                                timeout=1) as resp:
+                            version_data = json.loads(
+                                resp.read().decode("utf-8", "replace"))
+                        break
+                    except Exception:
+                        time.sleep(0.1)
+                serve_version_ok = (isinstance(version_data, dict) and
+                                    "version" in version_data)
+                if serve_version_ok:
+                    req = urllib.request.Request(
+                        f"http://{connect_host}:{port}/api/generate",
+                        data=json.dumps({
+                            "model": "tiny-qwen35",
+                            "prompt": "hi",
+                            "stream": False,
+                            "options": {"num_predict": 1},
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST")
+                    try:
+                        with opener.open(req, timeout=15) as resp:
+                            generated = json.loads(
+                                resp.read().decode("utf-8", "replace"))
+                        serve_generate_ok = (
+                            isinstance(generated, dict) and
+                            generated.get("done") is True and
+                            generated.get("eval_count", 0) >= 1 and
+                            isinstance(generated.get("response"), str))
+                    except Exception:
+                        serve_generate_ok = False
+        finally:
+            if serve_proc is not None and serve_proc.poll() is None:
+                serve_proc.terminate()
+                try:
+                    serve_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    serve_proc.kill()
+                    serve_proc.wait(timeout=5)
+            if args.wine and serve_proc is not None:
+                # A wrapper such as docker exec may leave the Wine child alive
+                # after the loader process is terminated.
+                try:
+                    subprocess.run(
+                        ([args.wine] + ["taskkill", "/F", "/IM", "serve.exe"]),
+                        cwd=ROOT, env=make_env(), stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=15)
+                except Exception:
+                    pass
+            serve_log_f.close()
+        check(serve_version_ok,
+              "serve.exe answers /api/version on CPU")
+        check(serve_generate_ok,
+              "serve.exe completes /api/generate on CPU")
+        if not (serve_version_ok and serve_generate_ok):
+            try:
+                with open(serve_log_path, encoding="utf-8",
+                          errors="replace") as f:
+                    print(f.read()[-2000:])
+            except OSError:
+                pass
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
