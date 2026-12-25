@@ -19,7 +19,7 @@
 #include <time.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.5.0"
+#define KEPLER_VERSION "0.6.0"
 #endif
 
 const char *kepler_version(void) { return KEPLER_VERSION; }
