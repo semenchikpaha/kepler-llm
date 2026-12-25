@@ -236,14 +236,21 @@ int main(int argc, char **argv) {
             check(kl_file_exists("") == 0 && kl_file_readable(NULL) == 0 &&
                   kl_file_remove("", ferr, sizeof ferr) == -1 && ferr[0],
                   "file seam rejects empty paths");
-            check(kl_file_regular(fpath) == 0 &&
-                  kl_file_regular(".") == 0 &&
-                  kl_file_directory(".") == 1 &&
-                  kl_file_directory_nofollow(".") == 1 &&
+            char dpath[768] = "";
+            int dbuilt = snprintf(dpath, sizeof dpath,
+                                  "%s/kepler-file-seam-dir-%ld", tdir,
+                                  kl_process_id()) > 0 &&
+                         kl_dir_create_p(dpath, 0700, NULL, 0) == 0;
+            check(dbuilt &&
+                  kl_file_regular(fpath) == 0 &&
+                  kl_file_regular(dpath) == 0 &&
+                  kl_file_directory(dpath) == 1 &&
+                  kl_file_directory_nofollow(dpath) == 1 &&
                   kl_file_directory(fpath) == 0 &&
                   kl_file_directory_nofollow(fpath) == 0 &&
                   kl_file_writable(fpath) == 0,
                   "regular-file probe rejects missing paths and directories");
+            if (dbuilt) kl_dir_remove(dpath, NULL, 0);
             fsz = 99;
             fmt = 0;
             check(kl_file_size(fpath, &fsz) == -1 &&
