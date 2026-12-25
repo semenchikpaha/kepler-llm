@@ -177,6 +177,19 @@ int kl_platform_cwd(char *out, size_t cap);
 // or -1 when no executable file is found.
 int kl_path_find_exe(const char *name, char *out, size_t cap);
 
+// Portable dirname/basename for platform paths ("/" on POSIX; both "/" and
+// "\\" on Windows). `kl_path_dirname` returns "." when there is no parent
+// and keeps the root separator ("/"). Paths that do not fit are truncated.
+int kl_path_dirname(const char *path, char *out, size_t cap);
+int kl_path_basename(const char *path, char *out, size_t cap);
+
+// Build the path of a helper executable shipped next to the running binary.
+// On Windows a missing extension gets ".exe". Returns 0, or -1 when the
+// self executable path cannot be resolved or the result does not fit.
+int kl_platform_sibling_path(const char *name, char *out, size_t cap);
+int kl_platform_exe_sibling(const char *exe, const char *name,
+                            char *out, size_t cap);
+
 // File presence/readability probes and idempotent cleanup for temporary and
 // control artifacts. exists/readable return 1 for yes, 0 for no; empty/NULL
 // paths are rejected as absent. remove returns 0 when the file/symlink was

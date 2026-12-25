@@ -20,13 +20,17 @@ int model_scan_dir(const char *dir, ModelEntry *out, int max) {
     for (size_t i = 0; i < list.count && n < max; i++) {
         const char *name = list.names[i];
         size_t l = strlen(name);
-        if (l < 6) continue;
-        ModelEntry *m = &out[n++];
-        snprintf(m->name, sizeof m->name, "%s", name);
-        snprintf(m->path, sizeof m->path, "%s/%s", dir, name);
-        m->name[l - 5] = 0;
+        if (l < 6) continue;                 // at least one stem char + ".gguf"
+        ModelEntry *m = &out[n];
+        int pn = snprintf(m->path, sizeof m->path, "%s/%s", dir, name);
+        if (pn < 0 || (size_t)pn >= sizeof m->path) continue;
+        size_t stem = l - 5;
+        if (stem >= sizeof m->name) stem = sizeof m->name - 1;
+        memcpy(m->name, name, stem);
+        m->name[stem] = 0;
         KlFileInfo fi;
         m->size = kl_file_info(m->path, &fi) == 0 ? fi.size : 0;
+        n++;
     }
     kl_dir_list_free(&list);
     qsort(out, (size_t)n, sizeof *out, model_entry_cmp);
@@ -34,8 +38,7 @@ int model_scan_dir(const char *dir, ModelEntry *out, int max) {
 }
 
 void model_name_of_path(const char *path, char *out, size_t cap) {
-    const char *b = strrchr(path, '/');
-    snprintf(out, cap, "%s", b ? b + 1 : path);
+    kl_path_basename(path, out, cap);
     char *dot = strrchr(out, '.');
     if (dot && !strcmp(dot, ".gguf")) *dot = 0;
 }
@@ -48,15 +51,20 @@ int model_exists(const char *path) {
     return path && kl_file_exists(path);
 }
 
-// Copy the parent directory of `path` (with trailing slash) into out.
+// Copy the parent directory of `path` into out.
 static void dir_of(const char *path, char *out, size_t cap) {
-    const char *slash = strrchr(path, '/');
-    if (!slash) { snprintf(out, cap, "."); return; }
-    size_t n = (size_t)(slash - path);
-    if (n == 0) n = 1;                       // "/model.onnx" -> "/"
-    if (n >= cap) n = cap - 1;
-    memcpy(out, path, n);
-    out[n] = 0;
+    kl_path_dirname(path, out, cap);
+}
+
+// Copy a joined path into a possibly overlapping buffer. Used only on the
+// truncation path where the normal in-place moves do not fit.
+static void join_trunc(const char *dir, const char *name, char *out, size_t cap) {
+    if (!cap) return;
+    size_t o = 0;
+    for (const char *p = dir; *p && o + 1 < cap; p++) out[o++] = *p;
+    if (o + 1 < cap) out[o++] = '/';
+    for (const char *p = name; *p && o + 1 < cap; p++) out[o++] = *p;
+    out[o] = 0;
 }
 
 // `dir` may point into `out` (see model_manifest_path), so the name is moved
@@ -66,14 +74,20 @@ static void join(const char *dir, const char *name, char *out, size_t cap) {
     int slash = strcmp(dir, "/") != 0;
     if (slash) {
         if (dn + 1 + nn + 1 > cap) {
-            snprintf(out, cap, "%s/%s", dir, name);
+            join_trunc(dir, name, out, cap);
             return;
         }
         memmove(out + dn + 1, name, nn + 1);
         if (dir != out) memmove(out, dir, dn);
         out[dn] = '/';
     } else {
-        if (1 + nn + 1 > cap) { snprintf(out, cap, "/%s", name); return; }
+        if (1 + nn + 1 > cap) {
+            if (cap) {
+                out[0] = '/';
+                snprintf(out + 1, cap - 1, "%s", name);
+            }
+            return;
+        }
         memmove(out + 1, name, nn + 1);
         out[0] = '/';
     }
@@ -102,7 +116,7 @@ void model_root_dir(const char *path, char *out, size_t cap) {
 const char *model_side_path(const char *model, const char *name,
                             char *out, size_t cap) {
     if (!name) { out[0] = 0; return out; }
-    if (name[0] == '/') { snprintf(out, cap, "%s", name); return out; }
+    if (kl_path_is_abs(name)) { snprintf(out, cap, "%s", name); return out; }
     if (model_is_dir(model)) {
         join(model, name, out, cap);
         return out;

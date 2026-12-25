@@ -1625,6 +1625,75 @@ int kl_path_find_exe(const char *name, char *out, size_t cap) {
 #endif
 }
 
+static const char *path_last_sep(const char *path) {
+    const char *slash = strrchr(path, '/');
+#if defined(_WIN32)
+    const char *bslash = strrchr(path, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+    return slash;
+}
+
+int kl_path_dirname(const char *path, char *out, size_t cap) {
+    if (!path || !out || cap == 0) return -1;
+    const char *sep = path_last_sep(path);
+    if (!sep) { snprintf(out, cap, "."); return 0; }
+    size_t n = (size_t)(sep - path);
+    if (n == 0) {
+        n = 1;                               // "/model" -> "/"
+#if defined(_WIN32)
+    } else if (n == 2 && path[1] == ':' &&
+               isalpha((unsigned char)path[0])) {
+        n = 3;                               // "C:\\model" -> "C:\\"
+#endif
+    }
+    if (n >= cap) n = cap - 1;
+    memmove(out, path, n);
+    out[n] = 0;
+    return 0;
+}
+
+int kl_path_basename(const char *path, char *out, size_t cap) {
+    if (!path || !out || cap == 0) return -1;
+    const char *sep = path_last_sep(path);
+    snprintf(out, cap, "%s", sep ? sep + 1 : path);
+    return 0;
+}
+
+int kl_platform_exe_sibling(const char *exe, const char *name,
+                            char *out, size_t cap) {
+    if (!exe || !*exe || !name || !*name || !out || cap == 0) return -1;
+    char dir[4096];
+    if (kl_path_dirname(exe, dir, sizeof dir) != 0) return -1;
+    char sep = 0;
+    size_t dl = strlen(dir);
+    if (!(dl && (dir[dl - 1] == '/' || dir[dl - 1] == '\\'))) {
+        const char *esep = path_last_sep(exe);
+        sep = esep ? *esep : '/';
+    }
+#if defined(_WIN32)
+    char ext[8] = ".exe";
+    size_t nl = strlen(name);
+    if (nl >= 4 && (name[nl - 4] == '.') &&
+        (name[nl - 3] == 'e' || name[nl - 3] == 'E') &&
+        (name[nl - 2] == 'x' || name[nl - 2] == 'X') &&
+        (name[nl - 1] == 'e' || name[nl - 1] == 'E'))
+        ext[0] = 0;
+    int n = sep ? snprintf(out, cap, "%s%c%s%s", dir, sep, name, ext)
+                : snprintf(out, cap, "%s%s%s", dir, name, ext);
+#else
+    int n = sep ? snprintf(out, cap, "%s%c%s", dir, sep, name)
+                : snprintf(out, cap, "%s%s", dir, name);
+#endif
+    return n > 0 && (size_t)n < cap ? 0 : -1;
+}
+
+int kl_platform_sibling_path(const char *name, char *out, size_t cap) {
+    char exe[4096];
+    if (kl_platform_self_exe(exe, sizeof exe) != 0) return -1;
+    return kl_platform_exe_sibling(exe, name, out, cap);
+}
+
 void *kl_dl_open(const char *path, char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (!path || !*path) {
@@ -1938,6 +2007,7 @@ int kl_file_map_readonly(const char *path, void **data, size_t *size,
         return -1;
     }
     LARGE_INTEGER li;
+    memset(&li, 0, sizeof li);
     if (!GetFileSizeEx(h, &li) || li.QuadPart <= 0) {
         CloseHandle(h);
         if (err && cap) snprintf(err, cap, "%s",
@@ -2086,6 +2156,31 @@ void kl_file_release_pages(const void *data, size_t size) {
 #endif
 }
 
+static unsigned atomic_next_seq(void) {
+#if defined(_WIN32)
+    static volatile LONG counter;
+    return (unsigned)InterlockedIncrement(&counter);
+#else
+    static unsigned counter;
+    return __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+#endif
+}
+
+static void sync_parent_dir(const char *path) {
+#if defined(_WIN32)
+    (void)path;
+#else
+    char dir[4096];
+    if (kl_path_dirname(path, dir, sizeof dir) != 0) return;
+#if defined(O_DIRECTORY)
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+#else
+    int dfd = open(dir, O_RDONLY);
+#endif
+    if (dfd >= 0) { (void)fsync(dfd); close(dfd); }
+#endif
+}
+
 static int atomic_write_impl(const char *path, KlAtomicWriteFn write,
                              void *ctx, int mode, int use_mode,
                              char *err, size_t cap) {
@@ -2094,26 +2189,35 @@ static int atomic_write_impl(const char *path, KlAtomicWriteFn write,
         if (err && cap) snprintf(err, cap, "%s", "invalid atomic-write argument");
         return -1;
     }
-    static unsigned counter;
     unsigned long pid = (unsigned long)kl_process_id();
-    unsigned seq = ++counter;
     size_t plen = strlen(path);
+    if (plen > SIZE_MAX - 48) {
+        if (err && cap) snprintf(err, cap, "%s", "path too long");
+        return -1;
+    }
     size_t tcap = plen + 48;
     char *tmp = malloc(tcap);
     if (!tmp) {
         if (err && cap) snprintf(err, cap, "%s", "out of memory");
         return -1;
     }
-    snprintf(tmp, tcap, "%s.tmp.%lu.%u", path, pid, seq);
+    int fd = -1;
+    for (int tries = 0; tries < 128 && fd < 0; tries++) {
+        snprintf(tmp, tcap, "%s.tmp.%lu.%u", path, pid, atomic_next_seq());
 #if defined(_WIN32)
-    wchar_t *wtmp = win_utf8_to_wide(tmp);
-    int fd = wtmp ? _wopen(wtmp, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY,
+        wchar_t *wtmp = win_utf8_to_wide(tmp);
+        fd = wtmp ? _wopen(wtmp, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
                            _S_IREAD | _S_IWRITE) : -1;
-    free(wtmp);
+        free(wtmp);
+#else
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL,
+                  use_mode ? (mode_t)mode : (mode_t)0666);
+#endif
+        if (fd < 0 && errno != EEXIST) break;
+    }
+#if defined(_WIN32)
     FILE *f = fd >= 0 ? _fdopen(fd, "wb") : NULL;
 #else
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC,
-                  use_mode ? (mode_t)mode : (mode_t)0666);
     FILE *f = fd >= 0 ? fdopen(fd, "wb") : NULL;
 #endif
     if (!f) {
@@ -2150,7 +2254,7 @@ static int atomic_write_impl(const char *path, KlAtomicWriteFn write,
         return -1;
     }
 #if defined(_WIN32)
-    if (!win_move_file(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+    if (!win_move_file(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         if (err && cap) snprintf(err, cap, "replace %s failed: %lu", path,
                                  (unsigned long)GetLastError());
         win_delete_file(tmp);
@@ -2165,6 +2269,7 @@ static int atomic_write_impl(const char *path, KlAtomicWriteFn write,
         free(tmp);
         return -1;
     }
+    sync_parent_dir(path);
 #endif
     free(tmp);
     return 0;
@@ -2187,8 +2292,11 @@ int kl_write_file_atomic_bytes(const char *path, const void *data, size_t len,
         if (err && cap) snprintf(err, cap, "%s", "invalid atomic-write argument");
         return -1;
     }
-    static unsigned counter;
     size_t plen = strlen(path);
+    if (plen > SIZE_MAX - 64) {
+        if (err && cap) snprintf(err, cap, "%s", "path too long");
+        return -1;
+    }
     size_t tcap = plen + 64;
     char *tmp = malloc(tcap);
     if (!tmp) {
@@ -2196,10 +2304,9 @@ int kl_write_file_atomic_bytes(const char *path, const void *data, size_t len,
         return -1;
     }
     int fd = -1;
-    unsigned seq = 0;
     for (int tries = 0; tries < 128 && fd < 0; tries++) {
-        seq = ++counter;
-        snprintf(tmp, tcap, "%s.tmp.%ld.%u", path, kl_process_id(), seq);
+        snprintf(tmp, tcap, "%s.tmp.%ld.%u", path, kl_process_id(),
+                 atomic_next_seq());
 #if defined(_WIN32)
         wchar_t *wtmp = win_utf8_to_wide(tmp);
         fd = wtmp ? _wopen(wtmp, _O_BINARY | _O_WRONLY | _O_CREAT | _O_EXCL,
@@ -2265,6 +2372,7 @@ int kl_write_file_atomic_bytes(const char *path, const void *data, size_t len,
         free(tmp);
         return -1;
     }
+    sync_parent_dir(path);
     free(tmp);
     return 0;
 }
@@ -4583,6 +4691,7 @@ typedef struct {
 
 static int cap_buf_init(KlCapBuf *c, size_t cap, int tail, int sanitize) {
     memset(c, 0, sizeof *c);
+    if (cap == SIZE_MAX) return -1;
     c->buf = malloc(cap + 1);
     if (!c->buf) return -1;
     c->buf[0] = 0;

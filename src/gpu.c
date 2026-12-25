@@ -425,13 +425,10 @@ static const char *kernels_base_dir(void) {
     snprintf(buf, sizeof buf, "%s", KLLM_KERNELS_DIR);
 
     char exe[4096];
-    if (kl_platform_self_exe(exe, sizeof exe) == 0) {
-        char *slash = strrchr(exe, '/');
-        if (slash) {
-            *slash = 0;
-            if (probe_rels(exe, buf, sizeof buf)) return buf;
-        }
-    }
+    if (kl_platform_self_exe(exe, sizeof exe) == 0 &&
+        kl_path_dirname(exe, exe, sizeof exe) == 0 &&
+        strcmp(exe, ".") != 0 &&
+        probe_rels(exe, buf, sizeof buf)) return buf;
 
     // Embedding: the host executable is python or some app, so look relative
     // to this shared object instead. Module resolution does not work for a

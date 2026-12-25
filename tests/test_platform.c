@@ -405,6 +405,44 @@ int main(int argc, char **argv) {
           "POSIX absolute path rule");
 #endif
 
+    {
+        char d[128], b[128], sib[256];
+        check(kl_path_dirname("/a/b/model.gguf", d, sizeof d) == 0 &&
+              !strcmp(d, "/a/b"), "dirname strips the final component");
+        check(kl_path_basename("/a/b/model.gguf", b, sizeof b) == 0 &&
+              !strcmp(b, "model.gguf"), "basename keeps the final component");
+        check(kl_path_dirname("/model.gguf", d, sizeof d) == 0 &&
+              !strcmp(d, "/"), "dirname keeps the root");
+        check(kl_path_dirname("model.gguf", d, sizeof d) == 0 &&
+              !strcmp(d, "."), "dirname of a bare name is the cwd");
+        check(kl_platform_exe_sibling("/kepler", "chat", sib, sizeof sib) == 0 &&
+              !strcmp(sib, "/chat"),
+              "sibling helper does not double the root separator");
+#if defined(_WIN32)
+        check(kl_path_dirname("C:\\a\\b\\model.gguf", d, sizeof d) == 0 &&
+              !strcmp(d, "C:\\a\\b"), "Windows dirname accepts backslashes");
+        check(kl_path_dirname("C:\\model.gguf", d, sizeof d) == 0 &&
+              !strcmp(d, "C:\\"), "Windows dirname keeps the drive root");
+        check(kl_path_basename("C:\\a\\b\\model.gguf", b, sizeof b) == 0 &&
+              !strcmp(b, "model.gguf"), "Windows basename accepts backslashes");
+        check(kl_platform_exe_sibling("C:\\bin\\kepler.exe", "chat", sib,
+                                      sizeof sib) == 0 &&
+              !strcmp(sib, "C:\\bin\\chat.exe"),
+              "Windows sibling helper appends the executable suffix");
+        check(kl_platform_exe_sibling("C:\\kepler.exe", "chat", sib,
+                                      sizeof sib) == 0 &&
+              !strcmp(sib, "C:\\chat.exe"),
+              "Windows sibling helper handles the drive root");
+#else
+        check(kl_platform_exe_sibling("/opt/bin/kepler", "chat", sib,
+                                      sizeof sib) == 0 &&
+              !strcmp(sib, "/opt/bin/chat"),
+              "POSIX sibling helper joins next to the executable");
+#endif
+        check(kl_platform_exe_sibling("/bin/kepler", "chat", sib, 5) == -1,
+              "sibling helper rejects a too-small buffer");
+    }
+
     char cwdbuf[1024];
     check(kl_platform_cwd(cwdbuf, sizeof cwdbuf) == 0 && cwdbuf[0] &&
           kl_path_is_abs(cwdbuf),

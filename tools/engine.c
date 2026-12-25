@@ -1579,9 +1579,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "engine: cannot locate my executable\n");
         return 1;
     }
-    char *slash = strrchr(g_self_dir, '/');
-    if (!slash) { fprintf(stderr, "engine: bad executable path\n"); return 1; }
-    *slash = 0;
+    char dir[1024];
+    if (kl_path_dirname(g_self_dir, dir, sizeof dir) != 0 ||
+        !strcmp(dir, ".")) {
+        fprintf(stderr, "engine: bad executable path\n");
+        return 1;
+    }
+    snprintf(g_self_dir, sizeof g_self_dir, "%s", dir);
 
     char data[1024];
     if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", data,

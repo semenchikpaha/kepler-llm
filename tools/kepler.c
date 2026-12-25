@@ -552,9 +552,12 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
 }
 
 void kepler_sibling_bin(const char *name, char *out, size_t cap) {
-    const char *slash = strrchr(g_exe, '/');
-    if (slash) snprintf(out, cap, "%.*s/%s", (int)(slash - g_exe), g_exe, name);
-    else snprintf(out, cap, "./tools/%s", name);
+    if (kl_platform_exe_sibling(g_exe, name, out, cap) == 0) return;
+#if defined(_WIN32)
+    snprintf(out, cap, "./tools/%s.exe", name);
+#else
+    snprintf(out, cap, "./tools/%s", name);
+#endif
 }
 
 static void json_put_str(const char *s) {

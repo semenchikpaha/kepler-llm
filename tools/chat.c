@@ -142,16 +142,10 @@ static int yes_answer(const char *s) {
 }
 
 static int run_kepler_voice_pull(int need_asr, int need_tts) {
-    char exe[PATH_MAX], kpath[PATH_MAX];
-    snprintf(exe, sizeof exe, "%s", g_exe ? g_exe : "");
-    int sibling = 0;
-    char *slash = strrchr(exe, '/');
-    if (slash) {
-        *slash = 0;
-        if (snprintf(kpath, sizeof kpath, "%s/kepler", exe) < (int)sizeof kpath &&
-            kl_path_find_exe(kpath, NULL, 0) == 0)
-            sibling = 1;
-    }
+    char kpath[PATH_MAX];
+    int sibling = kl_platform_exe_sibling(g_exe ? g_exe : "", "kepler",
+                                          kpath, sizeof kpath) == 0 &&
+                  kl_path_find_exe(kpath, NULL, 0) == 0;
     const char *av[8];
     int n = 0;
     av[n++] = sibling ? kpath : "kepler";

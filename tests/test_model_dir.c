@@ -78,6 +78,19 @@ int main(void) {
     model_root_dir("m.onnx", out, sizeof out);
     check(!strcmp(out, "."), "a bare file's root is the cwd");
 
+#if defined(_WIN32)
+    model_name_of_path("C:\\models\\qwen.gguf", out, sizeof out);
+    check(!strcmp(out, "qwen"), "Windows backslash path basename");
+    model_root_dir("C:\\models\\m.onnx", out, sizeof out);
+    check(!strcmp(out, "C:\\models"), "Windows backslash path parent");
+    model_side_path("C:\\models\\m.onnx", "vocab.json", out, sizeof out);
+    check(!strcmp(out, "C:\\models/vocab.json"), "Windows backslash side file joins parent");
+    model_side_path("C:\\models\\m.onnx", "D:\\data\\vocab.json", out,
+                    sizeof out);
+    check(!strcmp(out, "D:\\data\\vocab.json"),
+          "Windows absolute side file is preserved");
+#endif
+
     model_side_path(root, "vocab.json", out, sizeof out);
     snprintf(out2, sizeof out2, "%s/vocab.json", root);
     check(!strcmp(out, out2), "side file in a model directory");

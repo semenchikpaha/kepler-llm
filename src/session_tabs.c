@@ -651,16 +651,10 @@ void session_lock_release(void *lock) {
 static char *chat_bin(void) {
     const char *env = getenv("KEPLER_CHAT_BIN");
     if (env && *env) return strdup(env);
-    char exe[PATH_MAX];
-    if (kl_platform_self_exe(exe, sizeof exe) == 0) {
-        char *slash = strrchr(exe, '/');
-        if (slash) {
-            *slash = 0;
-            char *cand = kl_asprintf("%s/chat", exe);
-            if (cand && kl_path_find_exe(cand, NULL, 0) == 0) return cand;
-            free(cand);
-        }
-    }
+    char cand[PATH_MAX];
+    if (kl_platform_sibling_path("chat", cand, sizeof cand) == 0 &&
+        kl_path_find_exe(cand, NULL, 0) == 0)
+        return strdup(cand);
     return strdup("chat");
 }
 

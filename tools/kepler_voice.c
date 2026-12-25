@@ -354,16 +354,14 @@ static int bundled_data_path(const char *name, char *out, size_t cap) {
         snprintf(out, cap, "%s/%s", dir, name);
         return have_file(out, NULL) ? 0 : -1;
     }
-    char exe[PATH_MAX];
-    if (kl_platform_self_exe(exe, sizeof exe) == 0) {
-        char *slash = strrchr(exe, '/');
-        if (slash) {
-            *slash = 0;                 // .../tools or .../lib/kepler-llm/bin
-            slash = strrchr(exe, '/');
-            if (slash) *slash = 0;      // .../repo or .../lib/kepler-llm
-            snprintf(out, cap, "%s/data/%s", exe, name);
-            if (have_file(out, NULL)) return 0;
-        }
+    char exe[PATH_MAX], d[PATH_MAX];
+    if (kl_platform_self_exe(exe, sizeof exe) == 0 &&
+        kl_path_dirname(exe, d, sizeof d) == 0 &&
+        strcmp(d, ".") != 0 &&
+        kl_path_dirname(d, d, sizeof d) == 0 &&
+        strcmp(d, ".") != 0) {
+        snprintf(out, cap, "%s/data/%s", d, name);
+        if (have_file(out, NULL)) return 0;
     }
     snprintf(out, cap, "data/%s", name);
     return have_file(out, NULL) ? 0 : -1;

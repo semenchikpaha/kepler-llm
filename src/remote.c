@@ -6,6 +6,7 @@
 #include "kl_json.h"
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -246,9 +247,25 @@ int rm_http_start(const char *host, const char *port, const char *method,
             kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID; return -1;
         }
         if (!*line) break;
-        if (!strncasecmp(line, "Content-Length:", 15)) h->left = atoll(line + 15);
-        else if (!strncasecmp(line, "Transfer-Encoding:", 18) &&
-                 strstr(line, "chunked")) h->chunked = 1;
+        if (!strncasecmp(line, "Content-Length:", 15)) {
+            const char *v = line + 15;
+            while (*v == ' ' || *v == '\t') v++;
+            char *end = NULL;
+            errno = 0;
+            unsigned long long len = strtoull(v, &end, 10);
+            if (end == v || errno || len > (unsigned long long)LLONG_MAX ||
+                (*end && *end != ' ' && *end != '\t')) {
+                snprintf(err, errcap, "bad Content-Length");
+                kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID; return -1;
+            }
+            while (*end == ' ' || *end == '\t') end++;
+            if (*end) {
+                snprintf(err, errcap, "bad Content-Length");
+                kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID; return -1;
+            }
+            h->left = (long long)len;
+        } else if (!strncasecmp(line, "Transfer-Encoding:", 18) &&
+                   strstr(line, "chunked")) h->chunked = 1;
     }
     h->idle_ms = 60000;
     h->last_ms = kllm_mono_ms();
@@ -327,7 +344,9 @@ int rm_body_read(Hr *h, char *buf, size_t cap) {
         for (const char *q = line; q < end; q++)
             if (!((*q >= '0' && *q <= '9') || (*q >= 'a' && *q <= 'f') ||
                   (*q >= 'A' && *q <= 'F'))) junk = 1;
-        if (errno || junk) return -1;
+        if (errno || junk || end == line ||
+            sz > (unsigned long long)LLONG_MAX ||
+            sz > (unsigned long long)SIZE_MAX) return -1;
         if (sz == 0) {
             // Trailing headers end with an empty line.
             while (read_line_h(h, line, sizeof line) > 0) {}
