@@ -147,11 +147,12 @@
   (`__attribute__`, `typeof`, `__int128`, VLA, GNU atomics) из переносимого
   кода. Под MSVC работает CPUID-детект ISA (`src/cpu_isa.c` через
   `__cpuidex`/`_xgetbv`) и включены SSE4.1-ядра квантованного GEMV и
-  репака `qfmt`, а также AVX/AVX2-ядра `gemm_f32` (out-of-line-хелперы с
+  репака `qfmt`, AVX/AVX2-ядра `gemm_f32`, а также AVX1/AVX2-ядра `qfmt`,
+  `forward_cpu.c` и `onnx_exec_cpu*.c` (AVX-функции вынесены в
   `__declspec(noinline)`, чтобы VEX-код не встраивался в SSE2-диспетчер).
-  В `forward_cpu.c`, `onnx_exec_cpu*.c` и `qfmt` AVX/AVX2-ядра
-  (`__attribute__((target))`, `__asm__`) пока отключаются — там работает
-  SSE2/скалярный fallback.
+  Быстрый SSE4.1-путь `MatMulInteger` под MSVC включается после
+  рантайм-проверки `qf_isa_at_least(QF_ISA_SSE41)`; inline-asm-шаг остаётся
+  только в GCC/clang-сборке.
   В MinGW-сборке пути, argv и окружение трактуются как UTF-8:
   `include/kl_win_paths.h` (форс-инклюд) переводит `fopen`/`remove`/`rename`/
   `getenv` на широкие вызовы, `src/kl_platform.c` использует W-API и
@@ -191,22 +192,16 @@
 
   Что нужно:
 
-  1. AVX/AVX2-ядра под MSVC: SSE4.1-ядра `qfmt` и AVX/AVX2-ядра
-     `gemm_f32` уже работают; в `forward_cpu.c`, `onnx_exec_cpu*.c` и
-     `qfmt` AVX/AVX2-ветки (`__asm__`, `__attribute__((target))`) ещё
-     отключены. Нужны такие же out-of-line-реализации или отдельные
-     translation units с `/arch:AVX`/`/arch:AVX2`, чтобы догнать
-     производительность MinGW/GCC без риска VEX-инструкций на старых CPU.
-  2. Windows-архив, установщик и инструкция, а вместе с ними self-update
+  1. Windows-архив, установщик и инструкция, а вместе с ними self-update
      (`update_install` сейчас даёт явную ошибку) и end-to-end проверка
      обновления. Пока готового архива нет, Windows-сборка собирается из
      исходников в CI.
-  3. POSIX-only интеграционные тесты (`test_audio`, `test_schedule_cli`,
+  2. POSIX-only интеграционные тесты (`test_audio`, `test_schedule_cli`,
      `test_agent_tools` и др. — 18 файлов) под Windows печатают `SKIP`;
      нужны Windows-версии обвязок (shell/dup2/fork-подобные сценарии,
      локальные сокеты, `update_install`) или перенос проверок в портируемые
      тесты вроде `test_agent_portable`.
-  4. После зелёного CPU-пути — `kepler pull`/`kepler use`, шрифты/PDF и
+  3. После зелёного CPU-пути — `kepler pull`/`kepler use`, шрифты/PDF и
      остальные Linux-only мелочи, `kepler chat` в Windows Terminal.
      CUDA-путь через `nvcuda.dll` можно проверять только на машине с
      NVIDIA GPU и драйвером.

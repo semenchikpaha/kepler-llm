@@ -689,10 +689,12 @@ GTX 960, `61` for GTX 1060 / 1080 Ti / P102-100 / P106, and `75`/`86` for
 newer cards (with a matching newer driver). Only `sm_30` is validated on real
 hardware here; reports from other cards are very welcome.
 
-The main platform is Linux x86-64. There is no ready Windows build yet: the
-platform layer in `include/kl_platform.h` has only been started and still
-needs work. AMD, Intel and Apple GPUs are not supported — the engine talks to
-`libcuda` and uses NVIDIA PTX.
+The main platform is Linux x86-64. The Windows port builds and passes tests
+in CI (MinGW-w64 + Wine and native MSVC): five executables, the fast suite and
+smoke scenarios with a synthetic CPU model; Win32 desktop tools cover the
+clipboard, `SendInput`, Core Audio, Shell_NotifyIcon, WMI and GDI. There is no
+ready Windows archive or installation guide yet. AMD, Intel and Apple GPUs are
+not supported — the engine talks to `libcuda` and uses NVIDIA PTX.
 
 On a multi-GPU host `kepler doctor` lists every CUDA device and marks the one
 `KLLM_DEVICE` selects. By default one process drives one card (`--device N` or
@@ -718,7 +720,7 @@ see a gap, open an issue or ask in the chat.
 | area | where it stands | what would help |
 |---|---|---|
 | Other NVIDIA GPUs | the `sm_XX` target is probed through `libcuda`; only Kepler `sm_30` is tested in depth | run `kepler doctor`, `make test-fast` and a model on Maxwell/Pascal/Turing/Ampere; send the card, driver, OS and result |
-| Windows | the `include/kl_platform.h` layer has been started; development happens on Linux | a Windows build, moving the remaining POSIX calls behind the layer, tests and bug triage |
+| Windows | the port builds and passes tests in CI (MinGW/Wine, MSVC), with Win32 desktop tools | run reports from Windows, packaging and docs, bug triage |
 | Other models | Qwen3.5 and experimental Gemma 4 | new families (Onyx, Llama, Mistral, dense Qwen3 and others), `kepler.json` manifests, logit tests |
 | Chat, agent, API | TUI, chat/agent/plan modes, MCP, OpenAI/Ollama API | bug reports, tests, tools, TUI and documentation improvements |
 | Voice and vision | TTS/ASR, hands-free, Qwen3.5-VL and Gemma 4 vision preview | testing on more hardware, new ONNX models and operators |
