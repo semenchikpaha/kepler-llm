@@ -539,6 +539,10 @@ int main(int argc, char **argv) {
           kl_platform_app_dir(KLLM_APPDIR_STATE, "kepler", out, sizeof out) == 0 &&
           !strcmp(out, "/xdg/state/kepler"),
           "XDG overrides win for every app dir");
+    kl_env_set("XDG_DATA_HOME", "relative/data");
+    check(kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", out, sizeof out) == 0 &&
+          !strcmp(out, "/home/tester/.local/share/kepler"),
+          "relative XDG_DATA_HOME is ignored");
     kl_env_set("XDG_DATA_HOME", NULL);
     kl_env_set("XDG_CACHE_HOME", NULL);
     kl_env_set("XDG_CONFIG_HOME", NULL);

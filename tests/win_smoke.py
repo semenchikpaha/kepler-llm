@@ -112,6 +112,45 @@ def main():
                   val.endswith("/" + tail),
                   f"kepler {cmd} path lives under the native data directory")
 
+    rc, out = run_exe("kepler", ["voice", "status"])
+    check(rc == 0 and "ASR" in out and "TTS" in out and "VAD" in out,
+          "kepler voice status reports native voice packages")
+
+    rc, out = run_exe("kepler", ["debug", "agents", "--json"])
+    agents = None
+    if rc == 0:
+        try:
+            agents = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            agents = None
+    ids = set()
+    if isinstance(agents, dict) and isinstance(agents.get("agents"), list):
+        ids = {a.get("id") for a in agents["agents"] if isinstance(a, dict)}
+    check({"chat", "agent", "plan"}.issubset(ids),
+          "kepler debug agents --json lists built-in agents")
+
+    rc, out = run_exe("kepler", ["sessions", "list", "--json"])
+    sessions = None
+    if rc == 0:
+        try:
+            sessions = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            sessions = None
+    check(rc == 0 and isinstance(sessions, list),
+          "kepler sessions list --json returns a JSON list")
+
+    rc, out = run_exe("kepler", ["memory", "list", "--json"])
+    memory = None
+    if rc == 0:
+        try:
+            memory = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            memory = None
+    check(isinstance(memory, dict) and
+          memory.get("format") == "kepler-memory" and
+          isinstance(memory.get("entries"), list),
+          "kepler memory list --json returns the memory store")
+
     # Exercise atomic config writes in a temporary directory under the build
     # tree. A relative path resolves identically in a host Wine prefix and in
     # the Linux bind-mounted CI/local containers, where /work is the repo root.
@@ -143,6 +182,20 @@ def main():
                           {"KEPLER_CONFIG": nested_win})
         check(rc == 0 and os.path.isfile(nested_host) and "wrote " in out,
               "kepler config init creates parents for a backslash path")
+
+        planner_out = rel + "/planner.html"
+        planner_host = os.path.join(tmp, "planner.html")
+        rc, out = run_exe(
+            "kepler", ["planner", "--month", "2026-12", "--out", planner_out],
+            {"KEPLER_SCHEDULE_DIR": rel + "/schedule",
+             "KEPLER_QUEUE_DIR": rel + "/queue"})
+        html = ""
+        if os.path.isfile(planner_host):
+            with open(planner_host, encoding="utf-8", errors="replace") as f:
+                html = f.read()
+        check(rc == 0 and "planner: " in out and
+              "<!DOCTYPE html>" in html and "2026" in html,
+              "kepler planner writes an HTML dashboard")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
