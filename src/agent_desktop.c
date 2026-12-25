@@ -1053,11 +1053,16 @@ int agent_desktop_volume(const char *action, int percent, int step,
     if (err) *err = NULL;
     if (!action || !*action) action = "get";
     int wp = have_exe("wpctl"), pa = !wp && have_exe("pactl");
+#if !defined(_WIN32)
     if (!wp && !pa) {
         if (err) *err = strdup("no volume backend available (install wpctl "
                                "from WirePlumber or pactl from PulseAudio)");
         return -1;
     }
+#else
+    (void)wp;
+    (void)pa;
+#endif
     int mode = 0;   // 0 get, 1 set, 2 step, 3 mute family
     if (!strcmp(action, "get")) {
         mode = 0;
@@ -1084,6 +1089,7 @@ int agent_desktop_volume(const char *action, int percent, int step,
     }
 #if defined(_WIN32)
     {
+        (void)wp; (void)pa;
         WinVol wv;
         if (win_vol_open(&wv) != 0) {
             if (err) *err = strdup("could not open the default Windows audio "
@@ -1135,7 +1141,7 @@ int agent_desktop_volume(const char *action, int percent, int step,
                                win_mute ? " (muted)" : " (unmuted)");
         return 0;
     }
-#endif
+#else
     if (mode && wp) {
         char val[32];
         int rc;
@@ -1196,6 +1202,7 @@ int agent_desktop_volume(const char *action, int percent, int step,
     if (out)
         *out = kl_asprintf("Volume: %d%%%s", pct, muted ? " (muted)" : " (unmuted)");
     return 0;
+#endif
 }
 
 // ---- window management -----------------------------------------------------

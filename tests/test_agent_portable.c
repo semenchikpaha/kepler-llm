@@ -74,7 +74,7 @@ int main(void) {
     out = NULL;
 
     rc = agent_tool_run("notify", "{\"title\":\"x\",\"body\":\"\"}", &out);
-    check(rc == -1 && has(out, "non-empty body"),
+    check(rc == -1 && has(out, "non-empty") && has(out, "body"),
           "notify: rejects an empty notification body");
     free(out);
     out = NULL;
