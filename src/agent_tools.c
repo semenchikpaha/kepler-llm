@@ -178,7 +178,11 @@ static const ChatTool g_agent[] = {
       "Write report/brief/memo/slides with numbered sources (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"},\"template\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"subtitle\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"sources\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"author\":{\"type\":\"string\"},\"date\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"}},\"required\":[\"path\",\"title\"]}" },
     { "run_command",
+#if defined(_WIN32)
+      "Run shell command with cmd.exe /c.",
+#else
       "Run shell command with /bin/sh -c.",
+#endif
       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}" },
     { "check_command",
       "Run read-only inspect command (git/ls/stat/etc.; no shell metacharacters).",
@@ -2654,6 +2658,7 @@ static int tool_queue_cancel(const char *args, char **out) {
 
 // ---- run_command -----------------------------------------------------------
 
+#if !defined(_WIN32)
 // Models frequently write `cd /home/user/My Pictures && ...` without quoting
 // the path, and /bin/sh then splits it into separate arguments. Rewrite a
 // bare `cd` argument when the whole unquoted path up to the next control
@@ -2728,6 +2733,7 @@ static char *quote_cd_paths(const char *cmd) {
     out[n] = 0;
     return out;
 }
+#endif
 
 static int has_image_ext(const char *p) {
     const char *dot = strrchr(p, '.');
@@ -2781,9 +2787,13 @@ static int tool_run_command(const char *args, char **out) {
         return -1;
     }
     if (refuse_image_overwrite(cmd, out)) { free(cmd); return -1; }
+#if !defined(_WIN32)
     char *fixed = quote_cd_paths(cmd);
     if (fixed) { free(cmd); cmd = fixed; }
     const char *sh_argv[] = { "/bin/sh", "-c", cmd, NULL };
+#else
+    const char *sh_argv[] = { "cmd.exe", "/c", cmd, NULL };
+#endif
     KlProcessSpec spec = { 0 };
     spec.argv = sh_argv;
     spec.timeout_ms = RUN_TIMEOUT_MS;

@@ -1479,6 +1479,13 @@ static int have_exe(const char *name) {
 static int sched_notify(const char *title, const char *message, char *err,
                         size_t errcap) {
     if (err && errcap) err[0] = 0;
+#if defined(_WIN32)
+    (void)title;
+    (void)message;
+    if (err) snprintf(err, errcap,
+                      "desktop notifications are not supported on Windows yet");
+    return 1;
+#endif
     if (!have_exe("notify-send")) {
         if (err) snprintf(err, errcap, "notify-send is not installed or not on PATH");
         return 1;

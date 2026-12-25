@@ -52,7 +52,11 @@ static void asr_env(const ChatConfig *cfg) {
 static char *asr_run(const char *cmd, const char *suffix) {
     char line[4096];
     snprintf(line, sizeof line, "%s %s", cmd, suffix);
+#if defined(_WIN32)
+    const char *av[] = { "cmd.exe", "/c", line, NULL };
+#else
     const char *av[] = { "/bin/sh", "-c", line, NULL };
+#endif
     KlProcessSpec spec = { 0 };
     spec.argv = av;
     spec.timeout_ms = 120000;
@@ -245,7 +249,11 @@ char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
     }
     asr_env(cfg);
     char quoted[PATH_MAX + 8];
+#if defined(_WIN32)
+    snprintf(quoted, sizeof quoted, "\"%s\"", wav);
+#else
     snprintf(quoted, sizeof quoted, "'%s'", wav);
+#endif
     char *text = asr_run(cmd, quoted);
     if (!text) return NULL;
     chat_log("[voice: %s]\n", text);
@@ -958,11 +966,19 @@ int chat_voice_asr_pull(const ChatConfig *cfg, const char *model) {
         return 1;
     }
     char arg[256];
+#if defined(_WIN32)
+    snprintf(arg, sizeof arg, "--pull \"%s\"", model);
+#else
     snprintf(arg, sizeof arg, "--pull '%s'", model);
+#endif
     asr_env(cfg);
     char line[4096];
     snprintf(line, sizeof line, "%s %s", cmd, arg);
+#if defined(_WIN32)
+    const char *av[] = { "cmd.exe", "/c", line, NULL };
+#else
     const char *av[] = { "/bin/sh", "-c", line, NULL };
+#endif
     KlProcessSpec spec = { 0 };
     spec.argv = av;
     spec.process_group = 1;

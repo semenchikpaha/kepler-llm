@@ -181,6 +181,10 @@ int agent_capture_url(const char *url, const char *path) {
 }
 
 int agent_capture_desktop(const char *path) {
+#if defined(_WIN32)
+    (void)path;
+    return -1;
+#endif
     const char *way = getenv("WAYLAND_DISPLAY");
     char *p = (char *)path;
 #define TRY(...) do { char *av[] = { __VA_ARGS__ }; \
@@ -250,7 +254,11 @@ int agent_tool_screenshot(const char *args, char **out) {
         const char *why = url[0] ? "Playwright is not installed or the page failed to load"
                                  : active && fall_err
                                      ? fall_err
+#if defined(_WIN32)
+                                     : "desktop screenshots are not supported on Windows yet";
+#else
                                      : "no screenshot backend worked (install grim/gnome-screenshot, or python3-gi for the GNOME portal)";
+#endif
         *out = kl_asprintf("ERROR: screenshot failed: %s.", why);
         free(fall_err);
         return -1;

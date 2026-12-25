@@ -119,7 +119,7 @@
   В CI джоба `windows-mingw` после кросс-сборки ставит Wine/Xvfb и
   запускает весь fast-набор через
   `python3 tests/run_tests.py fast --wine /usr/lib/wine/wine64 --keep-going`
-  (78 проверок; `test_kepler_cpp` помечен `skip_windows` в
+  (80 проверок; `test_kepler_cpp` помечен `skip_windows` в
   `tests/suites.json`, потому что C++-обёртка не входит в MinGW
   `testsuite.exe`). `test_platform` проходит полностью — process-тесты
   используют self-helper вместо `/bin/sh`, а путь локального сокета
@@ -144,7 +144,9 @@
   агента, кэш web/prefix/slots и голосовые пакеты — из
   `%LOCALAPPDATA%\kepler` (с подкаталогами `cache`, `state`). Остаются
   Linux-only инструменты: рабочий стол, голосовой ввод и системные
-  уведомления без Windows-бэкенда возвращают ошибку, а не падают.
+  уведомления без Windows-бэкенда возвращают ошибку, а не падают;
+  `run_command` под Windows запускает `cmd.exe /c`, а
+  `tests/test_agent_portable` проверяет это и явные ошибки desktop-инструментов.
 
   Что нужно:
 

@@ -274,6 +274,10 @@ static int active_info(ActiveWin *w) {
 int agent_desktop_active_window(char **out) {
     if (!out) return -1;
     *out = NULL;
+#if defined(_WIN32)
+    *out = strdup("ERROR: active window detection is not supported on Windows yet.");
+    return -1;
+#endif
     ActiveWin w;
     if (!active_info(&w)) {
         *out = strdup("ERROR: cannot detect the active window on this desktop. "
@@ -319,6 +323,10 @@ int agent_desktop_capture_active(const char *path, int *fell_back, char **err) {
         if (err) *err = strdup("empty screenshot path");
         return -1;
     }
+#if defined(_WIN32)
+    if (err) *err = strdup("desktop window capture is not supported on Windows yet");
+    return -1;
+#endif
     ActiveWin w;
     int have = active_info(&w);
     char *p = (char *)path;
@@ -384,6 +392,10 @@ static const int CLIP_MAX = 64 * 1024;
 int agent_desktop_clipboard_read(char **out) {
     if (!out) return -1;
     *out = NULL;
+#if defined(_WIN32)
+    *out = strdup("ERROR: clipboard access is not supported on Windows yet.");
+    return -1;
+#endif
     int tried = 0;
     if (has_wayland() && have_exe("wl-paste")) {
         tried++;
@@ -421,6 +433,10 @@ int agent_desktop_clipboard_write(const char *text, char **err) {
         if (err) *err = strdup("clipboard text is too large (limit 256 KiB)");
         return -1;
     }
+#if defined(_WIN32)
+    if (err) *err = strdup("clipboard access is not supported on Windows yet");
+    return -1;
+#endif
     int tried = 0;
     if (has_wayland() && have_exe("wl-copy")) {
         tried++;
@@ -462,6 +478,10 @@ int agent_desktop_type_text(const char *text, char **err) {
         if (err) *err = strdup("text is too long to type (limit 8192 bytes)");
         return -1;
     }
+#if defined(_WIN32)
+    if (err) *err = strdup("keyboard injection is not supported on Windows yet");
+    return -1;
+#endif
     int tried = 0;
     if (has_wayland() && have_exe("wtype")) {
         tried++;
@@ -508,6 +528,10 @@ int agent_desktop_press_key(const char *combo, char **err) {
         if (err) *err = strdup("bad key combo");
         return -1;
     }
+#if defined(_WIN32)
+    if (err) *err = strdup("keyboard injection is not supported on Windows yet");
+    return -1;
+#endif
     // Split on '+': ctrl+shift+t, Return, alt+Tab.
     char buf[96];
     snprintf(buf, sizeof buf, "%s", combo);
@@ -591,6 +615,10 @@ int agent_desktop_open(const char *target, char **err) {
         if (err) *err = strdup("open target must not start with '-'");
         return -1;
     }
+#if defined(_WIN32)
+    if (err) *err = strdup("opening URLs or files in a desktop app is not supported on Windows yet");
+    return -1;
+#endif
     char *av[4];
     int n = 0;
     if (have_exe("xdg-open")) {
@@ -680,6 +708,10 @@ int agent_desktop_volume(const char *action, int percent, int step,
     if (out) *out = NULL;
     if (err) *err = NULL;
     if (!action || !*action) action = "get";
+#if defined(_WIN32)
+    if (err) *err = strdup("audio volume control is not supported on Windows yet");
+    return -1;
+#endif
     int wp = have_exe("wpctl"), pa = !wp && have_exe("pactl");
     if (!wp && !pa) {
         if (err) *err = strdup("no volume backend available (install wpctl "
@@ -1031,6 +1063,10 @@ int agent_desktop_window(const char *action, const char *match,
         if (err) *err = strdup("window focus needs a non-empty \"match\"");
         return -1;
     }
+#if defined(_WIN32)
+    if (err) *err = strdup("window management is not supported on Windows yet");
+    return -1;
+#endif
     int hypr = has_wayland() && have_exe("hyprctl");
     const char *disp = getenv("DISPLAY");
     int have_disp = disp && *disp;
@@ -1185,6 +1221,10 @@ int agent_desktop_notify(const char *title, const char *body, char **err) {
         return -1;
     }
     if (!title || !*title) title = "Kepler";
+#if defined(_WIN32)
+    if (err) *err = strdup("desktop notifications are not supported on Windows yet");
+    return -1;
+#endif
     if (!have_exe("notify-send")) {
         if (err) *err = strdup("no notification sender available "
                                "(install libnotify / notify-send)");
@@ -1240,6 +1280,10 @@ int agent_desktop_brightness(const char *action, int percent, int step,
     if (out) *out = NULL;
     if (err) *err = NULL;
     if (!action || !*action) action = "get";
+#if defined(_WIN32)
+    if (err) *err = strdup("screen brightness control is not supported on Windows yet");
+    return -1;
+#endif
     int mode = 0;   // 0 get, 1 set, 2 up/down
     if (!strcmp(action, "get")) {
         mode = 0;
@@ -1344,6 +1388,10 @@ int agent_desktop_player(const char *action, char **out, char **err) {
                                     "next, previous or stop)", action);
         return -1;
     }
+#if defined(_WIN32)
+    if (err) *err = strdup("media player control is not supported on Windows yet");
+    return -1;
+#endif
     if (!have_exe("playerctl")) {
         if (err) *err = strdup("no media player controller available "
                                "(install playerctl)");
@@ -1376,6 +1424,10 @@ int agent_desktop_mouse(const char *action, int x, int y, const char *button,
         if (err) *err = strdup("mouse coordinates must be non-negative");
         return -1;
     }
+#if defined(_WIN32)
+    if (err) *err = strdup("mouse control is not supported on Windows yet");
+    return -1;
+#endif
     if (!strcmp(action, "scroll")) {
         int tried = 0;
         if (have_exe("xdotool")) {

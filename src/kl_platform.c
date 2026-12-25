@@ -4908,6 +4908,64 @@ static int proc_cmdline_append(char **buf, size_t *len, size_t *cap,
     return 0;
 }
 
+static int proc_buf_reserve(char **buf, size_t *len, size_t *cap,
+                            size_t extra) {
+    if (*len + extra + 1 > *cap) {
+        size_t nc = *cap ? *cap * 2 : 256;
+        while (nc < *len + extra + 1) nc *= 2;
+        char *nb = realloc(*buf, nc);
+        if (!nb) return -1;
+        *buf = nb;
+        *cap = nc;
+    }
+    return 0;
+}
+
+static int proc_cmdline_append_raw(char **buf, size_t *len, size_t *cap,
+                                   const char *arg) {
+    size_t n = strlen(arg);
+    if (proc_buf_reserve(buf, len, cap, n + 1) != 0) return -1;
+    if (*len) (*buf)[(*len)++] = ' ';
+    memcpy(*buf + *len, arg, n);
+    *len += n;
+    (*buf)[*len] = 0;
+    return 0;
+}
+
+static int proc_arg_is_cmd_shell(const char *arg) {
+    if (!arg || !*arg) return 0;
+    const char *base = arg;
+    for (const char *p = arg; *p; p++)
+        if (*p == '\\' || *p == '/') base = p + 1;
+    return _stricmp(base, "cmd.exe") == 0 || _stricmp(base, "cmd") == 0;
+}
+
+static int proc_arg_is_cmd_switch(const char *arg) {
+    return arg && arg[0] == '/' && arg[2] == 0 &&
+           (arg[1] == 'c' || arg[1] == 'C' ||
+            arg[1] == 'k' || arg[1] == 'K');
+}
+
+// cmd.exe /c takes the rest of the command line as raw shell text, not as
+// individually quoted argv entries. Quoting the command string makes cmd
+// look for a program whose name starts with a quote (notably under Wine).
+static int proc_cmdline_build(const char *const *argv, char **buf,
+                              size_t *len, size_t *cap) {
+    if (argv && argv[0] && argv[1] && argv[2] &&
+        proc_arg_is_cmd_shell(argv[0]) && proc_arg_is_cmd_switch(argv[1])) {
+        if (proc_cmdline_append(buf, len, cap, argv[0]) != 0 ||
+            proc_cmdline_append_raw(buf, len, cap, argv[1]) != 0 ||
+            proc_cmdline_append_raw(buf, len, cap, argv[2]) != 0)
+            return -1;
+        for (int i = 3; argv[i]; i++)
+            if (proc_cmdline_append(buf, len, cap, argv[i]) != 0) return -1;
+        return 0;
+    }
+    for (int i = 0; argv && argv[i]; i++)
+        if (proc_cmdline_append(buf, len, cap, argv[i]) != 0) return -1;
+    return 0;
+}
+
 static int win_drain_cap(HANDLE rd, KlCapBuf *cap) {
     int got_any = 0;
     for (;;) {
@@ -4979,12 +5037,11 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     if (spec->inherit_stdio) {
         char *cmd = NULL;
         size_t cmdlen = 0, cmdcap = 0;
-        for (int i = 0; spec->argv[i]; i++)
-            if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
-                free(cmd);
-                if (err && cap) snprintf(err, cap, "%s", "out of memory");
-                return -1;
-            }
+        if (proc_cmdline_build(spec->argv, &cmd, &cmdlen, &cmdcap) != 0) {
+            free(cmd);
+            if (err && cap) snprintf(err, cap, "%s", "out of memory");
+            return -1;
+        }
         wchar_t *envblk = (spec->env_set || spec->env_unset)
             ? build_env_block(spec->env_set, spec->env_unset) : NULL;
         STARTUPINFOW si;
@@ -5050,14 +5107,13 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     }
     char *cmd = NULL;
     size_t cmdlen = 0, cmdcap = 0;
-    for (int i = 0; spec->argv[i]; i++)
-        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
-            free(cmd);
-            cap_buf_free(&outcap);
-            if (split) cap_buf_free(&errcap);
-            if (err && cap) snprintf(err, cap, "%s", "out of memory");
-            return -1;
-        }
+    if (proc_cmdline_build(spec->argv, &cmd, &cmdlen, &cmdcap) != 0) {
+        free(cmd);
+        cap_buf_free(&outcap);
+        if (split) cap_buf_free(&errcap);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
     wchar_t *envblk = (spec->env_set || spec->env_unset)
         ? build_env_block(spec->env_set, spec->env_unset) : NULL;
     SECURITY_ATTRIBUTES sa;
@@ -5200,12 +5256,11 @@ int kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,
     }
     char *cmd = NULL;
     size_t cmdlen = 0, cmdcap = 0;
-    for (int i = 0; spec->argv[i]; i++)
-        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
-            free(cmd);
-            if (err && cap) snprintf(err, cap, "%s", "out of memory");
-            return -1;
-        }
+    if (proc_cmdline_build(spec->argv, &cmd, &cmdlen, &cmdcap) != 0) {
+        free(cmd);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
     wchar_t *envblk = (spec->env_set || spec->env_unset)
         ? build_env_block(spec->env_set, spec->env_unset) : NULL;
     SECURITY_ATTRIBUTES sa;
@@ -5260,12 +5315,11 @@ int kl_process_exec_replace(const char *const *argv, char *err, size_t cap) {
     }
     char *cmd = NULL;
     size_t cmdlen = 0, cmdcap = 0;
-    for (int i = 0; argv[i]; i++)
-        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, argv[i]) != 0) {
-            free(cmd);
-            if (err && cap) snprintf(err, cap, "%s", "out of memory");
-            return -1;
-        }
+    if (proc_cmdline_build(argv, &cmd, &cmdlen, &cmdcap) != 0) {
+        free(cmd);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
@@ -5298,12 +5352,11 @@ int kl_process_start(const KlProcSpec *spec, long *pid_out,
     }
     char *cmd = NULL;
     size_t cmdlen = 0, cmdcap = 0;
-    for (int i = 0; spec->argv[i]; i++)
-        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
-            free(cmd);
-            if (err && cap) snprintf(err, cap, "%s", "out of memory");
-            return -1;
-        }
+    if (proc_cmdline_build(spec->argv, &cmd, &cmdlen, &cmdcap) != 0) {
+        free(cmd);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
     wchar_t *envblk = (spec->env_set || spec->env_unset)
         ? build_env_block(spec->env_set, spec->env_unset) : NULL;
     STARTUPINFOW si;
@@ -5382,12 +5435,11 @@ int kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
     }
     char *cmd = NULL;
     size_t cmdlen = 0, cmdcap = 0;
-    for (int i = 0; spec->argv[i]; i++)
-        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
-            free(cmd);
-            if (err && cap) snprintf(err, cap, "%s", "out of memory");
-            return -1;
-        }
+    if (proc_cmdline_build(spec->argv, &cmd, &cmdlen, &cmdcap) != 0) {
+        free(cmd);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return -1;
+    }
     wchar_t *envblk = (spec->env_set || spec->env_unset)
         ? build_env_block(spec->env_set, spec->env_unset) : NULL;
     SECURITY_ATTRIBUTES sa;
@@ -5604,13 +5656,12 @@ KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
     }
     char *cmd = NULL;
     size_t cmdlen = 0, cmdcap = 0;
-    for (int i = 0; spec->argv[i]; i++)
-        if (proc_cmdline_append(&cmd, &cmdlen, &cmdcap, spec->argv[i]) != 0) {
-            free(cmd);
-            closesocket(sv[0]); closesocket(sv[1]);
-            if (err && cap) snprintf(err, cap, "%s", "out of memory");
-            return NULL;
-        }
+    if (proc_cmdline_build(spec->argv, &cmd, &cmdlen, &cmdcap) != 0) {
+        free(cmd);
+        closesocket(sv[0]); closesocket(sv[1]);
+        if (err && cap) snprintf(err, cap, "%s", "out of memory");
+        return NULL;
+    }
     if (spec->socket_arg) {
         char hval[32];
         snprintf(hval, sizeof hval, "%llu",
