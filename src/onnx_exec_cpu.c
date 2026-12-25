@@ -4814,6 +4814,20 @@ int ox_exec_matmul_fused_add(OnnxExec *x, const OnnxNode *mm,
 #if defined(__x86_64__) || defined(__i386__)
 #define MI_DOT4_ASM 1
 #endif
+#elif defined(_MSC_VER) && defined(_M_X64)
+// MSVC compiles baseline x64 at SSE2 and has no __SSE4_1__ macro; the
+// intrinsics are still available, so guard them with the runtime ISA check.
+// MI_DOT4_ASM stays GNU-only (MSVC has no inline assembly).
+#define MI_SIMD 1
+#define MI_SIMD_RUNTIME 1
+#endif
+
+#ifdef MI_SIMD_RUNTIME
+static int mi_simd_ready(void) {
+    return qf_isa_at_least(QF_ISA_SSE41);
+}
+#elif defined(MI_SIMD)
+static int mi_simd_ready(void) { return 1; }
 #endif
 
 // Row/column blocking for MatMulInteger; see the comment in ox_exec_matmulinteger.
@@ -4908,24 +4922,26 @@ static void mi_accum_multi(const int32_t *av, int ib, const void *row, int b_u,
                            int32_t *acc, int64_t stride, int64_t N) {
     int64_t j = 0;
 #ifdef MI_SIMD
-    __m128i va[8];
-    int ibv = ib < 8 ? ib : 8;
-    for (int r = 0; r < ibv; r++) va[r] = _mm_set1_epi32(av[r]);
-    for (; j + 16 <= N; j += 16) {
-        __m128i b = _mm_loadu_si128((const __m128i *)((const int8_t *)row + j));
-        __m128i b1 = _mm_srli_si128(b, 4);
-        __m128i b2 = _mm_srli_si128(b, 8);
-        __m128i b3 = _mm_srli_si128(b, 12);
-        __m128i x0 = b_u ? _mm_cvtepu8_epi32(b) : _mm_cvtepi8_epi32(b);
-        __m128i x1 = b_u ? _mm_cvtepu8_epi32(b1) : _mm_cvtepi8_epi32(b1);
-        __m128i x2 = b_u ? _mm_cvtepu8_epi32(b2) : _mm_cvtepi8_epi32(b2);
-        __m128i x3 = b_u ? _mm_cvtepu8_epi32(b3) : _mm_cvtepi8_epi32(b3);
-        for (int r = 0; r < ibv; r++) {
-            __m128i *op = (__m128i *)(acc + (size_t)r * (size_t)stride + j);
-            _mm_storeu_si128(op + 0, _mm_add_epi32(_mm_loadu_si128(op + 0), _mm_mullo_epi32(va[r], x0)));
-            _mm_storeu_si128(op + 1, _mm_add_epi32(_mm_loadu_si128(op + 1), _mm_mullo_epi32(va[r], x1)));
-            _mm_storeu_si128(op + 2, _mm_add_epi32(_mm_loadu_si128(op + 2), _mm_mullo_epi32(va[r], x2)));
-            _mm_storeu_si128(op + 3, _mm_add_epi32(_mm_loadu_si128(op + 3), _mm_mullo_epi32(va[r], x3)));
+    if (mi_simd_ready()) {
+        __m128i va[8];
+        int ibv = ib < 8 ? ib : 8;
+        for (int r = 0; r < ibv; r++) va[r] = _mm_set1_epi32(av[r]);
+        for (; j + 16 <= N; j += 16) {
+            __m128i b = _mm_loadu_si128((const __m128i *)((const int8_t *)row + j));
+            __m128i b1 = _mm_srli_si128(b, 4);
+            __m128i b2 = _mm_srli_si128(b, 8);
+            __m128i b3 = _mm_srli_si128(b, 12);
+            __m128i x0 = b_u ? _mm_cvtepu8_epi32(b) : _mm_cvtepi8_epi32(b);
+            __m128i x1 = b_u ? _mm_cvtepu8_epi32(b1) : _mm_cvtepi8_epi32(b1);
+            __m128i x2 = b_u ? _mm_cvtepu8_epi32(b2) : _mm_cvtepi8_epi32(b2);
+            __m128i x3 = b_u ? _mm_cvtepu8_epi32(b3) : _mm_cvtepi8_epi32(b3);
+            for (int r = 0; r < ibv; r++) {
+                __m128i *op = (__m128i *)(acc + (size_t)r * (size_t)stride + j);
+                _mm_storeu_si128(op + 0, _mm_add_epi32(_mm_loadu_si128(op + 0), _mm_mullo_epi32(va[r], x0)));
+                _mm_storeu_si128(op + 1, _mm_add_epi32(_mm_loadu_si128(op + 1), _mm_mullo_epi32(va[r], x1)));
+                _mm_storeu_si128(op + 2, _mm_add_epi32(_mm_loadu_si128(op + 2), _mm_mullo_epi32(va[r], x2)));
+                _mm_storeu_si128(op + 3, _mm_add_epi32(_mm_loadu_si128(op + 3), _mm_mullo_epi32(va[r], x3)));
+            }
         }
     }
 #endif
@@ -5488,21 +5504,23 @@ int ox_exec_matmulinteger(OnnxExec *x, const OnnxNode *n, char *err, size_t cap)
         bcast_batch_offsets(bt, bd, od, a, abd, b, bbd, &aoff[bt], &boff[bt]);
 
 #ifdef MI_SIMD
-    const OnnxTensor *binit = (n->n_inputs > 1 && n->inputs[1])
-        ? onnx_initializer(x->m, n->inputs[1]) : NULL;
-    int fast_rc = mi_exec_fast(x, binit, a, b, azp, bzp, M, K, N, batches,
-                               aoff, boff, (int32_t *)o->data, err, cap);
-    if (fast_rc < 0) {
-        free(acc); free(rs); free(aoff); free(boff); free(bz); ox_ot_release(o);
-        return -1;
-    }
-    if (fast_rc > 0) {
-        free(acc); free(rs); free(aoff); free(boff); free(bz);
-        if (ox_map_put(x, n->outputs[0], o)) {
-            ox_ot_release(o);
-            return ox_fail(err, cap, "out of memory");
+    if (mi_simd_ready()) {
+        const OnnxTensor *binit = (n->n_inputs > 1 && n->inputs[1])
+            ? onnx_initializer(x->m, n->inputs[1]) : NULL;
+        int fast_rc = mi_exec_fast(x, binit, a, b, azp, bzp, M, K, N, batches,
+                                   aoff, boff, (int32_t *)o->data, err, cap);
+        if (fast_rc < 0) {
+            free(acc); free(rs); free(aoff); free(boff); free(bz); ox_ot_release(o);
+            return -1;
         }
-        return 0;
+        if (fast_rc > 0) {
+            free(acc); free(rs); free(aoff); free(boff); free(bz);
+            if (ox_map_put(x, n->outputs[0], o)) {
+                ox_ot_release(o);
+                return ox_fail(err, cap, "out of memory");
+            }
+            return 0;
+        }
     }
 #endif
 
