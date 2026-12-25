@@ -119,7 +119,7 @@ int main(void) {
     free(out);
     out = NULL;
 
-    rc = agent_tool_run("press_key", "{\"combo\":\"ctrl+nosuchkey\"}", &out);
+    rc = agent_tool_run("press_key", "{\"key\":\"ctrl+nosuchkey\"}", &out);
     check(rc == -1 && has(out, "unsupported key"),
           "press_key: unknown key names report a concrete error");
     free(out);
