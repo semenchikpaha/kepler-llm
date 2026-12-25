@@ -45,11 +45,24 @@
 #define QF_HAVE_AVX2_KERNEL 1
 #define QF_AVX1 __attribute__((target("avx")))
 #define QF_HAVE_AVX1_KERNEL 1
+#define QF_AVX1_INLINE __attribute__((target("avx")))
+#elif defined(_MSC_VER)
+// MSVC has no per-function target attribute. Keep the AVX1/AVX2 kernels in
+// out-of-line noinline functions so VEX instructions can never be inlined
+// into the SSE2 dispatcher; the runtime qf_host_avx*() guards still decide
+// which one runs. The force-inlined batch template is only called from the
+// noinline AVX1 wrapper, so it needs no attribute of its own.
+#define QF_AVX2 __declspec(noinline)
+#define QF_HAVE_AVX2_KERNEL 1
+#define QF_AVX1 __declspec(noinline)
+#define QF_HAVE_AVX1_KERNEL 1
+#define QF_AVX1_INLINE
 #else
 #define QF_AVX2
 #define QF_HAVE_AVX2_KERNEL 0
 #define QF_AVX1
 #define QF_HAVE_AVX1_KERNEL 0
+#define QF_AVX1_INLINE
 #endif
 #if defined(__AVX__)
 #define QF_HAVE_AVX 1
@@ -68,6 +81,7 @@
 #define QF_AVX
 #define QF_AVX2
 #define QF_AVX1
+#define QF_AVX1_INLINE
 #endif
 
 #if QF_HAVE_SIMD

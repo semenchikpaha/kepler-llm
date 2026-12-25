@@ -1181,7 +1181,7 @@ QF_AVX1 static float row_dot8_avx_x(const QTensor *t, int row,
 // compile-time constant at the wrappers below: a runtime B would index the
 // ymm accumulator array dynamically and spill it to the stack, which is
 // slower than the SSE batched kernel.
-static KL_ALWAYS_INLINE QF_AVX1
+static KL_ALWAYS_INLINE QF_AVX1_INLINE
 void row_dot8_bn_avx_i(const QTensor *t, int row, const int B,
                        const int8_t *X, const float *S, const float *FS,
                        float *yrow) {
