@@ -175,8 +175,9 @@ def main():
         return 1
     print(f"msvc-build: compiled {len(all_srcs)} sources")
 
-    libs = ["ws2_32.lib", "shell32.lib", "psapi.lib", "userenv.lib",
-            "advapi32.lib", "ole32.lib", "uuid.lib", "winmm.lib"]
+    libs = ["ws2_32.lib", "shell32.lib", "user32.lib", "psapi.lib",
+            "userenv.lib", "advapi32.lib", "ole32.lib", "uuid.lib",
+            "winmm.lib"]
     for name, srcs in specs.items():
         exe = os.path.join(OUT, name + ".exe")
         objs = [win_main_obj] + [obj_path(s) for s in srcs]
