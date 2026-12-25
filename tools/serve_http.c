@@ -38,13 +38,10 @@ static int snap_dir_is_root(const char *dir) {
     const char *env = getenv("KLLM_CHAT_LOG_DIR");
     if (env && *env && kl_path_real(env, cand, sizeof cand) == 0 &&
         !strcmp(rd, cand)) return 1;
-    const char *xdg = getenv("XDG_DATA_HOME");
-    if (xdg && *xdg &&
-        snprintf(cand, sizeof cand, "%s/kepler/sessions", xdg) < (int)sizeof cand &&
-        kl_path_real(cand, rr, sizeof rr) == 0 && !strcmp(rd, rr)) return 1;
-    char home[PATH_MAX];
-    if (kl_platform_home_dir(home, sizeof home) == 0 &&
-        snprintf(cand, sizeof cand, "%s/.local/share/kepler/sessions", home) < (int)sizeof cand &&
+    char appdata[PATH_MAX];
+    if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", appdata,
+                            sizeof appdata) == 0 &&
+        snprintf(cand, sizeof cand, "%s/sessions", appdata) < (int)sizeof cand &&
         kl_path_real(cand, rr, sizeof rr) == 0 && !strcmp(rd, rr)) return 1;
     return 0;
 }

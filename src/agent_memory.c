@@ -724,11 +724,11 @@ static int embed_engine_port(void) {
         if (errno || !end || *end || p <= 0 || p > 65535) return 0;
         return (int)p;
     }
-    char home[PATH_MAX];
-    if (kl_platform_home_dir(home, sizeof home) != 0) return 0;
+    char dir[PATH_MAX];
+    if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", dir,
+                            sizeof dir) != 0) return 0;
     char path[PATH_MAX];
-    int n = snprintf(path, sizeof path, "%s/.local/share/kepler/engine.json",
-                     home);
+    int n = snprintf(path, sizeof path, "%s/engine.json", dir);
     if (n < 0 || (size_t)n >= sizeof path) return 0;
     FILE *f = fopen(path, "r");
     if (!f) return 0;

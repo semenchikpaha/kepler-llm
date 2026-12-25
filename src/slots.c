@@ -23,14 +23,10 @@ int slot_dir(char *out, size_t cap) {
         int n = snprintf(out, cap, "%s/kepler/slots", rt);
         return n > 0 && (size_t)n < cap ? 0 : -1;
     }
-    const char *cache = getenv("XDG_CACHE_HOME");
-    if (cache && *cache) {
-        int n = snprintf(out, cap, "%s/kepler/slots", cache);
-        return n > 0 && (size_t)n < cap ? 0 : -1;
-    }
-    char home[SLOT_PATH_MAX];
-    if (kl_platform_home_dir(home, sizeof home) == 0) {
-        int n = snprintf(out, cap, "%s/.cache/kepler/slots", home);
+    char dir[SLOT_PATH_MAX];
+    if (kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", dir,
+                            sizeof dir) == 0) {
+        int n = snprintf(out, cap, "%s/slots", dir);
         return n > 0 && (size_t)n < cap ? 0 : -1;
     }
     char tmp[SLOT_PATH_MAX];

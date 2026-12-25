@@ -39,17 +39,14 @@ static const char *pfx_dir(void) {
     if (d && *d) {
         snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s", d);
     } else {
-        const char *xdg = getenv("XDG_CACHE_HOME");
-        char home[PATH_MAX];
-        int have_home = kl_platform_home_dir(home, sizeof home) == 0;
-        if (xdg && *xdg) {
-            if (snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s/kepler/prefix", xdg)
-                >= (int)sizeof g_pfx_dir) g_pfx_dir[0] = 0;
-        } else if (have_home) {
-            if (snprintf(g_pfx_dir, sizeof g_pfx_dir,
-                         "%s/.cache/kepler/prefix", home)
-                >= (int)sizeof g_pfx_dir) g_pfx_dir[0] = 0;
-        }
+        char dir[PATH_MAX];
+        if (kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", dir,
+                                sizeof dir) == 0 &&
+            snprintf(g_pfx_dir, sizeof g_pfx_dir, "%s/prefix", dir)
+                < (int)sizeof g_pfx_dir)
+            g_pfx_dir[sizeof g_pfx_dir - 1] = 0;
+        else
+            g_pfx_dir[0] = 0;
     }
     if (!g_pfx_dir[0] || pfx_mkdirs(g_pfx_dir) != 0) { g_pfx_dir[0] = 0; return NULL; }
     return g_pfx_dir;

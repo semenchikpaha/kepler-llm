@@ -83,15 +83,11 @@ int slog_default_dir(char *out, size_t cap) {
         if (snprintf(out, cap, "%s", d) >= (int)cap) return -1;
         return 0;
     }
-    const char *xdg = getenv("XDG_DATA_HOME");
-    if (xdg && *xdg) {
-        if (snprintf(out, cap, "%s/kepler/sessions", xdg) >= (int)cap) return -1;
-        return 0;
-    }
-    char home[PATH_MAX];
-    if (kl_platform_home_dir(home, sizeof home) != 0) return -1;
-    if (snprintf(out, cap, "%s/.local/share/kepler/sessions", home) >= (int)cap)
+    char dir[PATH_MAX];
+    if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", dir,
+                            sizeof dir) != 0)
         return -1;
+    if (snprintf(out, cap, "%s/sessions", dir) >= (int)cap) return -1;
     return 0;
 }
 

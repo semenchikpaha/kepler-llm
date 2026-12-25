@@ -1583,11 +1583,12 @@ int main(int argc, char **argv) {
     if (!slash) { fprintf(stderr, "engine: bad executable path\n"); return 1; }
     *slash = 0;
 
-    char home[PATH_MAX];
-    if (kl_platform_home_dir(home, sizeof home) != 0)
-        snprintf(home, sizeof home, ".");
-    snprintf(g_reg, sizeof g_reg, "%s/.local/share/kepler/engine.json", home);
-    snprintf(g_runs, sizeof g_runs, "%s/.local/share/kepler/runs", home);
+    char data[1024];
+    if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", data,
+                            sizeof data) != 0)
+        snprintf(data, sizeof data, "%s/.local/share/kepler", kl_home());
+    snprintf(g_reg, sizeof g_reg, "%s/engine.json", data);
+    snprintf(g_runs, sizeof g_runs, "%s/runs", data);
     kl_mkdir_p(g_runs);
 
     kl_signal_ignore_pipe();

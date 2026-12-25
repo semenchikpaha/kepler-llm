@@ -162,9 +162,12 @@ static void chat_conf_paths(char *sys, size_t scap, char *user, size_t ucap) {
     }
     e = getenv("KLLM_CHAT_CONFIG");
     if (e && *e) { snprintf(user, ucap, "%s", e); return; }
-    const char *xdg = getenv("XDG_CONFIG_HOME");
-    if (xdg && *xdg) snprintf(user, ucap, "%s/kepler/chat.conf", xdg);
-    else snprintf(user, ucap, "%s/.config/kepler/chat.conf", home_dir());
+    char dir[1024];
+    if (kl_platform_app_dir(KLLM_APPDIR_CONFIG, "kepler", dir,
+                            sizeof dir) == 0)
+        snprintf(user, ucap, "%s/chat.conf", dir);
+    else
+        snprintf(user, ucap, "%s/.config/kepler/chat.conf", home_dir());
 }
 
 #define POLICY_MAX_LINES 64

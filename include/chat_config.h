@@ -1,10 +1,12 @@
 // chat_config.h — persistent settings for tools/chat.
 //
 // Layered, read once at startup: built-in defaults, then the system file
-// (/etc/kepler/chat.conf or $KLLM_CHAT_SYS_CONFIG), then the user file
-// ($XDG_CONFIG_HOME/kepler/chat.conf or ~/.config/kepler/chat.conf, or
-// $KLLM_CHAT_CONFIG). Command-line flags still win. Writes go only to the
-// user file, atomically, so a system-wide file stays untouched.
+// (/etc/kepler/chat.conf or $KLLM_CHAT_SYS_CONFIG; %ProgramData%\kepler\chat.conf
+// on Windows), then the user file ($KLLM_CHAT_CONFIG, or the platform config
+// dir: $XDG_CONFIG_HOME/kepler/chat.conf or ~/.config/kepler/chat.conf on
+// POSIX, %APPDATA%\kepler\chat.conf on Windows). Command-line flags still
+// win. Writes go only to the user file, atomically, so a system-wide file
+// stays untouched.
 #ifndef KLLM_CHAT_CONFIG_H
 #define KLLM_CHAT_CONFIG_H
 #include <stdio.h>

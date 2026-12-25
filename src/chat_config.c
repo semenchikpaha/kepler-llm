@@ -14,10 +14,11 @@
 int chatc_user_path(char *out, size_t cap) {
     const char *e = getenv("KLLM_CHAT_CONFIG");
     if (e && *e) return snprintf(out, cap, "%s", e) < (int)cap - 1 ? 0 : -1;
-    const char *xdg = getenv("XDG_CONFIG_HOME");
-    int n;
-    if (xdg && *xdg) n = snprintf(out, cap, "%s/kepler/chat.conf", xdg);
-    else n = snprintf(out, cap, "%s/.config/kepler/chat.conf", kl_home());
+    char dir[1024];
+    if (kl_platform_app_dir(KLLM_APPDIR_CONFIG, "kepler", dir,
+                            sizeof dir) != 0)
+        return -1;
+    int n = snprintf(out, cap, "%s/chat.conf", dir);
     return n > 0 && (size_t)n < cap - 1 ? 0 : -1;
 }
 

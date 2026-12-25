@@ -107,16 +107,11 @@ static void usage(const char *a0) {
 // first interactive launch; delete it (or run `kepler voice pull ...`) to see
 // the offer again.
 static int voice_prompt_path(char *out, size_t cap) {
-    const char *state = getenv("XDG_STATE_HOME");
-    int n;
-    if (state && *state) {
-        n = snprintf(out, cap, "%s/kepler/voice-prompted", state);
-    } else {
-        char home[PATH_MAX];
-        if (kl_platform_home_dir(home, sizeof home) != 0)
-            snprintf(home, sizeof home, ".");
-        n = snprintf(out, cap, "%s/.local/state/kepler/voice-prompted", home);
-    }
+    char dir[PATH_MAX];
+    if (kl_platform_app_dir(KLLM_APPDIR_STATE, "kepler", dir,
+                            sizeof dir) != 0)
+        snprintf(dir, sizeof dir, ".");
+    int n = snprintf(out, cap, "%s/voice-prompted", dir);
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
 

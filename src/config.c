@@ -262,7 +262,11 @@ int kc_load_default(KeplerConfig *c) {
         return kc_load(c, p);
     }
     if (exists("kepler.conf")) return kc_load(c, "kepler.conf");
-    snprintf(p, sizeof p, "%s/.config/kepler/kepler.conf", home_dir());
+    char cfg_dir[600];
+    if (kl_platform_app_dir(KLLM_APPDIR_CONFIG, "kepler", cfg_dir,
+                            sizeof cfg_dir) != 0)
+        snprintf(cfg_dir, sizeof cfg_dir, "%s/.config/kepler", home_dir());
+    snprintf(p, sizeof p, "%s/kepler.conf", cfg_dir);
     int rc = kc_load(c, p);
     if (rc != 0) snprintf(g_path, sizeof g_path, "%s", p);  // remember the default target
     return rc;

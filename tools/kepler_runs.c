@@ -32,7 +32,11 @@ typedef struct {
 } Run;
 
 static void runs_dir(char *out, size_t cap) {
-    snprintf(out, cap, "%s/.local/share/kepler/runs", kepler_home());
+    char dir[1024];
+    if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", dir,
+                            sizeof dir) != 0)
+        snprintf(dir, sizeof dir, "%s/.local/share/kepler", kepler_home());
+    snprintf(out, cap, "%s/runs", dir);
 }
 
 static void run_path(const char *name, char *out, size_t cap) {
@@ -315,7 +319,11 @@ int kepler_cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
 // ------------------------------------------------------------ engine daemon
 
 static void engine_path(char *out, size_t cap) {
-    snprintf(out, cap, "%s/.local/share/kepler/engine.json", kepler_home());
+    char dir[1024];
+    if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", dir,
+                            sizeof dir) != 0)
+        snprintf(dir, sizeof dir, "%s/.local/share/kepler", kepler_home());
+    snprintf(out, cap, "%s/engine.json", dir);
 }
 
 static int engine_running(Run *r) {

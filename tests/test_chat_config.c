@@ -46,11 +46,14 @@ int main(void) {
     char *dir = test_mkdtemp("kepler-chatcfg");
     if (!dir) { perror("temp dir"); return 1; }
 
-    char cfgdir[512], user[512], sys[512], tmp[560];
+    char cfgdir[512], cfgapp[512], user[512], sys[512], tmp[560];
     snprintf(cfgdir, sizeof cfgdir, "%s/xdg", dir);
-    snprintf(user, sizeof user, "%s/kepler/chat.conf", cfgdir);
+    if (test_set_config_root(cfgdir, cfgapp, sizeof cfgapp) != 0) {
+        perror("config root");
+        return 1;
+    }
+    snprintf(user, sizeof user, "%s/chat.conf", cfgapp);
     snprintf(sys, sizeof sys, "%s/system.conf", dir);
-    kl_env_set("XDG_CONFIG_HOME", cfgdir);
     kl_env_set("KLLM_CHAT_SYS_CONFIG", sys);
     kl_env_set("KLLM_CHAT_CONFIG", NULL);
     // Keep the default-language checks independent of the developer's locale.
@@ -61,7 +64,7 @@ int main(void) {
 
     char path[1024];
     check(chatc_user_path(path, sizeof path) == 0 && !strcmp(path, user),
-          "paths: user follows XDG_CONFIG_HOME");
+          "paths: user follows the platform config root");
     check(chatc_sys_path(path, sizeof path) == 0 && !strcmp(path, sys),
           "paths: system override env");
 
@@ -332,9 +335,7 @@ int main(void) {
     kl_file_remove(user, NULL, 0);
     kl_file_remove(sys, NULL, 0);
     kl_file_remove(syscopy, NULL, 0);
-    char cook[512];
-    snprintf(cook, sizeof cook, "%s/kepler", cfgdir);
-    kl_dir_remove(cook, NULL, 0);
+    kl_dir_remove(cfgapp, NULL, 0);
     kl_dir_remove(cfgdir, NULL, 0);
     kl_dir_remove(dir, NULL, 0);
     free(dir);

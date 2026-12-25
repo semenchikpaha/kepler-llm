@@ -36,7 +36,7 @@ typedef struct {
 void kc_defaults(KeplerConfig *c);
 const char *kc_path(void);                          // resolved path (static)
 int  kc_load(KeplerConfig *c, const char *path);    // 0 ok, 1 missing, -1 bad
-int  kc_load_default(KeplerConfig *c);              // $KEPLER_CONFIG, ./kepler.conf, ~/.config/kepler/kepler.conf
+int  kc_load_default(KeplerConfig *c);              // $KEPLER_CONFIG, ./kepler.conf, platform config dir
 int  kc_save(const KeplerConfig *c, const char *path);
 int  kc_set(KeplerConfig *c, const char *key, const char *val);  // "section.key", 0 ok
 int  kc_ctx_auto(const char *path, KeplerConfig *c); // c->ctx <= 0: largest fit, with margin

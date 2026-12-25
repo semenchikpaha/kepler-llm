@@ -137,16 +137,22 @@ int main(void) {
     slot_unregister("");
     check(1, "unregister tolerates an empty id");
 
-    // $XDG_CACHE_HOME is the fallback when the runtime dir is unavailable.
+    // The platform cache root is the fallback when the runtime dir is
+    // unavailable ($XDG_CACHE_HOME on POSIX, %LOCALAPPDATA% on Windows).
+    const char *cache_env = test_cache_env_var();
     kl_env_set("XDG_RUNTIME_DIR", "");
-    kl_env_set("XDG_CACHE_HOME", dir);
-    snprintf(want, sizeof want, "%s/kepler/slots", dir);
+    kl_env_set(cache_env, dir);
+    char app_cache[SLOT_PATH_MAX];
+    check(kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", app_cache,
+                              sizeof app_cache) == 0, "cache app dir resolves");
+    snprintf(want, sizeof want, "%s/slots", app_cache);
     check(slot_dir(sd, sizeof sd) == 0 && !strcmp(sd, want),
-          "slot dir: XDG_CACHE_HOME fallback");
+          "slot dir: platform cache root fallback");
     kl_env_set("XDG_RUNTIME_DIR", NULL);
-    kl_env_set("XDG_CACHE_HOME", NULL);
+    kl_env_set(cache_env, NULL);
     kl_env_set("HOME", NULL);
 #if defined(_WIN32)
+    kl_env_set("LOCALAPPDATA", NULL);
     kl_env_set("USERPROFILE", NULL);
     kl_env_set("HOMEDRIVE", NULL);
     kl_env_set("HOMEPATH", NULL);
@@ -156,11 +162,7 @@ int main(void) {
           "slot dir: last-resort temp path without HOME");
 
     // Clean up the directories this test created.
-    snprintf(want, sizeof want, "%s/kepler/slots", dir);
-    kl_dir_remove(want, NULL, 0);
-    snprintf(want, sizeof want, "%s/kepler", dir);
-    kl_dir_remove(want, NULL, 0);
-    kl_dir_remove(dir, NULL, 0);
+    test_rmtree(dir);
     free(dir);
 
     printf("slots: all checks passed (%d failures)\n", fails);

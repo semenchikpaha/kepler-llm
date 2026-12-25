@@ -45,6 +45,32 @@ static inline int test_set_data_root(const char *root, char *kepler_dir,
     return kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", kepler_dir, cap);
 }
 
+// Same for the per-user config root (APPDATA on Windows, XDG_CONFIG_HOME on
+// POSIX).
+static inline const char *test_config_env_var(void) {
+#if defined(_WIN32)
+    return "APPDATA";
+#else
+    return "XDG_CONFIG_HOME";
+#endif
+}
+
+// Same for the per-user cache root (LOCALAPPDATA on Windows,
+// XDG_CACHE_HOME on POSIX).
+static inline const char *test_cache_env_var(void) {
+#if defined(_WIN32)
+    return "LOCALAPPDATA";
+#else
+    return "XDG_CACHE_HOME";
+#endif
+}
+
+static inline int test_set_config_root(const char *root, char *kepler_dir,
+                                       size_t cap) {
+    if (kl_env_set(test_config_env_var(), root) != 0) return -1;
+    return kl_platform_app_dir(KLLM_APPDIR_CONFIG, "kepler", kepler_dir, cap);
+}
+
 // Best-effort recursive removal through the platform seam (no shell).
 static inline int test_rmtree(const char *path) {
     char err[128];
