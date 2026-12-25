@@ -71,8 +71,9 @@ static char *img_write_temp(const unsigned char *data, size_t n, ImgTemps *t) {
     return strdup(path);
 }
 
-// data:image/...;base64,XXXX, or a plain / file:// path. http(s) URLs are not
-// fetched by the server; a client can download and send base64 instead.
+// data:image/...;base64,XXXX only. Local paths and file:// URLs would let an
+// HTTP client read arbitrary files; http(s) URLs are not fetched by the
+// server either, so a client sends base64 instead.
 static char *img_from_url(const char *url, ImgTemps *t) {
     if (!url || !*url) return NULL;
     if (!strncmp(url, "data:", 5)) {
@@ -85,9 +86,27 @@ static char *img_from_url(const char *url, ImgTemps *t) {
         free(b);
         return p;
     }
-    const char *p = !strncmp(url, "file://", 7) ? url + 7 : url;
-    if (kl_file_regular(p)) return strdup(p);
     return NULL;
+}
+
+int img_text_clean(SB *b, const char *s) {
+    if (!s) return 0;
+    const char *p = s;
+    while (*p) {
+        const char *q = p;
+        while (*q && *q != '\x01') q++;
+        if (q > p && kl_buf_add(b, p, (size_t)(q - p))) return -1;
+        if (!*q) break;
+        p = q + 1;
+    }
+    return 0;
+}
+
+char *img_text_clean_dup(const char *s) {
+    if (!s) return NULL;
+    SB b = {0};
+    if (img_text_clean(&b, s)) { kl_buf_free(&b); return NULL; }
+    return b.p ? b.p : strdup("");
 }
 
 // input_audio arrives as base64 PCM in a container the client names. Write it
@@ -133,7 +152,7 @@ static void audio_part(SB *b, J *el) {
     kl_file_remove(path, NULL, 0);
     free(path);
     if (text) {
-        kl_buf_s(b, text);
+        img_text_clean(b, text);
         free(text);
     } else {
         fprintf(stderr, "serve: input_audio: %s\n",
@@ -154,7 +173,7 @@ char *msg_content(J *m, ImgTemps *t) {
         int pk = j_peek(&c);
         if (pk == '"') {
             char *s = j_str(&c);
-            if (s) { kl_buf_s(&b, s); free(s); }
+            if (s) { img_text_clean(&b, s); free(s); }
         } else if (pk == '[') {
             J el;
             while (!j_arr_next(&c, &el)) {
@@ -163,7 +182,7 @@ char *msg_content(J *m, ImgTemps *t) {
                 if (!type || !strcmp(type, "text") || !strcmp(type, "input_text")) {
                     char *txt = NULL;
                     j_get_str(&el, "text", &txt);
-                    if (txt) { kl_buf_s(&b, txt); free(txt); }
+                    if (txt) { img_text_clean(&b, txt); free(txt); }
                 } else if (!strcmp(type, "input_audio") || !strcmp(type, "audio")) {
                     audio_part(&b, &el);
                 } else if (!strcmp(type, "image_url") || !strcmp(type, "input_image") ||

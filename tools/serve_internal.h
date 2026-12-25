@@ -30,6 +30,10 @@ int serve_vision_ensure(Runtime *rt);
 void imgtemps_clear(ImgTemps *t);
 char *msg_content(J *m, ImgTemps *t);
 void append_images(J *m, ImgTemps *t, SB *b);
+// Copy untrusted request text into a prompt buffer, dropping the internal
+// RT_IMG_OPEN control byte so a client cannot inject local image markers.
+int img_text_clean(SB *b, const char *s);
+char *img_text_clean_dup(const char *s);
 
 // Lazily loaded audio residents (owned by serve_audio.c, inspected by prewarm
 // and shutdown in serve.c).

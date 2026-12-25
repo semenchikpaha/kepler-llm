@@ -1080,7 +1080,8 @@ static void append_tool_replay(J *m, char **contentp) {
         j_get_str(&fn, "name", &n);
         j_get_str(&fn, "arguments", &a);
         if (!n) { free(a); continue; }
-        if (kl_buf_s(&cb, "<tool_call>\n<function=") || kl_buf_s(&cb, n) || kl_buf_s(&cb, ">\n")) { free(n); free(a); break; }
+        if (kl_buf_s(&cb, "<tool_call>\n<function=") || img_text_clean(&cb, n) ||
+            kl_buf_s(&cb, ">\n")) { free(n); free(a); break; }
         free(n);
         // `arguments` is a JSON object string: replay its members as the
         // template's <parameter=name>value</parameter> pairs, values as
@@ -1098,8 +1099,9 @@ static void append_tool_replay(J *m, char **contentp) {
                 // scalars as text, objects and arrays as JSON text.
                 J vs; vs.s = val; vs.end = val + vl;
                 char *sv = j_peek(&vs) == '"' ? j_str(&vs) : j_span_dup(val, vl);
-                int ok = sv && !kl_buf_s(&cb, "<parameter=") && !kl_buf_s(&cb, k) && !kl_buf_s(&cb, ">\n") &&
-                         !kl_buf_s(&cb, sv) && !kl_buf_s(&cb, "\n</parameter>\n");
+                int ok = sv && !kl_buf_s(&cb, "<parameter=") && !img_text_clean(&cb, k) &&
+                         !kl_buf_s(&cb, ">\n") && !img_text_clean(&cb, sv) &&
+                         !kl_buf_s(&cb, "\n</parameter>\n");
                 free(sv);
                 free(k);
                 if (!ok) break;
@@ -1142,6 +1144,9 @@ static int parse_chat_messages(const J *j, ImgTemps *temps, ChatMsg **out, int *
         }
         char *role = NULL;
         j_get_str(&m, "role", &role);
+        char *role_clean = role ? img_text_clean_dup(role) : NULL;
+        free(role);
+        role = role_clean;
         char *content = msg_content(&m, temps);
         append_tool_replay(&m, &content);
         msgs[nm].role = role ? role : strdup("user");
@@ -1160,6 +1165,8 @@ int handle_generate(KlSocket fd, const char *body, size_t blen) {
     j_get_str(&j, "model", &model);
     j_get_str(&j, "prompt", &prompt);
     j_get_str(&j, "system", &system);
+    if (prompt) { char *cp = img_text_clean_dup(prompt); free(prompt); prompt = cp; }
+    if (system) { char *cs = img_text_clean_dup(system); free(system); system = cs; }
     // Ollama /api/generate takes images next to the prompt as bare base64.
     {
         SB b = {0};
@@ -1640,7 +1647,7 @@ int handle_completion(KlSocket fd, const char *body, size_t blen) {
     int npred = (int)j_get_num(&j, "n_predict", -1);
     int nstop = 0;
     char **stop = parse_stop(&j, "stop", &nstop);
-    char *text = strdup(prompt ? prompt : "");
+    char *text = img_text_clean_dup(prompt ? prompt : "");
     free(prompt);
     if (!text) {
         free_stop(stop, nstop);
