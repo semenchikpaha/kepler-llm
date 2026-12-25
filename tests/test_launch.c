@@ -36,26 +36,41 @@ int main(void) {
     check(dir != NULL, "temp dir");
     if (!dir) return 1;
 
-    // Path naming: device name is sanitised, XDG_CACHE_HOME wins, HOME is the
-    // fallback and the file carries gpu, driver and sm.
-    char path[1024];
-    kl_env_set("XDG_CACHE_HOME", dir);
+    // Path naming: device name is sanitised, the per-user cache root wins,
+    // the home directory is the fallback and the file carries gpu, driver
+    // and sm.
+#if defined(_WIN32)
+    const char *cache_env = "LOCALAPPDATA";
+    const char *home_env = "USERPROFILE";
+#else
+    const char *cache_env = "XDG_CACHE_HOME";
+    const char *home_env = "HOME";
+#endif
+    char path[1024], cache_base[1024], want_path[1200];
+    kl_env_set(cache_env, dir);
     kl_env_set("KLLM_AUTOTUNE_FILE", NULL);
     check(gpu_autotune_cache_path(path, sizeof path, "GeForce GT 740M", 12345, 30) == 0,
           "cache path: formats");
-    char want_path[1200];
-    snprintf(want_path, sizeof want_path, "%s/kepler/autotune-GeForce_GT_740M-12345-30.json", dir);
-    check(!strcmp(path, want_path), "cache path: XDG + sanitised gpu/driver/sm");
+    check(kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", cache_base,
+                              sizeof cache_base) == 0 &&
+          snprintf(want_path, sizeof want_path,
+                   "%s/autotune-GeForce_GT_740M-12345-30.json", cache_base) > 0 &&
+          !strcmp(path, want_path),
+          "cache path: cache root + sanitised gpu/driver/sm");
     check(gpu_autotune_cache_path(path, sizeof path, "a/b:c", 0, 86) == 0 &&
           strstr(path, "autotune-a_b_c-0-86.json") != NULL,
           "cache path: punctuation becomes underscore");
-    kl_env_set("XDG_CACHE_HOME", NULL);
-    kl_env_set("HOME", dir);
-    check(gpu_autotune_cache_path(path, sizeof path, "Card", 1, 61) == 0 &&
+    kl_env_set(cache_env, NULL);
+    kl_env_set(home_env, dir);
+    check(kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", cache_base,
+                              sizeof cache_base) == 0 &&
+          gpu_autotune_cache_path(path, sizeof path, "Card", 1, 61) == 0 &&
           !strncmp(path, dir, strlen(dir)) &&
-          strstr(path, "/.cache/kepler/autotune-Card-1-61.json") != NULL,
+          snprintf(want_path, sizeof want_path,
+                   "%s/autotune-Card-1-61.json", cache_base) > 0 &&
+          !strcmp(path, want_path),
           "cache path: HOME fallback");
-    kl_env_set("XDG_CACHE_HOME", dir);
+    kl_env_set(cache_env, dir);
 
     // Legacy parser (sm/driver only) remains available for old callers.
     char fpath[1200];
@@ -232,7 +247,7 @@ int main(void) {
         " \"rows\": [{\"fmt\": \"Q6_K\", \"M\": 512, \"K\": 1024,"
         " \"R\": 2, \"W\": 2}]}");
     char pdirs[2600];
-    snprintf(pdirs, sizeof pdirs, "%s:%s", pdir, pdir2);
+    snprintf(pdirs, sizeof pdirs, "%s%c%s", pdir, kl_path_list_sep(), pdir2);
     kl_env_set("KLLM_PROFILES_DIR", pdirs);
     gpu_clear_shapes();
     check(gpu_apply_builtin_plan("gt-740m") == 3 &&

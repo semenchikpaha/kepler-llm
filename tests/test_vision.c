@@ -143,13 +143,15 @@ static void manifest_checks(void) {
     // kepler.json names an existing mmproj, found without opening GGUF.
     char *home = test_mkdtemp("kepler-vision-home");
     if (home) {
-        char *old_home = getenv("HOME");
-        char *saved = old_home ? strdup(old_home) : NULL;
-        kl_env_set("HOME", home);
+        const char *old_data = getenv(test_data_env_var());
+        char *saved = old_data ? strdup(old_data) : NULL;
+        char kroot[512];
+        check(test_set_data_root(home, kroot, sizeof kroot) == 0,
+              "sandbox data root resolves");
         kl_env_set("KEPLER_VISION_MMPROJ", NULL);
         check(vision_default_mmproj() == NULL, "no installed vision -> no default");
         char vd[512], vp[512], want[512];
-        snprintf(vd, sizeof vd, "%s/.local/share/kepler/vision/custom", home);
+        snprintf(vd, sizeof vd, "%s/vision/custom", kroot);
         mkdirs(vd);
         snprintf(vp, sizeof vp, "%s/kepler.json", vd);
         write_file(vp, "{\"kind\":\"vision\",\"family\":\"qwen3vl\","
@@ -167,8 +169,8 @@ static void manifest_checks(void) {
         check(def && !strcmp(def, "/explicit/proj.gguf"),
               "KEPLER_VISION_MMPROJ overrides installed discovery");
         kl_env_set("KEPLER_VISION_MMPROJ", NULL);
-        if (saved) { kl_env_set("HOME", saved); free(saved); }
-        else kl_env_set("HOME", NULL);
+        if (saved) { kl_env_set(test_data_env_var(), saved); free(saved); }
+        else kl_env_set(test_data_env_var(), NULL);
         if (test_rmtree(home)) { /* best effort */ }
         free(home);
     }
