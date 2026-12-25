@@ -606,6 +606,69 @@ int agent_desktop_clipboard_write(const char *text, char **err) {
 
 // ---- keyboard input --------------------------------------------------------
 
+#if defined(_WIN32)
+static int win_send_vk(WORD vk, int down, int ext) {
+    INPUT in;
+    memset(&in, 0, sizeof in);
+    in.type = INPUT_KEYBOARD;
+    in.ki.wVk = vk;
+    in.ki.wScan = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    in.ki.dwFlags = (down ? 0 : KEYEVENTF_KEYUP) |
+                    (ext ? KEYEVENTF_EXTENDEDKEY : 0);
+    return SendInput(1, &in, sizeof in) == 1;
+}
+
+static int win_send_unicode(wchar_t ch) {
+    INPUT in[2];
+    memset(in, 0, sizeof in);
+    in[0].type = INPUT_KEYBOARD;
+    in[0].ki.wScan = ch;
+    in[0].ki.dwFlags = KEYEVENTF_UNICODE;
+    in[1] = in[0];
+    in[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+    return SendInput(2, in, sizeof in) == 2;
+}
+
+static int win_key_vk(const char *name, WORD *vk, int *ext, int *shift) {
+    static const struct { const char *name; WORD vk; int ext; } keys[] = {
+        { "Return", VK_RETURN, 0 }, { "Enter", VK_RETURN, 0 },
+        { "Tab", VK_TAB, 0 }, { "Escape", VK_ESCAPE, 0 },
+        { "Esc", VK_ESCAPE, 0 }, { "Space", VK_SPACE, 0 },
+        { "BackSpace", VK_BACK, 0 }, { "Delete", VK_DELETE, 1 },
+        { "Del", VK_DELETE, 1 }, { "Insert", VK_INSERT, 1 },
+        { "Up", VK_UP, 1 }, { "Down", VK_DOWN, 1 },
+        { "Left", VK_LEFT, 1 }, { "Right", VK_RIGHT, 1 },
+        { "Home", VK_HOME, 1 }, { "End", VK_END, 1 },
+        { "Page_Up", VK_PRIOR, 1 }, { "Page_Down", VK_NEXT, 1 },
+        { "Prior", VK_PRIOR, 1 }, { "Next", VK_NEXT, 1 },
+        { "Print", VK_SNAPSHOT, 1 }, { "Pause", VK_PAUSE, 0 },
+        { "F1", VK_F1, 0 }, { "F2", VK_F2, 0 }, { "F3", VK_F3, 0 },
+        { "F4", VK_F4, 0 }, { "F5", VK_F5, 0 }, { "F6", VK_F6, 0 },
+        { "F7", VK_F7, 0 }, { "F8", VK_F8, 0 }, { "F9", VK_F9, 0 },
+        { "F10", VK_F10, 0 }, { "F11", VK_F11, 0 }, { "F12", VK_F12, 0 },
+    };
+    *shift = 0;
+    *ext = 0;
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        if (!strcasecmp(name, keys[i].name)) {
+            *vk = keys[i].vk;
+            *ext = keys[i].ext;
+            return 1;
+        }
+    }
+    if (strlen(name) == 1) {
+        SHORT ks = VkKeyScanW((wchar_t)(unsigned char)name[0]);
+        if (ks != -1) {
+            *vk = (WORD)(ks & 0xff);
+            *shift = (ks >> 8) & 1;
+            if ((ks >> 8) & 6) return 0;  // ctrl/alt-altered chars not supported
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
 int agent_desktop_type_text(const char *text, char **err) {
     if (err) *err = NULL;
     if (!text || !*text) {
@@ -617,8 +680,43 @@ int agent_desktop_type_text(const char *text, char **err) {
         return -1;
     }
 #if defined(_WIN32)
-    if (err) *err = strdup("keyboard injection is not supported on Windows yet");
-    return -1;
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1,
+                                   NULL, 0);
+    if (wlen <= 0) {
+        if (err) *err = strdup("text is not valid UTF-8");
+        return -1;
+    }
+    wchar_t *wtxt = malloc((size_t)wlen * sizeof *wtxt);
+    if (!wtxt) {
+        if (err) *err = strdup("out of memory");
+        return -1;
+    }
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wtxt,
+                            wlen) != wlen) {
+        free(wtxt);
+        if (err) *err = strdup("could not convert text to UTF-16");
+        return -1;
+    }
+    int ok = 1;
+    for (int i = 0; wtxt[i] && ok; i++) {
+        wchar_t ch = wtxt[i];
+        if (ch == L'\r' && wtxt[i + 1] == L'\n') continue;
+        if (ch == L'\r' || ch == L'\n') {
+            ok = win_send_vk(VK_RETURN, 1, 0) && win_send_vk(VK_RETURN, 0, 0);
+        } else if (ch == L'\t') {
+            ok = win_send_vk(VK_TAB, 1, 0) && win_send_vk(VK_TAB, 0, 0);
+        } else {
+            ok = win_send_unicode(ch);
+        }
+        if ((i & 31) == 31) Sleep(1);
+    }
+    free(wtxt);
+    if (!ok) {
+        if (err) *err = strdup("could not inject keyboard input (is an "
+                               "interactive desktop session running?)");
+        return -1;
+    }
+    return 0;
 #endif
     int tried = 0;
     if (has_wayland() && have_exe("wtype")) {
@@ -666,10 +764,6 @@ int agent_desktop_press_key(const char *combo, char **err) {
         if (err) *err = strdup("bad key combo");
         return -1;
     }
-#if defined(_WIN32)
-    if (err) *err = strdup("keyboard injection is not supported on Windows yet");
-    return -1;
-#endif
     // Split on '+': ctrl+shift+t, Return, alt+Tab.
     char buf[96];
     snprintf(buf, sizeof buf, "%s", combo);
@@ -702,6 +796,42 @@ int agent_desktop_press_key(const char *combo, char **err) {
         }
         mods[nm++] = wm;
     }
+#if defined(_WIN32)
+    static const struct { const char *name; WORD vk; } modvk[] = {
+        { "ctrl", VK_CONTROL }, { "alt", VK_MENU },
+        { "shift", VK_SHIFT }, { "logo", VK_LWIN },
+    };
+    WORD mvk[7];
+    WORD kvk = 0;
+    int kext = 0, kshift = 0;
+    if (!win_key_vk(parts[np - 1], &kvk, &kext, &kshift)) {
+        if (err) *err = kl_asprintf("unsupported key \"%s\"", parts[np - 1]);
+        return -1;
+    }
+    int have_shift = 0;
+    for (int i = 0; i < nm; i++) {
+        mvk[i] = 0;
+        for (size_t k = 0; k < sizeof modvk / sizeof modvk[0]; k++)
+            if (!strcasecmp(mods[i], modvk[k].name)) mvk[i] = modvk[k].vk;
+        if (mvk[i] == VK_SHIFT) have_shift = 1;
+        if (!mvk[i] || !win_send_vk(mvk[i], 1, 0)) {
+            for (int j = i - 1; j >= 0; j--) win_send_vk(mvk[j], 0, 0);
+            if (err) *err = strdup("could not inject keyboard input (is an "
+                                   "interactive desktop session running?)");
+            return -1;
+        }
+    }
+    if (kshift && !have_shift) win_send_vk(VK_SHIFT, 1, 0);
+    int ok = win_send_vk(kvk, 1, kext) && win_send_vk(kvk, 0, kext);
+    if (kshift && !have_shift) win_send_vk(VK_SHIFT, 0, 0);
+    for (int i = nm - 1; i >= 0; i--) win_send_vk(mvk[i], 0, 0);
+    if (!ok) {
+        if (err) *err = strdup("could not inject keyboard input (is an "
+                               "interactive desktop session running?)");
+        return -1;
+    }
+    return 0;
+#endif
     int tried = 0;
     if (has_wayland() && have_exe("wtype")) {
         tried++;
