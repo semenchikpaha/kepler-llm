@@ -1813,8 +1813,61 @@ int agent_desktop_mouse(const char *action, int x, int y, const char *button,
         return -1;
     }
 #if defined(_WIN32)
-    if (err) *err = strdup("mouse control is not supported on Windows yet");
-    return -1;
+    if (!strcmp(action, "scroll")) {
+        int clicks = amount ? amount : -3;
+        INPUT in;
+        memset(&in, 0, sizeof in);
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+        in.mi.mouseData = (DWORD)(clicks * 120);
+        if (SendInput(1, &in, sizeof in) != 1) {
+            if (err) *err = strdup("scroll failed (is an interactive desktop "
+                                   "session running?)");
+            return -1;
+        }
+        return 0;
+    }
+    int is_move = !strcmp(action, "move");
+    int is_click = !strcmp(action, "click");
+    int is_double = !strcmp(action, "double_click") || !strcmp(action, "double");
+    if (!is_move && !is_click && !is_double) {
+        if (err) *err = strdup("unsupported mouse action (use click, double_click, move or scroll)");
+        return -1;
+    }
+    if (!button || !*button) button = "left";
+    int down = 0, up = 0;
+    if (!strcmp(button, "left")) {
+        down = MOUSEEVENTF_LEFTDOWN; up = MOUSEEVENTF_LEFTUP;
+    } else if (!strcmp(button, "right")) {
+        down = MOUSEEVENTF_RIGHTDOWN; up = MOUSEEVENTF_RIGHTUP;
+    } else if (!strcmp(button, "middle")) {
+        down = MOUSEEVENTF_MIDDLEDOWN; up = MOUSEEVENTF_MIDDLEUP;
+    } else {
+        if (err) *err = strdup("mouse button must be left, right or middle");
+        return -1;
+    }
+    if (!SetCursorPos(x, y)) {
+        if (err) *err = strdup("could not move the mouse pointer (is an "
+                               "interactive desktop session running?)");
+        return -1;
+    }
+    if (is_move) return 0;
+    int reps = is_double ? 2 : 1;
+    for (int i = 0; i < reps; i++) {
+        INPUT in[2];
+        memset(in, 0, sizeof in);
+        in[0].type = INPUT_MOUSE;
+        in[0].mi.dwFlags = (DWORD)down;
+        in[1] = in[0];
+        in[1].mi.dwFlags = (DWORD)up;
+        if (SendInput(2, in, sizeof in) != 2) {
+            if (err) *err = strdup("mouse click failed (is an interactive "
+                                   "desktop session running?)");
+            return -1;
+        }
+        if (i + 1 < reps) Sleep(20);
+    }
+    return 0;
 #endif
     if (!strcmp(action, "scroll")) {
         int tried = 0;

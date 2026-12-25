@@ -125,6 +125,12 @@ int main(void) {
     free(out);
     out = NULL;
 
+    rc = agent_tool_run("mouse", "{\"action\":\"jump\"}", &out);
+    check(rc == -1 && has(out, "unsupported mouse action"),
+          "mouse: unsupported actions report a concrete error");
+    free(out);
+    out = NULL;
+
     rc = agent_tool_run("volume", "{\"action\":\"get\"}", &out);
     check(rc == -1 && has(out, "not supported on Windows"),
           "volume: explains audio volume control is unsupported on Windows");
