@@ -31,6 +31,7 @@
 #include <process.h>
 #include <psapi.h>
 #include <tlhelp32.h>
+#include <wchar.h>
 #include <sys/stat.h>
 #else
 #include <arpa/inet.h>
@@ -61,6 +62,354 @@ static long long platform_mono_ms(void);
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
+#endif
+
+#if defined(_WIN32)
+// ---- UTF-8 <-> UTF-16 path/environment seam -------------------------------
+// Internal strings are UTF-8; Win32 wide APIs are the only reliable way to
+// open paths containing non-ASCII characters (Cyrillic, emoji, non-ASCII
+// user names). Invalid UTF-8 falls back to the ANSI code page so legacy
+// narrow argv/environment input still works.
+
+static wchar_t *win_utf8_to_wide(const char *s) {
+    if (!s) return NULL;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+    DWORD cp = CP_UTF8, flags = MB_ERR_INVALID_CHARS;
+    if (n <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        n = MultiByteToWideChar(cp, flags, s, -1, NULL, 0);
+        if (n <= 0) {
+            SetLastError(ERROR_NO_UNICODE_TRANSLATION);
+            errno = EINVAL;
+            return NULL;
+        }
+    }
+    wchar_t *w = malloc((size_t)n * sizeof *w);
+    if (!w) return NULL;
+    if (MultiByteToWideChar(cp, flags, s, -1, w, n) <= 0) {
+        free(w);
+        SetLastError(ERROR_NO_UNICODE_TRANSLATION);
+        errno = EINVAL;
+        return NULL;
+    }
+    return w;
+}
+
+static char *win_wide_to_utf8_alloc(const wchar_t *w) {
+    if (!w) return NULL;
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (n <= 0) return NULL;
+    char *s = malloc((size_t)n);
+    if (!s) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL) <= 0) {
+        free(s);
+        return NULL;
+    }
+    return s;
+}
+
+static int win_wide_to_utf8(const wchar_t *w, char *out, size_t cap) {
+    if (!w || !out || cap == 0) return -1;
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (n <= 0 || (size_t)n > cap) return -1;
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n, NULL, NULL) <= 0)
+        return -1;
+    return 0;
+}
+
+static DWORD win_file_attrs(const char *path) {
+    wchar_t *w = win_utf8_to_wide(path);
+    if (!w) return INVALID_FILE_ATTRIBUTES;
+    DWORD a = GetFileAttributesW(w);
+    free(w);
+    return a;
+}
+
+static HANDLE win_create_file(const char *path, DWORD access, DWORD share,
+                              LPSECURITY_ATTRIBUTES sa, DWORD disp,
+                              DWORD attrs, HANDLE templ) {
+    wchar_t *w = win_utf8_to_wide(path);
+    if (!w) return INVALID_HANDLE_VALUE;
+    HANDLE h = CreateFileW(w, access, share, sa, disp, attrs, templ);
+    free(w);
+    return h;
+}
+
+static BOOL win_delete_file(const char *path) {
+    wchar_t *w = win_utf8_to_wide(path);
+    if (!w) return FALSE;
+    BOOL ok = DeleteFileW(w);
+    DWORD e = GetLastError();
+    free(w);
+    if (!ok) SetLastError(e);
+    return ok;
+}
+
+static BOOL win_move_file(const char *from, const char *to, DWORD flags) {
+    wchar_t *wf = win_utf8_to_wide(from);
+    wchar_t *wt = win_utf8_to_wide(to);
+    int conv_ok = wf && wt;
+    BOOL ok = conv_ok ? MoveFileExW(wf, wt, flags) : FALSE;
+    DWORD e = GetLastError();
+    free(wf);
+    free(wt);
+    if (!ok) SetLastError(conv_ok ? e : ERROR_NO_UNICODE_TRANSLATION);
+    return ok;
+}
+
+static int win_mkdir(const char *path) {
+    wchar_t *w = win_utf8_to_wide(path);
+    if (!w) return -1;
+    int rc = _wmkdir(w);
+    free(w);
+    return rc;
+}
+
+static int win_access(const char *path, int mode) {
+    wchar_t *w = win_utf8_to_wide(path);
+    if (!w) return -1;
+    int rc = _waccess(w, mode);
+    free(w);
+    return rc;
+}
+
+// ---- UTF-8 fopen/remove/rename/getenv wrappers (kl_win_paths.h) -----------
+FILE *kl_win_fopen(const char *path, const char *mode) {
+    if (!path || !mode) {
+        errno = EINVAL;
+        return NULL;
+    }
+    wchar_t *wp = win_utf8_to_wide(path);
+    wchar_t *wm = win_utf8_to_wide(mode);
+    int conv_ok = wp && wm;
+    FILE *f = conv_ok ? _wfopen(wp, wm) : NULL;
+    DWORD e = GetLastError();
+    free(wp);
+    free(wm);
+    if (!f && !conv_ok) {
+        errno = EINVAL;
+        SetLastError(ERROR_NO_UNICODE_TRANSLATION);
+    } else if (!f) {
+        SetLastError(e);
+    }
+    return f;
+}
+
+int kl_win_remove(const char *path) {
+    if (!path) {
+        errno = EINVAL;
+        return -1;
+    }
+    wchar_t *w = win_utf8_to_wide(path);
+    if (!w) {
+        errno = EINVAL;
+        return -1;
+    }
+    BOOL ok = DeleteFileW(w);
+    if (!ok) ok = RemoveDirectoryW(w);
+    DWORD e = GetLastError();
+    free(w);
+    if (ok) return 0;
+    errno = (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? ENOENT
+          : (e == ERROR_ACCESS_DENIED) ? EACCES : EIO;
+    return -1;
+}
+
+int kl_win_rename(const char *from, const char *to) {
+    if (!from || !to) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (win_move_file(from, to, MOVEFILE_REPLACE_EXISTING)) return 0;
+    errno = EIO;
+    return -1;
+}
+
+typedef struct WinEnvCache {
+    char *name;
+    char *value;
+    struct WinEnvCache *next;
+} WinEnvCache;
+
+static WinEnvCache *g_win_env_cache;
+static CRITICAL_SECTION g_win_env_cs;
+static int g_win_env_cs_ready;
+
+static void __attribute__((constructor)) win_env_cache_init(void) {
+    InitializeCriticalSection(&g_win_env_cs);
+    g_win_env_cs_ready = 1;
+}
+
+static char *win_query_env(const char *name) {
+    wchar_t *wn = win_utf8_to_wide(name);
+    if (!wn) return NULL;
+    DWORD cap = 256;
+    char *result = NULL;
+    for (;;) {
+        wchar_t *buf = malloc((size_t)cap * sizeof *buf);
+        if (!buf) break;
+        SetLastError(0);
+        DWORD n = GetEnvironmentVariableW(wn, buf, cap);
+        if (n == 0) {
+            DWORD e = GetLastError();
+            free(buf);
+            if (e == ERROR_ENVVAR_NOT_FOUND) break;
+            result = _strdup("");
+            break;
+        }
+        if (n < cap) {
+            result = win_wide_to_utf8_alloc(buf);
+            free(buf);
+            break;
+        }
+        free(buf);
+        cap = n + 1;
+    }
+    free(wn);
+    return result;
+}
+
+static void win_env_cache_forget_locked(const char *name) {
+    WinEnvCache **pp = &g_win_env_cache;
+    while (*pp) {
+        WinEnvCache *e = *pp;
+        if (!_stricmp(e->name, name)) {
+            *pp = e->next;
+            free(e->name);
+            free(e->value);
+            free(e);
+        } else {
+            pp = &e->next;
+        }
+    }
+}
+
+char *kl_win_getenv(const char *name) {
+    if (!name || !*name) return NULL;
+    if (g_win_env_cs_ready) EnterCriticalSection(&g_win_env_cs);
+    char *hit = NULL;
+    for (WinEnvCache *e = g_win_env_cache; e; e = e->next) {
+        if (!_stricmp(e->name, name)) {
+            hit = e->value;
+            break;
+        }
+    }
+    if (hit) {
+        if (g_win_env_cs_ready) LeaveCriticalSection(&g_win_env_cs);
+        return hit;
+    }
+    char *val = win_query_env(name);
+    if (val) {
+        WinEnvCache *e = malloc(sizeof *e);
+        char *nm = _strdup(name);
+        if (e && nm) {
+            e->name = nm;
+            e->value = val;
+            e->next = g_win_env_cache;
+            g_win_env_cache = e;
+        } else {
+            free(e);
+            free(nm);
+        }
+    }
+    if (g_win_env_cs_ready) LeaveCriticalSection(&g_win_env_cs);
+    return val;
+}
+
+static int win_env_key_in(const wchar_t *key, size_t klen,
+                          const char *const *list) {
+    if (!list) return 0;
+    for (int i = 0; list[i]; i++) {
+        const char *eq = strchr(list[i], '=');
+        size_t nl = eq ? (size_t)(eq - list[i]) : strlen(list[i]);
+        if (nl != klen) continue;
+        wchar_t *wk = win_utf8_to_wide(list[i]);
+        int match = wk && !_wcsnicmp(wk, key, klen);
+        free(wk);
+        if (match) return 1;
+    }
+    return 0;
+}
+
+// Build a UTF-16 environment block for CreateProcessW, preserving non-ASCII
+// inherited values and applying UTF-8 KEY=VALUE overrides/deletions.
+static wchar_t *build_env_block(const char *const *set,
+                                const char *const *unset) {
+    size_t cap = 4096, len = 0;
+    wchar_t *blk = malloc(cap * sizeof *blk);
+    if (!blk) return NULL;
+    LPWCH env = GetEnvironmentStringsW();
+    if (!env) {
+        free(blk);
+        return NULL;
+    }
+    for (LPCWCH p = env; *p; p += wcslen(p) + 1) {
+        const wchar_t *eq = wcschr(p, L'=');
+        size_t klen = eq ? (size_t)(eq - p) : wcslen(p);
+        if (win_env_key_in(p, klen, unset) || win_env_key_in(p, klen, set))
+            continue;
+        size_t n = wcslen(p) + 1;
+        if (len + n + 1 > cap) {
+            size_t nc = cap;
+            while (len + n + 1 > nc) nc *= 2;
+            wchar_t *nb = realloc(blk, nc * sizeof *nb);
+            if (!nb) {
+                FreeEnvironmentStringsW(env);
+                free(blk);
+                return NULL;
+            }
+            blk = nb;
+            cap = nc;
+        }
+        memcpy(blk + len, p, n * sizeof *p);
+        len += n;
+    }
+    FreeEnvironmentStringsW(env);
+    if (set) {
+        for (int i = 0; set[i]; i++) {
+            wchar_t *ws = win_utf8_to_wide(set[i]);
+            if (!ws) {
+                free(blk);
+                return NULL;
+            }
+            size_t n = wcslen(ws) + 1;
+            if (len + n + 1 > cap) {
+                size_t nc = cap;
+                while (len + n + 1 > nc) nc *= 2;
+                wchar_t *nb = realloc(blk, nc * sizeof *nb);
+                if (!nb) {
+                    free(ws);
+                    free(blk);
+                    return NULL;
+                }
+                blk = nb;
+                cap = nc;
+            }
+            memcpy(blk + len, ws, n * sizeof *ws);
+            len += n;
+            free(ws);
+        }
+    }
+    blk[len++] = 0;
+    return blk;
+}
+
+static BOOL win_create_process(const char *cmd, wchar_t *envblk, DWORD flags,
+                               STARTUPINFOW *si, PROCESS_INFORMATION *pi) {
+    wchar_t *wcmd = win_utf8_to_wide(cmd);
+    if (!wcmd) {
+        SetLastError(ERROR_NO_UNICODE_TRANSLATION);
+        return FALSE;
+    }
+    if (envblk) flags |= CREATE_UNICODE_ENVIRONMENT;
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, flags, envblk,
+                             NULL, si, pi);
+    DWORD e = GetLastError();
+    free(wcmd);
+    if (!ok) SetLastError(e);
+    return ok;
+}
 #endif
 
 const char *kl_platform_name(void) {
@@ -182,11 +531,16 @@ int kl_platform_system(KlPlatformSystem *out, char *err, size_t cap) {
     }
     memset(out, 0, sizeof *out);
 #if defined(_WIN32)
-    DWORD hlen = (DWORD)sizeof out->host;
-    if (!GetComputerNameA(out->host, &hlen)) {
+    wchar_t whost[256];
+    DWORD hlen = (DWORD)(sizeof whost / sizeof whost[0]);
+    if (!GetComputerNameW(whost, &hlen)) {
         if (err && cap)
             snprintf(err, cap, "GetComputerName failed: %lu",
                      (unsigned long)GetLastError());
+        return -1;
+    }
+    if (win_wide_to_utf8(whost, out->host, sizeof out->host) != 0) {
+        if (err && cap) snprintf(err, cap, "%s", "host name is too long");
         return -1;
     }
     snprintf(out->os, sizeof out->os, "%s", "Windows");
@@ -294,7 +648,21 @@ long long kl_platform_mono_ms(void) {
 int kl_env_set(const char *name, const char *value) {
     if (!name || !*name) return -1;
 #if defined(_WIN32)
-    return _putenv_s(name, value ? value : "") == 0 ? 0 : -1;
+    wchar_t *wn = win_utf8_to_wide(name);
+    wchar_t *wv = value ? win_utf8_to_wide(value) : NULL;
+    if (!wn || (value && !wv)) {
+        free(wn);
+        free(wv);
+        return -1;
+    }
+    BOOL ok = SetEnvironmentVariableW(wn, value ? wv : NULL);
+    free(wn);
+    free(wv);
+    if (!ok) return -1;
+    if (g_win_env_cs_ready) EnterCriticalSection(&g_win_env_cs);
+    win_env_cache_forget_locked(name);
+    if (g_win_env_cs_ready) LeaveCriticalSection(&g_win_env_cs);
+    return 0;
 #else
     return (value ? setenv(name, value, 1) : unsetenv(name)) == 0 ? 0 : -1;
 #endif
@@ -455,8 +823,12 @@ int kl_platform_disk(const char *path, unsigned long long *total_bytes,
                      unsigned long long *free_bytes) {
     if (!path || !*path) return -1;
 #if defined(_WIN32)
+    wchar_t *w = win_utf8_to_wide(path);
+    if (!w) return -1;
     ULARGE_INTEGER avail, total, freeb;
-    if (!GetDiskFreeSpaceExA(path, &avail, &total, &freeb)) return -1;
+    BOOL ok = GetDiskFreeSpaceExW(w, &avail, &total, &freeb);
+    free(w);
+    if (!ok) return -1;
     if (total_bytes) *total_bytes = (unsigned long long)total.QuadPart;
     if (free_bytes) *free_bytes = (unsigned long long)freeb.QuadPart;
     return 0;
@@ -829,12 +1201,12 @@ int kl_process_list(KlProcessInfo **out, int *count, char *err, size_t cap) {
                      (unsigned long)GetLastError());
         return -1;
     }
-    PROCESSENTRY32 pe;
+    PROCESSENTRY32W pe;
     memset(&pe, 0, sizeof pe);
     pe.dwSize = sizeof pe;
     KlProcessInfo *arr = NULL;
     int n = 0, max = 0;
-    if (Process32First(snap, &pe)) {
+    if (Process32FirstW(snap, &pe)) {
         do {
             if (pe.th32ProcessID == 0) continue;
             if (n >= max) {
@@ -847,10 +1219,12 @@ int kl_process_list(KlProcessInfo **out, int *count, char *err, size_t cap) {
             KlProcessInfo *e = &arr[n];
             memset(e, 0, sizeof *e);
             e->pid = (long)pe.th32ProcessID;
-            snprintf(e->comm, sizeof e->comm, "%s", pe.szExeFile);
+            char *nm = win_wide_to_utf8_alloc(pe.szExeFile);
+            snprintf(e->comm, sizeof e->comm, "%s", nm ? nm : "");
+            free(nm);
             e->rss_kb = proc_rss_kb_win(pe.th32ProcessID);
             n++;
-        } while (Process32Next(snap, &pe));
+        } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
     *out = arr;
@@ -901,28 +1275,42 @@ char kl_path_list_sep(void) {
 int kl_path_real(const char *path, char *out, size_t cap) {
     if (!path || !*path || !out || cap < 2) return -1;
 #if defined(_WIN32)
-    char tmp[PATH_MAX];
+    wchar_t *wpath = win_utf8_to_wide(path);
+    if (!wpath) return -1;
 #if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0600
-    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
+    HANDLE h = CreateFileW(wpath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
                            FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                            FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    DWORD n = GetFinalPathNameByHandleA(h, tmp, (DWORD)sizeof tmp,
-                                        FILE_NAME_NORMALIZED);
-    CloseHandle(h);
-    if (n == 0 || n >= sizeof tmp) return -1;
-    const char *p = tmp;
-    if (!strncmp(p, "\\\\?\\UNC\\", 8)) {
-        if (snprintf(out, cap, "\\\\%s", p + 8) >= (int)cap) return -1;
-        return 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        free(wpath);
+        return -1;
     }
-    if (!strncmp(p, "\\\\?\\", 4)) p += 4;
-    if (snprintf(out, cap, "%s", p) >= (int)cap) return -1;
-    return 0;
+    wchar_t wtmp[4096];
+    DWORD n = GetFinalPathNameByHandleW(
+        h, wtmp, (DWORD)(sizeof wtmp / sizeof wtmp[0]), FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    free(wpath);
+    if (n == 0 || n >= sizeof wtmp / sizeof wtmp[0]) return -1;
+    char *tmp = win_wide_to_utf8_alloc(wtmp);
+    if (!tmp) return -1;
+    const char *p = tmp;
+    int rc;
+    if (!strncmp(p, "\\\\?\\UNC\\", 8))
+        rc = snprintf(out, cap, "\\\\%s", p + 8) >= (int)cap ? -1 : 0;
+    else {
+        if (!strncmp(p, "\\\\?\\", 4)) p += 4;
+        rc = snprintf(out, cap, "%s", p) >= (int)cap ? -1 : 0;
+    }
+    free(tmp);
+    return rc;
 #else
-    DWORD n = GetFullPathNameA(path, (DWORD)cap, out, NULL);
-    if (n == 0 || n >= (DWORD)cap) return -1;
-    return GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES ? 0 : -1;
+    wchar_t wfull[4096];
+    DWORD n = GetFullPathNameW(wpath, (DWORD)(sizeof wfull / sizeof wfull[0]),
+                               wfull, NULL);
+    free(wpath);
+    if (n == 0 || n >= sizeof wfull / sizeof wfull[0]) return -1;
+    if (GetFileAttributesW(wfull) == INVALID_FILE_ATTRIBUTES) return -1;
+    return win_wide_to_utf8(wfull, out, cap);
 #endif
 #else
     char tmp[PATH_MAX];
@@ -1049,10 +1437,11 @@ int kl_platform_tmp_dir(char *out, size_t cap) {
 int kl_platform_self_exe(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
 #if defined(_WIN32)
-    DWORD n = GetModuleFileNameA(NULL, out, (DWORD)cap);
-    if (n == 0 || (size_t)n >= cap) return -1;
-    out[n] = 0;
-    return 0;
+    wchar_t wbuf[4096];
+    DWORD n = GetModuleFileNameW(NULL, wbuf,
+                                 (DWORD)(sizeof wbuf / sizeof wbuf[0]));
+    if (n == 0 || n >= sizeof wbuf / sizeof wbuf[0]) return -1;
+    return win_wide_to_utf8(wbuf, out, cap);
 #else
     char buf[4096];
     ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
@@ -1072,20 +1461,34 @@ int kl_platform_module_dir(const void *sym, char *out, size_t cap) {
     if (!sym || !out || cap == 0) return -1;
 #if defined(_WIN32)
     HMODULE mod = NULL;
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            (LPCSTR)sym, &mod) || !mod)
+                            (LPCWSTR)(uintptr_t)sym, &mod) || !mod)
         return -1;
-    char buf[4096];
-    DWORD n = GetModuleFileNameA(mod, buf, sizeof buf);
-    if (n == 0 || (size_t)n >= sizeof buf) return -1;
-    buf[n] = 0;
+    wchar_t wbuf[4096];
+    DWORD n = GetModuleFileNameW(mod, wbuf,
+                                 (DWORD)(sizeof wbuf / sizeof wbuf[0]));
+    if (n == 0 || n >= sizeof wbuf / sizeof wbuf[0]) return -1;
+    char *buf = win_wide_to_utf8_alloc(wbuf);
+    if (!buf) return -1;
     char *slash = strrchr(buf, '\\');
     char *fwd = strrchr(buf, '/');
     if (fwd && (!slash || fwd > slash)) slash = fwd;
-    if (!slash) return -1;
+    if (!slash) {
+        free(buf);
+        return -1;
+    }
     if (slash == buf) slash[1] = 0;
     else *slash = 0;
+    char real[4096];
+    if (kl_path_real(buf, real, sizeof real) == 0) {
+        int m = snprintf(out, cap, "%s", real);
+        free(buf);
+        return m > 0 && (size_t)m < cap ? 0 : -1;
+    }
+    int m = snprintf(out, cap, "%s", buf);
+    free(buf);
+    return m > 0 && (size_t)m < cap ? 0 : -1;
 #else
     Dl_info info;
     if (!dladdr(sym, &info) || !info.dli_fname || !info.dli_fname[0]) return -1;
@@ -1096,20 +1499,22 @@ int kl_platform_module_dir(const void *sym, char *out, size_t cap) {
     if (!slash) return -1;
     if (slash == buf) slash[1] = 0;
     else *slash = 0;
-#endif
     char real[4096];
     if (kl_path_real(buf, real, sizeof real) == 0)
         snprintf(buf, sizeof buf, "%s", real);
     int m = snprintf(out, cap, "%s", buf);
     return m > 0 && (size_t)m < cap ? 0 : -1;
+#endif
 }
 
 int kl_platform_cwd(char *out, size_t cap) {
     if (!out || cap == 0) return -1;
 #if defined(_WIN32)
-    DWORD n = GetCurrentDirectoryA((DWORD)cap, out);
-    if (n == 0 || (size_t)n >= cap) return -1;
-    return 0;
+    wchar_t wbuf[4096];
+    DWORD n = GetCurrentDirectoryW(
+        (DWORD)(sizeof wbuf / sizeof wbuf[0]), wbuf);
+    if (n == 0 || n >= sizeof wbuf / sizeof wbuf[0]) return -1;
+    return win_wide_to_utf8(wbuf, out, cap);
 #else
     if (!getcwd(out, cap)) return -1;
     return 0;
@@ -1121,7 +1526,7 @@ int kl_path_find_exe(const char *name, char *out, size_t cap) {
     if (out && cap) out[0] = 0;
 #if defined(_WIN32)
     if (strchr(name, '/') || strchr(name, '\\')) {
-        DWORD a = GetFileAttributesA(name);
+        DWORD a = win_file_attrs(name);
         if (a == INVALID_FILE_ATTRIBUTES ||
             (a & FILE_ATTRIBUTE_DIRECTORY)) return -1;
         if (out && cap) {
@@ -1148,7 +1553,7 @@ int kl_path_find_exe(const char *name, char *out, size_t cap) {
             if (bl + nl + 1 < sizeof base) {
                 memcpy(base + bl, name, nl + 1);
                 if (has_ext) {
-                    DWORD a = GetFileAttributesA(base);
+                    DWORD a = win_file_attrs(base);
                     if (a != INVALID_FILE_ATTRIBUTES &&
                         !(a & FILE_ATTRIBUTE_DIRECTORY)) {
                         if (out && cap) {
@@ -1165,7 +1570,7 @@ int kl_path_find_exe(const char *name, char *out, size_t cap) {
                         int cn = snprintf(cand, sizeof cand, "%s%.*s", base,
                                           (int)(el > 16 ? 16 : el), e);
                         if (cn > 0 && (size_t)cn < sizeof cand) {
-                            DWORD a = GetFileAttributesA(cand);
+                            DWORD a = win_file_attrs(cand);
                             if (a != INVALID_FILE_ATTRIBUTES &&
                                 !(a & FILE_ATTRIBUTE_DIRECTORY)) {
                                 if (out && cap) {
@@ -1227,9 +1632,12 @@ void *kl_dl_open(const char *path, char *err, size_t cap) {
         return NULL;
     }
 #if defined(_WIN32)
-    HMODULE h = LoadLibraryA(path);
+    wchar_t *wpath = win_utf8_to_wide(path);
+    HMODULE h = wpath ? LoadLibraryW(wpath) : NULL;
+    DWORD e = GetLastError();
+    free(wpath);
     if (!h) {
-        DWORD e = GetLastError();
+        SetLastError(e);
         if (err && cap) snprintf(err, cap, "LoadLibrary(%s) failed: %lu",
                                  path, (unsigned long)e);
         return NULL;
@@ -1293,9 +1701,9 @@ void *kl_file_lock(const char *path, int exclusive, int nonblock,
         return NULL;
     }
 #if defined(_WIN32)
-    HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = win_create_file(path, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         if (err && cap) snprintf(err, cap, "open %s failed: %lu", path,
                                  (unsigned long)GetLastError());
@@ -1522,8 +1930,8 @@ int kl_file_map_readonly(const char *path, void **data, size_t *size,
         return -1;
     }
 #if defined(_WIN32)
-    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = win_create_file(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         if (err && cap) snprintf(err, cap, "open %s failed: %lu", path,
                                  (unsigned long)GetLastError());
@@ -1543,7 +1951,7 @@ int kl_file_map_readonly(const char *path, void **data, size_t *size,
         return -1;
     }
     size_t sz = (size_t)li.QuadPart;
-    HANDLE hm = CreateFileMappingA(h, NULL, PAGE_READONLY, 0, 0, NULL);
+    HANDLE hm = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
     void *p = hm ? MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0) : NULL;
     if (hm) CloseHandle(hm);
     if (p) {
@@ -1698,8 +2106,10 @@ static int atomic_write_impl(const char *path, KlAtomicWriteFn write,
     }
     snprintf(tmp, tcap, "%s.tmp.%lu.%u", path, pid, seq);
 #if defined(_WIN32)
-    int fd = _open(tmp, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY,
-                   _S_IREAD | _S_IWRITE);
+    wchar_t *wtmp = win_utf8_to_wide(tmp);
+    int fd = wtmp ? _wopen(wtmp, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY,
+                           _S_IREAD | _S_IWRITE) : -1;
+    free(wtmp);
     FILE *f = fd >= 0 ? _fdopen(fd, "wb") : NULL;
 #else
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC,
@@ -1710,10 +2120,11 @@ static int atomic_write_impl(const char *path, KlAtomicWriteFn write,
         if (fd >= 0) {
 #if defined(_WIN32)
             _close(fd);
+            win_delete_file(tmp);
 #else
             close(fd);
-#endif
             unlink(tmp);
+#endif
         }
         if (err && cap) snprintf(err, cap, "open %s: %s", tmp,
                                  strerror(errno));
@@ -1730,15 +2141,19 @@ static int atomic_write_impl(const char *path, KlAtomicWriteFn write,
     if (fclose(f) != 0) bad = 1;
     if (bad) {
         if (err && cap) snprintf(err, cap, "write %s failed", tmp);
+#if defined(_WIN32)
+        win_delete_file(tmp);
+#else
         unlink(tmp);
+#endif
         free(tmp);
         return -1;
     }
 #if defined(_WIN32)
-    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+    if (!win_move_file(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
         if (err && cap) snprintf(err, cap, "replace %s failed: %lu", path,
                                  (unsigned long)GetLastError());
-        DeleteFileA(tmp);
+        win_delete_file(tmp);
         free(tmp);
         return -1;
     }
@@ -1786,8 +2201,10 @@ int kl_write_file_atomic_bytes(const char *path, const void *data, size_t len,
         seq = ++counter;
         snprintf(tmp, tcap, "%s.tmp.%ld.%u", path, kl_process_id(), seq);
 #if defined(_WIN32)
-        fd = _open(tmp, _O_BINARY | _O_WRONLY | _O_CREAT | _O_EXCL,
-                   _S_IREAD | _S_IWRITE);
+        wchar_t *wtmp = win_utf8_to_wide(tmp);
+        fd = wtmp ? _wopen(wtmp, _O_BINARY | _O_WRONLY | _O_CREAT | _O_EXCL,
+                           _S_IREAD | _S_IWRITE) : -1;
+        free(wtmp);
 #else
         fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, (mode_t)mode);
 #endif
@@ -1854,7 +2271,7 @@ int kl_write_file_atomic_bytes(const char *path, const void *data, size_t len,
 
 static int dir_is_directory(const char *path) {
 #if defined(_WIN32)
-    DWORD a = GetFileAttributesA(path);
+    DWORD a = win_file_attrs(path);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 #else
     struct stat st;
@@ -1865,7 +2282,7 @@ static int dir_is_directory(const char *path) {
 int kl_file_exists(const char *path) {
     if (!path || !*path) return 0;
 #if defined(_WIN32)
-    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+    return win_file_attrs(path) != INVALID_FILE_ATTRIBUTES;
 #else
     return access(path, F_OK) == 0;
 #endif
@@ -1874,7 +2291,7 @@ int kl_file_exists(const char *path) {
 int kl_file_exists_nofollow(const char *path) {
     if (!path || !*path) return 0;
 #if defined(_WIN32)
-    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+    return win_file_attrs(path) != INVALID_FILE_ATTRIBUTES;
 #else
     struct stat st;
     return lstat(path, &st) == 0;
@@ -1884,7 +2301,7 @@ int kl_file_exists_nofollow(const char *path) {
 int kl_file_readable(const char *path) {
     if (!path || !*path) return 0;
 #if defined(_WIN32)
-    return _access(path, 4) == 0;
+    return win_access(path, 4) == 0;
 #else
     return access(path, R_OK) == 0;
 #endif
@@ -1893,7 +2310,7 @@ int kl_file_readable(const char *path) {
 int kl_file_writable(const char *path) {
     if (!path || !*path) return 0;
 #if defined(_WIN32)
-    return _access(path, 2) == 0;
+    return win_access(path, 2) == 0;
 #else
     return access(path, W_OK) == 0;
 #endif
@@ -1902,7 +2319,7 @@ int kl_file_writable(const char *path) {
 int kl_file_directory(const char *path) {
     if (!path || !*path) return 0;
 #if defined(_WIN32)
-    DWORD a = GetFileAttributesA(path);
+    DWORD a = win_file_attrs(path);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 #else
     struct stat st;
@@ -1913,7 +2330,7 @@ int kl_file_directory(const char *path) {
 int kl_file_directory_nofollow(const char *path) {
     if (!path || !*path) return 0;
 #if defined(_WIN32)
-    DWORD a = GetFileAttributesA(path);
+    DWORD a = win_file_attrs(path);
     return a != INVALID_FILE_ATTRIBUTES &&
            (a & FILE_ATTRIBUTE_DIRECTORY) &&
            !(a & FILE_ATTRIBUTE_REPARSE_POINT);
@@ -1926,7 +2343,7 @@ int kl_file_directory_nofollow(const char *path) {
 int kl_file_regular(const char *path) {
     if (!path || !*path) return 0;
 #if defined(_WIN32)
-    DWORD a = GetFileAttributesA(path);
+    DWORD a = win_file_attrs(path);
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 #else
     struct stat st;
@@ -1947,7 +2364,7 @@ int kl_file_chmod(const char *path, int mode) {
 int kl_file_regular_nofollow(const char *path) {
     if (!path || !*path) return 0;
 #if defined(_WIN32)
-    DWORD a = GetFileAttributesA(path);
+    DWORD a = win_file_attrs(path);
     return a != INVALID_FILE_ATTRIBUTES &&
            !(a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
 #else
@@ -1960,8 +2377,11 @@ int kl_file_size(const char *path, unsigned long long *out) {
     if (out) *out = 0;
     if (!path || !*path || !out) return -1;
 #if defined(_WIN32)
+    wchar_t *w = win_utf8_to_wide(path);
     WIN32_FILE_ATTRIBUTE_DATA d;
-    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return -1;
+    BOOL ok = w && GetFileAttributesExW(w, GetFileExInfoStandard, &d);
+    free(w);
+    if (!ok) return -1;
     *out = ((unsigned long long)d.nFileSizeHigh << 32) | d.nFileSizeLow;
     return 0;
 #else
@@ -1977,8 +2397,11 @@ int kl_file_info(const char *path, KlFileInfo *out) {
     memset(out, 0, sizeof *out);
     if (!path || !*path) return -1;
 #if defined(_WIN32)
+    wchar_t *w = win_utf8_to_wide(path);
     WIN32_FILE_ATTRIBUTE_DATA d;
-    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return -1;
+    BOOL ok = w && GetFileAttributesExW(w, GetFileExInfoStandard, &d);
+    free(w);
+    if (!ok) return -1;
     out->size = ((unsigned long long)d.nFileSizeHigh << 32) | d.nFileSizeLow;
     ULONGLONG ft = ((ULONGLONG)d.ftLastWriteTime.dwHighDateTime << 32) |
                    d.ftLastWriteTime.dwLowDateTime;
@@ -2030,7 +2453,7 @@ int kl_file_read_all(const char *path, size_t max, int nofollow,
 #if defined(_WIN32)
     if (!kl_file_exists(path) && !kl_file_exists_nofollow(path)) return -2;
     if (nofollow) {
-        DWORD a = GetFileAttributesA(path);
+        DWORD a = win_file_attrs(path);
         if (a == INVALID_FILE_ATTRIBUTES ||
             (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
             if (err && cap) snprintf(err, cap, "%s", "not a regular file");
@@ -2193,8 +2616,11 @@ int kl_file_mtime(const char *path, long long *out) {
     if (out) *out = 0;
     if (!path || !*path || !out) return -1;
 #if defined(_WIN32)
+    wchar_t *w = win_utf8_to_wide(path);
     WIN32_FILE_ATTRIBUTE_DATA d;
-    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return -1;
+    BOOL ok = w && GetFileAttributesExW(w, GetFileExInfoStandard, &d);
+    free(w);
+    if (!ok) return -1;
     ULONGLONG ft = ((ULONGLONG)d.ftLastWriteTime.dwHighDateTime << 32) |
                    d.ftLastWriteTime.dwLowDateTime;
     *out = (long long)(ft / 10000000ULL) - 11644473600LL;
@@ -2210,13 +2636,24 @@ int kl_file_mtime(const char *path, long long *out) {
 int kl_file_symlink(const char *target, const char *linkpath) {
     if (!target || !*target || !linkpath || !*linkpath) return -1;
 #if defined(_WIN32)
+    wchar_t *wt = win_utf8_to_wide(target);
+    wchar_t *wl = win_utf8_to_wide(linkpath);
+    if (!wt || !wl) {
+        free(wt);
+        free(wl);
+        return -1;
+    }
     DWORD flags = 0;
-    DWORD attr = GetFileAttributesA(target);
+    DWORD attr = GetFileAttributesW(wt);
     if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
         flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
     // Flag 0x2 = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE (Win10+).
-    if (CreateSymbolicLinkA(linkpath, target, flags | 0x2u)) return 0;
-    return CreateSymbolicLinkA(linkpath, target, flags) ? 0 : -1;
+    int rc = 0;
+    if (!CreateSymbolicLinkW(wl, wt, flags | 0x2u))
+        rc = CreateSymbolicLinkW(wl, wt, flags) ? 0 : -1;
+    free(wt);
+    free(wl);
+    return rc;
 #else
     return symlink(target, linkpath) == 0 ? 0 : -1;
 #endif
@@ -2225,9 +2662,9 @@ int kl_file_symlink(const char *target, const char *linkpath) {
 int kl_file_set_mtime(const char *path, long long mtime_sec) {
     if (!path || !*path) return -1;
 #if defined(_WIN32)
-    HANDLE h = CreateFileA(path, FILE_WRITE_ATTRIBUTES,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = win_create_file(path, FILE_WRITE_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return -1;
     ULONGLONG ticks = ((ULONGLONG)mtime_sec + 11644473600ULL) * 10000000ULL;
     FILETIME ft;
@@ -2278,8 +2715,8 @@ int kl_temp_file_create(const char *tag, const char *suffix,
             return -1;
         }
 #if defined(_WIN32)
-        HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL,
-                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE h = win_create_file(path, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                                   CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h != INVALID_HANDLE_VALUE) {
             CloseHandle(h);
             return 0;
@@ -2338,8 +2775,11 @@ int kl_temp_dir_create(const char *tag, char *path, size_t path_cap,
             return -1;
         }
 #if defined(_WIN32)
-        if (CreateDirectoryA(path, NULL)) return 0;
+        wchar_t *wpath = win_utf8_to_wide(path);
+        BOOL ok = wpath && CreateDirectoryW(wpath, NULL);
         DWORD e = GetLastError();
+        free(wpath);
+        if (ok) return 0;
         if (e != ERROR_ALREADY_EXISTS) {
             if (err && err_cap) snprintf(err, err_cap, "mkdir %s failed: %lu",
                                          path, (unsigned long)e);
@@ -2368,7 +2808,9 @@ FILE *kl_file_open_append(const char *path, int mode, int create,
 #if defined(_WIN32)
     int flags = _O_WRONLY | _O_APPEND | _O_BINARY;
     if (create) flags |= _O_CREAT;
-    int fd = _open(path, flags, _S_IREAD | _S_IWRITE);
+    wchar_t *wpath = win_utf8_to_wide(path);
+    int fd = wpath ? _wopen(wpath, flags, _S_IREAD | _S_IWRITE) : -1;
+    free(wpath);
     if (fd < 0) {
         if (err && cap) snprintf(err, cap, "open %s: %s", path, strerror(errno));
         return NULL;
@@ -2399,9 +2841,9 @@ FILE *kl_file_open_append(const char *path, int mode, int create,
 int kl_file_truncate(const char *path, unsigned long long size) {
     if (!path || !*path) return -1;
 #if defined(_WIN32)
-    HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ |
-                           FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = win_create_file(path, GENERIC_WRITE, FILE_SHARE_READ |
+                               FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return -1;
     LARGE_INTEGER li;
     li.QuadPart = (LONGLONG)size;
@@ -2417,7 +2859,7 @@ int kl_file_truncate(const char *path, unsigned long long size) {
 int kl_file_rename(const char *from, const char *to) {
     if (!from || !*from || !to || !*to) return -1;
 #if defined(_WIN32)
-    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+    return win_move_file(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
 #else
     return rename(from, to) == 0 ? 0 : -1;
 #endif
@@ -2426,7 +2868,12 @@ int kl_file_rename(const char *from, const char *to) {
 int kl_file_hardlink(const char *existing, const char *newpath) {
     if (!existing || !*existing || !newpath || !*newpath) return -1;
 #if defined(_WIN32)
-    if (!CreateHardLinkA(newpath, existing, NULL)) {
+    wchar_t *wn = win_utf8_to_wide(newpath);
+    wchar_t *we = win_utf8_to_wide(existing);
+    BOOL ok = wn && we && CreateHardLinkW(wn, we, NULL);
+    free(wn);
+    free(we);
+    if (!ok) {
         errno = EEXIST;
         return -1;
     }
@@ -2443,7 +2890,7 @@ int kl_file_remove(const char *path, char *err, size_t cap) {
         return -1;
     }
 #if defined(_WIN32)
-    if (DeleteFileA(path)) return 0;
+    if (win_delete_file(path)) return 0;
     DWORD e = GetLastError();
     if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
     if (err && cap) snprintf(err, cap, "remove %s failed: %lu", path,
@@ -2484,7 +2931,7 @@ int kl_dir_create_p(const char *path, int mode, char *err, size_t cap) {
         *p = 0;
         if (tmp[0] && !dir_is_directory(tmp)) {
 #if defined(_WIN32)
-            int rc = _mkdir(tmp);
+            int rc = win_mkdir(tmp);
 #else
             int rc = mkdir(tmp, (mode_t)mode);
 #endif
@@ -2692,9 +3139,9 @@ static int win_local_write_port(const char *path, int port) {
     char body[64];
     int n = snprintf(body, sizeof body, "%s%d\n", WIN_LOCAL_TCP_TAG, port);
     if (n <= 0 || n >= (int)sizeof body) return -1;
-    DeleteFileA(path);
-    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, NULL);
+    win_delete_file(path);
+    HANDLE h = win_create_file(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return -1;
     DWORD written = 0;
     BOOL ok = WriteFile(h, body, (DWORD)n, &written, NULL);
@@ -2703,9 +3150,9 @@ static int win_local_write_port(const char *path, int port) {
 }
 
 static int win_local_read_port(const char *path, int *port) {
-    HANDLE h = CreateFileA(path, GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = win_create_file(path, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return -1;
     char buf[64];
     DWORD got = 0;
@@ -2818,7 +3265,7 @@ int kl_socket_local_listen(KlSocket *out, const char *path, int backlog,
         return -1;
     }
     snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
-    DeleteFileA(path);
+    win_delete_file(path);
     SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s != INVALID_SOCKET) {
         if (bind(s, (struct sockaddr *)&sa, sizeof sa) == 0 &&
@@ -4239,56 +4686,6 @@ static char *cap_buf_take(KlCapBuf *c, size_t *len_out, int *trunc_out) {
 }
 
 #if defined(_WIN32)
-static int proc_env_listed(const char *name, size_t nlen,
-                           const char *const *list) {
-    if (!list) return 0;
-    for (int i = 0; list[i]; i++) {
-        const char *eq = strchr(list[i], '=');
-        size_t l = eq ? (size_t)(eq - list[i]) : strlen(list[i]);
-        if (l == nlen && !_strnicmp(list[i], name, nlen)) return 1;
-    }
-    return 0;
-}
-
-static char *build_env_block(const char *const *set, const char *const *unset) {
-    size_t cap = 4096, len = 0;
-    char *blk = malloc(cap);
-    if (!blk) return NULL;
-    LPCH env = GetEnvironmentStringsA();
-    if (!env) { free(blk); return NULL; }
-    for (LPCCH p = env; *p; p += strlen(p) + 1) {
-        const char *eq = strchr(p, '=');
-        size_t klen = eq ? (size_t)(eq - p) : strlen(p);
-        if (proc_env_listed(p, klen, unset) || proc_env_listed(p, klen, set))
-            continue;
-        size_t n = strlen(p) + 1;
-        if (len + n + 1 > cap) {
-            while (len + n + 1 > cap) cap *= 2;
-            char *nb = realloc(blk, cap);
-            if (!nb) { FreeEnvironmentStringsA(env); free(blk); return NULL; }
-            blk = nb;
-        }
-        memcpy(blk + len, p, n);
-        len += n;
-    }
-    FreeEnvironmentStringsA(env);
-    if (set) {
-        for (int i = 0; set[i]; i++) {
-            size_t n = strlen(set[i]) + 1;
-            if (len + n + 1 > cap) {
-                while (len + n + 1 > cap) cap *= 2;
-                char *nb = realloc(blk, cap);
-                if (!nb) { free(blk); return NULL; }
-                blk = nb;
-            }
-            memcpy(blk + len, set[i], n);
-            len += n;
-        }
-    }
-    blk[len++] = 0;
-    return blk;
-}
-
 static int proc_cmdline_append(char **buf, size_t *len, size_t *cap,
                                const char *arg) {
     size_t need = strlen(arg) * 2 + 4;
@@ -4341,19 +4738,23 @@ static int win_drain_cap(HANDLE rd, KlCapBuf *cap) {
 
 static HANDLE proc_stdin_temp(const KlProcessSpec *spec) {
     if (!spec->stdin_data || spec->stdin_len == 0) return INVALID_HANDLE_VALUE;
-    char tmp[MAX_PATH], path[MAX_PATH];
-    DWORD tn = GetTempPathA((DWORD)sizeof tmp, tmp);
-    if (tn == 0 || tn >= sizeof tmp) return INVALID_HANDLE_VALUE;
-    if (!GetTempFileNameA(tmp, "klp", 0, path)) return INVALID_HANDLE_VALUE;
+    wchar_t tmp[MAX_PATH], path[MAX_PATH];
+    DWORD tn = GetTempPathW((DWORD)(sizeof tmp / sizeof tmp[0]), tmp);
+    if (tn == 0 || tn >= sizeof tmp / sizeof tmp[0])
+        return INVALID_HANDLE_VALUE;
+    if (!GetTempFileNameW(tmp, L"klp", 0, path))
+        return INVALID_HANDLE_VALUE;
     SECURITY_ATTRIBUTES sa;
     memset(&sa, 0, sizeof sa);
     sa.nLength = sizeof sa;
     sa.bInheritHandle = TRUE;
-    HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE |
+                               FILE_SHARE_DELETE,
                            &sa, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
                            NULL);
-    DeleteFileA(path);
+    DeleteFileW(path);
     if (h == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
     const char *p = (const char *)spec->stdin_data;
     size_t off = 0;
@@ -4397,17 +4798,16 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
                 if (err && cap) snprintf(err, cap, "%s", "out of memory");
                 return -1;
             }
-        char *envblk = (spec->env_set || spec->env_unset)
+        wchar_t *envblk = (spec->env_set || spec->env_unset)
             ? build_env_block(spec->env_set, spec->env_unset) : NULL;
-        STARTUPINFOA si;
+        STARTUPINFOW si;
         PROCESS_INFORMATION pi;
         memset(&si, 0, sizeof si);
         memset(&pi, 0, sizeof pi);
         si.cb = sizeof si;
         DWORD flags = CREATE_NO_WINDOW |
             (spec->process_group ? CREATE_NEW_PROCESS_GROUP : 0);
-        BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, flags,
-                                 envblk, NULL, &si, &pi);
+        BOOL ok = win_create_process(cmd, envblk, flags, &si, &pi);
         DWORD ce = ok ? 0 : GetLastError();
         free(cmd);
         free(envblk);
@@ -4471,7 +4871,7 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
             if (err && cap) snprintf(err, cap, "%s", "out of memory");
             return -1;
         }
-    char *envblk = (spec->env_set || spec->env_unset)
+    wchar_t *envblk = (spec->env_set || spec->env_unset)
         ? build_env_block(spec->env_set, spec->env_unset) : NULL;
     SECURITY_ATTRIBUTES sa;
     memset(&sa, 0, sizeof sa);
@@ -4494,7 +4894,7 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     }
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     if (split) SetHandleInformation(erd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul = CreateFileA("NUL", GENERIC_READ,
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ,
                              FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     HANDLE stdinh = proc_stdin_temp(spec);
@@ -4512,10 +4912,10 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
     }
     HANDLE errnul = INVALID_HANDLE_VALUE;
     if (!split && spec->discard_stderr)
-        errnul = CreateFileA("NUL", GENERIC_WRITE,
+        errnul = CreateFileW(L"NUL", GENERIC_WRITE,
                              FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    STARTUPINFOA si;
+    STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
     memset(&pi, 0, sizeof pi);
@@ -4527,8 +4927,7 @@ int kl_process_run_capture(const KlProcessSpec *spec, KlProcessResult *res,
                          : (errnul != INVALID_HANDLE_VALUE ? errnul : wr);
     DWORD flags = CREATE_NO_WINDOW |
         (spec->process_group ? CREATE_NEW_PROCESS_GROUP : 0);
-    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, flags,
-                             envblk, NULL, &si, &pi);
+    BOOL ok = win_create_process(cmd, envblk, flags, &si, &pi);
     DWORD ce = ok ? 0 : GetLastError();
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (stdinh != INVALID_HANDLE_VALUE) CloseHandle(stdinh);
@@ -4620,23 +5019,25 @@ int kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,
             if (err && cap) snprintf(err, cap, "%s", "out of memory");
             return -1;
         }
-    char *envblk = (spec->env_set || spec->env_unset)
+    wchar_t *envblk = (spec->env_set || spec->env_unset)
         ? build_env_block(spec->env_set, spec->env_unset) : NULL;
     SECURITY_ATTRIBUTES sa;
     memset(&sa, 0, sizeof sa);
     sa.nLength = sizeof sa;
     sa.bInheritHandle = TRUE;
-    HANDLE in = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE in = CreateFileW(L"NUL", GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     HANDLE out = INVALID_HANDLE_VALUE;
     if (spec->log_path && *spec->log_path)
-        out = CreateFileA(spec->log_path, GENERIC_WRITE,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
-                          FILE_ATTRIBUTE_NORMAL, NULL);
+        out = win_create_file(spec->log_path, GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     else
-        out = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                          &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    STARTUPINFOA si;
+        out = CreateFileW(L"NUL", GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
     memset(&pi, 0, sizeof pi);
@@ -4647,7 +5048,7 @@ int kl_process_spawn_detached(const KlSpawnSpec *spec, long *pid_out,
     si.hStdError = out;
     DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
     BOOL ok = in != INVALID_HANDLE_VALUE && out != INVALID_HANDLE_VALUE &&
-        CreateProcessA(NULL, cmd, NULL, NULL, TRUE, flags, envblk, NULL, &si, &pi);
+        win_create_process(cmd, envblk, flags, &si, &pi);
     DWORD ce = ok ? 0 : GetLastError();
     if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
     if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
@@ -4678,13 +5079,12 @@ int kl_process_exec_replace(const char *const *argv, char *err, size_t cap) {
             if (err && cap) snprintf(err, cap, "%s", "out of memory");
             return -1;
         }
-    STARTUPINFOA si;
+    STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
     memset(&pi, 0, sizeof pi);
     si.cb = sizeof si;
-    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL,
-                             &si, &pi);
+    BOOL ok = win_create_process(cmd, NULL, 0, &si, &pi);
     DWORD ce = ok ? 0 : GetLastError();
     free(cmd);
     if (!ok) {
@@ -4717,9 +5117,9 @@ int kl_process_start(const KlProcSpec *spec, long *pid_out,
             if (err && cap) snprintf(err, cap, "%s", "out of memory");
             return -1;
         }
-    char *envblk = (spec->env_set || spec->env_unset)
+    wchar_t *envblk = (spec->env_set || spec->env_unset)
         ? build_env_block(spec->env_set, spec->env_unset) : NULL;
-    STARTUPINFOA si;
+    STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
     memset(&pi, 0, sizeof pi);
@@ -4729,8 +5129,7 @@ int kl_process_start(const KlProcSpec *spec, long *pid_out,
     si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
     si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     DWORD flags = spec->process_group ? CREATE_NEW_PROCESS_GROUP : 0;
-    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, flags, envblk, NULL,
-                             &si, &pi);
+    BOOL ok = win_create_process(cmd, envblk, flags, &si, &pi);
     DWORD ce = ok ? 0 : GetLastError();
     free(cmd);
     free(envblk);
@@ -4802,7 +5201,7 @@ int kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
             if (err && cap) snprintf(err, cap, "%s", "out of memory");
             return -1;
         }
-    char *envblk = (spec->env_set || spec->env_unset)
+    wchar_t *envblk = (spec->env_set || spec->env_unset)
         ? build_env_block(spec->env_set, spec->env_unset) : NULL;
     SECURITY_ATTRIBUTES sa;
     memset(&sa, 0, sizeof sa);
@@ -4828,11 +5227,11 @@ int kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
     if (pout_r) SetHandleInformation(pout_r, HANDLE_FLAG_INHERIT, 0);
     HANDLE nul = INVALID_HANDLE_VALUE;
     if (spec->discard_stderr) {
-        nul = CreateFileA("NUL", GENERIC_WRITE,
+        nul = CreateFileW(L"NUL", GENERIC_WRITE,
                           FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     }
-    STARTUPINFOA si;
+    STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
     memset(&pi, 0, sizeof pi);
@@ -4842,8 +5241,7 @@ int kl_process_spawn_pipes(const KlPipeSpec *spec, KlPipeChild *child,
     si.hStdOutput = pout_w ? pout_w : GetStdHandle(STD_OUTPUT_HANDLE);
     si.hStdError = nul != INVALID_HANDLE_VALUE ? nul : GetStdHandle(STD_ERROR_HANDLE);
     DWORD flags = spec->process_group ? CREATE_NEW_PROCESS_GROUP : 0;
-    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, flags, envblk, NULL,
-                             &si, &pi);
+    BOOL ok = win_create_process(cmd, envblk, flags, &si, &pi);
     ce = ok ? 0 : GetLastError();
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (pin_r) CloseHandle(pin_r);
@@ -5035,7 +5433,7 @@ KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
             return NULL;
         }
     }
-    char *envblk = (spec->env_set || spec->env_unset)
+    wchar_t *envblk = (spec->env_set || spec->env_unset)
         ? build_env_block(spec->env_set, spec->env_unset) : NULL;
     if ((spec->env_set || spec->env_unset) && !envblk) {
         free(cmd);
@@ -5043,7 +5441,7 @@ KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
         if (err && cap) snprintf(err, cap, "%s", "out of memory");
         return NULL;
     }
-    STARTUPINFOEXA six;
+    STARTUPINFOEXW six;
     PROCESS_INFORMATION pi;
     memset(&six, 0, sizeof six);
     memset(&pi, 0, sizeof pi);
@@ -5068,9 +5466,9 @@ KlChild *kl_child_spawn_socket(const KlChildSpec *spec, KlSocket *parent_sock,
         return NULL;
     }
     six.lpAttributeList = attrs;
-    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE,
-                             EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
-                             envblk, NULL, &six.StartupInfo, &pi);
+    BOOL ok = win_create_process(cmd, envblk,
+                                 EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                                 &six.StartupInfo, &pi);
     DWORD ce = ok ? 0 : GetLastError();
     DeleteProcThreadAttributeList(attrs);
     free(attrs);
@@ -6003,8 +6401,11 @@ int kl_dir_remove(const char *path, char *err, size_t cap) {
         return -1;
     }
 #if defined(_WIN32)
-    if (RemoveDirectoryA(path)) return 0;
+    wchar_t *w = win_utf8_to_wide(path);
+    BOOL ok = w && RemoveDirectoryW(w);
     DWORD e = GetLastError();
+    free(w);
+    if (ok) return 0;
     if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
     if (err && cap) snprintf(err, cap, "remove %s failed: %lu", path,
                              (unsigned long)e);
@@ -6040,35 +6441,48 @@ int kl_dir_list(const char *path, const char *suffix, int regular_only,
         return -1;
     }
     snprintf(pat, plen + 3, "%s/*", path);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pat, &fd);
+    wchar_t *wpat = win_utf8_to_wide(pat);
     free(pat);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = wpat ? FindFirstFileW(wpat, &fd) : INVALID_HANDLE_VALUE;
+    DWORD ferr = GetLastError();
+    free(wpat);
     if (h == INVALID_HANDLE_VALUE) {
         if (err && cap) snprintf(err, cap, "open directory %s failed: %lu",
-                                 path, (unsigned long)GetLastError());
+                                 path, (unsigned long)ferr);
         return -1;
     }
     size_t n = 0, acap = 0;
     char **names = NULL;
     do {
-        const char *nm = fd.cFileName;
-        if (!strcmp(nm, ".") || !strcmp(nm, "..")) continue;
+        char *nm = win_wide_to_utf8_alloc(fd.cFileName);
+        if (!nm) break;
+        if (!strcmp(nm, ".") || !strcmp(nm, "..")) {
+            free(nm);
+            continue;
+        }
         size_t l = strlen(nm);
-        if (slen && (l < slen || strcmp(nm + l - slen, suffix))) continue;
+        if (slen && (l < slen || strcmp(nm + l - slen, suffix))) {
+            free(nm);
+            continue;
+        }
         if (regular_only &&
             (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY |
-                                    FILE_ATTRIBUTE_REPARSE_POINT)))
+                                    FILE_ATTRIBUTE_REPARSE_POINT))) {
+            free(nm);
             continue;
+        }
         if (n == acap) {
             size_t na = acap ? acap * 2 : 16;
             char **nn = realloc(names, na * sizeof *nn);
-            if (!nn) break;
+            if (!nn) {
+                free(nm);
+                break;
+            }
             names = nn; acap = na;
         }
-        names[n] = strdup(nm);
-        if (!names[n]) break;
-        n++;
-    } while (FindNextFileA(h, &fd));
+        names[n++] = nm;
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
 #else
     DIR *d = opendir(path);

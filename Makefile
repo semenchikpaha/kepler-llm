@@ -749,6 +749,7 @@ mingw-check:
 	@fail=0; \
 	for f in $(MINGW_SRCS); do \
 	  $(MINGW_CC) -fsyntax-only -Iinclude -Itools -Isrc -Itests \
+	    -include include/kl_win_paths.h -DKL_WIN_NO_MAIN_RENAME \
 	    -DKEPLER_VERSION='"$(LIB_VERSION)"' -D__USE_MINGW_ANSI_STDIO=1 \
 	    -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation \
 	    -Werror "$$f" || fail=1; \
@@ -761,6 +762,7 @@ mingw-check:
 MINGW_DIR       := build/mingw
 MINGW_CFLAGS    := -O2 -g -msse4.1 -Iinclude -Itools -Isrc -Wall -Wextra \
                    -Wno-unused-parameter -Wno-format-truncation -Werror \
+                   -include include/kl_win_paths.h \
                    -D__USE_MINGW_ANSI_STDIO=1 \
                    -DKEPLER_VERSION='"$(LIB_VERSION)"'
 MINGW_LDLIBS    := -lws2_32 -lshell32 -lpsapi -luserenv -ladvapi32 \
@@ -800,33 +802,38 @@ $(MINGW_DIR)/tools/%.o: tools/%.c
 	$(MINGW_CC) $(MINGW_CFLAGS) -c -o $@ $<
 
 $(MINGW_DIR)/kepler.exe: tools/kepler.c tools/kepler_runs.c tools/kepler_pull.c \
-                         tools/kepler_voice.c $(MINGW_KEPLER_OBJS) $(MINGW_CORE_OBJS)
+                         tools/kepler_voice.c $(MINGW_DIR)/tools/win_main.o \
+                         $(MINGW_KEPLER_OBJS) $(MINGW_CORE_OBJS)
 	@mkdir -p $(dir $@)
 	$(MINGW_CC) $(MINGW_CFLAGS) -o $@ tools/kepler.c tools/kepler_runs.c \
-	    tools/kepler_pull.c tools/kepler_voice.c $(MINGW_KEPLER_OBJS) \
-	    $(MINGW_CORE_OBJS) $(MINGW_LDLIBS)
+	    tools/kepler_pull.c tools/kepler_voice.c $(MINGW_DIR)/tools/win_main.o \
+	    $(MINGW_KEPLER_OBJS) $(MINGW_CORE_OBJS) $(MINGW_LDLIBS)
 
-$(MINGW_DIR)/chat.exe: $(MINGW_CHAT_SRCS) $(MINGW_MODEL_OBJS) \
-                       $(MINGW_CORE_OBJS) $(MINGW_CHAT_OBJS)
+$(MINGW_DIR)/chat.exe: $(MINGW_CHAT_SRCS) $(MINGW_DIR)/tools/win_main.o \
+                       $(MINGW_MODEL_OBJS) $(MINGW_CORE_OBJS) \
+                       $(MINGW_CHAT_OBJS)
 	@mkdir -p $(dir $@)
 	$(MINGW_CC) $(MINGW_CFLAGS) -o $@ $(MINGW_CHAT_SRCS) \
+	    $(MINGW_DIR)/tools/win_main.o \
 	    $(MINGW_MODEL_OBJS) $(MINGW_CORE_OBJS) $(MINGW_CHAT_OBJS) \
 	    $(MINGW_LDLIBS)
 
-$(MINGW_DIR)/serve.exe: $(MINGW_SERVE_SRCS) $(MINGW_MODEL_OBJS) \
-                        $(MINGW_CORE_OBJS)
+$(MINGW_DIR)/serve.exe: $(MINGW_SERVE_SRCS) $(MINGW_DIR)/tools/win_main.o \
+                        $(MINGW_MODEL_OBJS) $(MINGW_CORE_OBJS)
 	@mkdir -p $(dir $@)
 	$(MINGW_CC) $(MINGW_CFLAGS) -o $@ $(MINGW_SERVE_SRCS) \
+	    $(MINGW_DIR)/tools/win_main.o \
 	    $(MINGW_MODEL_OBJS) $(MINGW_CORE_OBJS) \
 	    $(addprefix $(MINGW_DIR)/,$(VISIONFIND_OBJ)) $(MINGW_LDLIBS)
 
 $(MINGW_DIR)/engine_worker.exe: tools/engine_worker.c \
+                                $(MINGW_DIR)/tools/win_main.o \
                                 $(MINGW_DIR)/src/engine_worker.o \
                                 $(MINGW_MODEL_OBJS) $(MINGW_CORE_OBJS)
 	@mkdir -p $(dir $@)
 	$(MINGW_CC) $(MINGW_CFLAGS) -o $@ tools/engine_worker.c \
-	    $(MINGW_DIR)/src/engine_worker.o $(MINGW_MODEL_OBJS) \
-	    $(MINGW_CORE_OBJS) $(MINGW_LDLIBS)
+	    $(MINGW_DIR)/tools/win_main.o $(MINGW_DIR)/src/engine_worker.o \
+	    $(MINGW_MODEL_OBJS) $(MINGW_CORE_OBJS) $(MINGW_LDLIBS)
 
 mingw-build: $(MINGW_DIR)/kepler.exe $(MINGW_DIR)/chat.exe \
              $(MINGW_DIR)/serve.exe $(MINGW_DIR)/engine_worker.exe
@@ -856,7 +863,7 @@ $(MINGW_DIR)/tests/dispatch.c: tests/gen_suite.py $(wildcard tests/test_*.c) Mak
 	$(PY) tests/gen_suite.py $@
 
 $(MINGW_DIR)/tests/dispatch.o: $(MINGW_DIR)/tests/dispatch.c
-	$(MINGW_CC) $(MINGW_CFLAGS) -c -o $@ $<
+	$(MINGW_CC) $(MINGW_CFLAGS) -DKL_WIN_NO_MAIN_RENAME -c -o $@ $<
 
 $(MINGW_DIR)/tests/testsuite.exe: $(MINGW_TEST_OBJ) $(MINGW_DIR)/tests/dispatch.o \
                                   $(MINGW_TEST_LIB)
