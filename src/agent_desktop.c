@@ -19,6 +19,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
@@ -38,6 +42,16 @@ static int file_ok(const char *path) {
     KlFileInfo fi;
     return kl_file_info(path, &fi) == 0 && fi.regular_nofollow && fi.size > 0;
 }
+
+#if defined(_WIN32)
+static int win_clipboard_open(void) {
+    for (int i = 0; i < 10; i++) {
+        if (OpenClipboard(NULL)) return 0;
+        kl_sleep_ms(15);
+    }
+    return -1;
+}
+#endif
 
 typedef struct {
     char *p;
@@ -393,8 +407,48 @@ int agent_desktop_clipboard_read(char **out) {
     if (!out) return -1;
     *out = NULL;
 #if defined(_WIN32)
-    *out = strdup("ERROR: clipboard access is not supported on Windows yet.");
-    return -1;
+    if (win_clipboard_open() != 0) {
+        *out = strdup("ERROR: could not open the Windows clipboard");
+        return -1;
+    }
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (!h) {
+        CloseClipboard();
+        *out = strdup("ERROR: the Windows clipboard has no text");
+        return -1;
+    }
+    wchar_t *w = (wchar_t *)GlobalLock(h);
+    if (!w) {
+        CloseClipboard();
+        *out = strdup("ERROR: could not lock the Windows clipboard data");
+        return -1;
+    }
+    int need = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (need <= 0 || (size_t)(need - 1) > (size_t)CLIP_MAX) {
+        GlobalUnlock(h);
+        CloseClipboard();
+        *out = strdup(need <= 0
+            ? "ERROR: could not convert Windows clipboard text"
+            : "ERROR: clipboard text is too large (limit 64 KiB)");
+        return -1;
+    }
+    char *text = malloc((size_t)need);
+    if (!text) {
+        GlobalUnlock(h);
+        CloseClipboard();
+        *out = strdup("ERROR: out of memory");
+        return -1;
+    }
+    int got = WideCharToMultiByte(CP_UTF8, 0, w, -1, text, need, NULL, NULL);
+    GlobalUnlock(h);
+    CloseClipboard();
+    if (got != need) {
+        free(text);
+        *out = strdup("ERROR: could not convert Windows clipboard text");
+        return -1;
+    }
+    *out = text;
+    return 0;
 #endif
     int tried = 0;
     if (has_wayland() && have_exe("wl-paste")) {
@@ -434,8 +488,46 @@ int agent_desktop_clipboard_write(const char *text, char **err) {
         return -1;
     }
 #if defined(_WIN32)
-    if (err) *err = strdup("clipboard access is not supported on Windows yet");
-    return -1;
+    int wlen = n ? MultiByteToWideChar(CP_UTF8, 0, text, (int)n, NULL, 0)
+                 : 0;
+    if (n && wlen <= 0) {
+        if (err) *err = strdup("clipboard text is not valid UTF-8");
+        return -1;
+    }
+    size_t bytes = ((size_t)wlen + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!mem) {
+        if (err) *err = strdup("out of memory");
+        return -1;
+    }
+    wchar_t *dst = (wchar_t *)GlobalLock(mem);
+    if (!dst) {
+        GlobalFree(mem);
+        if (err) *err = strdup("could not allocate Windows clipboard memory");
+        return -1;
+    }
+    if (n && MultiByteToWideChar(CP_UTF8, 0, text, (int)n, dst, wlen) != wlen) {
+        GlobalUnlock(mem);
+        GlobalFree(mem);
+        if (err) *err = strdup("could not convert clipboard text");
+        return -1;
+    }
+    dst[wlen] = 0;
+    GlobalUnlock(mem);
+    if (win_clipboard_open() != 0) {
+        GlobalFree(mem);
+        if (err) *err = strdup("could not open the Windows clipboard");
+        return -1;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+        CloseClipboard();
+        GlobalFree(mem);
+        if (err) *err = strdup("could not write the Windows clipboard");
+        return -1;
+    }
+    CloseClipboard();
+    return 0;
 #endif
     int tried = 0;
     if (has_wayland() && have_exe("wl-copy")) {

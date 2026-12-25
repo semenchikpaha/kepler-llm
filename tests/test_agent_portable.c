@@ -76,9 +76,16 @@ int main(void) {
     free(out);
     out = NULL;
 
+    rc = agent_tool_run("clipboard_write",
+                        "{\"text\":\"kepler clipboard \xd0\xbf\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82\"}",
+                        &out);
+    int wrote = rc == 0;
+    free(out);
+    out = NULL;
     rc = agent_tool_run("clipboard_read", "{}", &out);
-    check(rc == -1 && has(out, "not supported on Windows"),
-          "clipboard_read: explains clipboard access is unsupported on Windows");
+    check(wrote && rc == 0 && has(out, "kepler clipboard") &&
+          has(out, "\xd0\xbf\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82"),
+          "clipboard: Windows round-trips UTF-8 text");
     free(out);
     out = NULL;
 
