@@ -228,7 +228,8 @@ int main(void) {
 
         a[0] = "path";
         ok(RUN(a, 1, NULL, rc, out, err) == 0 && rc == 0 &&
-           has(out, memdir), "global json flag is honored by path");
+           has_json_path(out, memdir),
+           "global json flag is honored by path");
         free(out); free(err);
         out = err = NULL;
 
@@ -584,7 +585,8 @@ int main(void) {
         }
         {
             char nulfile[PATH_MAX];
-            snprintf(nulfile, sizeof nulfile, "%s/nul.json", dir);
+            // Avoid reserved device names like NUL on Windows.
+            snprintf(nulfile, sizeof nulfile, "%s/byte-nul.json", dir);
             const char nul[] = "{\"format\":\"kepler-memory\",\"version\":1,"
                                "\"entries\":[]}\0";
             put_bytes(nulfile, nul, sizeof nul);
