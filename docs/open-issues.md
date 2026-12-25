@@ -145,8 +145,11 @@
   (`__attribute__`, `typeof`, `__int128`, VLA, GNU atomics) из переносимого
   кода. Под MSVC работает CPUID-детект ISA (`src/cpu_isa.c` через
   `__cpuidex`/`_xgetbv`) и включены SSE4.1-ядра квантованного GEMV и
-  репака `qfmt`; AVX/AVX2-ядра (`__attribute__((target))`, `__asm__`)
-  пока отключаются — работает SSE2/скалярный fallback.
+  репака `qfmt`, а также AVX/AVX2-ядра `gemm_f32` (out-of-line-хелперы с
+  `__declspec(noinline)`, чтобы VEX-код не встраивался в SSE2-диспетчер).
+  В `forward_cpu.c`, `onnx_exec_cpu*.c` и `qfmt` AVX/AVX2-ядра
+  (`__attribute__((target))`, `__asm__`) пока отключаются — там работает
+  SSE2/скалярный fallback.
   В MinGW-сборке пути, argv и окружение трактуются как UTF-8:
   `include/kl_win_paths.h` (форс-инклюд) переводит `fopen`/`remove`/`rename`/
   `getenv` на широкие вызовы, `src/kl_platform.c` использует W-API и
@@ -161,9 +164,10 @@
   `active_window` (`GetForegroundWindow`, класс/заголовок/геометрия,
   `source: win32`), `window list/focus/close` (`EnumWindows`,
   `SetForegroundWindow`, `PostMessage(WM_CLOSE)`), `open` (`ShellExecuteW`),
-  `type_text` и `press_key` (`SendInput`, Unicode и именованные клавиши).
-  `window next/prev`, уведомления, громкость, медиа, яркость, скриншоты и
-  мышь возвращают явную ошибку. Голосовой ввод без Windows-бэкенда тоже
+  `type_text`, `press_key` и `mouse` (`SendInput`: Unicode/клавиши и
+  перемещение/клики/колесо). `window next/prev`, уведомления, громкость,
+  медиа, яркость и скриншоты возвращают явную ошибку. Голосовой ввод без
+  Windows-бэкенда тоже
   возвращает ошибку, а не падает; `run_command` под Windows запускает
   `cmd.exe /c`, а `tests/test_agent_portable` проверяет это, обмен текстом
   через буфер обмена, Win32-окна, ошибки `open`/`press_key` и явные ошибки
@@ -171,10 +175,11 @@
 
   Что нужно:
 
-  1. AVX/AVX2-ядра под MSVC: SSE4.1-ядра уже работают, но AVX/AVX2-ветки
-     и часть ядер (`__asm__`, `__attribute__((target))`) под MSVC отключены.
-     Нужны отдельные translation units с `/arch:AVX`/`/arch:AVX2` (или
-     безопасные интринсик-реализации с runtime-диспетчем), чтобы догнать
+  1. AVX/AVX2-ядра под MSVC: SSE4.1-ядра `qfmt` и AVX/AVX2-ядра
+     `gemm_f32` уже работают; в `forward_cpu.c`, `onnx_exec_cpu*.c` и
+     `qfmt` AVX/AVX2-ветки (`__asm__`, `__attribute__((target))`) ещё
+     отключены. Нужны такие же out-of-line-реализации или отдельные
+     translation units с `/arch:AVX`/`/arch:AVX2`, чтобы догнать
      производительность MinGW/GCC без риска VEX-инструкций на старых CPU.
   2. Прогнать end-to-end сценарий `kepler doctor` → CPU-инференс →
      `kepler serve`/`chat` под Wine; при необходимости вернуть
