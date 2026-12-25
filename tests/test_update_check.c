@@ -13,6 +13,7 @@ static void check(int cond, const char *what) {
     if (!cond) failures++;
 }
 
+#if !defined(_WIN32)
 static void put_exe(const char *path, const char *text) {
     FILE *f = fopen(path, "wb");
     if (!f) { perror(path); exit(1); }
@@ -20,6 +21,7 @@ static void put_exe(const char *path, const char *text) {
     fclose(f);
     kl_file_chmod(path, 0755);
 }
+#endif
 
 typedef struct {
     char latest[64];
@@ -71,6 +73,15 @@ int main(void) {
     update_check_stop(&uc);
     check(!cb.called, "start: disabled check never notifies");
 
+    char err[128] = "";
+    check(update_install("not a version", err, sizeof err) < 0 && err[0],
+          "install: rejects an invalid version before touching the system");
+
+#if defined(_WIN32)
+    // The async fetch and installer checks rely on POSIX sh/shell stubs on
+    // PATH; native Windows updater execution is not wired to this seam yet.
+    printf("SKIP async/install checks need POSIX sh and shell stubs on Windows\n");
+#else
     // Async path with a stub curl on PATH; no real network is touched.
     char *dir = test_mkdtemp("kepler-update-test");
     if (!dir) { perror("temp dir"); return 1; }
@@ -136,10 +147,6 @@ int main(void) {
     update_check_stop(&uc);
     check(!cb.called, "async: equal version stays silent");
 
-    char err[128] = "";
-    check(update_install("not a version", err, sizeof err) < 0 && err[0],
-          "install: rejects an invalid version before touching the system");
-
     // update_install fetches the repository installer and runs it with the
     // target tag and detected prefix; no network touches this stub.
     char pfx[560];
@@ -172,6 +179,7 @@ int main(void) {
     kl_dir_remove(bin, NULL, 0);
     kl_dir_remove(dir, NULL, 0);
     free(dir);
+#endif
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }
