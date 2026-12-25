@@ -1816,11 +1816,16 @@ void *kl_file_lock(const char *path, int exclusive, int nonblock,
                                  (unsigned long)GetLastError());
         return NULL;
     }
+    // Lock one byte far past any payload instead of the whole file: Windows
+    // byte-range locks are mandatory, so locking 0..MAXDWORD would also block
+    // ordinary readers and writers that open the file through another handle.
     OVERLAPPED ov;
     memset(&ov, 0, sizeof ov);
+    ov.Offset = 0xFFFFFFFEu;
+    ov.OffsetHigh = 0x7FFFFFFFu;
     DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0) |
                   (nonblock ? LOCKFILE_FAIL_IMMEDIATELY : 0);
-    if (!LockFileEx(h, flags, 0, MAXDWORD, MAXDWORD, &ov)) {
+    if (!LockFileEx(h, flags, 0, 1, 0, &ov)) {
         DWORD e = GetLastError();
         CloseHandle(h);
         if (err && cap) {
@@ -1879,7 +1884,9 @@ void kl_file_unlock(void *lock) {
 #if defined(_WIN32)
     OVERLAPPED ov;
     memset(&ov, 0, sizeof ov);
-    UnlockFileEx((HANDLE)lock, 0, MAXDWORD, MAXDWORD, &ov);
+    ov.Offset = 0xFFFFFFFEu;
+    ov.OffsetHigh = 0x7FFFFFFFu;
+    UnlockFileEx((HANDLE)lock, 0, 1, 0, &ov);
     CloseHandle((HANDLE)lock);
 #else
     int *tok = lock;
