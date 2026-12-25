@@ -27,8 +27,8 @@
 #define NT_AVX2_FN __declspec(noinline)
 #define NT_PREFETCH(p) _mm_prefetch((const char *)(p), _MM_HINT_T0)
 #else
-#define NT_AVX_FN NT_AVX_FN
-#define NT_AVX2_FN NT_AVX2_FN
+#define NT_AVX_FN __attribute__((target("avx")))
+#define NT_AVX2_FN __attribute__((target("avx2,fma")))
 #define NT_PREFETCH(p) __builtin_prefetch((p), 0, 1)
 #endif
 
