@@ -1,9 +1,10 @@
-// audio_output.h — play 16-bit PCM through a child process.
+// audio_output.h — play 16-bit PCM.
 //
-// The mirror image of audio_capture: the engine never links ALSA or
-// PipeWire headers, it just writes raw S16 samples to the stdin of
-// `pw-play`, `pacat` or `aplay`. AUDIO_OUT_CMD overrides the backend with
-// an arbitrary shell command (used by tests and by odd setups).
+// The mirror image of audio_capture: on Linux the engine never links ALSA or
+// PipeWire headers, it just writes raw S16 samples to the stdin of `pw-play`,
+// `pacat` or `aplay`. On Windows it plays through WinMM `waveOut` (16-bit
+// mono/stereo, WAVE_MAPPER). AUDIO_OUT_CMD overrides the backend with an
+// arbitrary shell command (used by tests and by odd setups).
 #ifndef KLLM_AUDIO_OUTPUT_H
 #define KLLM_AUDIO_OUTPUT_H
 

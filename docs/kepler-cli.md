@@ -1125,6 +1125,10 @@ day-of-week` в локальном времени: `*`, списки через 
 `--event` нельзя сочетать с `--in`, `--at`, `--cron`, `--every`, `--watch`
 или `--web`; в истории событие хранит `; event SPEC`. Для тестов корень
 sysfs можно подменить переменной `KEPLER_SYSFS_ROOT` (по умолчанию `/sys`).
+На Windows `proc:NAME` сверяется с именем процесса (`szExeFile`, с `.exe`
+или без), `power:ac` читается через `GetSystemPowerStatus`, а `net:IFACE`
+ищется через `GetAdaptersAddresses` по имени адаптера, дружественному имени
+или описанию; `KEPLER_SYSFS_ROOT` там не используется.
 Хранилище:
 `$KEPLER_SCHEDULE_DIR/schedule.jsonl`, иначе абсолютный
 `$XDG_DATA_HOME/kepler/schedule/schedule.jsonl`, иначе

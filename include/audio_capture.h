@@ -1,8 +1,9 @@
 // audio_capture.h — microphone capture, energy VAD and WAV I/O.
 //
-// The capture backend is a child process (`arecord` or `parec`) speaking raw
-// S16_LE mono, so the engine needs no ALSA/PortAudio headers at build time and
-// works on both plain ALSA and PipeWire desktops. The VAD is deliberately
+// On Linux the capture backend is a child process (`arecord` or `parec`)
+// speaking raw S16_LE mono, so the engine needs no ALSA/PortAudio headers at
+// build time and works on both plain ALSA and PipeWire desktops. On Windows it
+// uses WinMM `waveIn` (16-bit mono, WAVE_MAPPER). The VAD is deliberately
 // simple and deterministic: it exists to end a voice turn, not to classify
 // speech, and it runs before the real ASR frontend (Fbank + encoder).
 #ifndef KLLM_AUDIO_CAPTURE_H
@@ -21,10 +22,11 @@ typedef struct {
 
 // Open the default input device at `rate` Hz, mono 16-bit. Returns NULL and
 // sets audio_error() when no backend is available (arecord, parec or
-// pw-record). KEPLER_AUDIO_SRC picks another source: `alsa:DEV` (arecord -D),
-// `pw:NODE` (pw-record --target), or a Pulse/PipeWire name for parec. The
-// special value @DEFAULT_MONITOR@ captures what the speakers play: parec when
-// available, otherwise pw-record at the default sink resolved via wpctl.
+// pw-record on Linux; waveIn on Windows). KEPLER_AUDIO_SRC picks another Linux
+// source: `alsa:DEV` (arecord -D), `pw:NODE` (pw-record --target), or a
+// Pulse/PipeWire name for parec. The special value @DEFAULT_MONITOR@ captures
+// what the speakers play: parec when available, otherwise pw-record at the
+// default sink resolved via wpctl.
 AudioCapture *audio_capture_open(int rate);
 void          audio_capture_close(AudioCapture *cap);
 const char   *audio_error(void);

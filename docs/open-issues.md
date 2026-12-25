@@ -1,6 +1,6 @@
 # Открытые вопросы и ограничения
 
-Срез на 2026-12-24. История исправлений, замеры и разборы прошлых дефектов —
+Срез на 2026-12-25. История исправлений, замеры и разборы прошлых дефектов —
 в `docs/history.md`; здесь только то, что действительно открыто или является
 осознанным ограничением.
 
@@ -96,8 +96,10 @@
   `include/device_provider.h` и реального backend-слоя, а не с обещаний в
   README.
 
-- **Windows.** Готовой Windows-сборки нет, а основная разработка идёт на
-  Linux. Каркас платформенного слоя уже есть: `include/kl_platform.h` и
+- **Windows.** Готового Windows-архива и инструкции по установке нет,
+  но порт собирается и проходит тесты в CI (MinGW + Wine и MSVC), а
+  основная разработка идёт на Linux. Платформенный слой:
+  `include/kl_platform.h` и
   `src/kl_platform.c` закрывают пути, app-каталоги, временные файлы,
   процессы, сокеты, потоки, мьютексы/condvar, загрузку библиотек, файловые
   блокировки и атомарную запись; `tests/test_platform` проверяет ветки.
@@ -139,7 +141,7 @@
   пять продуктовых `.exe` и объединённый `testsuite.exe` в `build/msvc`.
   `tests/win_smoke.py --build-dir build/msvc` прогоняет smoke-набор (включая
   синтетическую CPU-модель, `chat`/`serve` и кириллические пути), после чего
-  `tests/run_tests.py fast` проходит 79 проверок уже нативно под Windows
+  `tests/run_tests.py fast` проходит 80 проверок уже нативно под Windows
   (`test_kepler_cpp` пропускается как в MinGW). Слой совместимости
   `include/kl_compat.h` и `include/kl_atomic.h` убирает GNU-only расширения
   (`__attribute__`, `typeof`, `__int128`, VLA, GNU atomics) из переносимого
@@ -164,19 +166,28 @@
   `active_window` (`GetForegroundWindow`, класс/заголовок/геометрия,
   `source: win32`), `window list/focus/close` (`EnumWindows`,
   `SetForegroundWindow`, `PostMessage(WM_CLOSE)`), `open` (`ShellExecuteW`),
-  `type_text`, `press_key`, `mouse` и медиа-клавиши (`SendInput`: Unicode,
-  именованные клавиши, перемещение/клики/колесо, play/pause/next/previous/
-  stop), громкость (Core Audio: get/set/up/down/mute/unmute/toggle),
-  уведомления (`Shell_NotifyIconW` с временным треем), яркость (PowerShell
-  + WMI `WmiMonitorBrightness`/`WmiMonitorBrightnessMethods`), скриншоты
-  рабочего стола и активного окна (`BitBlt`/`GetDIBits` + встроенный PNG-
-  писатель со stored deflate, без внешних утилит). Явную ошибку возвращают
-  `window next/prev`, `player status` (управление идёт медиа-клавишами, а
-  запрос состояния Windows-бэкенда не имеет), голосовой ввод без
-  Windows-бэкенда, self-update и системные источники событий планировщика;
-  `run_command` под Windows запускает `cmd.exe /c`, а
-  `tests/test_agent_portable` проверяет обмен текстом через буфер обмена,
-  Win32-окна, ошибки/invalid-аргументы и допустимые исходы desktop-инструментов.
+  `window next/prev` (циклический `SetForegroundWindow` по списку top-level
+  окон), `type_text`, `press_key`, `mouse` и медиа-клавиши (`SendInput`:
+  Unicode, именованные клавиши, перемещение/клики/колесо,
+  play/pause/next/previous/stop), `player status` (PowerShell/WinRT SMTC
+  `GlobalSystemMediaTransportControlsSessionManager`: статус и `Artist -
+  Title`, без активной сессии — конкретная ошибка), громкость (Core Audio:
+  get/set/up/down/mute/unmute/toggle), уведомления (`Shell_NotifyIconW` с
+  временным треем), яркость (PowerShell + WMI `WmiMonitorBrightness`/
+  `WmiMonitorBrightnessMethods`), скриншоты рабочего стола и активного окна
+  (`BitBlt`/`GetDIBits` + встроенный PNG-писатель со stored deflate, без
+  внешних утилит). Захват и вывод звука идут через WinMM `waveIn`/`waveOut`
+  (PCM S16, WAVE_MAPPER; `AUDIO_OUT_CMD` по-прежнему переопределяет вывод),
+  а планировщик под Windows использует `Shell_NotifyIconW` для уведомлений и
+  Win32 для источников событий: `proc:NAME` через Toolhelp32 snapshot
+  (`Process32FirstW`/`szExeFile`, имя с `.exe` или без), `power:ac` через
+  `GetSystemPowerStatus`, `net:IFACE` через `GetAdaptersAddresses` по
+  `AdapterName`, FriendlyName или Description. Явную ошибку возвращает
+  self-update (готового Windows-архива и установщика нет); `run_command` под
+  Windows запускает `cmd.exe /c`, а `tests/test_agent_portable` проверяет
+  обмен текстом через буфер обмена, Win32-окна, захват/вывод звука (успех
+  или конкретная ошибка устройства), событие планировщика, ошибки/
+  invalid-аргументы и допустимые исходы desktop-инструментов.
 
   Что нужно:
 
@@ -186,17 +197,15 @@
      отключены. Нужны такие же out-of-line-реализации или отдельные
      translation units с `/arch:AVX`/`/arch:AVX2`, чтобы догнать
      производительность MinGW/GCC без риска VEX-инструкций на старых CPU.
-  2. Прогнать end-to-end сценарий `kepler doctor` → CPU-инференс →
-     `kepler serve`/`chat` под Wine; при необходимости вернуть
-     Windows-реализации POSIX-only обвязок (AF_UNIX-локальные сокеты и
-     т. п.) вместо `SKIP`, а также shell-обвязку `update_install`
-     (сейчас её проверки под Windows пропускаются).
-  3. Оставшиеся Linux-only места: `window next/prev`, `player status`,
-     голосовой ввод/захват звука, self-update, системные источники событий
-     планировщика и уведомления планировщика (сейчас `unavailable`) —
-     должны давать понятную ошибку, а не падать (инструменты рабочего стола
-     уже закрыты Win32-реализациями выше). Терминал/raw TTY и сигналы
-     проверены тестами платформенного шва.
+  2. Windows-архив, установщик и инструкция, а вместе с ними self-update
+     (`update_install` сейчас даёт явную ошибку) и end-to-end проверка
+     обновления. Пока готового архива нет, Windows-сборка собирается из
+     исходников в CI.
+  3. POSIX-only интеграционные тесты (`test_audio`, `test_schedule_cli`,
+     `test_agent_tools` и др. — 18 файлов) под Windows печатают `SKIP`;
+     нужны Windows-версии обвязок (shell/dup2/fork-подобные сценарии,
+     локальные сокеты, `update_install`) или перенос проверок в портируемые
+     тесты вроде `test_agent_portable`.
   4. После зелёного CPU-пути — `kepler pull`/`kepler use`, шрифты/PDF и
      остальные Linux-only мелочи, `kepler chat` в Windows Terminal.
      CUDA-путь через `nvcuda.dll` можно проверять только на машине с
