@@ -233,11 +233,14 @@ static int load_impl(QwModel *m, const char *path) {
         }
         a = "qwen35";
     }
-    if (strcmp(a, "qwen35")) {
-        fprintf(stderr, "%s: architecture '%s' is not supported (this engine runs the "
-                        "qwen35 hybrid: attention + gated delta net)\n", path, a);
+    const int is35 = !strcmp(a, "qwen35");
+    const int is3  = !strcmp(a, "qwen3");
+    if (!is35 && !is3) {
+        fprintf(stderr, "%s: architecture '%s' is not supported (this engine runs "
+                        "qwen35 hybrid and qwen3 dense models)\n", path, a);
         return -1;
     }
+    h->has_gdn = is35;
     char key[160];
 #define U32(field, name) do { snprintf(key, sizeof key, "%s." name, a); if (gguf_u32(&m->gguf, key, (uint32_t*)&h->field)) { fprintf(stderr, "no %s\n", key); return -1; } } while (0)
 #define F32(field, name) do { snprintf(key, sizeof key, "%s." name, a); if (gguf_f32(&m->gguf, key, &h->field)) { fprintf(stderr, "no %s\n", key); return -1; } } while (0)
@@ -247,20 +250,23 @@ static int load_impl(QwModel *m, const char *path) {
     U32(n_head, "attention.head_count");
     U32(n_head_kv, "attention.head_count_kv");
     U32(head_dim, "attention.key_length");
-    U32(n_rot, "rope.dimension_count");
+    snprintf(key, sizeof key, "%s.rope.dimension_count", a);
+    if (gguf_u32(&m->gguf, key, (uint32_t *)&h->n_rot)) h->n_rot = h->head_dim;
     F32(freq_base, "rope.freq_base");
     F32(eps, "attention.layer_norm_rms_epsilon");
-    U32(ssm_conv_kernel, "ssm.conv_kernel");
-    U32(ssm_d_inner, "ssm.inner_size");
-    U32(ssm_d_state, "ssm.state_size");
-    U32(ssm_dt_rank, "ssm.time_step_rank");
-    U32(ssm_n_group, "ssm.group_count");
-    U32(full_attn_interval, "full_attention_interval");
+    if (is35) {
+        U32(ssm_conv_kernel, "ssm.conv_kernel");
+        U32(ssm_d_inner, "ssm.inner_size");
+        U32(ssm_d_state, "ssm.state_size");
+        U32(ssm_dt_rank, "ssm.time_step_rank");
+        U32(ssm_n_group, "ssm.group_count");
+        U32(full_attn_interval, "full_attention_interval");
+    }
 #undef U32
 #undef F32
-    h->output_gate_type = QW_GATE_SIGMOID;
-    snprintf(key, sizeof key, "%s.output_gate_type", a);
-    {
+    h->output_gate_type = is3 ? QW_GATE_NONE : QW_GATE_SIGMOID;
+    if (is35) {
+        snprintf(key, sizeof key, "%s.output_gate_type", a);
         const char *gt = gguf_str(&m->gguf, key);
         if (gt && *gt) {
             if (!strcmp(gt, "swish") || !strcmp(gt, "silu"))
@@ -342,10 +348,12 @@ static int load_impl(QwModel *m, const char *path) {
         m->gq_wq[il] = own;
 #define OW(k) (&own[k])
         const char *name;
-        L->is_recr = ((il + 1) % h->full_attn_interval != 0);
+        L->is_recr = h->has_gdn && ((il + 1) % h->full_attn_interval != 0);
 
+        const char *norm2 = h->has_gdn ? tn("blk.%d.post_attention_norm.weight%s", il, "")
+                                       : tn("blk.%d.ffn_norm.weight%s", il, "");
         L->attn_norm = need_f32(m, tn("blk.%d.attn_norm.weight%s", il, ""), h->n_embd);
-        L->post_attention_norm = need_f32(m, tn("blk.%d.post_attention_norm.weight%s", il, ""), h->n_embd);
+        L->post_attention_norm = need_f32(m, norm2, h->n_embd);
         if (!L->attn_norm || !L->post_attention_norm) return -1;
 
         if (need_mat_into(m, tn("blk.%d.ffn_gate.weight%s", il, ""), OW(QW_OWN_FFN_GATE), h->n_ff, h->n_embd)) return -1;
@@ -412,12 +420,15 @@ static int load_impl(QwModel *m, const char *path) {
                     L->conv1d_t[(size_t)k * conv_dim + c] =
                         L->conv1d[(size_t)c * h->ssm_conv_kernel + k];
         } else {
-            int qdim = h->n_head * h->head_dim * 2;   // per head: q (D) | gate (D)
+            // qwen35 fuses per-head q|gate (2D rows per head); dense qwen3
+            // stores compact q only (D rows per head, no output gate).
+            int qdim = h->n_head * h->head_dim * (h->has_gdn ? 2 : 1);
             int kdim = h->n_head_kv * h->head_dim;
             // blk.N.attn_q is [q_0|g_0|q_1|g_1|...]; every q fused: deinterleave
             // into [q_0..q_{H-1}|g_0..g_{H-1}] once at load time, in its slot.
             if (need_mat_into(m, tn("blk.%d.attn_q.weight%s", il, ""), OW(QW_OWN_Q), qdim, h->n_embd)) return -1;
-            mat_deinterleave_qgate(OW(QW_OWN_Q), h->n_head, h->head_dim);
+            if (h->has_gdn)
+                mat_deinterleave_qgate(OW(QW_OWN_Q), h->n_head, h->head_dim);
             if (need_mat_into(m, tn("blk.%d.attn_k.weight%s", il, ""), OW(QW_OWN_K), kdim, h->n_embd)) return -1;
             if (need_mat_into(m, tn("blk.%d.attn_v.weight%s", il, ""), OW(QW_OWN_V), kdim, h->n_embd)) return -1;
             if (need_mat_into(m, tn("blk.%d.attn_output.weight%s", il, ""), OW(QW_OWN_O), h->n_embd, h->n_head * h->head_dim)) return -1;
@@ -537,8 +548,9 @@ void qw_dump_wq_rows(QwModel *m, int il) {
     FILE *f = fopen(colon + 1, "w");
     if (!f) return;
     int H = m->hp.n_head, D = m->hp.head_dim, K = L->wq.K;
+    int rows = H * D * (m->hp.has_gdn ? 2 : 1);
     float *row = malloc((size_t)K * 4);
-    for (int r = 0; r < 2 * H * D; r++) {
+    for (int r = 0; r < rows; r++) {
         qf_row_f32(&L->wq, r, row);
         for (int i = 0; i < K; i++) fprintf(f, i ? " %.6f" : "%.6f", row[i]);
         fprintf(f, "\n");

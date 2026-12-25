@@ -207,7 +207,8 @@ PowerShell:
 ## Модель
 
 Текстовая LLM читает обычные GGUF с `general.architecture = qwen35`
-(семейство Qwen3.5, GPU/CPU/гибрид) или `gemma4` (текстовый бэкбон Gemma 4:
+(семейство Qwen3.5, GPU/CPU/гибрид), `qwen3` (плотный Qwen3, например 0.6B;
+экспериментально, пока только CPU-путь) или `gemma4` (текстовый бэкбон Gemma 4:
 проверен E2B, пока только CPU-путь и experimental; изображения через
 `gemma4v` и звук через `gemma4a` `mmproj` подключены). Голосовые модели TTS/ASR — отдельные
 ONNX-графы (при необходимости с манифестом `kepler.json`), зрение —
@@ -498,6 +499,9 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 ## Возможности
 
 - Гибридный forward Qwen3.5: full attention + gated delta-net (GDN).
+- Плотный Qwen3 (experimental, CPU): все слои full attention, компактный
+  `attn_q` без output gate, `q_norm`/`k_norm`; GPU-путь для этой архитектуры
+  пока не подключён.
 - Gemma 4 text backbone (experimental, CPU): sliding/full attention с общим
   K/V, PLE, родной chat-template и DSL для tool-calls (`<|tool_call>`).
 - Gemma 4 vision (experimental, CPU/GPU): башня `gemma4v` (patch 48, 3×3
@@ -614,7 +618,8 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
 Что уже работает практически:
 
 - Qwen3.5-0.8B/2B/4B в GGUF (Q4/Q5/Q6/Q8) — на GPU, CPU или гибридно, когда
-  веса не влезают в VRAM; экспериментально Gemma 4 E2B (текст, чат,
+  веса не влезают в VRAM; экспериментально плотный Qwen3 (например 0.6B)
+  на CPU-пути; экспериментально Gemma 4 E2B (текст, чат,
   tool-calls и изображения через `mmproj`, в том числе GPU-энкодер зрения)
   с текстовым CPU-путём;
 - `kepler serve` как единый владелец моделей и OpenAI/Ollama-совместимый
@@ -727,7 +732,7 @@ issue или в чат.
 | Другие NVIDIA GPU | цель `sm_XX` выбирается через `libcuda`; в глубину проверен только Kepler `sm_30` | прогнать `kepler doctor`, `make test-fast` и модель на Maxwell/Pascal/Turing/Ampere, прислать карту, драйвер, ОС и результат |
 | Windows | порт собирается и проходит 80 проверок в CI (MinGW/Wine, MSVC), preview-архив в релизах, Win32-инструменты рабочего стола | отчёты о запуске на реальных Windows-машинах, установщик и self-update, остальные POSIX-обвязки тестов |
 | Другие бэкенды и платформы | GPU-путь только NVIDIA (`libcuda` + PTX), задел — `include/device_provider.h`; CPU-путь есть | AMD GPU (ROCm/HIP), оптимизации CPU, NPU, Apple Silicon/Mac, новые рантаймы; PR с каркасом, манифестом и тестами приветствуются |
-| Другие модели | Qwen3.5 и экспериментальный Gemma 4 | новые семейства (Onyx, Llama, Mistral, плотный Qwen3 и др.), манифесты `kepler.json`, тесты логитов |
+| Другие модели | Qwen3.5, экспериментальный плотный Qwen3 (CPU) и Gemma 4 | новые семейства (Onyx, Llama, Mistral и др.), GPU-путь для плотного Qwen3, манифесты `kepler.json`, тесты логитов |
 | Чат, агент, API | TUI, режимы chat/agent/plan, MCP, OpenAI/Ollama API | баг-репорты, тесты, инструменты, улучшение TUI и документации |
 | Голос и зрение | TTS/ASR, hands-free, preview-зрение Qwen3.5-VL и Gemma 4 | проверка на разном железе, новые ONNX-модели и операции |
 | Без кода | — | отчёты о запуске, замеры, исправления в README/docs, переводы, вопросы и примеры |

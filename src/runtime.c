@@ -134,6 +134,12 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
     }
     HostPlanChoice hp;
     host_plan_from_env(r->arch == RT_ARCH_QWEN, n_layer, &hp);
+    const int dense_cpu_only = r->m.hp.output_gate_type == QW_GATE_NONE;
+    if (dense_cpu_only && hp.kind != HOST_PLAN_CPU) {
+        fprintf(stderr, "runtime: dense qwen3 has no GPU path yet; using CPU (single-threaded)\n");
+        hp.kind = HOST_PLAN_CPU;
+        hp.layers = 0;
+    }
     int il0 = 0;
     if (hp.kind != HOST_PLAN_CPU) {
       const char *dev_env = getenv("KLLM_DEVICES");
@@ -289,7 +295,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
                             "(single-threaded, ~1 tok/s). Lower --ctx / [model] ctx to fit VRAM "
                             "or set KLLM_GPU_LAYERS.\n", r->n_ctx);
       }
-    } else {
+    } else if (!dense_cpu_only || getenv("KLLM_CPU")) {
         fprintf(stderr, "runtime: KLLM_CPU=1, using CPU (single-threaded)\n");
     }
 

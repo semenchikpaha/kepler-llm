@@ -645,6 +645,7 @@ QF_AVX_FN static void attn_head_avx(const float *qrow, const float *gate,
         const float *vt = vc + (size_t)t * stride + kvh * D;
         avx_axpy_f(oh, scores[t] * invs, vt, D);
     }
+    if (gate_type == QW_GATE_NONE) return;
     if (gate_type == QW_GATE_SWISH) avx_swish_mul(oh, gate, D);
     else avx_sigmoid_mul(oh, gate, D);
 }
@@ -666,7 +667,8 @@ static void attn_head_worker(void *arg, int hh) {
 
     int kvh = hh / a->rep;
     float *oh = a->out + (size_t)hh * D;
-    const float *gate = a->qg + (size_t)a->H * D + (size_t)hh * D;
+    const float *gate = h->output_gate_type == QW_GATE_NONE ? NULL
+                       : a->qg + (size_t)a->H * D + (size_t)hh * D;
 #if QF_HAVE_AVX_FN
     if (attn_simd_get()) {
         attn_head_avx(qrow, gate, a->st->kcache[a->il], a->st->vcache[a->il],
@@ -696,7 +698,7 @@ static void attn_head_worker(void *arg, int hh) {
             float gv = gate[i];
             oh[i] *= gv / (1.0f + expf(-gv));
         }
-    } else {
+    } else if (h->output_gate_type != QW_GATE_NONE) {
         for (int i = 0; i < D; i++) {
             float gv = gate[i];
             oh[i] *= 1.0f / (1.0f + expf(-gv));
@@ -740,6 +742,7 @@ QF_AVX_FN static void attn_kv_avx(const float *qg, const float *gate_all,
             avx_axpy_f(out + (size_t)(q0 + r) * D,
                        scores[(size_t)r * n + t] * inv[r], vt, D);
     }
+    if (gate_type == QW_GATE_NONE) return;
     for (int r = 0; r < rep; r++) {
         float *oh = out + (size_t)(q0 + r) * D;
         const float *gh = gate_all + (size_t)(q0 + r) * D;
@@ -764,7 +767,8 @@ static void attn_kv_worker(void *arg, int kvh) {
         memcpy(qrow, tmp, (size_t)D * 4);
         rope_text(qrow, h, a->st->mpos + (size_t)pos * 3);
     }
-    const float *gate = a->qg + (size_t)a->H * D;
+    const float *gate = h->output_gate_type == QW_GATE_NONE ? NULL
+                       : a->qg + (size_t)a->H * D;
 #if QF_HAVE_AVX_FN
     if (attn_simd_get()) {
         attn_kv_avx(a->qg, gate, a->st->kcache[a->il], a->st->vcache[a->il],
@@ -798,7 +802,7 @@ static void attn_kv_worker(void *arg, int kvh) {
                 float gv = gate[(size_t)(q0 + r) * D + i];
                 oh[i] *= gv / (1.0f + expf(-gv));
             }
-        } else {
+        } else if (h->output_gate_type != QW_GATE_NONE) {
             for (int i = 0; i < D; i++)
                 oh[i] *= 1.0f / (1.0f + expf(-gate[(size_t)(q0 + r) * D + i]));
         }
@@ -893,9 +897,11 @@ static void attn_b_worker(void *arg, int task) {
     float *inv = scores + (size_t)rep * a->nmax;
     const int simd = attn_simd_get();
 
+    const int qgate = h->output_gate_type != QW_GATE_NONE;
+    const size_t qstride = (size_t)H * D * (qgate ? 2 : 1);
     for (int j = j0; j < j1; j++) {
         const int pos = a->pos0 + j;
-        float *qg = a->qg + (size_t)j * H * D * 2;
+        float *qg = a->qg + (size_t)j * qstride;
         float *out = a->out + (size_t)j * H * D;
         for (int r = 0; r < rep; r++) {
             float *qrow = qg + (size_t)(q0 + r) * D;
@@ -905,13 +911,13 @@ static void attn_b_worker(void *arg, int task) {
         }
 #if QF_HAVE_AVX_FN
         if (simd) {
-            attn_kv_avx(qg, qg + (size_t)H * D, a->st->kcache[a->il],
-                        a->st->vcache[a->il], pos, KVH, kvh, D, rep,
-                        a->kq_scale, scores, out, inv, h->output_gate_type);
+            attn_kv_avx(qg, qgate ? qg + (size_t)H * D : NULL,
+                        a->st->kcache[a->il], a->st->vcache[a->il], pos, KVH, kvh,
+                        D, rep, a->kq_scale, scores, out, inv, h->output_gate_type);
             continue;
         }
 #endif
-        const float *gate = qg + (size_t)H * D;
+        const float *gate = qgate ? qg + (size_t)H * D : NULL;
         for (int r = 0; r < rep; r++) {
             const float *qrow = qg + (size_t)(q0 + r) * D;
             float *oh = out + (size_t)(q0 + r) * D;
@@ -936,7 +942,7 @@ static void attn_b_worker(void *arg, int task) {
                     float gv = gate[(size_t)(q0 + r) * D + i];
                     oh[i] *= gv / (1.0f + expf(-gv));
                 }
-            } else {
+            } else if (h->output_gate_type != QW_GATE_NONE) {
                 for (int i = 0; i < D; i++)
                     oh[i] *= 1.0f / (1.0f + expf(-gate[(size_t)(q0 + r) * D + i]));
             }
@@ -1107,7 +1113,7 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
             prof_gdn += (kllm_dt_ms(_tg)) - (prof_gemv - _gg);
         } else {
             double _ta = kllm_now_ms(); double _ga = prof_gemv;
-            float *qg = malloc((size_t)H * D * 2 * 4);
+            float *qg = malloc((size_t)H * D * (h->output_gate_type == QW_GATE_NONE ? 1 : 2) * 4);
             float *kk = malloc((size_t)KVH * D * 4), *vv = malloc((size_t)KVH * D * 4);
             float *out = malloc((size_t)H * D * 4);
             GEMV(m, g, &L->wq, G ? &G->wq : NULL, xn, qg);
@@ -1406,7 +1412,7 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
             free(qkv); free(z); free(ba); free(qn); free(ctmp); free(gout);
             free(decay_b); free(bt_b);
         } else {
-            float *qg = malloc((size_t)B * H * D * 2 * 4);
+            float *qg = malloc((size_t)B * H * D * (h->output_gate_type == QW_GATE_NONE ? 1 : 2) * 4);
             float *kk = malloc((size_t)B * KVH * D * 4);
             float *vv = malloc((size_t)B * KVH * D * 4);
             float *out = malloc((size_t)B * H * D * 4);

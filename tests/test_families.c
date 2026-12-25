@@ -42,6 +42,9 @@ int main(void) {
 
     const KllmFamily *q = kllm_family_find("llm", "qwen35");
     check(q && !strcmp(q->status, "supported"), "qwen35 is listed as supported");
+    const KllmFamily *q3 = kllm_family_find("llm", "qwen3");
+    check(q3 && !strcmp(q3->status, "experimental"),
+          "dense qwen3 is listed as experimental");
     const KllmFamily *g4 = kllm_family_find("llm", "gemma4");
     check(g4 && !strcmp(g4->status, "experimental"), "gemma4 is listed as experimental");
     const KllmFamily *gv = kllm_family_find("vision", "gemma4v");

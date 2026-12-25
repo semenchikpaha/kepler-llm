@@ -323,6 +323,11 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int il1,
                               int dev_slot, int has_head, int core_mode,
                               const unsigned char *ffn_gpu, int stream_from) {
     if (dev_slot < 0 || dev_slot >= GPU_MAX_SLOTS) return NULL;
+    if (m->hp.output_gate_type == QW_GATE_NONE) {
+        fprintf(stderr, "gpu: dense qwen3 has no attention output gate; the GPU "
+                        "attention kernels are not wired for it yet (use KLLM_CPU=1)\n");
+        return NULL;
+    }
     if (dev_slot == 0) { if (gpu_init()) return NULL; }
     else if (gpu_slot_select(dev_slot)) return NULL;
     if (gpu_slot_select(dev_slot)) return NULL;

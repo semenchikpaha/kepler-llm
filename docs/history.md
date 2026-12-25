@@ -1,3 +1,20 @@
+## 2026-12-26 — Плотный Qwen3 на CPU (experimental)
+
+- Загрузчик и CPU-forward понимают `general.architecture = qwen3`: все слои
+  full attention, компактный `attn_q` `[H*D, E]` без output gate,
+  отсутствие `ssm.*`/`full_attention_interval`/`rope.dimension_count`,
+  пост-attention норма `ffn_norm.weight`, untied `output.weight`.
+- GPU-загрузчик пока осознанно отклоняет плотный Qwen3 (сообщает про
+  `KLLM_CPU=1`), планировщик помечает модель CPU-only, а runtime сам
+  выбирает CPU-путь без повторных попыток GPU.
+- Тест `tests/test_qwen3_dense.c` (синтетический GGUF в fast/full) проверяет
+  загрузку, `QW_GATE_NONE`, batched prefill == token-by-token, снимок
+  состояния, планировщик и отказ GPU; `test_families` знает `llm/qwen3` как
+  experimental.
+- Проверено на реальной `qwen3-0.6b-q4_K_M.gguf`: `kepler info`,
+  `tools/chat` (raw и chat template) выдают осмысленный жадный текст на CPU;
+  `make test-fast`, строгий `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-25 — v0.6.0: платформенный слой, Windows/MSVC, Win32-инструменты и укрепление
 
 - Платформенный шов `include/kl_platform.h`/`src/kl_platform.c` закрыл пути,

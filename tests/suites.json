@@ -2,6 +2,7 @@
   "fast": [
     {"bin": "tests/test_isa"},
     {"bin": "tests/test_untied"},
+    {"bin": "tests/test_qwen3_dense"},
     {"bin": "tests/test_gemma4"},
     {"bin": "tests/test_tok_gemma4"},
     {"bin": "tests/test_jsongram"},
@@ -88,6 +89,7 @@
     {"bin": "tests/test_gemv_cpu_b", "args": ["{model}"]},
     {"bin": "tests/test_ops"},
     {"bin": "tests/test_untied"},
+    {"bin": "tests/test_qwen3_dense"},
     {"bin": "tests/test_gemma4"},
     {"bin": "tests/test_tok_gemma4"},
     {"bin": "tests/test_attn"},

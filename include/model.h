@@ -9,15 +9,18 @@
 #define QW_MAX_LAYER 80
 
 // Attention output gate activation: Qwen3.5 uses sigmoid, Qwen3.8-27B uses
-// swish (x * sigmoid(x)). The value comes from <arch>.output_gate_type.
-enum { QW_GATE_SIGMOID = 0, QW_GATE_SWISH = 1 };
+// swish (x * sigmoid(x)); dense Qwen3 has no output gate (identity). The
+// value comes from <arch>.output_gate_type for qwen35 and is fixed to NONE
+// for qwen3.
+enum { QW_GATE_SIGMOID = 0, QW_GATE_SWISH = 1, QW_GATE_NONE = 2 };
 
 typedef struct {
     int n_embd, n_layer, n_layer_all, n_ff;
     int n_head, n_head_kv, head_dim;      // full attention
     int n_rot, rope_sections[4];
     int imrope;           // interleaved mrope: sections split n_rot/2 into t/h/w
-    int output_gate_type; // QW_GATE_SIGMOID or QW_GATE_SWISH
+    int output_gate_type; // QW_GATE_SIGMOID, QW_GATE_SWISH or QW_GATE_NONE
+    int has_gdn;          // 1 = qwen35 hybrid (conv + gated delta net), 0 = qwen3
     float freq_base, eps;
     int n_vocab;
     int ctx_train;        // model's context_length (0 = unknown)

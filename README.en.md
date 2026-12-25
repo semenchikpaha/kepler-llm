@@ -4,7 +4,7 @@
 
 **KeplerAI** is a local AI engine for older NVIDIA Kepler GPUs (`sm_30`,
 including the GT 740M) and CPUs. On top of it runs a voice and agent
-assistant: local LLMs (GGUF: Qwen3.5, Gemma 4), speech recognition and
+assistant: local LLMs (GGUF: Qwen3.5, dense Qwen3 on CPU, Gemma 4), speech recognition and
 synthesis (GigaAM-v4, Silero TTS), vision (preview), documents, memory, a
 scheduler and desktop tools for Linux and Windows. Inference stays local,
 with no cloud; the network is used only by web tools. No CUDA toolkit,
@@ -72,7 +72,7 @@ make install
 ## What is included
 
 - **Engine:** a C/PTX runtime over `libcuda` with its own PTX kernels and
-  GGUF loader; Qwen3.5-0.8B/2B/4B and experimental Gemma 4; GPU, CPU or a
+  GGUF loader; Qwen3.5-0.8B/2B/4B, dense Qwen3 (CPU) and experimental Gemma 4; GPU, CPU or a
   hybrid split for models larger than VRAM; Q4_0/Q4_K/Q5_K/Q6_K/Q8_0 quants,
   f16/Q8_0/Q6_0/Q4_0 KV cache, batched prefill and CUDA graphs.
 - **Assistant:** `kepler chat` — a full-screen TUI with
