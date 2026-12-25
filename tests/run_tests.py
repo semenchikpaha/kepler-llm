@@ -28,14 +28,22 @@ def expand(value, model):
     return value.replace("{model}", model or "")
 
 
-def resolve_command(entry):
+def resolve_command(entry, wine=None):
     if entry.get("python"):
         return [sys.executable, entry["bin"]]
+    binpath = entry["bin"]
+    if wine:
+        # Wine runs the cross-built combined suite; test_* are dispatcher
+        # names rather than PE binaries.
+        if binpath.startswith("tests/test_"):
+            suite = os.path.join("build", "mingw", "tests", "testsuite.exe")
+            return [wine, suite, os.path.basename(binpath)]
+        exe = binpath + ".exe"
+        return [wine, exe if os.path.exists(os.path.join(ROOT, exe)) else binpath]
     if os.name != "nt":
-        return ["./" + entry["bin"]]
+        return ["./" + binpath]
     # Windows has no test_* symlinks; route through the combined testsuite.exe
     # and pass the test name explicitly. Standalone binaries may need .exe.
-    binpath = entry["bin"]
     if binpath.startswith("tests/test_"):
         suite = os.path.join(ROOT, "tests", "testsuite.exe")
         if os.path.exists(suite):
@@ -46,14 +54,17 @@ def resolve_command(entry):
     return [os.path.join(ROOT, binpath)]
 
 
-def build_command(entry, model, tmpdir):
-    cmd = resolve_command(entry)
+def build_command(entry, model, tmpdir, wine=None):
+    cmd = resolve_command(entry, wine)
     cmd += [expand(a, model) for a in entry.get("args", [])]
     env = os.environ.copy()
     env["TMPDIR"] = tmpdir
     if os.name == "nt":
         env["TEMP"] = tmpdir
         env["TMP"] = tmpdir
+    if wine:
+        env.setdefault("WINEDEBUG", "-all")
+        env.setdefault("WINEDLLOVERRIDES", "mscoree,mshtml=")
     for key, value in entry.get("env", {}).items():
         env[key] = expand(value, model)
     return cmd, env
@@ -73,10 +84,10 @@ def tmp_parent():
     return None
 
 
-def run_one(entry, model, timeout, workroot):
+def run_one(entry, model, timeout, workroot, wine=None):
     tmpdir = tempfile.mkdtemp(prefix="t-", dir=workroot)
     try:
-        cmd, env = build_command(entry, model, tmpdir)
+        cmd, env = build_command(entry, model, tmpdir, wine)
         return _run_process(cmd, env, timeout)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -122,6 +133,8 @@ def main():
                     help="show passing test output too")
     ap.add_argument("--keep-going", action="store_true",
                     help="continue after a failure in sequential mode")
+    ap.add_argument("--wine", metavar="LOADER", default=None,
+                    help="run C tests through the MinGW suite under Wine")
     args = ap.parse_args()
 
     suites = load_manifest()
@@ -141,11 +154,19 @@ def main():
     if args.suite not in suites:
         ap.error(f"unknown suite: {args.suite} (available: {', '.join(suites)})")
     entries = suites[args.suite]
+    windows_mode = bool(args.wine) or os.name == "nt"
+    skipped = []
+    if windows_mode:
+        skipped = [e for e in entries if e.get("skip_windows")]
+        entries = [e for e in entries if not e.get("skip_windows")]
 
     if args.list:
         for entry in entries:
             print(display_name(entry))
         return 0
+
+    for entry in skipped:
+        print(f"skip {display_name(entry)} (not available on Windows)", flush=True)
 
     timeout = args.timeout or (180 if args.suite == "fast" else 1800)
     jobs = max(1, args.jobs)
@@ -168,7 +189,8 @@ def main():
     try:
         if jobs == 1 or len(parallel) <= 1:
             for entry in parallel:
-                rc, output, elapsed = run_one(entry, args.model, timeout, workroot)
+                rc, output, elapsed = run_one(entry, args.model, timeout,
+                                              workroot, args.wine)
                 report(entry, rc, output, elapsed)
                 if rc != 0:
                     failed.append(entry)
@@ -177,7 +199,8 @@ def main():
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
                 futs = [
-                    pool.submit(run_one, entry, args.model, timeout, workroot)
+                    pool.submit(run_one, entry, args.model, timeout, workroot,
+                                args.wine)
                     for entry in parallel
                 ]
                 for entry, fut in zip(parallel, futs):
@@ -188,7 +211,8 @@ def main():
 
         if not failed or args.keep_going:
             for entry in serial:
-                rc, output, elapsed = run_one(entry, args.model, timeout, workroot)
+                rc, output, elapsed = run_one(entry, args.model, timeout,
+                                              workroot, args.wine)
                 report(entry, rc, output, elapsed)
                 if rc != 0:
                     failed.append(entry)
