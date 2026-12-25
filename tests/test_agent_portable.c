@@ -170,8 +170,10 @@ int main(void) {
     out = NULL;
 
     rc = agent_tool_run("player", "{\"action\":\"status\"}", &out);
-    check(rc == -1 && has(out, "media status is not available on Windows"),
-          "player: status explains that Windows media keys cannot query playback");
+    check((rc == 0 && has(out, "Media:")) ||
+          (rc == -1 && (has(out, "no active media player") ||
+                        has(out, "no media player status backend available"))),
+          "player: status queries Windows SMTC or reports a concrete failure");
     free(out);
     out = NULL;
 

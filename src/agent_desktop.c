@@ -2092,9 +2092,70 @@ int agent_desktop_player(const char *action, char **out, char **err) {
 #if defined(_WIN32)
     {
         if (!strcmp(action, "status")) {
-            if (err) *err = strdup("media status is not available on Windows "
-                                   "(play/pause/next/previous/stop use media keys)");
-            return -1;
+            if (!have_exe("powershell")) {
+                if (err) *err = strdup("no media player status backend available "
+                                       "(PowerShell is required for Windows SMTC)");
+                return -1;
+            }
+            const char *ps =
+                "Add-Type -AssemblyName System.Runtime.WindowsRuntime;"
+                "$t=[System.WindowsRuntimeSystemExtensions].GetMethods() | "
+                "Where-Object {$_.Name -eq 'AsTask' -and "
+                "$_.GetParameters().Count -eq 1 -and "
+                "$_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'} | "
+                "Select-Object -First 1;"
+                "function Await($o,$r){$m=$t.MakeGenericMethod($r);"
+                "$n=$m.Invoke($null,@($o));$n.Wait(-1)|Out-Null;$n.Result};"
+                "[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,"
+                "Windows.Media.Control,ContentType=WindowsRuntime]|Out-Null;"
+                "$m=Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]"
+                "::RequestAsync()) "
+                "([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]);"
+                "$s=$m.GetCurrentSession();if($null -eq $s){exit 2};"
+                "$p=Await ($s.TryGetMediaPropertiesAsync()) "
+                "([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]);"
+                "$st=$s.GetPlaybackInfo().PlaybackStatus.ToString();"
+                "$a=$p.Artist;$ti=$p.Title;"
+                "[Console]::WriteLine($st);"
+                "if($a -and $ti){[Console]::Write(\"$a - $ti\")}"
+                "elseif($ti){[Console]::Write($ti)}"
+                "elseif($a){[Console]::Write($a)}";
+            char *av[] = { "powershell", "-NoProfile", "-NonInteractive",
+                           "-Command", (char *)ps, NULL };
+            char *st = NULL;
+            if (run_argv(av, NULL, 0, 8000, &st, 2048) != 0 || !st) {
+                free(st);
+                if (err) *err = strdup("no active media player (Windows SMTC "
+                                       "query failed or no session is active)");
+                return -1;
+            }
+            trim_tail(st);
+            if (!*st) {
+                free(st);
+                if (err) *err = strdup("no active media player");
+                return -1;
+            }
+            char *nl = strchr(st, '\n');
+            char *meta = NULL;
+            if (nl) {
+                *nl = 0;
+                meta = nl + 1;
+                while (*meta == ' ' || *meta == '\t' || *meta == '\r' ||
+                       *meta == '\n')
+                    meta++;
+                trim_tail(meta);
+            }
+            int useful = 0;
+            if (meta) {
+                for (char *p = meta; *p; p++)
+                    if (isalnum((unsigned char)*p)) { useful = 1; break; }
+            }
+            if (out) {
+                if (useful) *out = kl_asprintf("Media: %s - %s", st, meta);
+                else *out = kl_asprintf("Media: %s", st);
+            }
+            free(st);
+            return 0;
         }
         WORD win_vk = 0;
         if (!strcmp(action, "play") || !strcmp(action, "pause") ||
