@@ -1,29 +1,52 @@
-#if defined(_WIN32)
-// POSIX-only integration harness (shell scripts, fd redirection, popen or
-// POSIX temp/files); Windows coverage tracks docs/open-issues.md.
-#include <stdio.h>
-int main(void) {
-    printf("SKIP test_memory_cli: POSIX integration harness\n");
-    return 0;
-}
-#else
 // test_memory_cli.c — `kepler memory` editing/export/import and core limits.
-#define _POSIX_C_SOURCE 200809L
 #include "../tools/memory_cli.h"
 #include "kl_platform.h"
 #include "test_util.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
 
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+#if defined(_WIN32)
+#include <io.h>
+#include <fcntl.h>
+#define C_CLOSE _close
+#define C_READ _read
+#define C_LSEEK _lseek
+#define C_DUP _dup
+#define C_DUP2 _dup2
+#define C_UNLINK _unlink
+static int c_open_rw(const char *path) {
+    return _open(path, _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
+}
+#else
+#include <fcntl.h>
 #include <unistd.h>
+#define C_CLOSE close
+#define C_READ read
+#define C_LSEEK lseek
+#define C_DUP dup
+#define C_DUP2 dup2
+#define C_UNLINK unlink
+static int c_open_rw(const char *path) {
+    return open(path, O_RDWR, 0600);
+}
+#endif
+
+static int c_private_regular(const char *path) {
+#if defined(_WIN32)
+    return kl_file_regular(path) == 1;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+           (st.st_mode & 0777) == 0600;
+#endif
+}
 
 static int fails;
 static void ok(int cond, const char *what) {
@@ -35,13 +58,24 @@ static int has(const char *s, const char *sub) {
     return s && strstr(s, sub) != NULL;
 }
 
+static int has_json_path(const char *out, const char *path) {
+    KlBuf b = {0};
+    if (kl_json_escape(&b, path) != 0) {
+        kl_buf_free(&b);
+        return 0;
+    }
+    int found = has(out, b.p ? b.p : "");
+    kl_buf_free(&b);
+    return found;
+}
+
 static int read_fd_all(int fd, char **out) {
     *out = NULL;
-    if (lseek(fd, 0, SEEK_SET) < 0) return -1;
+    if (C_LSEEK(fd, 0, SEEK_SET) < 0) return -1;
     KlBuf b = {0};
     char chunk[4096];
     for (;;) {
-        ssize_t n = read(fd, chunk, sizeof chunk);
+        long n = (long)C_READ(fd, chunk, (unsigned)sizeof chunk);
         if (n < 0) {
             if (errno == EINTR) continue;
             kl_buf_free(&b);
@@ -57,6 +91,19 @@ static int read_fd_all(int fd, char **out) {
         b.p = strdup("");
         if (!b.p) return -1;
     }
+#if defined(_WIN32)
+    // The CLI may emit CRLF in text mode; normalize captures so assertions
+    // compare the same LF-terminated text as on POSIX.
+    {
+        char *r = b.p, *w = b.p;
+        while (*r) {
+            if (*r == '\r' && r[1] == '\n') r++;
+            *w++ = *r++;
+        }
+        *w = 0;
+        b.n = (size_t)(w - b.p);
+    }
+#endif
     *out = b.p;
     return 0;
 }
@@ -68,42 +115,52 @@ static int run_cmd(int argc, char **argv, int json, const char *stdin_content,
     *out = NULL;
     *errout = NULL;
     *rc_out = 1;
-    char to[] = "/tmp/kmem-out-XXXXXX";
-    char te[] = "/tmp/kmem-err-XXXXXX";
-    char ti[] = "/tmp/kmem-in-XXXXXX";
-    int fo = mkstemp(to), fe = mkstemp(te), fi = mkstemp(ti);
+    char to[PATH_MAX], te[PATH_MAX], ti[PATH_MAX], terr[128] = "";
+    if (kl_temp_file_create("kmem-out", ".tmp", to, sizeof to,
+                            terr, sizeof terr) != 0) return -1;
+    if (kl_temp_file_create("kmem-err", ".tmp", te, sizeof te,
+                            terr, sizeof terr) != 0) {
+        C_UNLINK(to);
+        return -1;
+    }
+    if (kl_temp_file_create("kmem-in", ".tmp", ti, sizeof ti,
+                            terr, sizeof terr) != 0) {
+        C_UNLINK(to); C_UNLINK(te);
+        return -1;
+    }
+    int fo = c_open_rw(to), fe = c_open_rw(te), fi = c_open_rw(ti);
     if (fo < 0 || fe < 0 || fi < 0) {
-        if (fo >= 0) { close(fo); unlink(to); }
-        if (fe >= 0) { close(fe); unlink(te); }
-        if (fi >= 0) { close(fi); unlink(ti); }
+        if (fo >= 0) C_CLOSE(fo);
+        if (fe >= 0) C_CLOSE(fe);
+        if (fi >= 0) C_CLOSE(fi);
+        C_UNLINK(to); C_UNLINK(te); C_UNLINK(ti);
         return -1;
     }
     if (stdin_content &&
         kl_write_all(fi, stdin_content, strlen(stdin_content)) != 0) {
-        close(fo); close(fe); close(fi);
-        unlink(to); unlink(te); unlink(ti);
+        C_CLOSE(fo); C_CLOSE(fe); C_CLOSE(fi);
+        C_UNLINK(to); C_UNLINK(te); C_UNLINK(ti);
         return -1;
     }
-    if (lseek(fi, 0, SEEK_SET) < 0) {
-        close(fo); close(fe); close(fi);
-        unlink(to); unlink(te); unlink(ti);
+    if (C_LSEEK(fi, 0, SEEK_SET) < 0) {
+        C_CLOSE(fo); C_CLOSE(fe); C_CLOSE(fi);
+        C_UNLINK(to); C_UNLINK(te); C_UNLINK(ti);
         return -1;
     }
-    int si = dup(STDIN_FILENO), so = dup(STDOUT_FILENO),
-        se = dup(STDERR_FILENO);
+    int si = C_DUP(0), so = C_DUP(1), se = C_DUP(2);
     if (si < 0 || so < 0 || se < 0) {
-        if (si >= 0) close(si);
-        if (so >= 0) close(so);
-        if (se >= 0) close(se);
-        close(fo); close(fe); close(fi);
-        unlink(to); unlink(te); unlink(ti);
+        if (si >= 0) C_CLOSE(si);
+        if (so >= 0) C_CLOSE(so);
+        if (se >= 0) C_CLOSE(se);
+        C_CLOSE(fo); C_CLOSE(fe); C_CLOSE(fi);
+        C_UNLINK(to); C_UNLINK(te); C_UNLINK(ti);
         return -1;
     }
     fflush(stdout);
     fflush(stderr);
-    int redirected = dup2(fi, STDIN_FILENO) >= 0 &&
-                     dup2(fo, STDOUT_FILENO) >= 0 &&
-                     dup2(fe, STDERR_FILENO) >= 0;
+    int redirected = C_DUP2(fi, 0) >= 0 &&
+                     C_DUP2(fo, 1) >= 0 &&
+                     C_DUP2(fe, 2) >= 0;
     int rc = 1;
     if (redirected) {
         clearerr(stdin);
@@ -113,13 +170,12 @@ static int run_cmd(int argc, char **argv, int json, const char *stdin_content,
     }
     fflush(stdout);
     fflush(stderr);
-    if (dup2(si, STDIN_FILENO) < 0 || dup2(so, STDOUT_FILENO) < 0 ||
-        dup2(se, STDERR_FILENO) < 0)
+    if (C_DUP2(si, 0) < 0 || C_DUP2(so, 1) < 0 || C_DUP2(se, 2) < 0)
         redirected = 0;
-    close(si); close(so); close(se); close(fi);
+    C_CLOSE(si); C_CLOSE(so); C_CLOSE(se); C_CLOSE(fi);
     int got = read_fd_all(fo, out) == 0 && read_fd_all(fe, errout) == 0;
-    close(fo); close(fe);
-    unlink(to); unlink(te); unlink(ti);
+    C_CLOSE(fo); C_CLOSE(fe);
+    C_UNLINK(to); C_UNLINK(te); C_UNLINK(ti);
     if (!redirected || !got) {
         free(*out); free(*errout);
         *out = *errout = NULL;
@@ -130,40 +186,20 @@ static int run_cmd(int argc, char **argv, int json, const char *stdin_content,
 }
 
 static int put_text(const char *path, const char *text) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return -1;
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
     size_t n = strlen(text);
-    int rc = kl_write_all(fd, text, n);
-    if (close(fd) != 0) rc = -1;
+    int rc = fwrite(text, 1, n, f) == n ? 0 : -1;
+    if (fclose(f) != 0) rc = -1;
     return rc;
 }
 
 static int put_bytes(const char *path, const void *data, size_t len) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return -1;
-    int rc = kl_write_all(fd, data, len);
-    if (close(fd) != 0) rc = -1;
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int rc = fwrite(data, 1, len, f) == len ? 0 : -1;
+    if (fclose(f) != 0) rc = -1;
     return rc;
-}
-
-static void remove_tree(const char *path) {
-    if (!kl_file_exists_nofollow(path)) return;
-    if (kl_file_directory_nofollow(path)) {
-        DIR *d = opendir(path);
-        struct dirent *de;
-        while (d && (de = readdir(d))) {
-            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
-                continue;
-            char child[PATH_MAX];
-            if (snprintf(child, sizeof child, "%s/%s", path, de->d_name) <
-                (int)sizeof child)
-                remove_tree(child);
-        }
-        if (d) closedir(d);
-        rmdir(path);
-    } else {
-        unlink(path);
-    }
 }
 
 #define RUN(args, json, in, rc, out, err) \
@@ -185,7 +221,7 @@ int main(void) {
     {   // path + empty store + usage errors
         char *a[] = { "path", "--json" };
         ok(RUN(a, 0, NULL, rc, out, err) == 0 && rc == 0 &&
-           has(out, "\"path\":") && has(out, memdir) &&
+           has(out, "\"path\":") && has_json_path(out, memdir) &&
            has(out, "memory.jsonl"), "path --json reports the JSONL file");
         free(out); free(err);
         out = err = NULL;
@@ -422,13 +458,11 @@ int main(void) {
         char *eo[] = { "export", "--scope", "global", "--tag", "travel",
                        "-o", fpath, "--json" };
         ok(RUN(eo, 0, NULL, rc, out, err) == 0 && rc == 0 &&
-           has(out, "\"ok\":true") && has(out, fpath),
+           has(out, "\"ok\":true") && has_json_path(out, fpath),
            "export -o writes the file and reports JSON status");
-        struct stat st;
         char *fdata = NULL;
         size_t flen = 0;
-        if (stat(fpath, &st) == 0 && S_ISREG(st.st_mode) &&
-            (st.st_mode & 0777) == 0600) {
+        if (c_private_regular(fpath)) {
             FILE *f = fopen(fpath, "rb");
             if (f) {
                 fseek(f, 0, SEEK_END);
@@ -446,7 +480,7 @@ int main(void) {
         }
         ok(fdata && has(fdata, "\"key\":\"city\"") &&
            !has(fdata, "project-city") && !has(fdata, "global/note"),
-           "export -o filters by scope/tag and mode is 0600");
+           "export -o filters by scope/tag and writes a private file");
         free(fdata); free(out); free(err);
         out = err = NULL;
 
@@ -486,7 +520,9 @@ int main(void) {
     }
 
     {   // import validation and error safety
-        char *nofile[] = { "import", "/tmp/kmem-does-not-exist-xyz" };
+        char missing[PATH_MAX];
+        snprintf(missing, sizeof missing, "%s/no-such-file.json", dir);
+        char *nofile[] = { "import", missing };
         ok(RUN(nofile, 0, NULL, rc, out, err) == 0 && rc == 1 &&
            has(err, "cannot open"), "import reports a missing file");
         free(out); free(err);
@@ -724,10 +760,8 @@ int main(void) {
         free(out); free(err);
         out = err = NULL;
 
-        struct stat st;
-        ok(stat(memfile, &st) == 0 && S_ISREG(st.st_mode) &&
-           (st.st_mode & 0777) == 0600,
-           "replaced store remains a 0600 regular file");
+        ok(c_private_regular(memfile),
+           "replaced store remains a private regular file");
         char *badrep[] = { "import", fpath, "--replace", "--yes" };
         put_text(fpath, "{bad\n");
         ok(RUN(badrep, 0, NULL, rc, out, err) == 0 && rc == 1 &&
@@ -878,6 +912,7 @@ int main(void) {
         out = err = NULL;
     }
 
+#if !defined(_WIN32)
     {   // optional storage backend plugins (SQLite + fixture error paths)
         char sqldir[PATH_MAX], plugdir[PATH_MAX];
         snprintf(sqldir, sizeof sqldir, "%s/sql", dir);
@@ -1013,11 +1048,11 @@ int main(void) {
         kl_env_set("KEPLER_MEMORY_PLUGIN_DIR", NULL);
         kl_env_set("KEPLER_MEMORY_DIR", memdir);
     }
+#endif
 
-    remove_tree(dir);
+    test_rmtree(dir);
     free(dir);
     printf("\nmemory_cli: %s (%d failures)\n", fails ? "FAILED" : "passed",
            fails);
     return fails ? 1 : 0;
 }
-#endif
