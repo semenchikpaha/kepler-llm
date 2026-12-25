@@ -190,9 +190,18 @@ static void gdn_head(float *s, const float *q, const float *k, const float *v,
 
 #if (defined(__GNUC__) || defined(__clang__))
 #define QF_AVX_FN __attribute__((target("avx")))
+#define QF_AVX_INLINE __attribute__((target("avx")))
+#define QF_HAVE_AVX_FN 1
+#elif defined(_MSC_VER)
+// Keep every AVX entry point out-of-line so VEX instructions cannot be
+// inlined into the SSE2 dispatcher; the small helpers only get inlined into
+// those noinline AVX bodies.
+#define QF_AVX_FN __declspec(noinline)
+#define QF_AVX_INLINE
 #define QF_HAVE_AVX_FN 1
 #else
 #define QF_AVX_FN
+#define QF_AVX_INLINE
 #define QF_HAVE_AVX_FN 0
 #endif
 
@@ -201,7 +210,7 @@ static void gdn_head(float *s, const float *q, const float *k, const float *v,
 // graph. Here the state row and both dot products fit in ymm registers: eight
 // floats per load, four doubles per accumulator. The state rows still get the
 // same float ops, so they stay bit-identical to the SSE path.
-QF_AVX_FN static inline float hsum_ps256(__m256 v) {
+QF_AVX_INLINE static inline float hsum_ps256(__m256 v) {
     __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     s = _mm_add_ps(s, _mm_movehl_ps(s, s));
     s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
@@ -300,7 +309,7 @@ QF_AVX_FN static float avx_dot_ps(const float *a, const float *b, int n) {
 // exp2(x*log2e) from a degree-5 minimax polynomial on the reduced range
 // |f|<=0.5 plus exponent-bit scaling, which is accurate to ~1e-7 relative --
 // well below the quantised weights, so the argmax/cosine gates are safe.
-QF_AVX_FN static inline __m256 exp_ps256(__m256 x) {
+QF_AVX_INLINE static inline __m256 exp_ps256(__m256 x) {
     const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
     x = _mm256_min_ps(x, _mm256_set1_ps(88.0f));
     x = _mm256_max_ps(x, _mm256_set1_ps(-88.0f));
@@ -325,7 +334,7 @@ QF_AVX_FN static inline __m256 exp_ps256(__m256 x) {
     return _mm256_mul_ps(p, scale);
 }
 
-QF_AVX_FN static inline __m256 silu_ps256(__m256 x) {
+QF_AVX_INLINE static inline __m256 silu_ps256(__m256 x) {
     // x / (1 + exp(-x)); the clamp keeps exp finite for large |x|.
     __m256 e = exp_ps256(_mm256_sub_ps(_mm256_setzero_ps(), x));
     return _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0f), e));
