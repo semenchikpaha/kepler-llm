@@ -125,7 +125,14 @@
   используют self-helper вместо `/bin/sh`, а путь локального сокета
   (AF_UNIX) под Wine помечается `SKIP`. В `test_update_check` под Windows
   остаются чистые проверки версий/парсинга, а async/install-ветки,
-  требующие POSIX `sh` и shell-заглушек, печатают `SKIP`. Остаются
+  требующие POSIX `sh` и shell-заглушек, печатают `SKIP`. После fast-набора
+  CI запускает `python3 tests/win_smoke.py --wine /usr/lib/wine/wine64`:
+  продуктивные `kepler.exe` (`--help`, `doctor`, `config init/set/show/path`,
+  `debug paths --json`), `chat.exe --help`, `serve.exe --help` и
+  `engine_worker.exe` без аргументов. Основные пользовательские пути на
+  Windows берутся из `kl_platform_app_dir`: `kepler.conf`, `chat.conf` и
+  `mcp.conf` — из `%APPDATA%\kepler`, каталоги `sessions`, `runs`,
+  `engine.json` и кэши — из `%LOCALAPPDATA%\kepler`. Остаются
   Linux-only инструменты: рабочий стол, голосовой ввод и системные
   уведомления без Windows-бэкенда возвращают ошибку, а не падают.
 
@@ -140,16 +147,14 @@
      Windows-реализации POSIX-only обвязок (AF_UNIX-локальные сокеты и
      т. п.) вместо `SKIP`, а также shell-обвязку `update_install`
      (сейчас её проверки под Windows пропускаются).
-  3. Добавить в CI smoke-тест продуктивных `.exe` под Wine (fast-набор
-     уже идёт через `run_tests.py --wine`, но `kepler.exe` ещё не
-     запускается).
-  4. Явно отключить или адаптировать Linux-only инструменты (рабочий стол,
+  3. Явно отключить или адаптировать Linux-only инструменты (рабочий стол,
      `/proc`, сигналы, termios/raw TTY, голосовые устройства), чтобы
      неподдерживаемая функция давала понятную ошибку, а не падала.
-  5. После зелёного CPU-пути — `kepler pull`/`kepler use`, конфиги в
-     `%APPDATA%`/`%LOCALAPPDATA%`, пути с пробелами и русскими буквами,
-     `kepler chat` в Windows Terminal. CUDA-путь через `nvcuda.dll` можно
-     проверять только на машине с NVIDIA GPU и драйвером.
+  4. После зелёного CPU-пути — `kepler pull`/`kepler use`, оставшиеся
+     каталоги агента/голоса в `%LOCALAPPDATA%`, пути с пробелами и русскими
+     буквами, `kepler chat` в Windows Terminal. CUDA-путь через
+     `nvcuda.dll` можно проверять только на машине с NVIDIA GPU и
+     драйвером.
 
   Начать стоит с issue «Windows build»: даже неполный отчёт о компиляции
   уже экономит время следующему участнику. Правила платформенного шва и
