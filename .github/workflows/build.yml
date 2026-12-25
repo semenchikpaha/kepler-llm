@@ -97,3 +97,17 @@ jobs:
           export WINEDLLOVERRIDES="mscoree,mshtml="
           WINE=/usr/lib/wine/wine64
           xvfb-run -a python3 tests/win_smoke.py --wine "$WINE"
+
+  # Native Windows toolchain check. The MinGW job above already builds and
+  # runs on Wine; this one keeps the MSVC C11 path compiling too (no `__int128`,
+  # `typeof`, GNU `__atomic`/`__attribute__` in portable sources).
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: MSVC syntax check
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_DIR=%%i"
+          call "%VS_DIR%\VC\Auxiliary\Build\vcvars64.bat"
+          python tools\msvc_check.py
