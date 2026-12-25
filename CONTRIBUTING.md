@@ -195,6 +195,13 @@ git diff --check
   `tests/test_platform`.
 - Публичные контракты не должны протекать POSIX-типами. Проверяйте обе ветки
   (`#if defined(_WIN32)` и POSIX), даже если собираете только на Linux.
+- Переносимый C11 должен собираться не только GCC/MinGW, но и MSVC: не
+  используйте GNU-only расширения (`typeof`, `__int128`, VLA, вложенные
+  функции, `__attribute__`/`__asm__`/`__atomic_*` вне guard'ов). Для
+  атрибутов и атомиков берите `include/kl_compat.h` и `include/kl_atomic.h`,
+  а проверяйте через `windows-msvc` в CI (`tools/msvc_check.py`,
+  `tools/msvc_build.py --with-tests`, `tests/win_smoke.py`,
+  `tests/run_tests.py fast`).
 
 ### Документация
 
