@@ -277,6 +277,7 @@ int update_check_target(UpdateCheck *uc, char *out, size_t cap) {
 
 // ---- installer ------------------------------------------------------------
 
+#if !defined(_WIN32)
 static int detect_prefix(char *out, size_t cap) {
     const char *env = getenv("KEPLER_PREFIX");
     if (env && *env) {
@@ -317,6 +318,7 @@ static int write_file(const char *path, const char *data, size_t len) {
     if (fclose(f)) bad = 1;
     return bad ? -1 : 0;
 }
+#endif
 
 int update_install(const char *version, char *err, size_t errcap) {
     if (err && errcap) err[0] = 0;
@@ -327,6 +329,17 @@ int update_install(const char *version, char *err, size_t errcap) {
     }
     char tag[72];
     snprintf(tag, sizeof tag, "v%s", norm);
+
+#if defined(_WIN32)
+    // There is no Windows release archive yet and install.sh is a POSIX
+    // script, so fail before creating temporary files or spawning sh.
+    (void)tag;
+    if (err && errcap)
+        snprintf(err, errcap,
+                 "self-update is not supported on Windows yet; "
+                 "download a new build from the GitHub releases page");
+    return -1;
+#else
 
     char prefix[2048];
     detect_prefix(prefix, sizeof prefix);
@@ -400,4 +413,5 @@ int update_install(const char *version, char *err, size_t errcap) {
     kl_file_remove(script, NULL, 0);
     kl_dir_remove(tmp, NULL, 0);
     return ok ? 0 : -1;
+#endif
 }

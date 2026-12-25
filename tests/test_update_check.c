@@ -78,9 +78,14 @@ int main(void) {
           "install: rejects an invalid version before touching the system");
 
 #if defined(_WIN32)
-    // The async fetch and installer checks rely on POSIX sh/shell stubs on
-    // PATH; native Windows updater execution is not wired to this seam yet.
-    printf("SKIP async/install checks need POSIX sh and shell stubs on Windows\n");
+    // There is no Windows release archive yet; update_install must fail with
+    // a clear message instead of spawning sh. The async fetch checks below
+    // rely on POSIX shell stubs on PATH, so they stay skipped here.
+    char werr[256] = "";
+    check(update_install("v9.9.9", werr, sizeof werr) < 0 &&
+          strstr(werr, "not supported on Windows") != NULL,
+          "install: explains self-update is unsupported on Windows");
+    printf("SKIP async fetch checks need POSIX shell stubs on Windows\n");
 #else
     // Async path with a stub curl on PATH; no real network is touched.
     char *dir = test_mkdtemp("kepler-update-test");
