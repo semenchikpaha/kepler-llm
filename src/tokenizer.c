@@ -11,6 +11,8 @@
 //     UTF-8. Unknown codepoints fall back to <0xXX> byte tokens.
 #include "tokenizer.h"
 #include "unicode_flags.h"
+#include "kl_platform.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,9 +57,8 @@ struct Tokenizer {
 static int16_t b2u[256];       // byte -> codepoint
 static int32_t u2b[65536];     // codepoint (BMP only, enough for the map) -> byte
 
-static void init_byte_maps(void) {
-    static int done;
-    if (done) return;
+static int g_byte_maps_once;
+static void init_byte_maps_impl(void) {
     for (int i = 0; i < 65536; i++) u2b[i] = -1;
     int n = 0;
     for (int b = 0; b < 256; b++) {
@@ -68,7 +69,10 @@ static void init_byte_maps(void) {
         b2u[b] = (int16_t)cp;
         u2b[cp] = b;
     }
-    done = 1;
+}
+
+static void init_byte_maps(void) {
+    kl_once(&g_byte_maps_once, init_byte_maps_impl);
 }
 
 // ---- UTF-8 ---------------------------------------------------------------
@@ -110,8 +114,10 @@ static uint64_t hash_bytes(const unsigned char *s, int n) {
 
 // decode a byte-level unicode token string into raw bytes
 static int decode_bl(const char *s, unsigned char **out) {
-    int n = (int)strlen(s);
-    unsigned char *b = malloc((size_t)n + 4);
+    size_t ns = strlen(s);
+    if (ns > (size_t)INT_MAX || ns > (SIZE_MAX - 4) / 4) return -1;
+    int n = (int)ns;
+    unsigned char *b = malloc((size_t)n * 4 + 4);
     if (!b) return -1;
     int o = 0, p = 0;
     while (p < n) {
@@ -155,7 +161,10 @@ Tokenizer *tok_load(GgufFile *g) {
     }
     GgufKV *kt = gguf_kv(g, "tokenizer.ggml.tokens");
     GgufKV *km = gguf_kv(g, "tokenizer.ggml.merges");
-    if (!kt || !km || kt->type != 9 || kt->arr_type != 8) {
+    if (!kt || !km || kt->type != 9 || kt->arr_type != 8 ||
+        km->type != 9 || km->arr_type != 8 ||
+        kt->arr_n == 0 || kt->arr_n > (uint64_t)INT_MAX ||
+        km->arr_n > (uint64_t)UINT32_MAX / 2u) {
         fprintf(stderr, "tokenizer: missing token/merges arrays\n");
         return NULL;
     }
@@ -175,15 +184,18 @@ Tokenizer *tok_load(GgufFile *g) {
     uint32_t vsz = 1;
     while (vsz < (uint32_t)t->n_vocab * 2u) vsz <<= 1;
     t->vtab = calloc(vsz, sizeof *t->vtab);
+    if (!t->vtab) { tok_free(t); return NULL; }
     t->vmask = vsz - 1;
 
     for (int i = 0; i < t->n_vocab; i++) {
         const char *s = kt->arr_str[i];
         if (gemma4) {
-            int n = (int)strlen(s);
-            unsigned char *b = malloc((size_t)n + 1);
+            size_t sn = strlen(s);
+            if (sn > (size_t)INT_MAX) { tok_free(t); return NULL; }
+            int n = (int)sn;
+            unsigned char *b = malloc(sn + 1);
             if (!b) { tok_free(t); return NULL; }
-            memcpy(b, s, (size_t)n + 1);
+            memcpy(b, s, sn + 1);
             t->tok[i] = b;
             t->tok_len[i] = n;
         } else {
@@ -207,6 +219,7 @@ Tokenizer *tok_load(GgufFile *g) {
     uint32_t msz = 1;
     while (msz < (uint32_t)km->arr_n * 2u) msz <<= 1;
     t->mtab = calloc(msz, sizeof *t->mtab);
+    if (!t->mtab) { tok_free(t); return NULL; }
     t->mmask = msz - 1;
     int nskip = 0;
     for (uint64_t r = 0; r < km->arr_n; r++) {
@@ -214,8 +227,9 @@ Tokenizer *tok_load(GgufFile *g) {
         const char *sp = strchr(s, ' ');
         if (!sp) { nskip++; continue; }
         char left[512], right[512];
-        int ln = (int)(sp - s), rn = (int)strlen(sp + 1);
-        if (ln >= (int)sizeof left || rn >= (int)sizeof right) { nskip++; continue; }
+        size_t lns = (size_t)(sp - s), rns = strlen(sp + 1);
+        if (lns >= sizeof left || rns >= sizeof right) { nskip++; continue; }
+        int ln = (int)lns, rn = (int)rns;
         memcpy(left, s, ln); left[ln] = 0;
         memcpy(right, sp + 1, rn + 1);
         int a, b, m;
@@ -228,10 +242,21 @@ Tokenizer *tok_load(GgufFile *g) {
             memcpy(join, left, (size_t)ln); memcpy(join + ln, right, (size_t)rn);
             m = tok_id_len(t, (const unsigned char *)join, ln + rn);
         } else {
-            unsigned char *lb, *rb; char *join;
+            unsigned char *lb = NULL, *rb = NULL; char *join = NULL;
             int lbl = decode_bl(left, &lb), rbl = decode_bl(right, &rb);
-            join = malloc((size_t)(lbl + rbl) + 1);
-            memcpy(join, lb, lbl); memcpy(join + lbl, rb, rbl); join[lbl + rbl] = 0;
+            if (lbl < 0 || rbl < 0) {
+                free(lb); free(rb);
+                nskip++;
+                continue;
+            }
+            join = malloc((size_t)lbl + (size_t)rbl + 1);
+            if (!join) {
+                free(lb); free(rb);
+                tok_free(t);
+                return NULL;
+            }
+            memcpy(join, lb, (size_t)lbl); memcpy(join + lbl, rb, (size_t)rbl);
+            join[lbl + rbl] = 0;
             a = tok_id(t, (const char *)lb);      // re-uses the vocab hash on raw bytes
             b = tok_id(t, (const char *)rb);
             m = tok_id(t, join);

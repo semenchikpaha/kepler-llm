@@ -14,9 +14,9 @@
 // malicious. `fsz` is the hard end; a single out-of-range read poisons the
 // parse (`dbad`) so the rest of gguf_open bails out instead of following a
 // wild pointer.
-static uint8_t *fb; static size_t fp, fsz;
-static void *last_map; static size_t last_map_len;
-static int dbad;
+static _Thread_local uint8_t *fb; static _Thread_local size_t fp, fsz;
+static _Thread_local void *last_map; static _Thread_local size_t last_map_len;
+static _Thread_local int dbad;
 
 static int rd(void *p, size_t n) {
     if (dbad || n > fsz - fp) { dbad = 1; return -1; }
@@ -28,7 +28,9 @@ static uint64_t rdu64(void) { uint64_t v = 0; rd(&v, 8); return v; }
 
 static char *rdstr(void) {
     uint64_t n = rdu64();
-    if (dbad || n > (uint64_t)(fsz - fp)) { dbad = 1; return NULL; }
+    if (dbad || n > (uint64_t)(fsz - fp) || n >= (uint64_t)SIZE_MAX) {
+        dbad = 1; return NULL;
+    }
     char *s = malloc((size_t)n + 1);
     if (!s) { dbad = 1; return NULL; }
     rd(s, (size_t)n); s[n] = 0;
@@ -193,13 +195,13 @@ int gguf_open(GgufFile *g, const char *path) {
             switch (e->type) {
                 case 0: case 7: e->v.u = raw[0]; break;
                 case 1: e->v.i = (int8_t)raw[0]; break;
-                case 2: e->v.u = *(uint16_t*)raw; break;
-                case 3: e->v.i = *(int16_t*)raw; break;
-                case 4: e->v.u = *(uint32_t*)raw; break;
-                case 5: e->v.i = *(int32_t*)raw; break;
+                case 2: { uint16_t v; memcpy(&v, raw, 2); e->v.u = v; break; }
+                case 3: { int16_t v; memcpy(&v, raw, 2); e->v.i = v; break; }
+                case 4: { uint32_t v; memcpy(&v, raw, 4); e->v.u = v; break; }
+                case 5: { int32_t v; memcpy(&v, raw, 4); e->v.i = v; break; }
                 case 6: { float fv; memcpy(&fv, raw, 4); e->v.f = fv; break; }
-                case 10: e->v.u = *(uint64_t*)raw; break;
-                case 11: e->v.i = *(int64_t*)raw; break;
+                case 10: { uint64_t v; memcpy(&v, raw, 8); e->v.u = v; break; }
+                case 11: { int64_t v; memcpy(&v, raw, 8); e->v.i = v; break; }
                 case 12: { double dv; memcpy(&dv, raw, 8); e->v.f = dv; break; }
             }
         }
