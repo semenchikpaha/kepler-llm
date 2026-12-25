@@ -9,7 +9,8 @@ installs and links keep working.
 **A local AI engine for old NVIDIA Kepler GPUs (sm_30, including the GT 740M)
 and CPU — and a voice and agent assistant built on it: local LLMs (GGUF,
 Qwen3.5, Gemma 4), speech recognition and synthesis (GigaAM-v4, TTS), vision
-(preview), and tools for files, the web, documents and the Linux desktop.
+(preview), and tools for files, the web, documents and the Linux/Windows
+(Win32) desktop.
 With no CUDA toolkit, nvcc, Vulkan or onnxruntime.**
 
 The foundation is the engine: a small, readable C/PTX runtime that talks to
@@ -272,8 +273,10 @@ keeps N HTTP `serve` replicas of the model (each pinned to its card via
 `kepler start` is an alias for `kepler serve start`; the
 engine control API (`/api/kepler/status`, `/api/kepler/load`,
 `/api/kepler/unload`, `/api/kepler/default`,
-`/api/kepler/snapshot/save|load`) is documented in `docs/kepler-cli.md`. `kepler debug paths|config|agents` prints the resolved
-paths, the effective config and the chat modes — handy for bug reports.
+`/api/kepler/snapshot/save|load`) is documented in `docs/kepler-cli.md`. `kepler debug paths|config|agents|tuning|formats|ops|providers|manifest|resolve`
+prints the resolved paths, effective config, chat modes, profiles/cache,
+format and operation contracts, providers, `kepler.json` diagnostics and the
+selected kernel — handy for bug reports.
 
 Voice and vision are configured separately: TTS looks in
 `~/.local/share/kepler/tts/silero_v5_6_ru` by default (fallbacks `ru_vits`
@@ -388,8 +391,9 @@ kepler chat model.gguf --ctx auto
 - `agent` — local tools: files and search (`read_file`, `write_file`,
   `find_files`, `search_text`, `run_command`), web and browser (`web_search`,
   `fetch_url`, `read_page`), memory, sessions, reminders and the queue, office
-  documents (`write_doc`, `write_report`), the Linux desktop, and vision
-  (`view_image`, `screenshot`);
+  documents (`write_doc`, `write_report`), the Linux and Windows (Win32:
+  windows, clipboard, input, audio, notifications, brightness, screenshots,
+  media status) desktop, and vision (`view_image`, `screenshot`);
 - `plan` — read-only: files, search, web, memory, sessions, reminders and safe
   checks, without writes or commands.
 
@@ -643,9 +647,14 @@ What works today:
   a wake word and opt-in barge-in), a Qwen3.5-VL / Gemma 4 vision preview via
   `--image`, and agent tools for files, the web, documents, memory and the
   Linux desktop;
+- the Windows port builds and passes the model-free suite in CI (MinGW-w64 +
+  Wine and native MSVC): the platform seam covers paths, processes, sockets,
+  threads, files and locks, and Win32 desktop tools are available to the
+  assistant; there is no ready Windows archive or installer yet;
 - quality gates: `make test` compares logits with llama.cpp, with separate
   tests for quants, offload, long context and HTTP; `make test-fast` runs the
-  model-free suite.
+  model-free suite (80 checks, including Windows CI and the ported
+  `test_debug_cli`, `test_memory_cli` and `test_planner_settings` harnesses).
 
 Where it is still rough:
 
@@ -662,12 +671,13 @@ Where it is still rough:
   tests remain your responsibility.
 
 The project is moving, not frozen: CI builds it, runs the CPU tests and
-`make memcheck`; recent work added a native ONNX runtime, TTS/ASR and VAD,
-vision preview, the full-screen chat, an engine with model control and a
-replica pool, tabs and a background session runtime, hands-free voice mode, a
-scheduler daemon with a task queue and web planner, agent tools, memory and
-native documents. See [docs/history.md](docs/history.md) for the changelog and
-reproducible numbers.
+`make memcheck`; recent work added the portable platform layer and
+Windows/MSVC port, a native ONNX runtime, TTS/ASR and VAD, vision preview, the
+full-screen chat, an engine with model control and a replica pool, tabs and a
+background session runtime, hands-free voice mode, a scheduler daemon with a
+task queue and web planner, agent tools, memory and native documents. The
+current release is **v0.6.0**; see [docs/history.md](docs/history.md) for the
+changelog and reproducible numbers.
 
 Validated against llama.cpp tensor dumps on the same GGUF and prompt:
 
@@ -690,11 +700,13 @@ newer cards (with a matching newer driver). Only `sm_30` is validated on real
 hardware here; reports from other cards are very welcome.
 
 The main platform is Linux x86-64. The Windows port builds and passes tests
-in CI (MinGW-w64 + Wine and native MSVC): five executables, the fast suite and
-smoke scenarios with a synthetic CPU model; Win32 desktop tools cover the
-clipboard, `SendInput`, Core Audio, Shell_NotifyIcon, WMI and GDI. There is no
-ready Windows archive or installation guide yet. AMD, Intel and Apple GPUs are
-not supported — the engine talks to `libcuda` and uses NVIDIA PTX.
+in CI (MinGW-w64 + Wine and native MSVC): five executables, the fast suite
+(80 checks) and smoke scenarios with a synthetic CPU model; the `kl_platform`
+seam covers paths, processes, sockets, threads, files and locks, and Win32
+desktop tools cover the clipboard, `SendInput`, Core Audio, Shell_NotifyIcon,
+WMI and GDI. There is no ready Windows archive or installation guide yet.
+AMD, Intel and Apple GPUs are not supported — the engine talks to `libcuda`
+and uses NVIDIA PTX.
 
 On a multi-GPU host `kepler doctor` lists every CUDA device and marks the one
 `KLLM_DEVICE` selects. By default one process drives one card (`--device N` or
@@ -720,7 +732,7 @@ see a gap, open an issue or ask in the chat.
 | area | where it stands | what would help |
 |---|---|---|
 | Other NVIDIA GPUs | the `sm_XX` target is probed through `libcuda`; only Kepler `sm_30` is tested in depth | run `kepler doctor`, `make test-fast` and a model on Maxwell/Pascal/Turing/Ampere; send the card, driver, OS and result |
-| Windows | the port builds and passes tests in CI (MinGW/Wine, MSVC), with Win32 desktop tools | run reports from Windows, packaging and docs, bug triage |
+| Windows | the port builds and passes 80 checks in CI (MinGW/Wine, MSVC), with Win32 desktop tools | run reports from Windows, packaging and docs, remaining POSIX test harnesses |
 | Other models | Qwen3.5 and experimental Gemma 4 | new families (Onyx, Llama, Mistral, dense Qwen3 and others), `kepler.json` manifests, logit tests |
 | Chat, agent, API | TUI, chat/agent/plan modes, MCP, OpenAI/Ollama API | bug reports, tests, tools, TUI and documentation improvements |
 | Voice and vision | TTS/ASR, hands-free, Qwen3.5-VL and Gemma 4 vision preview | testing on more hardware, new ONNX models and operators |

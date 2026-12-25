@@ -1,3 +1,50 @@
+## 2026-12-25 — v0.6.0: платформенный слой, Windows/MSVC, Win32-инструменты и укрепление
+
+- Платформенный шов `include/kl_platform.h`/`src/kl_platform.c` закрыл пути,
+  app-каталоги, временные и атомарные файлы, блокировки, директории,
+  процессы/пайпы, локальные сокеты и TCP, потоки, мьютексы/condvar, часы,
+  сигналы, dlopen/env/random и терминал; продуктивный код `src/`/`tools/` и
+  переносимые тесты переведены на него, GNU-расширения убраны в
+  `kl_compat.h`/`kl_atomic.h`.
+- Windows: MinGW-джоба собирает пять `.exe` и `testsuite.exe`, гоняет
+  fast-набор (80 проверок) под Wine/Xvfb и smoke с синтетической
+  CPU-моделью; MSVC-джоба проходит синтаксис, собирает и линкует те же
+  бинарники, smoke и 80 проверок нативно. Пути/argv/env в UTF-8 через
+  широкие Win32 API, нативные `%APPDATA%`/`%LOCALAPPDATA%`, `cmd.exe /c`,
+  циклбек-фолбэк для локальных сокетов; захват/вывод звука через WinMM
+  `waveIn`/`waveOut`, уведомления и события планировщика через Win32
+  (`Shell_NotifyIconW`, Toolhelp32/`GetSystemPowerStatus`/
+  `GetAdaptersAddresses`); `self-update` на Windows даёт явную ошибку.
+- CPU/Windows: CPUID-детект ISA под MSVC, SSE4.1 `qfmt` и
+  `MatMulInteger`, AVX/AVX2-ядра `gemm_f32`, `qfmt`, `forward_cpu.c` и
+  `onnx_exec_cpu*.c` через out-of-line `__declspec(noinline)`-хелперы
+  (VEX-код не встраивается в SSE2-диспетчер); inline-asm-шаг
+  `MatMulInteger` остаётся GCC/clang-веткой.
+- Рабочий стол Windows: `active_window`/`window
+  list/focus/close/next/prev`, `open` (`ShellExecuteW`), `type_text`/
+  `press_key`/`mouse`/медиа-клавиши (`SendInput`), `player status` через
+  PowerShell/WinRT SMTC, UTF-8 буфер обмена, громкость Core Audio,
+  уведомления `Shell_NotifyIconW`, яркость через PowerShell WMI, скриншоты
+  рабочего стола/активного окна через GDI и встроенный PNG-писатель;
+  недоступные устройства/бэкенды возвращают конкретную ошибку.
+- Архитектура/диагностика: профили и autotune-кэш по слотам, оверлеи
+  профилей карт, выбор kernel-кандидатов, проверка launch-shape, контракты
+  форматов/операций, диагностика `kepler.json` и команды `kepler debug
+  formats|ops|providers|manifest|resolve`.
+- GPU: оптимайзы prefill из PR #11 (flamesugar) — split-SMEM `BK_S=16`,
+  zero-I2F unpack, `grid.y` L2 reuse, batched norm/add/silu и GDN-prefill
+  (`gdn_r8` до 2.28x), алиасинг scratch-буферов gate/up с мёртвыми буферами
+  attention.
+- Укрепление: `serve` отклоняет локальные image-пути и вырезает
+  инъецированные маркеры; строгий JSON и проверки массивов; безопасный
+  парсинг GGUF/токенизатора и границы; close-on-exec и exec-handshake;
+  ограничения file/HTTP/process-capture; установщик обновлений привязан к
+  тегу и проверяет контрольные суммы; блокировка файлов Windows не портит
+  данные; бинарный LF для журналов/очередей.
+- Проверка: `make test-fast` 80/80, `make mingw-check` 295 файлов, MinGW
+  build/test-build, строгий `-Werror -fsyntax-only`, `git diff --check`;
+  релизный архив сообщает версию `0.6.0`.
+
 ## 2026-12-23 — v0.5.0: браузер, плагины памяти, OCR и быстрый GPU-декод
 
 - Собран **v0.5.0**: CDP-чтение `read_page` (`main=true` — основной текст,

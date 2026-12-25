@@ -110,9 +110,10 @@
   `kl_temp_dir_create`, `kl_file_*`, `kl_platform_mono_*`,
   `kl_process_start_id`/`kl_process_rss_mb`, `kl_socket_*`); POSIX-only
   интеграционные обвязки (`fork/exec`/shell/raw sockets/dup2: `test_chatd`,
-  `test_agent_tools`, `test_mcp`, `test_engine_*`, `test_audio`,
-  `test_memory_cli`, `test_voice_*` — 15 файлов) под `_WIN32` собираются
-  как явный `SKIP`; `test_debug_cli` уже работает под Windows через
+  `test_chat_engine`, `test_chat_oneshot`, `test_agent_tools`, `test_mcp`,
+  `test_engine_*`, `test_queue_cli`, `test_schedule_cli`, `test_audio`,
+  `test_voice_*`, `test_session_tabs`, `test_snapshot_api` — 15 файлов) под
+  `_WIN32` собираются как явный `SKIP`; `test_debug_cli` уже работает под Windows через
   `kl_process_run_capture`, `test_planner_settings` — через локальную пару
   сокетов `kl_socket_pair_local`, а `test_memory_cli` использует портируемый
   CRT-захват stdout/stderr и пропускает только POSIX-плагины `.so`.
