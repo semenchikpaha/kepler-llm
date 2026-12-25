@@ -1813,6 +1813,7 @@ int agent_desktop_mouse(const char *action, int x, int y, const char *button,
         return -1;
     }
 #if defined(_WIN32)
+    {
     if (!strcmp(action, "scroll")) {
         int clicks = amount ? amount : -3;
         INPUT in;
@@ -1868,6 +1869,7 @@ int agent_desktop_mouse(const char *action, int x, int y, const char *button,
         if (i + 1 < reps) Sleep(20);
     }
     return 0;
+    }
 #endif
     if (!strcmp(action, "scroll")) {
         int tried = 0;
