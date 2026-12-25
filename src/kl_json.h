@@ -7,6 +7,8 @@
 #define KLLM_KL_JSON_H
 
 #include "kl_util.h"
+#include <math.h>
+#include <stdint.h>
 
 typedef struct { const char *p, *e; } KlJsonCur;
 
@@ -61,7 +63,36 @@ static inline int kl_json_skip(const char *p, const char *e,
     const char *s = c.p;
     while (c.p < c.e && *c.p != ',' && *c.p != ']' && *c.p != '}' &&
            *c.p != ' ' && *c.p != '\t' && *c.p != '\n' && *c.p != '\r') c.p++;
-    if (c.p == s) return -1;
+    size_t n = (size_t)(c.p - s);
+    if (n == 0) return -1;
+    if ((n == 4 && !memcmp(s, "true", 4)) ||
+        (n == 5 && !memcmp(s, "false", 5)) ||
+        (n == 4 && !memcmp(s, "null", 4))) {
+        *out = c.p;
+        return 0;
+    }
+    const char *q = s, *qe = c.p;
+    if (q < qe && *q == '-') q++;
+    if (q >= qe) return -1;
+    if (*q == '0') {
+        q++;
+    } else if (*q >= '1' && *q <= '9') {
+        while (q < qe && *q >= '0' && *q <= '9') q++;
+    } else {
+        return -1;
+    }
+    if (q < qe && *q == '.') {
+        q++;
+        if (q >= qe || *q < '0' || *q > '9') return -1;
+        while (q < qe && *q >= '0' && *q <= '9') q++;
+    }
+    if (q < qe && (*q == 'e' || *q == 'E')) {
+        q++;
+        if (q < qe && (*q == '+' || *q == '-')) q++;
+        if (q >= qe || *q < '0' || *q > '9') return -1;
+        while (q < qe && *q >= '0' && *q <= '9') q++;
+    }
+    if (q != qe) return -1;
     *out = c.p;
     return 0;
 }
@@ -109,10 +140,13 @@ static inline char *kl_json_str(KlJsonCur *c) {
             }
         }
         if (n + tn + 1 > cap) {
-            cap = (n + tn + 1) * 2;
-            char *np = realloc(s, cap);
+            if (tn > SIZE_MAX - n - 1) { free(s); return NULL; }
+            size_t need = n + tn + 1;
+            size_t ncap = need > SIZE_MAX / 2 ? need : need * 2;
+            char *np = realloc(s, ncap);
             if (!np) { free(s); return NULL; }
             s = np;
+            cap = ncap;
         }
         memcpy(s + n, tmp, tn);
         n += tn;
@@ -155,25 +189,35 @@ static inline int kl_json_member(KlJsonCur obj, const char *key,
 }
 
 static inline long long kl_json_ll(KlJsonCur v) {
+    kl_json_ws(&v);
+    while (v.e > v.p && (v.e[-1] == ' ' || v.e[-1] == '\t' ||
+                         v.e[-1] == '\n' || v.e[-1] == '\r')) v.e--;
     char b[40];
     size_t n = (size_t)(v.e - v.p);
-    if (n >= sizeof b) return -1;
+    if (n == 0 || n >= sizeof b) return -1;
     memcpy(b, v.p, n);
     b[n] = 0;
     char *end = NULL;
     errno = 0;
     long long x = strtoll(b, &end, 10);
-    if (errno || end == b) return -1;
+    if (errno || end != b + n) return -1;
     return x;
 }
 
 static inline double kl_json_double(KlJsonCur v) {
+    kl_json_ws(&v);
+    while (v.e > v.p && (v.e[-1] == ' ' || v.e[-1] == '\t' ||
+                         v.e[-1] == '\n' || v.e[-1] == '\r')) v.e--;
     char b[64];
     size_t n = (size_t)(v.e - v.p);
-    if (n >= sizeof b) return -1;
+    if (n == 0 || n >= sizeof b) return -1;
     memcpy(b, v.p, n);
     b[n] = 0;
-    return atof(b);
+    char *end = NULL;
+    errno = 0;
+    double x = strtod(b, &end);
+    if (errno || end != b + n || !isfinite(x)) return -1;
+    return x;
 }
 
 static inline int kl_json_bool(KlJsonCur v) {

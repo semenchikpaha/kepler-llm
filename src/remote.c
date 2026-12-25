@@ -455,18 +455,24 @@ int remote_tokenize(Remote *r, const char *text, int **ids_out, int *n_out) {
     if (kl_json_member(root, "eos_token_id", &v))
         r->eos = (int)kl_json_ll(v);
     if (!kl_json_member(root, "tokens", &v)) { free(resp); return -1; }
-    int cap = 64, n = 0;
+    int cap = 64, n = 0, ar;
     int *ids = malloc(sizeof(int) * (size_t)cap);
     if (!ids) { free(resp); return -1; }
-    while (kl_json_arr_next(&v, &e) == 1) {
+    while ((ar = kl_json_arr_next(&v, &e)) == 1) {
+        long long id = kl_json_ll(e);
+        if (id < INT_MIN || id > INT_MAX) {
+            free(ids); free(resp); return -1;
+        }
         if (n == cap) {
+            if (cap > INT_MAX / 2) { free(ids); free(resp); return -1; }
             cap *= 2;
             int *ni = realloc(ids, sizeof(int) * (size_t)cap);
             if (!ni) { free(ids); free(resp); return -1; }
             ids = ni;
         }
-        ids[n++] = (int)kl_json_ll(e);
+        ids[n++] = (int)id;
     }
+    if (ar < 0) { free(ids); free(resp); return -1; }
     free(resp);
     *ids_out = ids;
     *n_out = n;
@@ -494,8 +500,20 @@ int remote_tokenize_raw(const char *url, const char *text, int *count,
         snprintf(err, errcap, "tokenize: no token array");
         return -1;
     }
-    int n = 0;
-    while (kl_json_arr_next(&v, &e) == 1) n++;
+    int n = 0, ar;
+    while ((ar = kl_json_arr_next(&v, &e)) == 1) {
+        if (n == INT_MAX) {
+            free(resp);
+            snprintf(err, errcap, "tokenize: token array too large");
+            return -1;
+        }
+        n++;
+    }
+    if (ar < 0) {
+        free(resp);
+        snprintf(err, errcap, "tokenize: malformed token array");
+        return -1;
+    }
     free(resp);
     *count = n;
     return 0;

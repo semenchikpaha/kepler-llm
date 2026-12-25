@@ -64,9 +64,14 @@ typedef struct {
 
 static int wb_add(WBuf *b, const void *data, size_t n) {
     if (n == 0) return 0;
-    if (b->n + n + 1 > b->cap) {
+    if (n > SIZE_MAX - b->n - 1) return -1;
+    size_t need = b->n + n + 1;
+    if (need > b->cap) {
         size_t nc = b->cap ? b->cap : 256;
-        while (nc < b->n + n + 1) nc *= 2;
+        while (nc < need) {
+            if (nc > SIZE_MAX / 2) { nc = need; break; }
+            nc *= 2;
+        }
         char *np = realloc(b->p, nc);
         if (!np) return -1;
         b->p = np;
@@ -1375,6 +1380,8 @@ static char *relabel_fetch_error(char *msg, const char *tool) {
     const size_t nlen = sizeof needle - 1, rlen = strlen(tool);
     size_t total = 0;
     for (const char *p = msg; *p; ) {
+        size_t add = !strncmp(p, needle, nlen) ? rlen : 1;
+        if (add > SIZE_MAX - total - 1) return msg;
         if (!strncmp(p, needle, nlen)) { total += rlen; p += nlen; }
         else { total++; p++; }
     }
@@ -2570,6 +2577,7 @@ static char *web_cache_note(long long fetched) {
 // cache matches ignore case in both languages.
 static char *cache_fold_dup(const char *s) {
     size_t n = strlen(s);
+    if (n == SIZE_MAX) return NULL;
     char *out = malloc(n + 1);
     if (!out) return NULL;
     const unsigned char *p = (const unsigned char *)s;

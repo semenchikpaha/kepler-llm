@@ -3,6 +3,7 @@
 // the same helpers carry the Windows branches.
 #include "kl_platform.h"
 #include "test_util.h"
+#include "../src/kl_json.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -2005,6 +2006,33 @@ int main(int argc, char **argv) {
     char hbig[4096];
     int hrc = kl_platform_home_dir(hbig, sizeof hbig);
     check(hrc == 0 || hrc == -1, "platform home lookup is safe");
+
+    {
+        const char *jnum = " 42 ";
+        KlJsonCur jv = { jnum, jnum + strlen(jnum) };
+        check(kl_json_ll(jv) == 42, "json integer parser accepts padded number");
+        const char *jbad = "123abc";
+        jv = (KlJsonCur){ jbad, jbad + strlen(jbad) };
+        check(kl_json_ll(jv) == -1, "json integer parser rejects trailing junk");
+        const char *jdouble = " 2.5 ";
+        jv = (KlJsonCur){ jdouble, jdouble + strlen(jdouble) };
+        check(kl_json_double(jv) == 2.5, "json double parser accepts padded number");
+        const char *jdbad = "1.5x";
+        jv = (KlJsonCur){ jdbad, jdbad + strlen(jdbad) };
+        check(kl_json_double(jv) == -1, "json double parser rejects trailing junk");
+        const char *jskipbad = "tru";
+        const char *jend = NULL;
+        check(kl_json_skip(jskipbad, jskipbad + strlen(jskipbad), &jend, 0) == -1,
+              "json skip rejects malformed literal");
+        const char *jnumlead = "01";
+        check(kl_json_skip(jnumlead, jnumlead + strlen(jnumlead), &jend, 0) == -1,
+              "json skip rejects leading-zero number");
+        const char *jarr = "[1,]";
+        KlJsonCur ja = { jarr, jarr + strlen(jarr) }, je;
+        int jr = kl_json_arr_next(&ja, &je);
+        check(jr == 1 && kl_json_arr_next(&ja, &je) == -1,
+              "json array parser rejects trailing comma");
+    }
 
     if (old_xdg[0]) kl_env_set("XDG_DATA_HOME", old_xdg);
     if (old_home[0]) kl_env_set("HOME", old_home);
