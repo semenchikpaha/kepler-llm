@@ -133,6 +133,14 @@
   `serve.exe` с `/api/version` и `/api/generate`), пути с пробелами и
   кириллицей (`config init/set/show`, `doctor`, `models`, `chat`, `serve`),
   а также `--help`/usage остальных исполняемых файлов.
+  Для MSVC в CI добавлена джоба `windows-msvc` (`cl.exe /std:c11 /Zs`,
+  `tools/msvc_check.py`): она проверяет синтаксис всех `src/`, `tools/` и
+  `tests/test_*.c` с форс-инклюдом `kl_compat.h`/`kl_win_paths.h`. Слой
+  совместимости `include/kl_compat.h` и `include/kl_atomic.h` убирает
+  GNU-only расширения (`__attribute__`, `typeof`, `__int128`, VLA, GNU
+  atomics) из переносимого кода; SIMD-ядра под MSVC пока отключаются и
+  работает скалярный fallback. Это только синтаксическая проверка: сборка и
+  линковка `.exe` под MSVC ещё не настроены.
   В MinGW-сборке пути, argv и окружение трактуются как UTF-8:
   `include/kl_win_paths.h` (форс-инклюд) переводит `fopen`/`remove`/`rename`/
   `getenv` на широкие вызовы, `src/kl_platform.c` использует W-API и
@@ -152,9 +160,10 @@
   Что нужно:
 
   1. Сборка и линковка CPU-пути под MSVC (MinGW уже собирает пять
-     основных `.exe`, включая `engine.exe`). Для MSVC отдельно нужен слой совместимости под
-     `__attribute__((target))`, интринсики, `__asm__` и `typeof` в
-     CPU/GPU-ядрах.
+     основных `.exe`, включая `engine.exe`). Синтаксис переносимого C11-кода
+     под MSVC уже проверяется в CI (`windows-msvc`), но нужны цель сборки и
+     линковки (аналог `mingw-build`), а также MSVC-варианты SIMD-ядер вместо
+     отключённых `__attribute__((target))`/`__asm__`-веток.
   2. Прогнать end-to-end сценарий `kepler doctor` → CPU-инференс →
      `kepler serve`/`chat` под Wine; при необходимости вернуть
      Windows-реализации POSIX-only обвязок (AF_UNIX-локальные сокеты и
