@@ -1504,9 +1504,50 @@ int agent_desktop_window(const char *action, const char *match,
 #if defined(_WIN32)
     {
     if (!strcmp(action, "next") || !strcmp(action, "prev")) {
-        if (err) *err = strdup("window next/prev is not supported on Windows; "
-                               "use focus with a title match");
-        return -1;
+        WinEntry *ws = NULL;
+        int n = 0;
+        win32_windows(&ws, &n);
+        if (n <= 0) {
+            free(ws);
+            if (err) *err = strdup("no windows to focus");
+            return -1;
+        }
+        HWND cur = GetForegroundWindow();
+        char cur_addr[48] = "";
+        snprintf(cur_addr, sizeof cur_addr, "%llx",
+                 (unsigned long long)(uintptr_t)cur);
+        int idx = -1;
+        for (int i = 0; i < n; i++)
+            if (!strcmp(ws[i].addr, cur_addr)) { idx = i; break; }
+        if (n == 1 && idx >= 0) {
+            free(ws);
+            if (err) *err = strdup("no other window to focus");
+            return -1;
+        }
+        int is_next = !strcmp(action, "next");
+        int target;
+        if (idx < 0) target = is_next ? 0 : n - 1;
+        else target = (idx + (is_next ? 1 : n - 1)) % n;
+        char name[384];
+        win_name(&ws[target], name, sizeof name);
+        unsigned long long hv = 0;
+        if (sscanf(ws[target].addr, "%llx", &hv) != 1) hv = 0;
+        free(ws);
+        HWND h = (HWND)(uintptr_t)hv;
+        if (!h || !IsWindow(h)) {
+            if (err) *err = kl_asprintf("window \"%s\" is gone", name);
+            return -1;
+        }
+        if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+        else ShowWindow(h, SW_SHOW);
+        if (!SetForegroundWindow(h)) {
+            if (err) *err = kl_asprintf("could not focus \"%s\"", name);
+            return -1;
+        }
+        if (out)
+            *out = kl_asprintf("Focused the %s window.",
+                               is_next ? "next" : "previous");
+        return 0;
     }
     if (!strcmp(action, "list")) {
         WinEntry *ws = NULL;

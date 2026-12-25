@@ -1,9 +1,16 @@
 // test_agent_portable — cross-platform agent tool checks (shell, system facts,
 // backend availability). Runs on Linux and in the MinGW/Wine test suite.
 #include "agent_tools.h"
+#include "audio_capture.h"
+#include "audio_output.h"
+#include "kl_platform.h"
+#if defined(_WIN32)
+#include "../src/agent_tools_internal.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int failures = 0;
 
@@ -120,8 +127,20 @@ int main(void) {
     out = NULL;
 
     rc = agent_tool_run("window", "{\"action\":\"next\"}", &out);
-    check(rc == -1 && has(out, "not supported on Windows"),
-          "window: next explains it is unsupported on Windows");
+    check((rc == 0 && has(out, "Focused the next window.")) ||
+          (rc == -1 && (has(out, "no other window to focus") ||
+                        has(out, "no windows to focus") ||
+                        has(out, "could not focus"))),
+          "window: next cycles windows or reports a concrete failure");
+    free(out);
+    out = NULL;
+
+    rc = agent_tool_run("window", "{\"action\":\"prev\"}", &out);
+    check((rc == 0 && has(out, "Focused the previous window.")) ||
+          (rc == -1 && (has(out, "no other window to focus") ||
+                        has(out, "no windows to focus") ||
+                        has(out, "could not focus"))),
+          "window: prev cycles windows or reports a concrete failure");
     free(out);
     out = NULL;
 
@@ -189,6 +208,53 @@ int main(void) {
           "screenshot: Win32 desktop capture succeeds or reports a concrete failure");
     free(out);
     out = NULL;
+
+    AudioOutput *ao = audio_output_open(16000, 1);
+    if (ao) {
+        short blip[160];
+        memset(blip, 0, sizeof blip);
+        int wr = audio_output_write(ao, blip, 160);
+        check((wr == 0 && audio_output_written(ao) == 160) ||
+              (wr == -1 && has(audio_output_error(), "Windows audio output")),
+              "audio_output: waveOut accepts PCM or reports a concrete error");
+        audio_output_close(ao);
+    } else {
+        check(has(audio_output_error(), "waveOutOpen") ||
+              has(audio_output_error(), "Windows audio output"),
+              "audio_output: reports a concrete Windows device error");
+    }
+
+    AudioCapture *ac = audio_capture_open(16000);
+    if (ac) {
+        short inbuf[160];
+        int cr = audio_capture_read(ac, inbuf, 160, 50);
+        check(cr >= 0,
+              "audio_capture: waveIn reads or times out without error");
+        audio_capture_close(ac);
+    } else {
+        check(has(audio_error(), "waveInOpen") ||
+              has(audio_error(), "Windows audio input"),
+              "audio_capture: reports a concrete Windows device error");
+    }
+
+    char sdir[1024], sterr[128] = "";
+    if (kl_temp_dir_create("test_portable_sched", sdir, sizeof sdir,
+                           sterr, sizeof sterr) == 0) {
+        kl_env_set("KEPLER_SCHEDULE_DIR", sdir);
+        long long sid = 0;
+        char *so = NULL, *se = NULL;
+        int src = agent_schedule_add_event("T", "m", "proc:kepler-no-such-proc",
+                                           time(NULL), &sid, 1, &so, &se);
+        check(src == 0 && sid > 0 && so && has(so, "kepler-no-such-proc"),
+              "schedule: Win32 process event source is accepted");
+        free(so); free(se); so = se = NULL;
+        if (sid > 0) {
+            check(agent_schedule_cancel(sid, 0, &so, &se) == 0,
+                  "schedule: event reminder can be cancelled");
+            free(so); free(se);
+        }
+        kl_env_set("KEPLER_SCHEDULE_DIR", NULL);
+    }
 
     AgentToolSet set = agent_tools(0);
     const char *run_desc = NULL;
