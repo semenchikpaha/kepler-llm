@@ -91,6 +91,9 @@ make install
   policy.
 - **Platforms:** Linux x86-64 is primary; the Windows port builds and passes
   tests in CI; prebuilt Linux and preview Windows archives are in releases.
+- **Room to grow:** the provider seam `include/device_provider.h` lets future
+  AMD/Intel/Apple GPU backends and other accelerators plug in without
+  reworking the engine.
 
 ## Documentation
 

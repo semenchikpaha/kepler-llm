@@ -91,10 +91,12 @@
      [extending.md §1 «Новая карта»](extending.md#1-новая-карта). Для нового
      `sm` нужны PTX-пак (`make kernel-packs SM_PACKS="..."`) и тесты.
 
-  GPU AMD, Intel и Apple пока не поддерживаются: backend завязан на
-  `libcuda` и PTX NVIDIA. Новый провайдер начинается с записи в
-  `include/device_provider.h` и реального backend-слоя, а не с обещаний в
-  README.
+  GPU AMD, Intel и Apple — задел на будущее: сегодня реализован только
+  backend NVIDIA через `libcuda` и PTX, но платформа готова принять другие
+  ускорители. Новый провайдер начинается с записи в
+  `include/device_provider.h` и реального backend-слоя с манифестом и
+  тестами против CPU-reference, а не с обещаний в README (см.
+  [extending.md](extending.md)).
 
 - **Windows.** В релизах есть предварительный архив
   `kepler-llm-windows-x86_64.zip` с `README-WINDOWS.md` (preview, отчёты о

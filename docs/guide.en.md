@@ -686,8 +686,11 @@ WMI and GDI. Releases include a preliminary Windows archive
 `kepler-llm-windows-x86_64.zip` (`.exe` files, `libwinpthread-1.dll`, PTX
 kernels, data and `README-WINDOWS.md`); it is CI-tested but not yet tried
 on a wide range of Windows machines — launch reports are welcome. There is
-no installer or self-update yet. AMD, Intel and Apple GPUs are not supported
-— the engine talks to `libcuda` and uses NVIDIA PTX.
+no installer or self-update yet. Today the GPU path is implemented only for
+NVIDIA through `libcuda` and PTX; the provider seam
+(`include/device_provider.h`, see [extending.md](extending.md)) is designed
+for future AMD/Intel/Apple and other accelerator backends — that is a
+roadmap direction, not a hard architectural limit.
 
 On a multi-GPU host `kepler doctor` lists every CUDA device and marks the one
 `KLLM_DEVICE` selects. By default one process drives one card (`--device N` or
@@ -719,10 +722,12 @@ see a gap, open an issue or ask in the chat.
 | Voice and vision | TTS/ASR, hands-free, Qwen3.5-VL and Gemma 4 vision preview | testing on more hardware, new ONNX models and operators |
 | No code needed | — | run reports, benchmarks, README/docs fixes, translations, questions and examples |
 
-Not there yet: a Windows installer or self-update, AMD/Intel/Apple GPU
-support, or a promise that any model will work out of the box. If you want a
-small first step, send a `kepler doctor` report from your GPU (or a Windows
-archive launch report) or fix an inaccuracy in the docs.
+Not there yet: a Windows installer or self-update, GPU providers besides
+NVIDIA (the provider seam for AMD/Intel/Apple is already in
+`include/device_provider.h`), or a promise that any model will work out of
+the box. If you want a small first step, send a `kepler doctor` report from
+your GPU (or a Windows archive launch report) or fix an inaccuracy in the
+docs.
 
 **Community:** the [kepler-llm chat in MAX](https://max.ru/join/thrZ7gxAAC96pGKUqR_1bMNo417DUMh7VZRB-PrJiSY) (Russian-speaking) is the
 place for questions, hardware reports, roadmap talks and first-PR help. Tasks

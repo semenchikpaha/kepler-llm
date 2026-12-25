@@ -143,7 +143,11 @@ with `SHA256SUMS` together with the preliminary
   (Windows self-update reports a clear unsupported error); report real-machine
   results. Brightness depends on WMI support, media status on PowerShell/WinRT
   SMTC, notifications need Explorer, and volume needs an audio render endpoint.
-- GPU validation remains centered on Kepler (`sm_30`); AMD, Intel and Apple
-  GPUs are not supported.
+- GPU validation remains centered on Kepler (`sm_30`); the only implemented
+  backend today is NVIDIA through `libcuda` and PTX. The provider seam
+  (`include/device_provider.h`, see `docs/extending.md`) is the groundwork
+  for future AMD/Intel/Apple and other accelerator backends, not a blind
+  promise: a backend gets implemented only with a real layer, manifest and
+  tests against the CPU reference.
 - Models and voice/vision packages are not bundled in the archive;
   `mp3/opus` and ZAC-1 audio inputs remain future work.
