@@ -13,9 +13,23 @@
 
 #include <string.h>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
 #include <immintrin.h>
 #define NT_HAVE_AVX2 1
+#endif
+
+#if defined(_MSC_VER)
+// MSVC has no per-function target attribute. The AVX helpers are kept
+// out-of-line so no AVX/VEX instruction can be inlined into the SSE2 scalar
+// dispatcher; they run only behind the qf_isa_at_least() checks below.
+#define NT_AVX_FN __declspec(noinline)
+#define NT_AVX2_FN __declspec(noinline)
+#define NT_PREFETCH(p) _mm_prefetch((const char *)(p), _MM_HINT_T0)
+#else
+#define NT_AVX_FN NT_AVX_FN
+#define NT_AVX2_FN NT_AVX2_FN
+#define NT_PREFETCH(p) __builtin_prefetch((p), 0, 1)
 #endif
 
 // ---- C[m][n] = A[m][k] * B[k][n] ------------------------------------------
@@ -99,7 +113,7 @@ static void nt_worker(void *arg, int task) {
 #ifdef NT_HAVE_AVX2
 // AVX1 (no FMA): the same 8-lane tiling as the AVX2 path below. Ivy Bridge
 // has AVX but not AVX2/FMA, so both variants are kept.
-__attribute__((target("avx")))
+NT_AVX_FN
 static void nt_worker_avx(void *arg, int task) {
     NtJob *j = arg;
     int rows = (j->M + NT_ROWS - 1) / NT_ROWS;
@@ -140,7 +154,7 @@ static void nt_worker_avx(void *arg, int task) {
 
 // Same tiling and summation shape as nt_worker, 8 lanes at a time. The lane
 // sum is fixed, so thread count still cannot change the bits.
-__attribute__((target("avx2,fma")))
+NT_AVX2_FN
 static void nt_worker_avx2(void *arg, int task) {
     NtJob *j = arg;
     int rows = (j->M + NT_ROWS - 1) / NT_ROWS;
@@ -239,7 +253,7 @@ static void nn_fast_worker_scalar(void *arg, int task) {
 }
 
 #if defined(NT_HAVE_AVX2)
-__attribute__((target("avx")))
+NT_AVX_FN
 static void nn_fast_accum_avx(const NnFastJob *j, int c0, int panels) {
     // Pack G column panels of the current K block contiguously so the B
     // lines do not collide in a handful of L1 sets, and walk row tiles with
@@ -254,7 +268,7 @@ static void nn_fast_accum_avx(const NnFastJob *j, int c0, int panels) {
                 // prefetcher cannot follow them; warm the line a few rows
                 // ahead while packing the panel into L1.
                 if (k + 16 < kend)
-                    __builtin_prefetch(b + (size_t)16 * j->N, 0, 1);
+                    NT_PREFETCH(b + (size_t)16 * j->N);
                 float *d = bp + ((size_t)p * NN_FAST_KB + (size_t)(k - kb)) * NN_FAST_NR;
                 _mm256_store_ps(d, _mm256_loadu_ps(b));
                 _mm256_store_ps(d + 8, _mm256_loadu_ps(b + 8));
@@ -350,7 +364,7 @@ static void nn_fast_accum_avx(const NnFastJob *j, int c0, int panels) {
     }
 }
 
-__attribute__((target("avx2,fma")))
+NT_AVX2_FN
 static void nn_fast_accum_avx2(const NnFastJob *j, int c0, int panels) {
     KL_ALIGN(32) float bp[NN_FAST_G * NN_FAST_KB * NN_FAST_NR];
     for (int kb = 0; kb < j->K; kb += NN_FAST_KB) {
@@ -362,7 +376,7 @@ static void nn_fast_accum_avx2(const NnFastJob *j, int c0, int panels) {
                 // prefetcher cannot follow them; warm the line a few rows
                 // ahead while packing the panel into L1.
                 if (k + 16 < kend)
-                    __builtin_prefetch(b + (size_t)16 * j->N, 0, 1);
+                    NT_PREFETCH(b + (size_t)16 * j->N);
                 float *d = bp + ((size_t)p * NN_FAST_KB + (size_t)(k - kb)) * NN_FAST_NR;
                 _mm256_store_ps(d, _mm256_loadu_ps(b));
                 _mm256_store_ps(d + 8, _mm256_loadu_ps(b + 8));
@@ -456,7 +470,7 @@ static void nn_fast_accum_avx2(const NnFastJob *j, int c0, int panels) {
     }
 }
 
-__attribute__((target("avx")))
+NT_AVX_FN
 static void nn_fast_partial_avx(const NnFastJob *j, int c0, int nc) {
     KL_ALIGN(32) float bp[NN_FAST_KB * NN_FAST_NR];
     KL_ALIGN(32) float tmp[NN_FAST_NR];
@@ -549,7 +563,7 @@ static void nn_fast_partial_avx(const NnFastJob *j, int c0, int nc) {
     }
 }
 
-__attribute__((target("avx2,fma")))
+NT_AVX2_FN
 static void nn_fast_partial_avx2(const NnFastJob *j, int c0, int nc) {
     KL_ALIGN(32) float bp[NN_FAST_KB * NN_FAST_NR];
     KL_ALIGN(32) float tmp[NN_FAST_NR];
@@ -657,7 +671,7 @@ static void nn_fast_worker_avx(void *arg, int task) {
     }
 }
 
-__attribute__((target("avx2,fma")))
+NT_AVX2_FN
 static void nn_fast_worker_avx2(void *arg, int task) {
     const NnFastJob *j = arg;
     int p0 = task * j->g;
@@ -762,7 +776,7 @@ static void nn64_worker_scalar(void *arg, int task) {
 }
 
 #ifdef NT_HAVE_AVX2
-__attribute__((target("avx")))
+NT_AVX_FN
 static void nn64_accum_avx(const Nn64FastJob *j, int c0, int panels) {
     // Pack G column panels of the current K block contiguously: the original
     // row stride (N doubles) maps the lines to only a few L1 sets, and
@@ -850,7 +864,7 @@ static void nn64_accum_avx(const Nn64FastJob *j, int c0, int panels) {
     }
 }
 
-__attribute__((target("avx2,fma")))
+NT_AVX2_FN
 static void nn64_accum_avx2(const Nn64FastJob *j, int c0, int panels) {
     KL_ALIGN(32) double bp[NN64_G * NN64_KB * NN64_NR];
     for (int kb = 0; kb < j->K; kb += NN64_KB) {
