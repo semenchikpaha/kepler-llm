@@ -354,7 +354,8 @@ int update_install(const char *version, char *err, size_t errcap) {
     snprintf(script, sizeof script, "%s/install.sh", tmp);
     char url[512];
     snprintf(url, sizeof url,
-             "https://raw.githubusercontent.com/" UPDATE_CHECK_REPO "/main/install.sh");
+             "https://raw.githubusercontent.com/" UPDATE_CHECK_REPO "/%s/install.sh",
+             tag);
 
     char body[CAPTURE_MAX];
     int rc = fetch_url_raw(url, body, sizeof body, err, errcap);
@@ -366,9 +367,9 @@ int update_install(const char *version, char *err, size_t errcap) {
         return -1;
     }
 
-    // Run the repository's installer (not the target tag's, so installer
-    // fixes reach updates whose release tag predates them) with the target
-    // tag and the detected prefix. Output is captured so a failure can be
+    // Run the installer from the target release tag, not from a moving
+    // branch: the script that gets executed must be the one published with
+    // the release being installed. Output is captured so a failure can be
     // explained.
     char env_ver[128], env_ref[128], env_prefix[2112];
     snprintf(env_ver, sizeof env_ver, "KEPLER_VERSION=%s", tag);

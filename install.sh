@@ -110,14 +110,14 @@ try_prebuilt() {
             say "Prebuilt archive is not available for $tag; building from source."
             return 1
         fi
-        if curl -fsL --connect-timeout 20 -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" 2>/dev/null; then
-            line=$(grep " $asset\$" "$tmp/SHA256SUMS" || true)
-            [ -n "$line" ] || die "SHA256SUMS has no entry for $asset; refusing to install"
-            if command -v sha256sum >/dev/null 2>&1; then
-                ( cd "$tmp" && printf '%s\n' "$line" | sha256sum -c - >/dev/null ) \
-                    || die "checksum mismatch for $asset; refusing to install"
-            fi
-        fi
+        command -v sha256sum >/dev/null 2>&1 \
+            || die "sha256sum is required to verify $asset; refusing to install"
+        curl -fsL --connect-timeout 20 -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" \
+            || die "cannot download SHA256SUMS for $asset; refusing to install"
+        line=$(grep " $asset\$" "$tmp/SHA256SUMS" || true)
+        [ -n "$line" ] || die "SHA256SUMS has no entry for $asset; refusing to install"
+        ( cd "$tmp" && printf '%s\n' "$line" | sha256sum -c - >/dev/null ) \
+            || die "checksum mismatch for $asset; refusing to install"
     fi
 
     mkdir -p "$tmp/pre"

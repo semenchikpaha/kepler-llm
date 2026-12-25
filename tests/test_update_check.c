@@ -97,8 +97,8 @@ int main(void) {
     // Write more than one pipe buffer and exit at once: the parent must drain
     // everything after the child is gone, not just the first 4 KB block.
     // The same stub serves the installer for the update_install check below;
-    // it fails unless update_install asks for main/install.sh and passes the
-    // target tag, prebuilt flag and prefix through to the child shell.
+    // it fails unless update_install asks for the target tag's install.sh and
+    // passes the tag, prebuilt flag and prefix through to the child shell.
     put_exe(curl,
         "#!/bin/sh\n"
         "for a do url=$a; done\n"
@@ -107,7 +107,7 @@ int main(void) {
         "    head -c 100000 /dev/zero | tr '\\0' ' '\n"
         "    printf '%s\\n' '<feed><entry><link href=\"https://github.com/x/y/releases/tag/v0.2.0\"/></entry></feed>'\n"
         "    ;;\n"
-        "  */main/install.sh)\n"
+        "  */v9.9.9/install.sh|*/v9.9.8/install.sh)\n"
         "    cat <<'SCRIPT'\n"
         "#!/bin/sh\n"
         "set -eu\n"
