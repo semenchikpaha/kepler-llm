@@ -133,14 +133,18 @@
   `serve.exe` с `/api/version` и `/api/generate`), пути с пробелами и
   кириллицей (`config init/set/show`, `doctor`, `models`, `chat`, `serve`),
   а также `--help`/usage остальных исполняемых файлов.
-  Для MSVC в CI добавлена джоба `windows-msvc` (`cl.exe /std:c11 /Zs`,
-  `tools/msvc_check.py`): она проверяет синтаксис всех `src/`, `tools/` и
-  `tests/test_*.c` с форс-инклюдом `kl_compat.h`/`kl_win_paths.h`. Слой
+  Для MSVC в CI добавлена джоба `windows-msvc`: `tools/msvc_check.py`
+  проверяет синтаксис всех `src/`, `tools/` и `tests/test_*.c` (`cl.exe
+  /std:c11 /Zs`), затем `tools/msvc_build.py` собирает и линкует пять
+  продуктовых `.exe` в `build/msvc`, а `tests/win_smoke.py --build-dir
+  build/msvc` прогоняет тот же smoke-набор, что и для MinGW (включая
+  синтетическую CPU-модель, `chat`/`serve` и кириллические пути). Слой
   совместимости `include/kl_compat.h` и `include/kl_atomic.h` убирает
   GNU-only расширения (`__attribute__`, `typeof`, `__int128`, VLA, GNU
-  atomics) из переносимого кода; SIMD-ядра под MSVC пока отключаются и
-  работает скалярный fallback. Это только синтаксическая проверка: сборка и
-  линковка `.exe` под MSVC ещё не настроены.
+  atomics) из переносимого кода; AVX/AVX2-ядра под MSVC пока отключаются
+  (работает SSE2/скалярный fallback). Объединённый C-набор тестов под MSVC
+  ещё не собирается и не запускается — для него есть только синтаксическая
+  проверка.
   В MinGW-сборке пути, argv и окружение трактуются как UTF-8:
   `include/kl_win_paths.h` (форс-инклюд) переводит `fopen`/`remove`/`rename`/
   `getenv` на широкие вызовы, `src/kl_platform.c` использует W-API и
@@ -159,11 +163,11 @@
 
   Что нужно:
 
-  1. Сборка и линковка CPU-пути под MSVC (MinGW уже собирает пять
-     основных `.exe`, включая `engine.exe`). Синтаксис переносимого C11-кода
-     под MSVC уже проверяется в CI (`windows-msvc`), но нужны цель сборки и
-     линковки (аналог `mingw-build`), а также MSVC-варианты SIMD-ядер вместо
-     отключённых `__attribute__((target))`/`__asm__`-веток.
+  1. Тестовый набор и SIMD-ядра под MSVC. Пять продуктовых `.exe` уже
+     собираются, линкуются и проходят smoke в CI (`windows-msvc`), но
+     объединённый `testsuite.exe` под MSVC ещё не собирается/не запускается,
+     а AVX/AVX2-ядра отключены — нужны MSVC-варианты вместо
+     `__attribute__((target))`/`__asm__`-веток.
   2. Прогнать end-to-end сценарий `kepler doctor` → CPU-инференс →
      `kepler serve`/`chat` под Wine; при необходимости вернуть
      Windows-реализации POSIX-only обвязок (AF_UNIX-локальные сокеты и
