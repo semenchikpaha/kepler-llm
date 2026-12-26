@@ -20,7 +20,7 @@
 // rt_new() still creates both and frees both, so existing callers are source
 // compatible; rt_model_load()/rt_session_new() expose the split.
 typedef struct RtModel RtModel;
-enum { RT_ARCH_QWEN = 0, RT_ARCH_GEMMA4 = 1 };
+enum { RT_ARCH_QWEN = 0, RT_ARCH_GEMMA4 = 1, RT_ARCH_LLAMA = 2 };
 
 struct RtModel {
     QwModel    m;

@@ -661,8 +661,10 @@ static void attn_head_worker(void *arg, int hh) {
     float *scores = tmp + D;
     const QwHparams *h = a->h;
     float *qrow = a->qg + (size_t)hh * D;
-    kl_rmsnorm_row(qrow, a->L->q_norm, D, h->eps, tmp);
-    memcpy(qrow, tmp, (size_t)D * 4);
+    if (a->L->q_norm) {
+        kl_rmsnorm_row(qrow, a->L->q_norm, D, h->eps, tmp);
+        memcpy(qrow, tmp, (size_t)D * 4);
+    }
     rope_text(qrow, h, a->st->mpos + (size_t)pos * 3);
 
     int kvh = hh / a->rep;
@@ -763,8 +765,10 @@ static void attn_kv_worker(void *arg, int kvh) {
     float *inv = scores + (size_t)rep * n;
     for (int r = 0; r < rep; r++) {
         float *qrow = a->qg + (size_t)(q0 + r) * D;
-        kl_rmsnorm_row(qrow, a->L->q_norm, D, h->eps, tmp);
-        memcpy(qrow, tmp, (size_t)D * 4);
+        if (a->L->q_norm) {
+            kl_rmsnorm_row(qrow, a->L->q_norm, D, h->eps, tmp);
+            memcpy(qrow, tmp, (size_t)D * 4);
+        }
         rope_text(qrow, h, a->st->mpos + (size_t)pos * 3);
     }
     const float *gate = h->output_gate_type == QW_GATE_NONE ? NULL
@@ -820,8 +824,10 @@ void qw_attn_decode(QwModel *m, QwState *st, int il, int pos,
 
     for (int hh = 0; hh < KVH; hh++) {
         float *kh = kk + hh * D;
-        kl_rmsnorm_row(kh, L->k_norm, D, h->eps, tmp);
-        memcpy(kh, tmp, D * 4);
+        if (L->k_norm) {
+            kl_rmsnorm_row(kh, L->k_norm, D, h->eps, tmp);
+            memcpy(kh, tmp, D * 4);
+        }
         rope_text(kh, h, st->mpos + (size_t)pos * 3);
         memcpy(st->kcache[il] + (size_t)pos * KVH * D + hh * D, kh, D * 4);
         memcpy(st->vcache[il] + (size_t)pos * KVH * D + hh * D, vv + hh * D, D * 4);
@@ -905,8 +911,10 @@ static void attn_b_worker(void *arg, int task) {
         float *out = a->out + (size_t)j * H * D;
         for (int r = 0; r < rep; r++) {
             float *qrow = qg + (size_t)(q0 + r) * D;
-            kl_rmsnorm_row(qrow, a->L->q_norm, D, h->eps, tmp);
-            memcpy(qrow, tmp, (size_t)D * 4);
+            if (a->L->q_norm) {
+                kl_rmsnorm_row(qrow, a->L->q_norm, D, h->eps, tmp);
+                memcpy(qrow, tmp, (size_t)D * 4);
+            }
             rope_text(qrow, h, a->st->mpos + (size_t)pos * 3);
         }
 #if QF_HAVE_AVX_FN
@@ -970,8 +978,10 @@ static void qw_attn_decode_b(QwModel *m, QwState *st, int il, int pos0, int B,
         float *vvj = vv + (size_t)j * KVH * D;
         for (int hh = 0; hh < KVH; hh++) {
             float *kh = kkj + hh * D;
-            kl_rmsnorm_row(kh, L->k_norm, D, h->eps, tmp);
-            memcpy(kh, tmp, (size_t)D * 4);
+            if (L->k_norm) {
+                kl_rmsnorm_row(kh, L->k_norm, D, h->eps, tmp);
+                memcpy(kh, tmp, (size_t)D * 4);
+            }
             rope_text(kh, h, st->mpos + (size_t)pos * 3);
             memcpy(st->kcache[il] + (size_t)pos * KVH * D + hh * D, kh, (size_t)D * 4);
             memcpy(st->vcache[il] + (size_t)pos * KVH * D + hh * D, vvj + hh * D, (size_t)D * 4);

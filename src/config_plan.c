@@ -273,7 +273,7 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
 
     int n_layer = p.block_count - p.nextn;
     if (n_layer < 1) n_layer = p.block_count;
-    int qwen3 = !strcmp(p.arch, "qwen3");
+    int qwen3 = !strcmp(p.arch, "qwen3") || !strcmp(p.arch, "llama");
     int interval = p.interval > 0 ? p.interval : 1;
     int n_full = 0, n_recr = 0;
     if (qwen3) {
@@ -324,9 +324,9 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
     snprintf(pl->kv_v, sizeof pl->kv_v, "%s", g4 ? "f32" : kv_name(vv));
     snprintf(pl->arch, sizeof pl->arch, "%s", p.arch[0] ? p.arch : "?");
     pl->supported = g4 ? g4_ok
-                       : qwen3 ? (p.n_head > 0 && p.head_dim > 0 && p.n_head_kv > 0)
+                       : qwen3 ? (p.n_head > 0 && head_dim > 0 && p.n_head_kv > 0)
                                : (p.d_state > 0 && p.d_inner > 0 && p.conv_kernel > 0);
-    pl->cpu_only = g4;
+    pl->cpu_only = g4 || !strcmp(p.arch, "llama");
     pl->emb_bytes = p.emb_bytes;
     pl->head_bytes = p.head_bytes;
     pl->layer_bytes = pl->weight_bytes > p.emb_bytes + p.head_bytes
@@ -482,7 +482,7 @@ void kc_plan_print(FILE *f, const KcPlan *p, const KeplerConfig *c) {
     fmt_bytes(bud, sizeof bud, p->budget_bytes);
     fmt_bytes(fr, sizeof fr, p->free_bytes);
     fprintf(f, "model:   %s\n", p->path);
-    fprintf(f, "arch:    %s%s\n", p->arch, p->supported ? "" : "  (not supported by this engine — expects qwen35, qwen3 or gemma4)");
+    fprintf(f, "arch:    %s%s\n", p->arch, p->supported ? "" : "  (not supported by this engine — expects qwen35, qwen3, llama or gemma4)");
     if (!strcmp(p->arch, "gemma4"))
         fprintf(f, "layout:  %d layers (%d full + %d sliding), hidden %d, ffn %d, vocab %d\n",
                 p->n_layer, p->n_layer_full, p->n_layer_recr, p->n_embd, p->n_ff, p->n_vocab);

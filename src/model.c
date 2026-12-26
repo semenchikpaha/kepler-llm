@@ -235,9 +235,11 @@ static int load_impl(QwModel *m, const char *path) {
     }
     const int is35 = !strcmp(a, "qwen35");
     const int is3  = !strcmp(a, "qwen3");
-    if (!is35 && !is3) {
+    const int isllama = !strcmp(a, "llama");
+    if (!is35 && !is3 && !isllama) {
         fprintf(stderr, "%s: architecture '%s' is not supported (this engine runs "
-                        "qwen35 hybrid and qwen3 dense models)\n", path, a);
+                        "qwen35 hybrid, qwen3 dense, and llama dense models)\n",
+                path, a);
         return -1;
     }
     h->has_gdn = is35;
@@ -249,7 +251,21 @@ static int load_impl(QwModel *m, const char *path) {
     U32(n_ff, "feed_forward_length");
     U32(n_head, "attention.head_count");
     U32(n_head_kv, "attention.head_count_kv");
-    U32(head_dim, "attention.key_length");
+    if (isllama) {
+        // Standard Llama GGUFs omit attention.key_length when it equals
+        // embedding_length / head_count.
+        snprintf(key, sizeof key, "%s.attention.key_length", a);
+        if (gguf_u32(&m->gguf, key, (uint32_t *)&h->head_dim)) {
+            if (h->n_head <= 0 || h->n_embd % h->n_head) {
+                fprintf(stderr, "%s: cannot derive head_dim from n_embd=%d n_head=%d\n",
+                        path, h->n_embd, h->n_head);
+                return -1;
+            }
+            h->head_dim = h->n_embd / h->n_head;
+        }
+    } else {
+        U32(head_dim, "attention.key_length");
+    }
     snprintf(key, sizeof key, "%s.rope.dimension_count", a);
     if (gguf_u32(&m->gguf, key, (uint32_t *)&h->n_rot)) h->n_rot = h->head_dim;
     F32(freq_base, "rope.freq_base");
@@ -264,7 +280,7 @@ static int load_impl(QwModel *m, const char *path) {
     }
 #undef U32
 #undef F32
-    h->output_gate_type = is3 ? QW_GATE_NONE : QW_GATE_SIGMOID;
+    h->output_gate_type = is35 ? QW_GATE_SIGMOID : QW_GATE_NONE;
     if (is35) {
         snprintf(key, sizeof key, "%s.output_gate_type", a);
         const char *gt = gguf_str(&m->gguf, key);
@@ -436,9 +452,15 @@ static int load_impl(QwModel *m, const char *path) {
             L->wk = *OW(QW_OWN_K);
             L->wv = *OW(QW_OWN_V);
             L->wo = *OW(QW_OWN_O);
-            L->q_norm = need_f32(m, tn("blk.%d.attn_q_norm.weight%s", il, ""), h->head_dim);
-            L->k_norm = need_f32(m, tn("blk.%d.attn_k_norm.weight%s", il, ""), h->head_dim);
-            if (!L->q_norm || !L->k_norm) return -1;
+            if (!isllama ||
+                gguf_find(&m->gguf, tn("blk.%d.attn_q_norm.weight%s", il, "")))
+                L->q_norm = need_f32(m, tn("blk.%d.attn_q_norm.weight%s", il, ""),
+                                     h->head_dim);
+            if (!isllama ||
+                gguf_find(&m->gguf, tn("blk.%d.attn_k_norm.weight%s", il, "")))
+                L->k_norm = need_f32(m, tn("blk.%d.attn_k_norm.weight%s", il, ""),
+                                     h->head_dim);
+            if ((!isllama && (!L->q_norm || !L->k_norm))) return -1;
         }
 #undef OW
     }
