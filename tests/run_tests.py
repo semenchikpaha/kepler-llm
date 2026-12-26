@@ -74,12 +74,32 @@ def display_name(entry):
     return entry.get("name") or entry["bin"]
 
 
+def supports_exec(path):
+    fd, probe = tempfile.mkstemp(prefix="kepler-exec-probe-", dir=path)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(probe, 0o700)
+        try:
+            rc = subprocess.run(
+                [probe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=2, check=False,
+            ).returncode
+            return rc == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    finally:
+        os.unlink(probe)
+
+
 def tmp_parent():
     """Prefer RAM-backed storage for test fixtures when it is available."""
     want = os.environ.get("KEPLER_TEST_TMPDIR")
-    if want and os.path.isdir(want) and os.access(want, os.W_OK):
+    if (want and os.path.isdir(want) and os.access(want, os.W_OK) and
+            supports_exec(want)):
         return want
-    if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+    if (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) and
+            supports_exec("/dev/shm")):
         return "/dev/shm"
     return None
 
