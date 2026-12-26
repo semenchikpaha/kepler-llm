@@ -48,10 +48,12 @@ static void check(int ok, const char *what) {
     if (!ok) fails++;
 }
 
-static void make_fixture(char *path, size_t cap) {
+static void make_fixture_opts(char *path, size_t cap, int llama) {
     enum { E = 128, F = 256, V = 8, HD = 32, NH = 4, NKV = 2 };
     enum { QD = NH * HD, KD = NKV * HD };
-    if (kl_temp_file_create("kllm_qwen3_dense", ".gguf", path, cap, NULL, 0) != 0) return;
+    const char *arch = llama ? "llama" : "qwen3";
+    if (kl_temp_file_create(llama ? "kllm_llama_dense" : "kllm_qwen3_dense",
+                            ".gguf", path, cap, NULL, 0) != 0) return;
     FILE *f = fopen(path, "wb");
     if (!f) return;
     T t[16]; int n = 0;
@@ -69,8 +71,10 @@ static void make_fixture(char *path, size_t cap) {
     ADD_T("blk.0.attn_k.weight",          2, E,  KD, KD, E, 7);
     ADD_T("blk.0.attn_v.weight",          2, E,  KD, KD, E, 8);
     ADD_T("blk.0.attn_output.weight",     2, QD, E,  E, QD, 9);
-    ADD_T("blk.0.attn_q_norm.weight",     1, HD, 0,  1, HD, 10);
-    ADD_T("blk.0.attn_k_norm.weight",     1, HD, 0,  1, HD, 11);
+    if (!llama) {
+        ADD_T("blk.0.attn_q_norm.weight", 1, HD, 0,  1, HD, 10);
+        ADD_T("blk.0.attn_k_norm.weight", 1, HD, 0,  1, HD, 11);
+    }
     ADD_T("blk.0.ffn_gate.weight",        2, E,  F,  F, E,  12);
     ADD_T("blk.0.ffn_up.weight",          2, E,  F,  F, E,  13);
     ADD_T("blk.0.ffn_down.weight",        2, F,  E,  E, F,  14);
@@ -81,16 +85,23 @@ static void make_fixture(char *path, size_t cap) {
         cur = align32(cur + t[i].bytes);
     }
     fwrite("GGUF", 1, 4, f);
-    w4(f, 3); w8(f, (uint64_t)n); w8(f, 9);
-    wkv_str(f, "general.architecture", "qwen3");
-    wkv_u32(f, "qwen3.embedding_length", E);
-    wkv_u32(f, "qwen3.block_count", 1);
-    wkv_u32(f, "qwen3.feed_forward_length", F);
-    wkv_u32(f, "qwen3.attention.head_count", NH);
-    wkv_u32(f, "qwen3.attention.head_count_kv", NKV);
-    wkv_u32(f, "qwen3.attention.key_length", HD);
-    wkv_f32(f, "qwen3.rope.freq_base", 10000.0f);
-    wkv_f32(f, "qwen3.attention.layer_norm_rms_epsilon", 1e-6f);
+    w4(f, 3); w8(f, (uint64_t)n); w8(f, llama ? 8 : 9);
+    char kbuf[64];
+    wkv_str(f, "general.architecture", arch);
+#define KV32(nm_, val_) do { snprintf(kbuf, sizeof kbuf, "%s.%s", arch, nm_); \
+                             wkv_u32(f, kbuf, (uint32_t)(val_)); } while (0)
+#define KV32F(nm_, val_) do { snprintf(kbuf, sizeof kbuf, "%s.%s", arch, nm_); \
+                              wkv_f32(f, kbuf, (val_)); } while (0)
+    KV32("embedding_length", E);
+    KV32("block_count", 1);
+    KV32("feed_forward_length", F);
+    KV32("attention.head_count", NH);
+    KV32("attention.head_count_kv", NKV);
+    if (!llama) KV32("attention.key_length", HD);
+    KV32F("rope.freq_base", 10000.0f);
+    KV32F("attention.layer_norm_rms_epsilon", 1e-6f);
+#undef KV32
+#undef KV32F
     for (int i = 0; i < n; i++) {
         wstr(f, t[i].name);
         w4(f, (uint32_t)t[i].nd);
@@ -255,7 +266,7 @@ static void check_gpu_forward(QwModel *m, QwGpu *g) {
 
 int main(void) {
     char path[512];
-    make_fixture(path, sizeof path);
+    make_fixture_opts(path, sizeof path, 0);
     if (!kl_file_readable(path)) { printf("FAIL fixture create\n"); return 1; }
     QwModel m;
     if (qw_load(&m, path)) { printf("FAIL qw_load dense qwen3\n"); kl_file_remove(path, NULL, 0); return 1; }
@@ -302,6 +313,40 @@ int main(void) {
     check_forward(&m);
     qw_free(&m);
     kl_file_remove(path, NULL, 0);
-    printf("%s\n", fails ? "FAILURES" : "dense qwen3 CPU + loader OK");
+
+    char lpath[512];
+    make_fixture_opts(lpath, sizeof lpath, 1);
+    if (!kl_file_readable(lpath)) { printf("FAIL llama fixture create\n"); return 1; }
+    QwModel lm;
+    if (qw_load(&lm, lpath)) {
+        printf("FAIL qw_load dense llama\n");
+        kl_file_remove(lpath, NULL, 0);
+        return 1;
+    }
+    QwHparams *lhp = &lm.hp;
+    check(lhp->has_gdn == 0 && lhp->output_gate_type == QW_GATE_NONE,
+          "dense llama has no GDN and identity gate activation");
+    check(lhp->head_dim == lhp->n_embd / lhp->n_head &&
+          lhp->n_rot == lhp->head_dim,
+          "llama defaults missing key_length to n_embd/n_head and rope dim to head_dim");
+    check(lm.layers[0].q_norm == NULL && lm.layers[0].k_norm == NULL,
+          "optional llama q/k norm tensors may be omitted");
+    check(lm.layers[0].is_recr == 0 &&
+          lm.layers[0].wq.M == lhp->n_head * lhp->head_dim &&
+          lm.layers[0].wq.K == lhp->n_embd,
+          "llama loads compact full-attention layer");
+    KeplerConfig kl; kc_defaults(&kl); kl.ctx = 64;
+    KcPlan lpl;
+    int lrc = kc_plan_meta(lpath, &kl, &lpl);
+    check(lrc == 0 && lpl.supported && lpl.cpu_only &&
+          !strcmp(lpl.arch, "llama") && lpl.n_layer_full == 1 &&
+          lpl.n_layer_recr == 0 && lpl.state_bytes == 0 &&
+          !strcmp(lpl.kv_k, "f16") && !strcmp(lpl.kv_v, "f16"),
+          "planner accepts llama as CPU-only all-attention with f16 KV");
+    check_no_gate(&lm);
+    check_forward(&lm);
+    qw_free(&lm);
+    kl_file_remove(lpath, NULL, 0);
+    printf("%s\n", fails ? "FAILURES" : "dense qwen3 + llama CPU + loader OK");
     return fails ? 1 : 0;
 }

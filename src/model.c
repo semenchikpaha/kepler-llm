@@ -251,7 +251,21 @@ static int load_impl(QwModel *m, const char *path) {
     U32(n_ff, "feed_forward_length");
     U32(n_head, "attention.head_count");
     U32(n_head_kv, "attention.head_count_kv");
-    U32(head_dim, "attention.key_length");
+    if (isllama) {
+        // Standard Llama GGUFs omit attention.key_length when it equals
+        // embedding_length / head_count.
+        snprintf(key, sizeof key, "%s.attention.key_length", a);
+        if (gguf_u32(&m->gguf, key, (uint32_t *)&h->head_dim)) {
+            if (h->n_head <= 0 || h->n_embd % h->n_head) {
+                fprintf(stderr, "%s: cannot derive head_dim from n_embd=%d n_head=%d\n",
+                        path, h->n_embd, h->n_head);
+                return -1;
+            }
+            h->head_dim = h->n_embd / h->n_head;
+        }
+    } else {
+        U32(head_dim, "attention.key_length");
+    }
     snprintf(key, sizeof key, "%s.rope.dimension_count", a);
     if (gguf_u32(&m->gguf, key, (uint32_t *)&h->n_rot)) h->n_rot = h->head_dim;
     F32(freq_base, "rope.freq_base");
@@ -266,7 +280,7 @@ static int load_impl(QwModel *m, const char *path) {
     }
 #undef U32
 #undef F32
-    h->output_gate_type = is3 ? QW_GATE_NONE : QW_GATE_SIGMOID;
+    h->output_gate_type = is35 ? QW_GATE_SIGMOID : QW_GATE_NONE;
     if (is35) {
         snprintf(key, sizeof key, "%s.output_gate_type", a);
         const char *gt = gguf_str(&m->gguf, key);

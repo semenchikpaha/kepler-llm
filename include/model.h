@@ -9,9 +9,9 @@
 #define QW_MAX_LAYER 80
 
 // Attention output gate activation: Qwen3.5 uses sigmoid, Qwen3.8-27B uses
-// swish (x * sigmoid(x)); dense Qwen3 has no output gate (identity). The
-// value comes from <arch>.output_gate_type for qwen35 and is fixed to NONE
-// for qwen3.
+// swish (x * sigmoid(x)); dense Qwen3 and Llama have no output gate (identity).
+// The value comes from <arch>.output_gate_type for qwen35 and is fixed to NONE
+// for dense architectures.
 enum { QW_GATE_SIGMOID = 0, QW_GATE_SWISH = 1, QW_GATE_NONE = 2 };
 
 typedef struct {

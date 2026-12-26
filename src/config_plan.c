@@ -324,7 +324,7 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
     snprintf(pl->kv_v, sizeof pl->kv_v, "%s", g4 ? "f32" : kv_name(vv));
     snprintf(pl->arch, sizeof pl->arch, "%s", p.arch[0] ? p.arch : "?");
     pl->supported = g4 ? g4_ok
-                       : qwen3 ? (p.n_head > 0 && p.head_dim > 0 && p.n_head_kv > 0)
+                       : qwen3 ? (p.n_head > 0 && head_dim > 0 && p.n_head_kv > 0)
                                : (p.d_state > 0 && p.d_inner > 0 && p.conv_kernel > 0);
     pl->cpu_only = g4 || !strcmp(p.arch, "llama");
     pl->emb_bytes = p.emb_bytes;
