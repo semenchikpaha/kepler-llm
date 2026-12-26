@@ -5683,6 +5683,14 @@ int main(void) {
               has(eres, "[turn1-round1-call1]") && has(eres, "write_file(x)"),
               "change_log: audit records the execution call_id");
         free(eres); eres = NULL;
+        agent_edit_record_audit_detail("run_command", "run_command($ pwd)",
+                                       fpath, "turn1-round1-call2", 1,
+                                       "exit=0 cwd=/tmp out=abc");
+        check(agent_tool_run("change_log", args, &eres) == 0 &&
+              has(eres, "ok run_command") && has(eres, "[turn1-round1-call2]") &&
+              has(eres, " | exit=0 cwd=/tmp out=abc"),
+              "change_log: audit detail carries shell metadata");
+        free(eres); eres = NULL;
         check(agent_tool_run("change_log", "{\"audit\":\"maybe\"}", &eres) == -1 &&
               has(eres, "must be true or false"),
               "change_log: invalid audit flag is rejected");

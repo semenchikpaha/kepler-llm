@@ -1,3 +1,28 @@
+## 2026-12-26 — постоянный shell для `run_command`
+
+- Новый `include/agent_shell.h` / `src/agent_shell.c`: на POSIX один
+  non-interactive shell (`/bin/bash --noprofile --norc -s`, fallback
+  `/bin/sh -s`) переиспользуется между вызовами `run_command`. `cd` и
+  экспортированные переменные сохраняются, стартовые хуки
+  (`BASH_ENV`, `ENV`, `CDPATH`, `PROMPT_COMMAND`, ...) очищаются.
+- Команда передаётся через heredoc + `eval` (stdin команды —
+  `/dev/null`), после неё shell печатает уникальный маркер со статусом,
+  `PWD` и снимком `env`; маркер и env-блок вырезаются из вывода, в хвосте
+  остаются `[exit: N]`, `[cwd: ...]`, длительность и отпечаток вывода.
+  Сессия ведёт группу процессов (`setsid`): таймаут или прерывание убивают
+  всю группу и сбрасывают shell, следующий вызов стартует новый в исходном
+  каталоге/окружении; `exit`/синтаксическая смерть shell обрабатываются и
+  отдают код возврата. Вывод ограничен 64 КиБ (с пометкой `truncated`),
+  полный поток хешируется. Это pipe-протокол, не TTY: интерактивные
+  программы не поддерживаются; на Windows сохранён одноразовый `cmd.exe /c`.
+- Аудит `change_log audit=true` получил необязательное поле `detail`
+  (`agent_edit_record_audit_detail`); для `run_command` туда пишутся
+  `exit`, `cwd`, длительность, отпечатки env/вывода, размер и флаги.
+- `tests/test_agent_shell.c` добавлен в fast-набор (cwd/env, маркер,
+  stdin, exit/restart, timeout, interrupt, truncation, fingerprints).
+  `make test-fast` — 84 проверки, строгий `-Werror -fsyntax-only`,
+  `git diff --check`.
+
 ## 2026-12-26 — подтверждения привязаны к аргументам вызова
 
 - Подтверждения инструментов привязаны к точному вызову: `tool_approval_digest`

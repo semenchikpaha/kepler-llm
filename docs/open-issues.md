@@ -199,7 +199,8 @@
   `GetSystemPowerStatus`, `net:IFACE` через `GetAdaptersAddresses` по
   `AdapterName`, FriendlyName или Description. Явную ошибку возвращает
   self-update (установщика и автообновления на Windows пока нет); `run_command` под
-  Windows запускает `cmd.exe /c`, а `tests/test_agent_portable` проверяет
+  Windows запускает одноразовый `cmd.exe /c` (постоянный pipe-сеанс shell и
+  сохранение cwd/env между вызовами доступны только на POSIX), а `tests/test_agent_portable` проверяет
   обмен текстом через буфер обмена, Win32-окна, захват/вывод звука (успех
   или конкретная ошибка устройства), событие планировщика, ошибки/
   invalid-аргументы и допустимые исходы desktop-инструментов.

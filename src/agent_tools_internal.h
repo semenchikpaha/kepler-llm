@@ -63,6 +63,11 @@ int agent_edit_record_audit(const char *tool, const char *summary,
 int agent_edit_record_audit_call(const char *tool, const char *summary,
                                  const char *resource, const char *call_id,
                                  int ok);
+// Same, with an optional short detail string (shell exit/cwd/env/output
+// fingerprints). Written as JSON "detail" only when non-empty.
+int agent_edit_record_audit_detail(const char *tool, const char *summary,
+                                   const char *resource, const char *call_id,
+                                   int ok, const char *detail);
 // Append a non-undoable write_file/write_doc/write_report change entry.
 int agent_edit_note_write(const char *tool, const char *path, long long bytes);
 

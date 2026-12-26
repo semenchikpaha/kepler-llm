@@ -3,6 +3,7 @@
 // Frontend-private: shared declarations live in chat_internal.h.
 #include "chat_internal.h"
 #include "agent_tools.h"
+#include "agent_shell.h"
 #include "../src/agent_tools_internal.h"
 #include "oneshot.h"
 #include "session_log.h"
@@ -686,9 +687,27 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
             if (!res) res = strdup("ERROR: tool returned no result.");
             if (ran && (agent_tool_is_audited(name) || !local_tool(name))) {
                 char *resource = agent_tool_resource(name, args);
-                agent_edit_record_audit_call(name, sum ? sum : name,
-                                             resource ? resource : "", call_id,
-                                             ok);
+                char detail[512] = "";
+#if !defined(_WIN32)
+                if (!strcmp(name, "run_command")) {
+                    AgentShellInfo si;
+                    if (agent_shell_last_info(&si) == 0) {
+                        snprintf(detail, sizeof detail,
+                                 "exit=%d cwd=%s ms=%lld env=%s out=%s "
+                                 "bytes=%zu%s%s%s",
+                                 si.exit_code, si.cwd[0] ? si.cwd : "?",
+                                 si.duration_ms, si.env_hash, si.output_hash,
+                                 si.output_bytes,
+                                 si.truncated ? " truncated=1" : "",
+                                 si.timed_out ? " timeout=1" : "",
+                                 si.cancelled ? " interrupted=1" : "");
+                    }
+                }
+#endif
+                agent_edit_record_audit_detail(name, sum ? sum : name,
+                                               resource ? resource : "",
+                                               call_id, ok,
+                                               detail[0] ? detail : NULL);
                 free(resource);
             }
             if (ga == TOOL_GUARD_RUN && ran) {

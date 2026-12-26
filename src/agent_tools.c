@@ -3,6 +3,7 @@
 #include "kl_platform.h"
 #include "agent_tools.h"
 #include "agent_tools_internal.h"
+#include "agent_shell.h"
 #include "calc.h"
 #include "clocksub.h"
 #include "kl_json.h"
@@ -188,9 +189,9 @@ static const ChatTool g_agent[] = {
       "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"audit\":{\"type\":\"boolean\"}}}" },
     { "run_command",
 #if defined(_WIN32)
-      "Run shell command with cmd.exe /c.",
+      "Run shell command with cmd.exe /c (no persistent shell on Windows).",
 #else
-      "Run shell command with /bin/sh -c.",
+      "Run shell command in a persistent shell: cwd/env persist across calls; timeout/interrupt restarts it. Not a TTY (no interactive programs).",
 #endif
       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}" },
     { "check_command",
@@ -2894,10 +2895,50 @@ static int tool_run_command(const char *args, char **out) {
 #if !defined(_WIN32)
     char *fixed = quote_cd_paths(cmd);
     if (fixed) { free(cmd); cmd = fixed; }
-    const char *sh_argv[] = { "/bin/sh", "-c", cmd, NULL };
+    char *shout = NULL;
+    AgentShellInfo si;
+    char perr[200] = "";
+    int src = agent_shell_run(cmd, RUN_TIMEOUT_MS, RUN_MAX_BYTES,
+                              agent_tools_interrupt_flag(), &shout, &si,
+                              perr, sizeof perr);
+    free(cmd);
+    if (src != 0) {
+        *out = shout ? shout : kl_asprintf("ERROR: %s",
+                   perr[0] ? perr : "shell failed to start");
+        if (!*out) *out = strdup("ERROR: shell failed to start");
+        return -1;
+    }
+    KlBuf r = {0};
+    kl_buf_s(&r, shout ? shout : "");
+    free(shout);
+    if (si.cancelled) {
+        kl_buf_s(&r, "\n[interrupted: command killed; shell will restart]\n");
+    } else if (si.timed_out) {
+        kl_buf_s(&r, "\n[timeout: command killed; shell will restart]\n");
+    } else if (si.shell_exited) {
+        char tail[128];
+        snprintf(tail, sizeof tail, "\n[exit: %d]\n", si.exit_code);
+        kl_buf_s(&r, tail);
+        kl_buf_s(&r, "[shell ended; a new shell starts on the next call]\n");
+    } else {
+        char tail[256];
+        snprintf(tail, sizeof tail, "\n[exit: %d]\n", si.exit_code);
+        kl_buf_s(&r, tail);
+    }
+    if (!si.cancelled && !si.timed_out) {
+        char meta[512];
+        snprintf(meta, sizeof meta, "[cwd: %s] [%lld ms] [out: %s]%s\n",
+                 si.cwd[0] ? si.cwd : "?", si.duration_ms, si.output_hash,
+                 si.truncated ? " [truncated]" : "");
+        kl_buf_s(&r, meta);
+    }
+    int ok = !si.cancelled && !si.timed_out && !si.shell_exited &&
+             si.exit_code == 0;
+    if (!r.p) { *out = strdup("ERROR: out of memory"); return -1; }
+    *out = r.p;
+    return ok ? 0 : -1;
 #else
     const char *sh_argv[] = { "cmd.exe", "/c", cmd, NULL };
-#endif
     KlProcessSpec spec = { 0 };
     spec.argv = sh_argv;
     spec.timeout_ms = RUN_TIMEOUT_MS;
@@ -2934,6 +2975,7 @@ static int tool_run_command(const char *args, char **out) {
     if (!r.p) { *out = strdup("ERROR: out of memory"); return -1; }
     *out = r.p;
     return ok ? 0 : -1;
+#endif
 }
 
 static int tool_check_command(const char *args, char **out) {
