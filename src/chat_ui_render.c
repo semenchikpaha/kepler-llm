@@ -1166,12 +1166,15 @@ void cui_render_locked(ChatUI *u) {
     // Title row: a thin tinted strip, name on the left, working directory on
     // the right. Filling first gives the bar a little depth without a border.
     {
+        u->tab_new_x0 = u->tab_new_x1 = 0;
         row_begin(&o, 1);
         o_puts(&o, C_BG1);
         o_spaces(&o, w);
         o_printf(&o, "\x1b[1;1H");
         o_puts(&o, "  " C_BOLD C_ACCENT "\xe2\x97\x86 kepler" C_RESET C_BG1
                     C_DIM " chat" C_RESET C_BG1);
+        const char *brand = "  \xe2\x97\x86 kepler chat";
+        int brand_cols = text_cols(brand, strlen(brand));
         int rc = 0;
         if (u->cwd[0]) {
             int wanted = text_cols(u->cwd, strlen(u->cwd));
@@ -1180,12 +1183,20 @@ void cui_render_locked(ChatUI *u) {
             rc = wanted < maxc ? wanted : maxc;
         }
         if (u->tabs[0]) {
-            int tc = w - rc - 21;
+            int tc = w - rc - brand_cols - 7;
             if (tc > 0) {
                 o_puts(&o, C_BG1 C_ACCENT "  [");
                 o_text(&o, u->tabs, strlen(u->tabs), tc);
-                o_puts(&o, "]" C_RESET C_BG1);
+                int shown = text_cols(u->tabs, strlen(u->tabs));
+                if (shown > tc) shown = tc;
+                o_puts(&o, "]" C_RESET C_BG1 " " C_ACCENT C_BOLD "+");
+                o_puts(&o, C_RESET C_BG1);
+                u->tab_new_x0 = u->tab_new_x1 = brand_cols + 6 + shown;
             }
+        }
+        if (!u->tab_new_x0 && w >= brand_cols + 4) {
+            o_puts(&o, C_BG1 " " C_ACCENT C_BOLD "+" C_RESET C_BG1);
+            u->tab_new_x0 = u->tab_new_x1 = brand_cols + 2;
         }
         if (u->cwd[0] && rc > 0) {
             int x = w - rc - 1;
@@ -1210,16 +1221,19 @@ void cui_render_locked(ChatUI *u) {
         else if (idx >= 0 && idx < vl.n)
             draw_vline(&o, &vl.v[idx], vw);
     }
-    if (u->nblk > 0 && u->max_scroll > 0 && w > 24) {
-        int thumb = (int)((long)view_h * view_h / (vl.n > 0 ? vl.n : 1));
+    if (u->nblk > 0 && w > 24) {
+        int scrollable = u->max_scroll > 0;
+        int thumb = scrollable
+            ? (int)((long)view_h * view_h / (vl.n > 0 ? vl.n : 1))
+            : view_h;
         if (thumb < 1) thumb = 1;
         if (thumb > view_h) thumb = view_h;
         int track = view_h - thumb;
-        long pos = track > 0
+        long pos = scrollable && track > 0
             ? (long)track * (u->max_scroll - u->scroll) / u->max_scroll : 0;
         for (int i = 0; i < view_h; i++) {
             o_printf(&o, "\x1b[%d;%dH", view_top + i, w);
-            if (i >= pos && i < pos + thumb)
+            if (scrollable && i >= pos && i < pos + thumb)
                 o_puts(&o, C_ACCENT "\xe2\x96\x88" C_RESET);
             else
                 o_puts(&o, C_BORDER "\xe2\x94\x82" C_RESET);

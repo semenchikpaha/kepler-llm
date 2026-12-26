@@ -96,6 +96,7 @@ struct ChatUI {
     int row_blk_cap;
     int jump_x0, jump_x1;
     int shell_x0, shell_x1;
+    int tab_new_x0, tab_new_x1;
 
     // Active shell commands (bottom bar and Shell panel list only these).
     struct { int id; char *cmd; double t0; } shell[16];

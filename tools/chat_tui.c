@@ -1068,6 +1068,9 @@ char *read_message_tty(Chat *c, const char *prompt) {
                     if (ui_on()) cui_select_clear(g_cui);
                     open_settings(c);
                     if (c->async) chat_hands_free_sync(c);
+                } else if (hit == CUI_HIT_NEW_TAB) {
+                    if (ui_on()) cui_select_clear(g_cui);
+                    chat_tabs_command(c, "new");
                 } else if (hit == CUI_HIT_UPDATE) {
                     if (!g_mouse_release) update_command(c, 0, 1);
                 } else if (hit == CUI_HIT_CARD) {
