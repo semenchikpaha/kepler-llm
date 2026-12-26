@@ -72,6 +72,8 @@ struct ChatUI {
     size_t inlen, incap, inpos;
     size_t in_start;
     int in_x0;
+    int in_y0, in_rows, in_avail;
+    size_t in_row_start[4];
 
     CuiCmd *pcmd;
     int npcmd, pcapcmd;

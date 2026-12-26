@@ -169,6 +169,127 @@ static void row_begin(Out *o, int row) {
     o_printf(o, "\x1b[%d;1H\x1b[K", row);
 }
 
+static int light_theme_enabled(void) {
+    const char *theme = getenv("KEPLER_TUI_THEME");
+    return theme && (!strcmp(theme, "light") || !strcmp(theme, "LIGHT"));
+}
+
+static int light_palette_index(int index, int background) {
+    if (background) {
+        if (index == 235 || index == 237) return 255;
+        if (index == 238) return 254;
+    } else {
+        if (index == 75) return 25;
+        if (index == 111) return 31;
+        if (index == 147) return 54;
+        if (index == 114) return 28;
+        if (index == 203) return 160;
+        if (index == 245) return 240;
+        if (index == 240) return 250;
+        if (index == 231) return 16;
+    }
+    return index;
+}
+
+static void theme_sgr(Out *dst, const char *seq, size_t len) {
+    int params[64], n = 0, value = 0, have = 0;
+    for (size_t i = 2; i + 1 < len; i++) {
+        if (seq[i] >= '0' && seq[i] <= '9') {
+            value = value * 10 + seq[i] - '0';
+            have = 1;
+        } else if (seq[i] == ';') {
+            if (n >= (int)(sizeof params / sizeof params[0]) - 1) {
+                o_add(dst, seq, len);
+                return;
+            }
+            params[n++] = have ? value : 0;
+            value = 0;
+            have = 0;
+        } else {
+            o_add(dst, seq, len);
+            return;
+        }
+    }
+    if (have || n) params[n++] = have ? value : 0;
+    for (int i = 0; i + 2 < n; i++) {
+        if ((params[i] == 38 || params[i] == 48) && params[i + 1] == 5) {
+            params[i + 2] = light_palette_index(params[i + 2], params[i] == 48);
+            i += 2;
+        } else if ((params[i] == 38 || params[i] == 48) && params[i + 1] == 2) {
+            i += 4;
+        }
+    }
+    o_puts(dst, "\x1b[");
+    int first = 1;
+    for (int i = 0; i < n; i++) {
+        int replacements[7], nr = 1;
+        replacements[0] = params[i];
+        if (params[i] == 0) {
+            replacements[1] = 38; replacements[2] = 5; replacements[3] = 16;
+            replacements[4] = 48; replacements[5] = 5;
+            replacements[6] = 255;
+            nr = 7;
+        } else if (params[i] == 39) {
+            replacements[0] = 38; replacements[1] = 5; replacements[2] = 16;
+            nr = 3;
+        } else if (params[i] == 49) {
+            replacements[0] = 48; replacements[1] = 5; replacements[2] = 255;
+            nr = 3;
+        }
+        for (int j = 0; j < nr; j++) {
+            if (!first) o_puts(dst, ";");
+            o_printf(dst, "%d", replacements[j]);
+            first = 0;
+        }
+    }
+    o_puts(dst, "m");
+}
+
+static void apply_light_theme(const Out *src, Out *dst) {
+    o_puts(dst, "\x1b[38;5;16;48;5;255m");
+    size_t i = 0;
+    while (i < src->n) {
+        if (src->p[i] == '\x1b' && i + 2 < src->n && src->p[i + 1] == '[') {
+            size_t end = i + 2;
+            while (end < src->n && src->p[end] >= 0x20 && src->p[end] <= 0x3F)
+                end++;
+            if (end < src->n && src->p[end] == 'm') {
+                theme_sgr(dst, src->p + i, end - i + 1);
+                i = end + 1;
+                continue;
+            }
+        }
+        o_add(dst, src->p + i, 1);
+        i++;
+    }
+}
+
+static void compact_label(const char *src, char *dst, size_t cap, int max_cols) {
+    size_t len = strlen(src), i = 0, out = 0;
+    int cols = 0;
+    while (i < len) {
+        unsigned cp;
+        size_t adv = u8_next(src + i, len - i, &cp);
+        if (!adv) break;
+        int cw = cp_width(cp);
+        if (cols + cw > max_cols) {
+            if (cap - out > sizeof "\xe2\x80\xa6") {
+                memcpy(dst + out, "\xe2\x80\xa6", sizeof "\xe2\x80\xa6");
+                out += sizeof "\xe2\x80\xa6" - 1;
+            }
+            break;
+        }
+        if (cap - out <= adv) break;
+        memcpy(dst + out, src + i, adv);
+        out += adv;
+        i += adv;
+        cols += cw;
+    }
+    if (!cap) return;
+    if (!out) dst[out++] = '?';
+    dst[out < cap ? out : cap - 1] = 0;
+}
+
 // ---- layout ---------------------------------------------------------------
 
 typedef struct {
@@ -176,6 +297,7 @@ typedef struct {
     size_t n;
     CuiStyle st;
     int first;
+    int md_kind;              // Markdown row kind; see draw_vline()
     int blk;                 // source block index, -1 for generated rows
     int kind;                // CUI_CARD line kind (1 top, 2 top cont, 3 body, 4 earlier, 5 foot)
     char *own;               // allocated text freed after render, or NULL
@@ -198,6 +320,7 @@ static void vl_push(VLines *vl, const char *s, size_t n, CuiStyle st, int first)
     vl->v[vl->n].n = n;
     vl->v[vl->n].st = st;
     vl->v[vl->n].first = first;
+    vl->v[vl->n].md_kind = 0;
     vl->v[vl->n].blk = -1;
     vl->v[vl->n].kind = 0;
     vl->v[vl->n].own = NULL;
@@ -215,6 +338,7 @@ static VLine *vl_push2(VLines *vl, const char *s, size_t n, CuiStyle st,
     }
     VLine *v = &vl->v[vl->n++];
     v->s = s; v->n = n; v->st = st; v->first = 1;
+    v->md_kind = 0;
     v->blk = blk; v->kind = kind; v->own = own;
     return v;
 }
@@ -229,51 +353,114 @@ static int style_indent(CuiStyle st) {
 // status lines do not push the transcript off a small terminal.
 static int block_gap(CuiStyle prev, CuiStyle cur) {
     (void)prev;
-    return cur == CUI_USER || cur == CUI_ASSIST || cur == CUI_TOOL ||
-           cur == CUI_CARD;
+    return cur == CUI_USER || cur == CUI_ASSIST || cur == CUI_CARD;
 }
 
-// Wrap one block. Word breaks are preferred; a word longer than the viewport
-// is split at the column limit so the renderer always makes progress.
+// Wrap a logical line. Prose prefers word breaks; code preserves leading
+// whitespace and wraps at the viewport edge.
+static void wrap_md_line(const char *p, size_t len, int tw, VLines *vl,
+                         CuiStyle st, int *first, int md_kind, int code) {
+    if (tw < 4) tw = 4;
+    if (!len) {
+        int before = vl->n;
+        vl_push(vl, "", 0, st, *first);
+        if (vl->n > before) vl->v[vl->n - 1].md_kind = md_kind;
+        *first = 0;
+        return;
+    }
+    size_t off = 0;
+    while (off < len) {
+        size_t i = off, last_space = SIZE_MAX;
+        int col = 0;
+        while (i < len) {
+            unsigned cp;
+            size_t adv = u8_next(p + i, len - i, &cp);
+            if (!adv) break;
+            int cw = cp_width(cp);
+            if (col + cw > tw && col > 0) break;
+            if (!code && cp == ' ') last_space = i;
+            col += cw;
+            i += adv;
+            if (col >= tw) break;
+        }
+        size_t end = i;
+        if (!code && i < len && last_space != SIZE_MAX && last_space > off)
+            end = last_space;
+        if (end <= off) end = off + 1;
+        int before = vl->n;
+        vl_push(vl, p + off, end - off, st, *first);
+        if (vl->n > before) vl->v[vl->n - 1].md_kind = md_kind;
+        *first = 0;
+        off = end;
+        if (!code)
+            while (off < len && p[off] == ' ') off++;
+    }
+}
+
+static int fence_line(const char *p, size_t n, size_t *ticks) {
+    size_t i = 0;
+    while (i < n && (p[i] == ' ' || p[i] == '\t')) i++;
+    size_t start = i;
+    while (i < n && p[i] == '`') i++;
+    if (i - start < 3) return 0;
+    *ticks = i;
+    return 1;
+}
+
+// Render the common Markdown constructs without interpreting or modifying the
+// stored transcript. This stays safe for streamed, partial responses.
 static void wrap_block(const Block *b, int width, VLines *vl) {
     int tw = width - style_indent(b->st);
     if (tw < 4) tw = 4;
     const char *p = b->s;
     const char *end = b->s + b->len;
-    int first = 1;
+    int first = 1, in_code = 0;
 
     while (p < end) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        if (ll == 0) {
-            vl_push(vl, "", 0, b->st, first);
-            first = 0;
-        } else {
-            size_t off = 0;
-            while (off < ll) {
-                size_t i = off, col = 0, last_space = SIZE_MAX;
-                while (i < ll) {
-                    unsigned cp;
-                    size_t adv = u8_next(p + i, ll - i, &cp);
-                    if (!adv) break;
-                    int w = cp_width(cp);
-                    if (col + (size_t)w > (size_t)tw && col > 0) break;
-                    if (cp == ' ') last_space = i;
-                    col += (size_t)w;
-                    i += adv;
-                    if (col >= (size_t)tw) break;
-                }
-                if (i < ll && last_space != SIZE_MAX && last_space > off) {
-                    vl_push(vl, p + off, last_space - off, b->st, first);
-                    off = last_space;
-                    while (off < ll && p[off] == ' ') off++;
-                } else {
-                    size_t cut = i > off ? i - off : 1;
-                    vl_push(vl, p + off, cut, b->st, first);
-                    off += cut;
-                }
+        size_t ticks = 0;
+        int is_fence = fence_line(p, ll, &ticks);
+        if (b->st == CUI_ASSIST && is_fence) {
+            if (!in_code) {
+                size_t lang = ticks;
+                while (lang < ll && p[lang] == ' ') lang++;
+                const char *label = lang < ll ? p + lang : "code";
+                size_t label_n = lang < ll ? ll - lang : 4;
+                int before = vl->n;
+                vl_push(vl, label, label_n, b->st, first);
+                if (vl->n > before) vl->v[vl->n - 1].md_kind = 4;
                 first = 0;
+                in_code = 1;
+            } else {
+                int before = vl->n;
+                vl_push(vl, "", 0, b->st, first);
+                if (vl->n > before) vl->v[vl->n - 1].md_kind = 5;
+                first = 0;
+                in_code = 0;
             }
+        } else if (b->st == CUI_ASSIST && in_code) {
+            wrap_md_line(p, ll, tw - 2, vl, b->st, &first, 1, 1);
+        } else {
+            const char *text = p;
+            size_t text_n = ll;
+            int md_kind = 0;
+            if (b->st == CUI_ASSIST) {
+                size_t hashes = 0;
+                while (hashes < ll && hashes < 6 && p[hashes] == '#') hashes++;
+                if (hashes && hashes < ll && p[hashes] == ' ') {
+                    text += hashes + 1;
+                    text_n -= hashes + 1;
+                    md_kind = 2;
+                } else if (ll >= 2 && (p[0] == '-' || p[0] == '*' ||
+                                       p[0] == '+') && p[1] == ' ') {
+                    text += 2;
+                    text_n -= 2;
+                    md_kind = 3;
+                }
+            }
+            wrap_md_line(text, text_n, tw - (md_kind == 2 || md_kind == 3 ? 2 : 0),
+                         vl, b->st, &first, md_kind, 0);
         }
         if (!nl) break;
         p = nl + 1;
@@ -352,17 +539,6 @@ static void wrap_card(const ChatUI *u, const Block *b, int blk, int width,
             if (i == bl && j < bl) break;      // trailing newline
         }
     }
-    int show = b->expanded ? total : (total > 6 ? 6 : total);
-    int skip = total - show;
-    if (skip > 0) {
-        char buf[128];
-        if (u->lang_ru)
-            snprintf(buf, sizeof buf, "… ещё строк: %d", skip);
-        else
-            snprintf(buf, sizeof buf, "(%d earlier lines)", skip);
-        char *own = strdup(buf);
-        if (own) vl_push2(vl, own, strlen(own), CUI_CARD, 4, blk, own);
-    }
     int idx = 0;
     size_t i = 0;
     int bodyw = width - 2;
@@ -370,7 +546,7 @@ static void wrap_card(const ChatUI *u, const Block *b, int blk, int width,
     while (i < bl) {
         size_t j = i;
         while (j < bl && body[j] != '\n') j++;
-        if (idx >= skip)
+        if (b->expanded)
             wrap_kind(body + i, j - i, bodyw, vl, blk, 3, 3);
         idx++;
         if (j >= bl) break;
@@ -378,14 +554,24 @@ static void wrap_card(const ChatUI *u, const Block *b, int blk, int width,
         if (i >= bl) break;
     }
     char foot[160];
-    if (u->lang_ru)
-        snprintf(foot, sizeof foot, "%s · %s",
-                 b->ok ? "✓ готово" : "✗ ошибка",
-                 b->expanded ? "свернуть" : "раскрыть лог");
-    else
+    if (u->lang_ru) {
+        if (total > 0)
+            snprintf(foot, sizeof foot, "%s · %d строк · %s",
+                     b->ok ? "✓ готово" : "✗ ошибка", total,
+                     b->expanded ? "свернуть" : "показать лог");
+        else
+            snprintf(foot, sizeof foot, "%s · %s",
+                     b->ok ? "✓ готово" : "✗ ошибка",
+                     b->expanded ? "свернуть" : "пустой вывод");
+    } else if (total > 0) {
+        snprintf(foot, sizeof foot, "%s · %d lines · %s",
+                 b->ok ? "✓ ok" : "✗ failed", total,
+                 b->expanded ? "collapse" : "show log");
+    } else {
         snprintf(foot, sizeof foot, "%s · %s",
                  b->ok ? "✓ ok" : "✗ failed",
-                 b->expanded ? "collapse" : "expand log");
+                 b->expanded ? "collapse" : "no output");
+    }
     char *own = strdup(foot);
     int fw = width - 3;
     if (own) {
@@ -396,7 +582,134 @@ static void wrap_card(const ChatUI *u, const Block *b, int blk, int width,
     }
 }
 
+static void draw_inline_markdown(Out *o, const char *s, size_t n, int width,
+                                 const char *base);
+
+typedef struct {
+    size_t start, end, visual;
+    int set;
+} InputVisualRow;
+
+static void input_row_save(InputVisualRow rows[4], int row, int visible,
+                           int count, size_t start, size_t end, size_t visual) {
+    if (row < visible || row >= visible + count) return;
+    InputVisualRow *out = &rows[row - visible];
+    out->start = start;
+    out->end = end;
+    out->visual = visual;
+    out->set = 1;
+}
+
+static int code_keyword(const char *s, size_t n) {
+    static const char *const words[] = {
+        "int", "char", "void", "bool", "return", "if", "else", "for",
+        "while", "switch", "case", "break", "continue", "struct", "enum",
+        "typedef", "const", "static", "unsigned", "long", "short", "size_t",
+        "true", "false", "NULL", "null", "def", "class", "import", "from",
+        "async", "await", "let", "var", "function", "public", "private",
+    };
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++)
+        if (strlen(words[i]) == n && !memcmp(s, words[i], n)) return 1;
+    return 0;
+}
+
+static void draw_code_text(Out *o, const char *s, size_t n, int width) {
+    size_t i = 0;
+    int cols = 0;
+    while (i < n && cols < width) {
+        size_t end = i;
+        const char *color = C_BG2;
+        unsigned char ch = (unsigned char)s[i];
+        if ((ch == '/' && i + 1 < n && s[i + 1] == '/') || ch == '#') {
+            end = n;
+            color = C_BG2 C_DIM;
+        } else if (ch == '"' || ch == '\'') {
+            char quote = (char)ch;
+            end = i + 1;
+            while (end < n) {
+                if (s[end] == '\\' && end + 1 < n) { end += 2; continue; }
+                if (s[end++] == quote) break;
+            }
+            color = C_BG2 C_GREEN;
+        } else if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_') {
+            end = i + 1;
+            while (end < n) {
+                unsigned char c = (unsigned char)s[end];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '_')) break;
+                end++;
+            }
+            if (code_keyword(s + i, end - i)) color = C_BG2 C_ACCENT C_BOLD;
+        } else if (ch >= '0' && ch <= '9') {
+            end = i + 1;
+            while (end < n) {
+                unsigned char c = (unsigned char)s[end];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                      (c >= 'A' && c <= 'Z') || c == '.' || c == '_')) break;
+                end++;
+            }
+            color = C_BG2 C_ACC3;
+        } else {
+            unsigned cp;
+            size_t adv = u8_next(s + i, n - i, &cp);
+            end = i + (adv ? adv : 1);
+        }
+        int token_cols = text_cols(s + i, end - i);
+        o_puts(o, color);
+        o_text(o, s + i, end - i, width - cols);
+        o_puts(o, C_RESET C_BG2);
+        cols += token_cols;
+        i = end;
+    }
+}
+
 static void draw_vline(Out *o, const VLine *l, int width) {
+    if (l->md_kind == 1) {
+        int cols = text_cols(l->s, l->n);
+        o_puts(o, C_BG2 C_BORDER "  \xe2\x94\x82" C_RESET C_BG2 " ");
+        draw_code_text(o, l->s, l->n, width - 4);
+        o_puts(o, C_RESET C_BG2);
+        o_spaces(o, width - 4 - cols);
+        o_puts(o, C_RESET);
+        return;
+    }
+    if (l->md_kind == 4 || l->md_kind == 5) {
+        o_puts(o, C_BG2 C_BORDER);
+        o_puts(o, l->md_kind == 4 ? "  \xe2\x94\x8c\xe2\x94\x80 " : "  \xe2\x94\x94\xe2\x94\x80 ");
+        if (l->md_kind == 4) {
+            o_puts(o, C_ACCENT C_BOLD);
+            o_text(o, l->s, l->n, width - 5);
+        }
+        o_puts(o, C_RESET C_BG2);
+        int used = l->md_kind == 4 ? 5 + text_cols(l->s, l->n) : 5;
+        o_spaces(o, width - used);
+        o_puts(o, C_RESET);
+        return;
+    }
+    if (l->md_kind == 6) {
+        o_puts(o, C_ACCENT C_BOLD "  \xe2\x97\x87 " C_RESET);
+        o_text(o, l->s, l->n, width - 4);
+        o_puts(o, C_RESET);
+        return;
+    }
+    if (l->md_kind == 7) {
+        o_puts(o, C_GREEN C_BOLD "  \xe2\x97\x86 " C_RESET);
+        o_text(o, l->s, l->n, width - 4);
+        o_puts(o, C_RESET);
+        return;
+    }
+    if (l->md_kind == 2) {
+        o_puts(o, C_ACCENT C_BOLD "  ◆ " C_RESET);
+        draw_inline_markdown(o, l->s, l->n, width - 4, C_ACCENT C_BOLD);
+        o_puts(o, C_RESET);
+        return;
+    }
+    if (l->md_kind == 3) {
+        o_puts(o, "  " C_ACCENT "\xe2\x80\xa2 " C_RESET);
+        draw_inline_markdown(o, l->s, l->n, width - 4, "");
+        o_puts(o, C_RESET);
+        return;
+    }
     switch (l->st) {
     case CUI_USER:
         o_puts(o, C_ACCENT "\xe2\x94\x83 " C_RESET);
@@ -441,7 +754,10 @@ static void draw_vline(Out *o, const VLine *l, int width) {
     }
     int cols = width - style_indent(l->st);
     if (cols < 1) cols = 1;
-    o_text(o, l->s, l->n, cols);
+    if (l->st == CUI_ASSIST)
+        draw_inline_markdown(o, l->s, l->n, cols, "");
+    else
+        o_text(o, l->s, l->n, cols);
     o_puts(o, C_RESET);
 }
 
@@ -449,7 +765,14 @@ static void draw_vline(Out *o, const VLine *l, int width) {
 // transcript width. Used by mouse selection and by highlighted rows.
 static int line_prefix(const VLine *l, char *out, size_t cap) {
     const char *p = "  ";
-    switch (l->st) {
+    if (l->md_kind == 1) p = "  \xe2\x94\x82 ";
+    else if (l->md_kind == 2) p = "  \xe2\x97\x86 ";
+    else if (l->md_kind == 3) p = "  \xe2\x80\xa2 ";
+    else if (l->md_kind == 4) p = "  \xe2\x94\x8c\xe2\x94\x80 ";
+    else if (l->md_kind == 5) p = "  \xe2\x94\x94\xe2\x94\x80 ";
+    else if (l->md_kind == 6) p = "  \xe2\x97\x87 ";
+    else if (l->md_kind == 7) p = "  \xe2\x97\x86 ";
+    else switch (l->st) {
     case CUI_USER: p = "\xe2\x94\x83 "; break;
     case CUI_ASSIST: p = l->first ? "\xe2\x97\x8f " : "  "; break;
     case CUI_THINK: p = l->first ? "\xc2\xb7 " : "  "; break;
@@ -476,6 +799,64 @@ static int line_prefix(const VLine *l, char *out, size_t cap) {
         else { q++; cols++; }
     }
     return cols;
+}
+
+static int markdown_delimiter(const char *s, size_t n, size_t i,
+                              const char **marker, size_t *marker_n) {
+    if (i + 1 < n && s[i] == '*' && s[i + 1] == '*') {
+        *marker = "**";
+        *marker_n = 2;
+        return 1;
+    }
+    if (s[i] == '`') {
+        *marker = "`";
+        *marker_n = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int markdown_has_close(const char *s, size_t n, size_t start,
+                              const char *marker, size_t marker_n) {
+    for (size_t i = start; i + marker_n <= n; i++) {
+        if (s[i] == '\\') { i++; continue; }
+        if (!memcmp(s + i, marker, marker_n)) return 1;
+    }
+    return 0;
+}
+
+static void draw_inline_markdown(Out *o, const char *s, size_t n, int width,
+                                 const char *base) {
+    size_t i = 0;
+    int cols = 0, bold = 0, code = 0;
+    while (i < n && cols < width) {
+        const char *marker = NULL;
+        size_t marker_n = 0;
+        if (markdown_delimiter(s, n, i, &marker, &marker_n) &&
+            markdown_has_close(s, n, i + marker_n, marker, marker_n)) {
+            if (marker_n == 2) bold = !bold;
+            else code = !code;
+            o_puts(o, C_DIM);
+            o_add(o, s + i, marker_n);
+            o_puts(o, C_RESET);
+            if (code) o_puts(o, C_BG2 C_ACCENT);
+            else {
+                o_puts(o, base);
+                if (bold) o_puts(o, C_BOLD);
+            }
+            i += marker_n;
+            continue;
+        }
+        unsigned cp;
+        size_t adv = u8_next(s + i, n - i, &cp);
+        if (!adv) break;
+        int cw = cp_width(cp);
+        if (cols + cw > width) break;
+        o_add(o, s + i, adv);
+        cols += cw;
+        i += adv;
+    }
+    o_puts(o, C_RESET);
 }
 
 static char *vline_plain(const VLine *l, int width) {
@@ -714,10 +1095,8 @@ void cui_render_locked(ChatUI *u) {
     }
     int w = full_w - (side_w ? side_w + 1 : 0);
     int view_top = 2;
-    // Leave one blank row (h-4) between the transcript and the input row
-    // (h-3): streaming answers then stop short of the prompt instead of
-    // appearing to run into or hide behind it.
-    int view_h = h - 6;              // rows 2..h-5, gap h-4, input h-3
+    int input_rows = h >= 16 ? 3 : 1;
+    int view_h = h - input_rows - 5;
     if (view_h < 1) view_h = 1;
     u->view_top = view_top;
     u->view_h = view_h;
@@ -730,6 +1109,16 @@ void cui_render_locked(ChatUI *u) {
     for (int i = 0; i < u->nblk; i++) {
         if (i > 0 && block_gap(u->blk[i - 1].st, u->blk[i].st))
             vl_push(&vl, "", 0, CUI_NOTE, 0);
+        if (u->blk[i].st == CUI_USER || u->blk[i].st == CUI_ASSIST) {
+            const char *role = u->blk[i].st == CUI_USER
+                ? L(u, "You", "Вы") : L(u, "Kepler", "Kepler");
+            int before = vl.n;
+            vl_push(&vl, role, strlen(role), u->blk[i].st, 1);
+            if (vl.n > before) {
+                vl.v[vl.n - 1].md_kind = u->blk[i].st == CUI_USER ? 6 : 7;
+                vl.v[vl.n - 1].blk = i;
+            }
+        }
         int before = vl.n;
         if (u->blk[i].st == CUI_CARD)
             wrap_card(u, &u->blk[i], i, vw, &vl);
@@ -783,18 +1172,22 @@ void cui_render_locked(ChatUI *u) {
         o_printf(&o, "\x1b[1;1H");
         o_puts(&o, "  " C_BOLD C_ACCENT "\xe2\x97\x86 kepler" C_RESET C_BG1
                     C_DIM " chat" C_RESET C_BG1);
+        int rc = 0;
+        if (u->cwd[0]) {
+            int wanted = text_cols(u->cwd, strlen(u->cwd));
+            int maxc = w - 50;
+            if (maxc < 0) maxc = 0;
+            rc = wanted < maxc ? wanted : maxc;
+        }
         if (u->tabs[0]) {
-            int tc = w - 30;
+            int tc = w - rc - 21;
             if (tc > 0) {
                 o_puts(&o, C_BG1 C_ACCENT "  [");
                 o_text(&o, u->tabs, strlen(u->tabs), tc);
                 o_puts(&o, "]" C_RESET C_BG1);
             }
         }
-        if (u->cwd[0]) {
-            int rc = text_cols(u->cwd, strlen(u->cwd));
-            int maxc = w - 24;
-            if (rc > maxc) rc = maxc > 0 ? maxc : 0;
+        if (u->cwd[0] && rc > 0) {
             int x = w - rc - 1;
             if (rc > 0 && x > 18) {
                 o_printf(&o, "\x1b[1;%dH" C_DIM, x + 1);
@@ -847,13 +1240,12 @@ void cui_render_locked(ChatUI *u) {
                                "локальный инференс · приватность"), C_DIM);
             char ctx[16], meta[256];
             short_ctx(u->ctx, ctx, sizeof ctx);
-            snprintf(meta, sizeof meta, "%s  ·  %s  ·  %s ctx",
-                     u->model[0] ? u->model : "model",
-                     u->backend[0] ? u->backend : "cpu", ctx);
+            snprintf(meta, sizeof meta, "%s  ·  %s ctx",
+                     u->model[0] ? u->model : "model", ctx);
             draw_center_row(&o, top + logo_n + 2, w, meta, C_ACCENT);
             draw_center_row(&o, top + logo_n + 4, w,
-                            L(u, "type a message  ·  ctrl+p commands  ·  shift+tab modes",
-                               "введите сообщение  ·  ctrl+p команды  ·  shift+tab режимы"),
+                            L(u, "type a message  ·  ctrl+p actions",
+                               "введите сообщение  ·  ctrl+p действия"),
                             C_GRAY);
         } else {
             draw_center_row(&o, view_top + view_h / 2, w, "kepler", C_BOLD C_ACCENT);
@@ -1087,73 +1479,131 @@ void cui_render_locked(ChatUI *u) {
         o_puts(&o, C_RESET);
     }
 
-    // Compact prompt: no heavy frame around the editor. A single accent
-    // marker introduces the input row; the status row below carries model,
-    // backend, context and progress, and the hint row stays one line high.
-    int row_in = h - 3, row_build = h - 2, row_hint = h - 1, row_bar = h;
+    // The composer grows to three visual rows on normal terminals and remains
+    // compact on short screens.
+    int row_prompt_top = h - input_rows - 3;
+    int row_in = row_prompt_top + 1, row_build = h - 2, row_hint = h - 1, row_bar = h;
+    const char *composer_label = L(u, "Message", "Сообщение");
 
-    // Input line: single-row editor, horizontally scrolled around the cursor.
-    row_begin(&o, row_in);
-    o_puts(&o, "  " C_ACCENT "\xe2\x9d\xaf " C_RESET);
+    row_begin(&o, row_prompt_top);
+    o_puts(&o, C_BG2 C_BORDER "\xe2\x95\xad\xe2\x94\x80" C_RESET C_BG2
+               C_DIM " ");
+    o_text(&o, composer_label, strlen(composer_label), w);
+    o_puts(&o, " " C_RESET C_BG2 C_BORDER);
+    int prompt_label = 4 + text_cols(composer_label, strlen(composer_label));
+    int prompt_fill = w - prompt_label - 1;
+    while (prompt_fill-- > 0) o_puts(&o, "\xe2\x94\x80");
+    o_puts(&o, "\xe2\x95\xae" C_RESET);
+
     u->in_x0 = 4;
-    int avail = w - 5;                       // keep one column clear on the right
+    u->in_y0 = row_in;
+    u->in_rows = input_rows;
+    int avail = w - 5;
     if (avail < 4) avail = 4;
-    int cur_col = 0;
-    {
-        size_t i = 0;
-        while (i < u->inpos) {
-            unsigned cp;
-            size_t adv = u8_next(u->in + i, u->inpos - i, &cp);
-            if (!adv) break;
-            cur_col += cp == '\n' ? 1 : cp_width(cp);
-            i += adv;
-        }
-    }
-    size_t s0 = cur_col >= avail ? (size_t)(cur_col - avail + 1) : 0;
-    u->in_start = s0;
-    if (u->inlen == 0) {
-        const char *ph = L(u, "Ask anything…  \"/help for commands\"",
-                               "Спросите что угодно…  \"/help — команды\"");
-        o_puts(&o, C_DIM);
-        o_text(&o, ph, strlen(ph), avail);
-        o_puts(&o, C_RESET);
-        u->cur_col = u->in_x0 + 1;
-    } else {
-        size_t i = 0;
-        int col = 0, out_col = 0;
-        while (i < u->inlen && out_col < avail) {
-            unsigned cp;
-            size_t adv = u8_next(u->in + i, u->inlen - i, &cp);
-            if (!adv) break;
-            int cw = cp == '\n' ? 1 : cp_width(cp);
-            if (col >= (int)s0) {
-                if (col + cw > (int)s0 + avail) break;
-                if (cp == '\n') o_puts(&o, "\xe2\x86\xb5");
-                else o_add(&o, u->in + i, adv);
-                out_col += cw;
-            }
-            col += cw;
-            i += adv;
-        }
-        u->cur_col = u->in_x0 + (cur_col - (int)s0) + 1;
-    }
-    u->cur_row = row_in;
+    u->in_avail = avail;
 
-    // Status row: short labels on the left and progress on the right.
-    row_begin(&o, row_build);
-    {
-        char ctx[48], left[512], right[320] = "";
-        int pct = u->ctx > 0 ? (int)((long)u->ctx_used * 100 / u->ctx) : 0;
-        if (u->ctx_used > 0)
-            snprintf(ctx, sizeof ctx, "%d/%d (%d%%)", u->ctx_used, u->ctx, pct);
-        else {
-            char brief[16];
-            short_ctx(u->ctx, brief, sizeof brief);
-            snprintf(ctx, sizeof ctx, "%s ctx", brief);
+    int cursor_row = 0, cursor_col = 0, logical_row = 0, col = 0;
+    size_t i = 0;
+    while (i <= u->inlen) {
+        unsigned cp = 0;
+        size_t adv = i < u->inlen ? u8_next(u->in + i, u->inlen - i, &cp) : 0;
+        if (adv && cp != '\n' && col > 0 && col + cp_width(cp) > avail) {
+            logical_row++;
+            col = 0;
         }
-        snprintf(left, sizeof left, "%s \xc2\xb7 %s \xc2\xb7 %s \xc2\xb7 %s",
-                 u->model[0] ? u->model : "model",
-                 u->backend[0] ? u->backend : "cpu", ctx, u->mode);
+        if (i == u->inpos) {
+            cursor_row = logical_row;
+            cursor_col = col;
+        }
+        if (!adv) break;
+        if (cp == '\n') {
+            logical_row++;
+            col = 0;
+        } else {
+            col += cp_width(cp);
+        }
+        i += adv;
+    }
+
+    int visible_row = cursor_row - input_rows + 1;
+    if (visible_row < 0) visible_row = 0;
+    InputVisualRow input_visual[4] = {{0}};
+    int line_no = 0, line_col = 0;
+    size_t line_start = 0, line_visual = 0, visual_col = 0;
+    i = 0;
+    while (i < u->inlen) {
+        unsigned cp;
+        size_t adv = u8_next(u->in + i, u->inlen - i, &cp);
+        if (!adv) break;
+        if (cp != '\n' && line_col > 0 && line_col + cp_width(cp) > avail) {
+            input_row_save(input_visual, line_no, visible_row, input_rows,
+                           line_start, i, line_visual);
+            line_no++;
+            line_start = i;
+            line_visual = visual_col;
+            line_col = 0;
+        }
+        if (cp == '\n') {
+            input_row_save(input_visual, line_no, visible_row, input_rows,
+                           line_start, i, line_visual);
+            line_no++;
+            visual_col++;
+            line_start = i + adv;
+            line_visual = visual_col;
+            line_col = 0;
+        } else {
+            line_col += cp_width(cp);
+            visual_col += (size_t)cp_width(cp);
+        }
+        i += adv;
+    }
+    input_row_save(input_visual, line_no, visible_row, input_rows,
+                   line_start, u->inlen, line_visual);
+    u->in_start = input_visual[0].visual;
+    for (int r = 0; r < input_rows; r++) {
+        int row = row_in + r;
+        InputVisualRow *line = &input_visual[r];
+        u->in_row_start[r] = line->set ? line->visual : visual_col;
+        row_begin(&o, row);
+        o_puts(&o, C_BG2);
+        o_spaces(&o, w);
+        o_printf(&o, "\x1b[%d;1H" C_BG2 C_BORDER "\xe2\x94\x82" C_RESET C_BG2, row);
+        o_printf(&o, "\x1b[%d;2H", row);
+        if (line_no == 0 && r == 0 && u->inlen == 0) {
+            o_puts(&o, " " C_ACCENT "\xe2\x9d\xaf " C_RESET C_BG2);
+            const char *ph = L(u, "Ask anything…  \"/help for commands\"",
+                                   "Спросите что угодно…  \"/help — команды\"");
+            o_puts(&o, C_DIM);
+            o_text(&o, ph, strlen(ph), avail);
+            o_puts(&o, C_RESET C_BG2);
+        } else {
+            o_puts(&o, r == 0 && visible_row == 0
+                       ? " " C_ACCENT "\xe2\x9d\xaf " C_RESET C_BG2 : "   ");
+            if (line->set) {
+                o_text(&o, u->in + line->start, line->end - line->start, avail);
+                int text_width = text_cols(u->in + line->start,
+                                           line->end - line->start);
+                o_spaces(&o, avail - text_width);
+            } else {
+                o_spaces(&o, avail);
+            }
+        }
+        o_printf(&o, "\x1b[%d;%dH" C_BG2 C_BORDER "\xe2\x94\x82" C_RESET, row, w);
+    }
+    u->cur_row = row_in + cursor_row - visible_row;
+    u->cur_col = u->in_x0 + cursor_col + 1;
+    if (u->cur_col >= w) u->cur_col = w - 1;
+
+    // Keep model identity and live context compact beside the composer.
+    row_begin(&o, row_build);
+    o_puts(&o, C_BG2 C_BORDER "\xe2\x95\xb0");
+    for (int i = 0; i < w - 2; i++) o_puts(&o, "\xe2\x94\x80");
+    o_puts(&o, "\xe2\x95\xaf" C_RESET);
+    {
+        char left[96], right[320] = "", model[64];
+        int pct = u->ctx > 0 ? (int)((long)u->ctx_used * 100 / u->ctx) : 0;
+        compact_label(u->model[0] ? u->model : "model", model, sizeof model, 28);
+        snprintf(left, sizeof left, "%s", model);
         if (u->ask[0]) {
             snprintf(right, sizeof right, "%s", u->ask);
         } else if (u->busy) {
@@ -1165,12 +1615,13 @@ void cui_render_locked(ChatUI *u) {
             double el = (kllm_now_ms() - u->busy_t0) / 1000.0;
             const char *sp = fr[(int)(el * 12) % 10];
             if (u->gen > 0)
-                snprintf(right, sizeof right, "%s %ld tok \xc2\xb7 %.1f t/s", sp,
-                         u->gen, u->tps);
+                snprintf(right, sizeof right, "%s %.1f t/s", sp, u->tps);
             else
-                snprintf(right, sizeof right, "%s %s %.1fs", sp,
+                snprintf(right, sizeof right, "%s %s", sp,
                          u->busy_text[0] ? u->busy_text
-                                         : L(u, "thinking…", "думаю…"), el);
+                                         : L(u, "thinking…", "думаю…"));
+        } else if (u->ctx > 0 && u->ctx_used > 0) {
+            snprintf(right, sizeof right, "%d%% ctx", pct);
         }
         int rx = 0;
         if (right[0]) {
@@ -1180,18 +1631,19 @@ void cui_render_locked(ChatUI *u) {
         }
         int lavail = (rx > 0 ? rx - 4 : w - 4);
         if (lavail < 0) lavail = 0;
-        o_printf(&o, "\x1b[%d;3H" C_DIM, row_build);
+        o_printf(&o, "\x1b[%d;3H" C_BG2 C_DIM, row_build);
         o_text(&o, left, strlen(left), lavail);
-        o_puts(&o, C_RESET);
+        o_puts(&o, C_RESET C_BG2);
         if (right[0]) {
             o_printf(&o, "\x1b[%d;%dH", row_build, rx + 1);
+            o_puts(&o, C_BG2);
             o_puts(&o, u->ask[0] ? C_ACCENT : C_DIM);
             o_text(&o, right, strlen(right), w - rx - 1);
-            o_puts(&o, C_RESET);
+            o_puts(&o, C_RESET C_BG2);
         }
     }
 
-    // Hint line: keyboard help on the right, scroll indicator on the left.
+    // Keep controls discoverable without leaving a permanent keymap in view.
     u->jump_x0 = u->jump_x1 = 0;
     row_begin(&o, row_hint);
     if (u->scroll > 0) {
@@ -1216,8 +1668,8 @@ void cui_render_locked(ChatUI *u) {
                 ? L(u, "↑↓ move   enter select   esc close",
                         "↑↓ выбор   enter выбрать   esc закрыть")
                 : u->hint[0] ? u->hint
-                : L(u, "shift+tab modes   ctrl+p commands   PgUp/PgDn scroll",
-                        "shift+tab режимы   ctrl+p команды   PgUp/PgDn прокрутка");
+                : L(u, "ctrl+p actions",
+                        "ctrl+p действия");
             int hc = text_cols(hint, strlen(hint));
             int x = w - hc - 1;
             if (x < 1) x = 1;
@@ -1227,65 +1679,36 @@ void cui_render_locked(ChatUI *u) {
         }
     }
 
-    // Bottom bar: a tinted strip with one settings button and the version.
+    // Bottom bar: stable navigation at the left, live activity at the right.
     row_begin(&o, row_bar);
     o_puts(&o, C_BG1);
     o_spaces(&o, w);
     o_printf(&o, "\x1b[%d;1H", row_bar);
     {
         const char *slabel = L(u, "settings", "настройки");
-        int sw = 4 + text_cols(slabel, strlen(slabel)) + 11;
-        if (w >= 30 && sw < w - 12) {
-            o_puts(&o, "  " C_ACCENT "⊙ " C_BG1 C_BOLD);
-            o_puts(&o, slabel);
-            o_puts(&o, C_RESET C_BG1 C_DIM "  /settings" C_RESET C_BG1);
-            u->set_x0 = 3;
-            u->set_x1 = sw;
-        } else if (w >= 14) {
-            o_puts(&o, "  " C_ACCENT "⊙ " C_BG1 C_BOLD);
-            o_puts(&o, slabel);
-            o_puts(&o, C_RESET C_BG1);
-            u->set_x0 = 3;
-            u->set_x1 = 4 + text_cols(slabel, strlen(slabel));
-        } else {
-            o_puts(&o, "  " C_ACCENT "⊙" C_RESET C_BG1);
-            u->set_x0 = 3;
-            u->set_x1 = 4;
-        }
+        o_puts(&o, "  " C_ACCENT "⊙ " C_BG1 C_BOLD);
+        o_puts(&o, slabel);
+        o_puts(&o, C_RESET C_BG1);
+        u->set_x0 = 3;
+        u->set_x1 = 4 + text_cols(slabel, strlen(slabel));
     }
     if (u->set_x1 > w) u->set_x1 = w;
     u->shell_x0 = u->shell_x1 = 0;
     {
-        char ver[48], badge[80] = "", mid[160] = "";
+        char badge[80] = "", mid[80] = "";
         int ncards = u->nshell;
-        snprintf(ver, sizeof ver, "v%s", u->version[0] ? u->version : "0");
-        int vc = text_cols(ver, strlen(ver));
         int bc = 0;
         if (u->update[0]) {
-            snprintf(badge, sizeof badge, "\xe2\x86\x91 v%s", u->update);
+            snprintf(badge, sizeof badge, "\xe2\x86\x91 %s", u->update);
             bc = text_cols(badge, strlen(badge));
         }
         if (ncards > 0)
-            snprintf(mid, sizeof mid, L(u, "\xe2\x97\x8f %d running \xc2\xb7 ctrl+p commands",
-                                             "\xe2\x97\x8f %d выполняется \xc2\xb7 ctrl+p команды"),
+            snprintf(mid, sizeof mid, L(u, "\xe2\x97\x8f %d running",
+                                             "\xe2\x97\x8f %d выполняется"),
                      ncards);
-        else
-            snprintf(mid, sizeof mid, "%s", L(u, "ctrl+p commands", "ctrl+p команды"));
         int mc = text_cols(mid, strlen(mid));
-        int total = vc + (bc ? 2 + bc : 0);
-        int x = w - total - 1;
         u->upd_x0 = u->upd_x1 = 0;
-        if (x > 20) {
-            o_printf(&o, "\x1b[%d;%dH" C_DIM "%s" C_RESET C_BG1, row_bar, x + 1, ver);
-            if (bc) {
-                int ux = x + vc + 2;
-                o_printf(&o, "\x1b[%d;%dH" C_BOLD C_GREEN "%s" C_RESET C_BG1,
-                         row_bar, ux + 1, badge);
-                u->upd_x0 = ux + 1;
-                u->upd_x1 = ux + bc;
-            }
-        }
-        int mx = w - total - 3 - mc;
+        int mx = w - bc - mc - 4;
         if (mx > 18) {
             o_printf(&o, "\x1b[%d;%dH" C_ACCENT, row_bar, mx + 1);
             o_puts(&o, mid);
@@ -1294,6 +1717,13 @@ void cui_render_locked(ChatUI *u) {
                 u->shell_x0 = mx + 1;
                 u->shell_x1 = mx + mc;
             }
+        }
+        if (bc && w - bc > 12) {
+            int ux = w - bc - 2;
+            o_printf(&o, "\x1b[%d;%dH" C_BOLD C_GREEN "%s" C_RESET C_BG1,
+                     row_bar, ux + 1, badge);
+            u->upd_x0 = ux + 1;
+            u->upd_x1 = ux + bc;
         }
     }
     o_puts(&o, C_RESET);
@@ -1309,8 +1739,16 @@ void cui_render_locked(ChatUI *u) {
     }
 
     if (o.n) {
-        int handled = u->ot && cui_ot_present(u->ot, o.p ? o.p : "", o.n, full_w, h);
-        if (!handled) kl_stdout_write(o.p ? o.p : "", o.n);
+        Out themed = {0};
+        const Out *frame = &o;
+        if (light_theme_enabled()) {
+            apply_light_theme(&o, &themed);
+            if (themed.p) frame = &themed;
+        }
+        int handled = u->ot && cui_ot_present(u->ot, frame->p ? frame->p : "",
+                                              frame->n, full_w, h);
+        if (!handled) kl_stdout_write(frame->p ? frame->p : "", frame->n);
+        free(themed.p);
     }
     free(o.p);
     for (int i = 0; i < vl.n; i++) free(vl.v[i].own);

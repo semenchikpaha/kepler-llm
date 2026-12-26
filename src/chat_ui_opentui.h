@@ -44,7 +44,8 @@ void cui_ot_rows_free(CuiOtRow *rows, int n);
 
 // Create a backend when KEPLER_TUI_OPENTUI requests one. Values: 1/on/true/yes
 // (required; a failure to load is reported on stderr) and auto (enable only
-// when the library can be loaded). Returns NULL when disabled or unavailable.
+// when the library can be loaded). Unset defaults to auto. Returns NULL when
+// disabled or unavailable.
 // Library lookup order: KEPLER_OPENTUI_LIB (file or directory),
 // OPENTUI_LIB_DIR, then the plain library name through the platform loader.
 CuiOt *cui_ot_new(void);

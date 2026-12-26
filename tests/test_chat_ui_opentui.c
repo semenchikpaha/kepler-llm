@@ -297,7 +297,13 @@ static void test_input_encode(void) {
 static void test_unavailable(void) {
     set_env("KEPLER_TUI_OPENTUI", NULL);
     set_env("KEPLER_OPENTUI_LIB", NULL);
-    check(cui_ot_new() == NULL, "backend: disabled by default");
+    CuiOt *default_backend = cui_ot_new();
+    set_env("KEPLER_TUI_OPENTUI", "auto");
+    CuiOt *auto_backend = cui_ot_new();
+    check((default_backend != NULL) == (auto_backend != NULL),
+          "backend: default auto-detect matches explicit auto");
+    cui_ot_free(default_backend);
+    cui_ot_free(auto_backend);
 
     set_env("KEPLER_TUI_OPENTUI", "0");
     check(cui_ot_new() == NULL, "backend: 0 disables");
