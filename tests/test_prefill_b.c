@@ -37,21 +37,12 @@ static int compare(const float *a, const float *b, size_t n, double *cos_out, do
     return ia == ib;
 }
 
-// 0 = f16, 1 = q8, 2 = packed q4/q6. Quantised caches are discontinuous, so
-// single-token and batched GEMV rounding (they use different kernel variants)
-// can cross a rounding boundary and amplify. f16 stays bit-comparable.
-static int kv_bits(void) {
-    const char *k = getenv("KLLM_KV_K"), *v = getenv("KLLM_KV_V");
-    int kk = k ? atoi(k) : 1, vv = v ? atoi(v) : 1;  // gpu_model defaults
-    if (kk == 0) vv = 0; else if (vv == 0) vv = 1;
-    return (kk > 1 || vv > 1) ? 2 : (kk || vv) ? 1 : 0;
-}
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
     if (gpu_init()) { fprintf(stderr, "gpu_init: %s\n", gpu_last_error()); return 1; }
 
-    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (!kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     QwModel m;
     if (qw_load(&m, path)) { fprintf(stderr, "load failed: %s\n", path); return 1; }
     const char *ctxenv = getenv("KLLM_TEST_CTX");
@@ -60,7 +51,13 @@ int main(int argc, char **argv) {
     if (!g) { fprintf(stderr, "gpu model: %s\n", gpu_last_error()); return 1; }
     QwGpuState *gs = qw_gpu_state_new(&m, g, ctx);
     if (!gs) { fprintf(stderr, "gpu state: %s\n", gpu_last_error()); return 1; }
-    int kvb = kv_bits();
+    // 0 = f16, 1 = q8, 2 = packed q4/q6, read from the formats the model
+    // actually allocated (dense qwen3 defaults to f16, hybrid to q8).
+    // Quantised caches are discontinuous, so single-token and batched GEMV
+    // rounding (they use different kernel variants) can cross a rounding
+    // boundary and amplify. f16 stays bit-comparable.
+    const int kki = g->kv_ktype, vvi = g->kv_vtype;
+    int kvb = (kki > 1 || vvi > 1) ? 2 : (kki || vvi) ? 1 : 0;
     double need = kvb == 0 ? 0.9999 : kvb == 1 ? 0.9999 : 0.99;
     double maxd = kvb == 2 ? 2.0 : 0.5;
     // The opt-in f16 cache is deliberately held to a tighter bar than q8: it
@@ -68,8 +65,6 @@ int main(int argc, char **argv) {
     // way there. KLLM_TEST_MAXDIFF widens the bar for exploratory runs.
     const char *md_env = getenv("KLLM_TEST_MAXDIFF");
     if (md_env) maxd = atof(md_env);
-    const char *ke = getenv("KLLM_KV_K"), *ve = getenv("KLLM_KV_V");
-    int kki = ke ? atoi(ke) : 1, vvi = ve ? atoi(ve) : 1;
     static const char *kn[4] = { "f16", "q8", "q4", "q6" };
     char kvname[24];
     if (kvb == 0) snprintf(kvname, sizeof kvname, "%s", "f16");

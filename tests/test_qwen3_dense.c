@@ -49,7 +49,7 @@ static void check(int ok, const char *what) {
 }
 
 static void make_fixture(char *path, size_t cap) {
-    enum { E = 64, F = 128, V = 8, HD = 32, NH = 2, NKV = 1 };
+    enum { E = 128, F = 256, V = 8, HD = 32, NH = 4, NKV = 2 };
     enum { QD = NH * HD, KD = NKV * HD };
     if (kl_temp_file_create("kllm_qwen3_dense", ".gguf", path, cap, NULL, 0) != 0) return;
     FILE *f = fopen(path, "wb");
@@ -211,6 +211,48 @@ static void check_forward(QwModel *m) {
     qw_state_free(sa, m); qw_state_free(sb, m); qw_state_free(sc, m);
 }
 
+static void check_gpu_forward(QwModel *m, QwGpu *g) {
+    const int E = m->hp.n_embd, L = m->hp.n_layer, V = m->hp.n_vocab;
+    const int toks[] = { 1, 2, 3, 2 };
+    const int B = (int)(sizeof toks / sizeof toks[0]);
+    const size_t lrow = (size_t)m->output.Mp;
+    QwGpuState *gs = qw_gpu_state_new(m, g, 64);
+    check(gs != NULL, "GPU state allocates for dense qwen3 compact Q");
+    if (!gs) return;
+
+    // CPU reference for the same prefix + next token.
+    QwState *ref = qw_state_new(m, 64);
+    float *h = calloc((size_t)B * E, 4);
+    float *lr = calloc(lrow, 4), *ld = calloc(lrow, 4), *lb = calloc(lrow, 4);
+    for (int j = 0; j < B; j++)
+        qw_forward_cpu_part(m, ref, toks[j], j, h + (size_t)j * E, L);
+    qw_forward(m, ref, 4, B, lr);
+
+    // Token-by-token GPU decode (gate_type=2 q8 KV path), then the next
+    // token's logits compared against the CPU reference above.
+    for (int j = 0; j < B; j++)
+        qw_forward_gpu(m, NULL, g, gs, toks[j], j, lb);
+    qw_forward_gpu(m, NULL, g, gs, 4, B, ld);
+    double dmd = 0, dcs = cosine(ld, lr, V, &dmd);
+    printf("    decode: cos=%.8f maxdiff=%.4f\n", dcs, dmd);
+    check(dcs > 0.9999 && dmd < 0.1, "GPU token-by-token decode matches CPU logits");
+
+    // Batched GPU prefill of the same prefix, then decode the next token.
+    qw_gpu_state_reset(gs, m);
+    qw_forward_gpu_prefill_batch(m, NULL, g, gs, toks, B, 0);
+    qw_forward_gpu(m, NULL, g, gs, 4, B, lb);
+    double bmd = 0, bcs = cosine(lb, lr, V, &bmd);
+    printf("    prefill: cos=%.8f maxdiff=%.4f\n", bcs, bmd);
+    check(bcs > 0.9999 && bmd < 0.1, "GPU batched prefill matches CPU logits");
+    double xmd = 0, xcs = cosine(ld, lb, V, &xmd);
+    printf("    decode-vs-prefill: cos=%.8f maxdiff=%.4f\n", xcs, xmd);
+    check(xmd < 0.2, "GPU batched prefill matches token-by-token GPU decode");
+
+    free(h); free(lr); free(ld); free(lb);
+    qw_state_free(ref, m);
+    qw_gpu_state_free(gs);
+}
+
 int main(void) {
     char path[512];
     make_fixture(path, sizeof path);
@@ -231,16 +273,29 @@ int main(void) {
     KeplerConfig kc; kc_defaults(&kc); kc.ctx = 64;
     KcPlan pl;
     int prc = kc_plan_meta(path, &kc, &pl);
-    check(prc == 0 && pl.supported && pl.cpu_only && !strcmp(pl.arch, "qwen3") &&
+    check(prc == 0 && pl.supported && !pl.cpu_only && !strcmp(pl.arch, "qwen3") &&
           pl.n_layer_full == 1 && pl.n_layer_recr == 0 && pl.state_bytes == 0,
-          "planner accepts dense qwen3 as CPU-only all-attention");
+          "planner accepts dense qwen3 as GPU-capable all-attention");
+    // Dense qwen3 defaults to f16 KV (28 full-attention layers amplify q8
+    // per-row scales); an explicit q8 config stays opt-in and halves the KV.
+    KeplerConfig kq8 = kc;
+    kq8.kv_explicit = 1;
+    KcPlan pl8;
+    int pr8 = kc_plan_meta(path, &kq8, &pl8);
+    check(!strcmp(pl.kv_k, "f16") && !strcmp(pl.kv_v, "f16") &&
+          pr8 == 0 && !strcmp(pl8.kv_k, "q8_0") && !strcmp(pl8.kv_v, "q8_0") &&
+          pl8.kv_bytes * 16 < pl.kv_bytes * 10,
+          "planner defaults dense qwen3 KV to f16 and honors explicit q8");
 
-    // GPU attention kernels are not wired for compact q/no gate yet; the
-    // upload constructor must reject it cleanly instead of miscomputing.
+    // gate_type 2 (compact Q, no output gate) is wired through the GPU
+    // attention kernels; when a driver is present upload must succeed.
     if (gpu_init() == 0) {
         QwGpu *g = qw_gpu_new(&m, 64);
-        check(g == NULL, "GPU upload rejects dense qwen3 (CPU-only)");
-        if (g) qw_gpu_free(g);
+        check(g != NULL, "GPU upload accepts dense qwen3 compact Q");
+        if (g) {
+            check_gpu_forward(&m, g);
+            qw_gpu_free(g);
+        }
     }
 
     check_no_gate(&m);

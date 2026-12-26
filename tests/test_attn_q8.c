@@ -143,11 +143,11 @@ static void run_pipeline(const Bufs *b, int kk, int vv, int T,
         int rc;
         if (kk == 0)
             rc = gpu_ops_attn_prep(b->dq, b->dk, b->dv, dkc, dvc, b->dqw, b->dkw,
-                                   b->d_rope, b->dpos, HD, NROT, H, KVH, EPS);
+                                   b->d_rope, b->dpos, HD, NROT, H, KVH, EPS, 0);
         else {
             rc = gpu_ops_attn_prep_q8(b->dq, b->dk, b->dv, dkc, dks, dvc, dvs,
                                       b->dqw, b->dkw, b->d_rope, b->dpos, HD, NROT,
-                                      H, KVH, vv, kk, EPS);
+                                      H, KVH, vv, kk, EPS, 0);
         }
         if (rc) { printf("prep: %s\n", gpu_last_error()); exit(1); }
     }
@@ -239,7 +239,7 @@ static int run_mrope_q8(const Bufs *b) {
     int rc = gpu_ops_attn_prep_q8_mrope(b->dq, b->dk, b->dv, dkc, dks, dvc, dvs,
                                         b->dqw, b->dkw, b->d_rope, b->dpos,
                                         dmpos, sec[0], sec[1], sec[2],
-                                        HD, NROT, H, KVH, 1, 1, EPS);
+                                        HD, NROT, H, KVH, 1, 1, EPS, 0);
     if (rc) { printf("mrope q8 prep: %s\n", gpu_last_error()); return 1; }
     gpu_stream_sync();
     float *qgot = malloc((size_t)H * HD * 2 * 4);
@@ -312,7 +312,7 @@ static int run_tile_rows(const Bufs *b) {
         putf(b->dpos, (float *)&tpos, 1);
         int rc = gpu_ops_attn_prep_q8(b->dq, b->dk, b->dv, dkc, dks, dvc, dvs,
                                       b->dqw, b->dkw, b->d_rope, b->dpos, HD, NROT,
-                                      H, KVH, 1, 1, EPS);
+                                      H, KVH, 1, 1, EPS, 0);
         if (rc) { printf("tile-rows prep: %s\n", gpu_last_error()); return 1; }
         if (t >= POS0) {
             gpu_stream_sync();
@@ -323,8 +323,9 @@ static int run_tile_rows(const Bufs *b) {
     float *oref = malloc((size_t)NQ * outrow * 4);
     float *otil = malloc((size_t)NQ * outrow * 4);
     int fails = 0;
-    for (int gi = 0; gi < 2; gi++) {
-        int gate = gi ? QW_GATE_SWISH : QW_GATE_SIGMOID;
+    for (int gi = 0; gi < 3; gi++) {
+        int gate = gi == 0 ? QW_GATE_SIGMOID :
+                   gi == 1 ? QW_GATE_SWISH : QW_GATE_NONE;
         int rc = gpu_ops_attn_decode_q8_b(dqr, dkc, dks, dvc, dvs, dref, dsc,
                                           POS0, HD, KVH, H / KVH, H, SMAXB, 1, 1,
                                           1.0f / sqrtf((float)HD), gate, NQ,

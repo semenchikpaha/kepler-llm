@@ -38,11 +38,9 @@ static int compare(const float *a, const float *b, int n, double *cos_out) {
 // a 1e-7 change in the f32 K/V can cross an int8 rounding boundary, so the
 // two prefill call layouts (one long call vs two shorter ones) no longer agree
 // to the 1e-6 needed by the f16 threshold. The snapshot restore itself (A/B)
-// must still be exact for every format.
-static int kv_bits(void) {
-    const char *k = getenv("KLLM_KV_K"), *v = getenv("KLLM_KV_V");
-    int kk = k ? atoi(k) : 1, vv = v ? atoi(v) : 1;  // gpu_model defaults
-    if (kk == 0) vv = 0; else if (vv == 0) vv = 1;
+// must still be exact for every format. Read the formats the model actually
+// allocated: dense Qwen3 defaults to f16 while hybrid Qwen3.5 uses q8.
+static int kv_bits(int kk, int vv) {
     return (kk > 1 || vv > 1) ? 2 : (kk || vv) ? 1 : 0;
 }
 
@@ -58,7 +56,7 @@ static void *restore_fresh_thread(void *arg) {
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
-    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (!kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     const char *ce = getenv("KLLM_TEST_CTX");
     int ctx = ce ? atoi(ce) : 1024;
@@ -97,9 +95,9 @@ int main(int argc, char **argv) {
     }
 
     const int cpu = !rt_gpu_active(rt);
-    int kvb = cpu ? 0 : kv_bits();
-    const char *ke = getenv("KLLM_KV_K"), *ve = getenv("KLLM_KV_V");
-    int kki = ke ? atoi(ke) : 1, vvi = ve ? atoi(ve) : 1;
+    int kki = 0, vvi = 0;
+    if (!cpu) rt_kv_formats(rt, &kki, &vvi);
+    int kvb = cpu ? 0 : kv_bits(kki, vvi);
     printf("  plan=%s kv=%s\n", cpu ? "cpu" : "gpu",
                        cpu ? "f32" : (kki == 3 && vvi == 3) ? "q6"
                        : kvb == 0 ? "f16" : kvb == 1 ? "q8" : "q4");

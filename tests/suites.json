@@ -94,6 +94,7 @@
     {"bin": "tests/test_tok_gemma4"},
     {"bin": "tests/test_attn"},
     {"bin": "tests/test_attn_q8"},
+    {"bin": "tests/test_attn_q8_dense"},
     {"bin": "tests/test_gpu_paged_forward", "args": ["{model}"]},
     {"bin": "tests/test_paged_guards", "args": ["{model}"]},
     {"bin": "tests/test_paged_batch", "args": ["{model}"]},

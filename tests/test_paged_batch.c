@@ -82,7 +82,7 @@ static void batch_prep_kernel_test(void) {
                                             d_kt, d_vt, d_qw, d_kw, d_rope, d_pos, dzero, 0, 0, 0,
                                             HD, NROT, H, KVH, BPB, B, maxb,
                                             kv_pool_block_bytes(kp), kv_pool_block_bytes(vp), (unsigned long long)rowq8,
-                                            (unsigned long long)H * 2 * HD * 4, (unsigned long long)KVT * 4, (unsigned long long)KVT * 4, EPS);
+                                            (unsigned long long)H * 2 * HD * 4, (unsigned long long)KVT * 4, (unsigned long long)KVT * 4, EPS, 0);
     int sr = gpu_stream_sync();
     printf("     batch prep rc=%d sync=%d err=%s\n", rc, sr, gpu_last_error());
     check(rc == 0 && sr == 0, "B=3 paged q8 prep launch succeeds");
@@ -586,7 +586,7 @@ static void live_fork_tests(const char *model) {
 
 int main(int argc, char **argv) {
     const char *model = argc > 1 ? argv[1] : getenv("KLLM_MODEL");
-    int have_model = model && *model && kl_file_readable(model) == 0;
+    int have_model = model && *model && kl_file_readable(model);
     if (gpu_init()) {
         printf("test_paged_batch: SKIP (no GPU: %s)\n", gpu_last_error());
         return 0;

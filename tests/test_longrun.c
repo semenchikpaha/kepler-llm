@@ -47,20 +47,9 @@ int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
     int N = argc > 2 ? atoi(argv[2]) : 240;
     if (N < 2 || N > MAXN) N = 240;
-    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (!kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     double floor_cos = 0.999;
-    // The opt-in f16 cache is the tighter reference, but there the incremental
-    // and batched GEMV variants round differently (same class as
-    // test_prefill_b), which lands around 0.99. q8 is the default and has to
-    // stay near-exact.
-    {
-        const char *k = getenv("KLLM_KV_K"), *v = getenv("KLLM_KV_V");
-        int kk = k ? atoi(k) : 1, vv = v ? atoi(v) : 1;
-        if (kk == 0 || vv == 0) floor_cos = 0.98;
-    }
-    const char *fe = getenv("KLLM_LONGRUN_MIN");
-    if (fe) floor_cos = atof(fe);
     int every = 60;
     const char *ee = getenv("KLLM_LONGRUN_EVERY");
     if (ee) { int v = atoi(ee); if (v >= 1 && v <= N) every = v; }
@@ -68,6 +57,16 @@ int main(int argc, char **argv) {
     Runtime *rt = rt_new(path, 2048);
     if (!rt) { fprintf(stderr, "rt_new failed\n"); return 1; }
     if (!rt_gpu_active(rt)) { printf("  SKIP (CPU backend; drift gate needs the GPU path)\n"); rt_free(rt); return 0; }
+    // The f16 cache is the tighter reference, but there the incremental and
+    // batched GEMV variants round differently (same class as test_prefill_b),
+    // which lands around 0.99. q8 (the hybrid default) has to stay near-exact;
+    // dense Qwen3 defaults to f16.
+    {
+        int kk = 0, vv = 0;
+        if (rt_kv_formats(rt, &kk, &vv) && (kk == 0 || vv == 0)) floor_cos = 0.98;
+    }
+    const char *fe = getenv("KLLM_LONGRUN_MIN");
+    if (fe) floor_cos = atof(fe);
     const int V = rt_n_vocab(rt);
     float *logits = malloc((size_t)V * 4);
     float *saved  = malloc((size_t)V * 4 * (size_t)(N / every + 2));
