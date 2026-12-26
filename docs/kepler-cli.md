@@ -425,14 +425,14 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `run_command`, `check_command`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
-| `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
+| `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `change_log`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Промпт режимов `agent`/`plan` короткий и на английском: инструменты
   перечисляются компактными строками `name(param,opt?:type): описание`
   вместо повторения JSON-схем в каждом запросе (полные схемы остаются в
   `ChatTool` для Gemma и OpenAI-совместимого API/облачного шлюза); блок
-  всех 44 инструментов агента занимает ~1.1k токенов и помещается в ctx
+  всех 47 инструментов агента занимает ~1.2k токенов и помещается в ctx
   4k вместе с историей и ответом. В начало каждого не-raw пользовательского
   хода подставляется `[Local time: HH:MM, Weekday, YYYY-MM-DD. ...]`, чтобы
   модель отвечала на вопросы о времени/дате без вызова инструментов.
@@ -490,7 +490,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
   перекладываются в Qwen XML; KV-снимков нет, `/resume` переигрывает
   историю из журнала.
-- `write_file`/`write_doc`/`write_report`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
+- `write_file`/`write_doc`/`write_report`/`edit_file`/`undo_edit`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
   а также `read_page`, `browser_action`, `memory_save`/`memory_forget`,
   `schedule_add`/`schedule_cancel`, `queue_add`/`queue_cancel` (`open`,
   `volume`, `player`, `brightness`, `notify`, `kill_process`, `window`,
@@ -501,8 +501,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `fetch_url`, `web_search`, `memory_recall`, `memory_extract`, `session_search`,
   `session_read`, `schedule_list`, `queue_list`,
   `active_window`, `list_windows`, `system_info`, `list_processes`,
-  `calculate` и `check_command` (только разрешённые read-only проверки) читают и
-  разрешены без вопроса, как и `screenshot`. Ресурс политики для
+  `calculate`, `check_command` (только разрешённые read-only проверки) и
+  `change_log` читают и разрешены без вопроса, как и `screenshot`. Ресурс политики для
   `fetch_url` — URL, для
   `web_search` — канонизированный запрос, для `read_page` — `tab:<N>`,
   для `browser_action` — `tab:<N>:<action>`, для
@@ -705,6 +705,34 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   атомарную запись, что у `write_doc`. Сценарий: `web_search`/`fetch_url` →
   `write_report` (выжимка/отчёт/слайды с источниками), таблица — `write_doc`
   с `.xlsx`.
+- `edit_file` (с подтверждением; ресурс политики — путь) правит существующий
+  текстовый файл двумя способами: точной заменой `old`→`new` (одно вхождение;
+  при нескольких — ошибка с числом совпадений, `replace_all=true` заменяет
+  все) или стандартным unified diff в `patch` (один файл, несколько `@@`
+  хунков, проверяет совпадение контекста/удаляемых строк, понимает
+  `\ No newline at end of file`, сохраняет `LF`/`CRLF`). Файл до 1 МиБ;
+  бинарные (NUL), картинки, симлинки и не-regular файлы отвергаются;
+  запись атомарная (temp+fsync+rename) с сохранением POSIX-прав. Перед
+  записью прежнее содержимое сохраняется как снимок undo, а в
+  `$KEPLER_EDIT_DIR/changes.jsonl` (по умолчанию
+  `$XDG_STATE_HOME/kepler/edit` или `~/.local/state/kepler/edit`, каталог
+  `0700`, файлы `0600`) добавляется запись с id, путём, размерами и
+  64-битным хешем FNV-1a до/после; при ошибке журнала запись откатывается.
+- `undo_edit` (с подтверждением; ресурс политики — путь или `*`) откатывает
+  последнюю undoable-правку (или по `id`, или последнюю для `path`),
+  проверяя, что текущий файл всё ещё совпадает с после-состоянием правки;
+  если файл менялся — конкретная ошибка, `force=true` восстанавливает
+  снимок принудительно. Цепочка последовательных undo работает, повторный
+  undo уже отменённой правки сообщает об этом. Восстановление атомарное и
+  тоже дописывает запись `undo` в журнал.
+- `change_log` (без подтверждения, доступен в `plan`; ресурс — путь или `*`)
+  показывает последние записи журнала изменений (`edit_file`, `undo_edit`,
+  `write_file`, `write_doc`, `write_report`) с фильтром `path` и `limit`
+  (по умолчанию 20, максимум 200). `audit=true` добавляет журнал действий
+  `$KEPLER_EDIT_DIR/audit.jsonl`: подтверждаемые и командные инструменты
+  (`write_file`, `edit_file`, `undo_edit`, `run_command`, `check_command`,
+  управление рабочим столом, память, напоминания, очередь, браузер, MCP)
+  пишут туда время, имя, сводку, ресурс и `ok`/`fail` после выполнения.
 - `check_command` (без подтверждения, доступен в `plan`) запускает одну
   команду проверки без shell: строка делится на argv по пробелам, кавычки
   группируют слова, операторы `; | & < > ( ) $(...)` отвергаются. В
@@ -866,8 +894,9 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `<scope>/<key>` (или `scope:<scope>`/`*` при `all=true`), для
   `memory_recall` — к запросу, иначе `scope:<scope>`/`*`, для
   `memory_extract` — к нормализованному тексту,
-  для `write_file`/`write_doc`/`write_report`/`read_file` — к пути,
-  для `run_command` — к командной строке. Побеждает последнее правило.
+  для `write_file`/`write_doc`/`write_report`/`edit_file`/`read_file`/`change_log` —
+  к пути, для `undo_edit` — к пути или `*` (последняя правка), для
+  `run_command` — к командной строке. Побеждает последнее правило.
   `deny` не обходится `--auto`/`--allow-tools`.
 - Показ вызова — компактная карточка; неполный `<tool_call>` выводится с
   предупреждением, а не теряется. `--max-steps N` ограничивает раунды

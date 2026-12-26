@@ -365,14 +365,15 @@ kepler chat model.gguf --ctx auto
 `Shift+Tab`:
 
 - `chat` — ordinary dialogue without tools;
-- `agent` — local tools: files and search (`read_file`, `write_file`,
-  `find_files`, `search_text`, `run_command`), web and browser (`web_search`,
-  `fetch_url`, `read_page`), memory, sessions, reminders and the queue, office
-  documents (`write_doc`, `write_report`), the Linux and Windows (Win32:
-  windows, clipboard, input, audio, notifications, brightness, screenshots,
-  media status) desktop, and vision (`view_image`, `screenshot`);
-- `plan` — read-only: files, search, web, memory, sessions, reminders and safe
-  checks, without writes or commands.
+- `agent` — local tools: files, edits and search (`read_file`, `write_file`,
+  `edit_file`, `undo_edit`, `change_log`, `find_files`, `search_text`,
+  `run_command`), web and browser (`web_search`, `fetch_url`, `read_page`),
+  memory, sessions, reminders and the queue, office documents (`write_doc`,
+  `write_report`), the Linux and Windows (Win32: windows, clipboard, input,
+  audio, notifications, brightness, screenshots, media status) desktop, and
+  vision (`view_image`, `screenshot`);
+- `plan` — read-only: files, search, web, memory, sessions, reminders, change
+  and action logs, and safe checks, without writes or commands.
 
 Writes, commands and desktop actions ask for confirmation; `--allow-tools`
 removes prompts for scripts, `--auto` confirms only `ask` (never `deny`).
@@ -579,7 +580,7 @@ same machine).
   without a pad token.
   In `agent` mode `view_image`, `screenshot` (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
-  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `system_info`, `list_processes`, `kill_process`,
+  `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `change_log`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)
   are available under the permission policy.
 - Interactive chat with `chat`/`agent`/`plan` modes, local tools, MCP

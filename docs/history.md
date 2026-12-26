@@ -1,3 +1,34 @@
+## 2026-12-26 — edit_file, undo_edit и журналы изменений/действий
+
+- `edit_file` (с подтверждением, ресурс политики — путь) правит существующий
+  текстовый файл: точная замена `old`→`new` (одно вхождение; при нескольких
+  ошибка с числом совпадений, `replace_all=true` заменяет все) или unified
+  diff в `patch` (несколько `@@`-хунков, проверка контекста/удаляемых строк,
+  `\ No newline at end of file`, сохранение `LF`/`CRLF`). Атомарная запись
+  temp+fsync+rename сохраняет POSIX-права; бинарные файлы, картинки,
+  симлинки и не-regular пути отвергаются, лимит 1 МиБ.
+- `undo_edit` (с подтверждением; ресурс — путь или `*`) восстанавливает
+  снимок до-состояния по `id`, `path` или последнюю правку, сверяя текущий
+  файл с после-хешем (при расхождении ошибка, `force=true` восстанавливает
+  принудительно). Цепочка undo работает; при сбое записи журнала правка
+  откатывается.
+- Журналы в `$KEPLER_EDIT_DIR` (по умолчанию `$XDG_STATE_HOME/kepler/edit`
+  или `~/.local/state/kepler/edit`, каталог `0700`, файлы `0600`):
+  `changes.jsonl` пишет `edit_file`/`undo_edit` и успешные
+  `write_file`/`write_doc`/`write_report`; `audit.jsonl` получает
+  подтверждаемые/командные инструменты и MCP (`ok`/`fail`, сводка, ресурс).
+- Новый read-only `change_log` (доступен в `plan`) показывает последние
+  изменения с фильтрами `path`/`limit`, а `audit=true` добавляет журнал
+  действий. Счётчики инструментов: 47 в `agent`, 22 в `plan`; `debug agents`
+  и документация обновлены.
+- `tool_guard` сбрасывает кэш после успешных `write_file`/`write_doc`/
+  `write_report`/`edit_file`/`undo_edit`; `kl_platform` получил
+  `kl_file_mode`. Тесты: `tests/test_agent_tools.c` (замена, patch, CRLF,
+  no-newline, права, undo/force/цепочка, отказы, журналы и аудит),
+  `tests/test_tool_guard.c` (инвалидация), `test_chat`/`test_chatd` (число
+  инструментов), `make test-fast`, строгий `-Werror -fsyntax-only`,
+  `git diff --check`.
+
 ## 2026-12-26 — Плотный Qwen3 на GPU и гибридном разрезе (experimental)
 
 - Убраны CPU-only ограничения плотного `qwen3` (`QW_GATE_NONE`, компактный
