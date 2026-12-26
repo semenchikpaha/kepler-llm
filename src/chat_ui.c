@@ -179,7 +179,9 @@ int cui_start(ChatUI *u, const char *version, const char *model,
     }
 
     u->on = 1;
-    u->ot = cui_ot_new();
+    // OpenTUI is opt-in when there is no input parser to translate keys:
+    // the legacy renderer always works with the caller's own input loop.
+    u->ot = u->no_ot_input ? NULL : cui_ot_new();
     static const char enter[] = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
     kl_stdout_write(enter, sizeof enter - 1);
     cui_render(u);

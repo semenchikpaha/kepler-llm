@@ -94,7 +94,7 @@ VISIONFIND_OBJ := src/vision_find.o
 LIB_OBJ := $(SRC_MODEL:.c=.pic.o) $(SRC_CORE:.c=.pic.o) src/kepler.pic.o
 LIB_SO  := lib/libkepler.so
 LIB_A   := lib/libkepler.a
-LIB_VERSION := 0.6.0
+LIB_VERSION := 0.6.1
 KEPLER_PC   := lib/pkgconfig/kepler.pc
 
 FMTS    := q4 q4k q5k q6k q8
@@ -584,9 +584,9 @@ build/tests/memory_backend_nosym.so: tests/memory_backend_nosym.c Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -fPIC -shared -o $@ $<
 
-build/tests/%.o: tests/%.c $(wildcard include/*.h tools/*.h) Makefile
+build/tests/%.o: tests/%.c $(wildcard include/*.h tools/*.h src/*.h) Makefile
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -Itools -Dmain=kl_test_$*_main -c -o $@ $<
+	$(CC) $(CFLAGS) -Itools -Isrc -Dmain=kl_test_$*_main -c -o $@ $<
 
 # test_voice_loop includes the loop implementation directly.
 build/tests/test_voice_loop.o: tools/chat_voice_loop.c

@@ -30,6 +30,8 @@ typedef struct {
 
 struct ChatUI {
     int on;
+    int headless_render;     // tests: wrap the transcript, paint no escape codes
+    int no_ot_input;         // keys come from the caller's parser: legacy paint
     int w, h;
     CuiOt *ot;               // optional OpenTUI backend, NULL when disabled
 
@@ -123,5 +125,10 @@ void cui_render(ChatUI *u);
 void cui_render_locked(ChatUI *u);
 size_t cui_byte_at_col(const char *s, int col);
 size_t cui_byte_after_col(const char *s, int col);
+
+// Wrap the stored transcript into the visible plain-text rows without
+// painting (tests, headless selection). Returns the visible row count.
+int cui_wrap_headless(ChatUI *u);
+const char *cui_visible_row(const ChatUI *u, int row);
 
 #endif

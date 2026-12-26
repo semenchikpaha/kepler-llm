@@ -397,14 +397,29 @@ static void wrap_md_line(const char *p, size_t len, int tw, VLines *vl,
     }
 }
 
-static int fence_line(const char *p, size_t n, size_t *ticks) {
+// A fence line starts with at least three backticks after leading
+// whitespace. An opening fence may carry an info string (the language); a
+// closing fence must be only backticks (plus trailing spaces). An inline
+// "```code```" line has a second backtick run and never opens a block.
+static int fence_line(const char *p, size_t n, size_t *ticks,
+                      const char **info, size_t *info_n) {
     size_t i = 0;
     while (i < n && (p[i] == ' ' || p[i] == '\t')) i++;
     size_t start = i;
     while (i < n && p[i] == '`') i++;
     if (i - start < 3) return 0;
-    *ticks = i;
+    size_t rest = i;
+    while (rest < n && (p[rest] == ' ' || p[rest] == '\t')) rest++;
+    *ticks = i - start;
+    if (info) *info = p + rest;
+    if (info_n) *info_n = n - rest;
     return 1;
+}
+
+static int info_has_tick(const char *info, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (info[i] == '`') return 1;
+    return 0;
 }
 
 // Render the common Markdown constructs without interpreting or modifying the
@@ -415,29 +430,33 @@ static void wrap_block(const Block *b, int width, VLines *vl) {
     const char *p = b->s;
     const char *end = b->s + b->len;
     int first = 1, in_code = 0;
+    size_t open_ticks = 0;
 
     while (p < end) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
-        size_t ticks = 0;
-        int is_fence = fence_line(p, ll, &ticks);
-        if (b->st == CUI_ASSIST && is_fence) {
-            if (!in_code) {
-                size_t lang = ticks;
-                while (lang < ll && p[lang] == ' ') lang++;
-                const char *label = lang < ll ? p + lang : "code";
-                size_t label_n = lang < ll ? ll - lang : 4;
+        size_t ticks = 0, info_n = 0;
+        const char *info = NULL;
+        int is_fence = fence_line(p, ll, &ticks, &info, &info_n);
+        int opens = is_fence && !in_code && !info_has_tick(info, info_n);
+        int closes = is_fence && in_code && !info_n && ticks >= open_ticks;
+        if (b->st == CUI_ASSIST && (opens || closes)) {
+            if (opens) {
+                const char *label = info_n ? info : "code";
+                size_t label_n = info_n ? info_n : 4;
                 int before = vl->n;
                 vl_push(vl, label, label_n, b->st, first);
                 if (vl->n > before) vl->v[vl->n - 1].md_kind = 4;
                 first = 0;
                 in_code = 1;
+                open_ticks = ticks;
             } else {
                 int before = vl->n;
                 vl_push(vl, "", 0, b->st, first);
                 if (vl->n > before) vl->v[vl->n - 1].md_kind = 5;
                 first = 0;
                 in_code = 0;
+                open_ticks = 0;
             }
         } else if (b->st == CUI_ASSIST && in_code) {
             wrap_md_line(p, ll, tw - 2, vl, b->st, &first, 1, 1);
@@ -801,23 +820,21 @@ static int line_prefix(const VLine *l, char *out, size_t cap) {
     return cols;
 }
 
-static int markdown_delimiter(const char *s, size_t n, size_t i,
-                              const char **marker, size_t *marker_n) {
-    if (i + 1 < n && s[i] == '*' && s[i + 1] == '*') {
-        *marker = "**";
-        *marker_n = 2;
-        return 1;
-    }
-    if (s[i] == '`') {
-        *marker = "`";
-        *marker_n = 1;
-        return 1;
-    }
-    return 0;
-}
-
+// Find a closing delimiter after `start`: for ** it is the next "**"; for a
+// backtick run it must be a run of exactly the same length (CommonMark), so
+// ``a`b`` keeps its inner backtick literal.
 static int markdown_has_close(const char *s, size_t n, size_t start,
                               const char *marker, size_t marker_n) {
+    if (marker[0] == '`') {
+        for (size_t i = start; i < n; ) {
+            if (s[i] != '`') { i++; continue; }
+            size_t run = 0;
+            while (i + run < n && s[i + run] == '`') run++;
+            if (run == marker_n) return 1;
+            i += run;
+        }
+        return 0;
+    }
     for (size_t i = start; i + marker_n <= n; i++) {
         if (s[i] == '\\') { i++; continue; }
         if (!memcmp(s + i, marker, marker_n)) return 1;
@@ -828,24 +845,48 @@ static int markdown_has_close(const char *s, size_t n, size_t start,
 static void draw_inline_markdown(Out *o, const char *s, size_t n, int width,
                                  const char *base) {
     size_t i = 0;
-    int cols = 0, bold = 0, code = 0;
+    int cols = 0, bold = 0;
+    size_t code_run = 0;
     while (i < n && cols < width) {
-        const char *marker = NULL;
-        size_t marker_n = 0;
-        if (markdown_delimiter(s, n, i, &marker, &marker_n) &&
-            markdown_has_close(s, n, i + marker_n, marker, marker_n)) {
-            if (marker_n == 2) bold = !bold;
-            else code = !code;
-            o_puts(o, C_DIM);
-            o_add(o, s + i, marker_n);
-            o_puts(o, C_RESET);
-            if (code) o_puts(o, C_BG2 C_ACCENT);
-            else {
-                o_puts(o, base);
-                if (bold) o_puts(o, C_BOLD);
+        int is_star = i + 1 < n && s[i] == '*' && s[i + 1] == '*';
+        int is_tick = s[i] == '`';
+        // Code spans are literal: only a backtick run of the exact opening
+        // length closes one, and markers inside never open bold.
+        if (code_run) {
+            if (is_tick) {
+                size_t run = 0;
+                while (i + run < n && s[i + run] == '`') run++;
+                if (run == code_run) {
+                    code_run = 0;
+                    o_puts(o, C_RESET);
+                    o_puts(o, base);
+                    if (bold) o_puts(o, C_BOLD);
+                    i += run;
+                    continue;
+                }
             }
-            i += marker_n;
+        } else if (is_star && bold) {
+            bold = 0;
+            o_puts(o, C_RESET);
+            o_puts(o, base);
+            i += 2;
             continue;
+        } else if (is_star && markdown_has_close(s, n, i + 2, "**", 2)) {
+            bold = 1;
+            o_puts(o, C_RESET);
+            o_puts(o, base);
+            o_puts(o, C_BOLD);
+            i += 2;
+            continue;
+        } else if (is_tick) {
+            size_t run = 0;
+            while (i + run < n && s[i + run] == '`') run++;
+            if (markdown_has_close(s, n, i + run, "`", run)) {
+                code_run = run;
+                o_puts(o, C_BG2 C_ACCENT);
+                i += run;
+                continue;
+            }
         }
         unsigned cp;
         size_t adv = u8_next(s + i, n - i, &cp);
@@ -859,6 +900,59 @@ static void draw_inline_markdown(Out *o, const char *s, size_t n, int width,
     o_puts(o, C_RESET);
 }
 
+// Drop the inline Markdown delimiters that draw_inline_markdown hides, so the
+// plain text rows (selection, copy, headless tests) match the screen. An
+// unterminated or escaped delimiter stays literal, exactly as on screen.
+static size_t strip_inline_md(const char *s, size_t n, char *out, size_t cap,
+                              int *cols_out, int width) {
+    size_t i = 0, o = 0;
+    int cols = 0, bold = 0;
+    size_t code_run = 0;
+    while (i < n && cols < width && o + 8 < cap) {
+        int is_star = i + 1 < n && s[i] == '*' && s[i + 1] == '*';
+        int is_tick = s[i] == '`';
+        if (code_run) {
+            if (is_tick) {
+                size_t run = 0;
+                while (i + run < n && s[i + run] == '`') run++;
+                if (run == code_run) {
+                    code_run = 0;
+                    i += run;
+                    continue;
+                }
+            }
+        } else if (is_star && bold) {
+            bold = 0;
+            i += 2;
+            continue;
+        } else if (is_star && markdown_has_close(s, n, i + 2, "**", 2)) {
+            bold = 1;
+            i += 2;
+            continue;
+        } else if (is_tick) {
+            size_t run = 0;
+            while (i + run < n && s[i + run] == '`') run++;
+            if (markdown_has_close(s, n, i + run, "`", run)) {
+                code_run = run;
+                i += run;
+                continue;
+            }
+        }
+        unsigned cp;
+        size_t adv = u8_next(s + i, n - i, &cp);
+        if (!adv) break;
+        int w = cp_width(cp);
+        if (cols + w > width) break;
+        if (o + adv + 1 >= cap) break;
+        memcpy(out + o, s + i, adv);
+        o += adv;
+        cols += w;
+        i += adv;
+    }
+    if (cols_out) *cols_out = cols;
+    return o;
+}
+
 static char *vline_plain(const VLine *l, int width) {
     char *out = malloc(4096);
     if (!out) return NULL;
@@ -866,17 +960,25 @@ static char *vline_plain(const VLine *l, int width) {
     int cols = line_prefix(l, out, 4096);
     n = strlen(out);
     size_t i = 0;
-    while (i < l->n && cols < width && n + 8 < 4096) {
-        unsigned cp;
-        size_t adv = u8_next(l->s + i, l->n - i, &cp);
-        if (!adv) break;
-        int w = cp_width(cp);
-        if (cols + w > width) break;
-        if (n + adv + 1 >= 4096) break;
-        memcpy(out + n, l->s + i, adv);
-        n += adv;
-        cols += w;
-        i += adv;
+    if (l->st == CUI_ASSIST && (l->md_kind == 0 || l->md_kind == 2 ||
+                                l->md_kind == 3)) {
+        char *buf = out + n;
+        size_t cap = 4096 - n;
+        size_t o = strip_inline_md(l->s, l->n, buf, cap, &cols, width);
+        n += o;
+    } else {
+        while (i < l->n && cols < width && n + 8 < 4096) {
+            unsigned cp;
+            size_t adv = u8_next(l->s + i, l->n - i, &cp);
+            if (!adv) break;
+            int w = cp_width(cp);
+            if (cols + w > width) break;
+            if (n + adv + 1 >= 4096) break;
+            memcpy(out + n, l->s + i, adv);
+            n += adv;
+            cols += w;
+            i += adv;
+        }
     }
     out[n] = 0;
     return out;
@@ -1078,33 +1180,11 @@ static void draw_sidebar(Out *o, const ChatUI *u, int full_w, int main_w,
     }
 }
 
-void cui_render_locked(ChatUI *u) {
-    if (!u->on || u->quiet || u->suspended) return;
-    get_size(u);
-
-    int full_w = u->w, h = u->h;
-    int resized = u->prev_w && (u->prev_w != full_w || u->prev_h != h);
-    u->prev_w = full_w;
-    u->prev_h = h;
-    int side_w = 0;
-    if (full_w >= 96 && h >= 18) {
-        side_w = full_w / 4;
-        if (side_w < 28) side_w = 28;
-        if (side_w > 38) side_w = 38;
-        if (full_w - side_w - 1 < 60) side_w = 0;
-    }
-    int w = full_w - (side_w ? side_w + 1 : 0);
-    int view_top = 2;
-    int input_rows = h >= 16 ? 3 : 1;
-    int view_h = h - input_rows - 5;
-    if (view_h < 1) view_h = 1;
-    u->view_top = view_top;
-    u->view_h = view_h;
-
-    // Flatten the transcript and clamp the scroll offset. The last column of
-    // the transcript viewport is the scrollbar, so text wraps one column
-    // narrower.
-    int vw = w > 24 ? w - 1 : w;
+// Wrap the stored transcript for the current viewport and refresh the plain
+// text rows used by selection. Returns the flat visual lines (the caller frees
+// them) and sets *start_out to the first visible row.
+static VLines wrap_transcript_locked(ChatUI *u, int vw, int view_h, int h,
+                                     int *start_out) {
     VLines vl = {0};
     for (int i = 0; i < u->nblk; i++) {
         if (i > 0 && block_gap(u->blk[i - 1].st, u->blk[i].st))
@@ -1134,6 +1214,7 @@ void cui_render_locked(ChatUI *u) {
     if (u->scroll > max_scroll) u->scroll = max_scroll;
     int start = vl.n - view_h - u->scroll;
     if (start < 0) start = 0;
+    *start_out = start;
 
     cui_vis_text_free(u);
     u->view_w = vw;
@@ -1156,8 +1237,94 @@ void cui_render_locked(ChatUI *u) {
     for (int i = 0; i < view_h; i++) {
         int idx = start + i;
         if (u->row_blk && idx >= 0 && idx < vl.n)
-            u->row_blk[view_top + i - 1] = vl.v[idx].blk;
+            u->row_blk[u->view_top + i - 1] = vl.v[idx].blk;
     }
+    return vl;
+}
+
+// Headless render for tests: wrap the whole transcript at a fixed width
+// without a terminal, so the plain rows expose every wrapped line.
+static void cui_wrap_headless_locked(ChatUI *u, int vw) {
+    VLines vl = {0};
+    for (int i = 0; i < u->nblk; i++) {
+        if (i > 0 && block_gap(u->blk[i - 1].st, u->blk[i].st))
+            vl_push(&vl, "", 0, CUI_NOTE, 0);
+        if (u->blk[i].st == CUI_USER || u->blk[i].st == CUI_ASSIST) {
+            const char *role = u->blk[i].st == CUI_USER
+                ? L(u, "You", "Вы") : L(u, "Kepler", "Kepler");
+            int before = vl.n;
+            vl_push(&vl, role, strlen(role), u->blk[i].st, 1);
+            if (vl.n > before) {
+                vl.v[vl.n - 1].md_kind = u->blk[i].st == CUI_USER ? 6 : 7;
+                vl.v[vl.n - 1].blk = i;
+            }
+        }
+        int before = vl.n;
+        if (u->blk[i].st == CUI_CARD)
+            wrap_card(u, &u->blk[i], i, vw, &vl);
+        else
+            wrap_block(&u->blk[i], vw, &vl);
+        for (int k = before; k < vl.n; k++)
+            if (vl.v[k].blk < 0) vl.v[k].blk = i;
+    }
+    u->total = vl.n;
+    cui_vis_text_free(u);
+    u->view_w = vw;
+    u->vis_text = calloc((size_t)vl.n, sizeof *u->vis_text);
+    if (u->vis_text) {
+        u->vis_n = vl.n;
+        for (int i = 0; i < vl.n; i++)
+            u->vis_text[i] = vline_plain(&vl.v[i], vw);
+    }
+    for (int i = 0; i < vl.n; i++) free(vl.v[i].own);
+    free(vl.v);
+}
+
+int cui_wrap_headless(ChatUI *u) {
+    if (!u) return 0;
+    kl_mutex_lock(u->mtx);
+    cui_wrap_headless_locked(u, 79);
+    int n = u->vis_n;
+    kl_mutex_unlock(u->mtx);
+    return n;
+}
+
+const char *cui_visible_row(const ChatUI *u, int row) {
+    if (!u || row < 0 || row >= u->vis_n || !u->vis_text || !u->vis_text[row])
+        return "";
+    return u->vis_text[row];
+}
+
+void cui_render_locked(ChatUI *u) {
+    if (!u->on || u->quiet || u->suspended) return;
+    if (u->headless_render) { cui_wrap_headless_locked(u, 79); return; }
+    get_size(u);
+
+    int full_w = u->w, h = u->h;
+    int resized = u->prev_w && (u->prev_w != full_w || u->prev_h != h);
+    u->prev_w = full_w;
+    u->prev_h = h;
+    int side_w = 0;
+    if (full_w >= 96 && h >= 18) {
+        side_w = full_w / 4;
+        if (side_w < 28) side_w = 28;
+        if (side_w > 38) side_w = 38;
+        if (full_w - side_w - 1 < 60) side_w = 0;
+    }
+    int w = full_w - (side_w ? side_w + 1 : 0);
+    int view_top = 2;
+    int input_rows = h >= 16 ? 3 : 1;
+    int view_h = h - input_rows - 5;
+    if (view_h < 1) view_h = 1;
+    u->view_top = view_top;
+    u->view_h = view_h;
+
+    // Flatten the transcript and clamp the scroll offset. The last column of
+    // the transcript viewport is the scrollbar, so text wraps one column
+    // narrower.
+    int vw = w > 24 ? w - 1 : w;
+    int start = 0;
+    VLines vl = wrap_transcript_locked(u, vw, view_h, h, &start);
 
     Out o = {0};
     if (resized) o_puts(&o, "\x1b[2J\x1b[H");

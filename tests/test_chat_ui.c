@@ -6,9 +6,36 @@
 // and checks the counters. No model, no TTY: cui_start is never called, so
 // render_locked is a no-op.
 #include "chat_ui.h"
+#include "chat_ui_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Render the assistant markdown headlessly and join the visible rows.
+static char *render_text(const char *md) {
+    ChatUI *u = cui_new();
+    if (!u) return NULL;
+    u->on = 1;
+    u->headless_render = 1;
+    u->lang_ru = 0;
+    cui_append(u, CUI_ASSIST, md, strlen(md));
+    int n = cui_wrap_headless(u);
+    size_t cap = 1;
+    for (int i = 0; i < n; i++) cap += strlen(cui_visible_row(u, i)) + 1;
+    char *out = calloc(1, cap);
+    if (out) {
+        for (int i = 0; i < n; i++) {
+            if (i) strcat(out, "\n");
+            strcat(out, cui_visible_row(u, i));
+        }
+    }
+    cui_free(u);
+    return out;
+}
+
+static int text_has(const char *text, const char *needle) {
+    return text && strstr(text, needle) != NULL;
+}
 
 static int failures = 0;
 
@@ -113,6 +140,33 @@ int main(void) {
     check(stxt == NULL && slen == 0, "selection: headless has no transcript text");
     free(stxt);
     cui_select_clear(u);
+
+    // Markdown: inline markers are hidden like heading/bullet signs, code
+    // spans match equal backtick runs, and only a real fence line toggles a
+    // code block (an inline ```code``` line does not swallow the rest).
+    {
+        char *md = render_text("## T\n\n**b** and `c` and ``a`b`` and ```x``` end\n"
+                               "- i\n\n```c\nint **x** = 0;\n```\n\nafter");
+        check(text_has(md, "◆ T"), "md: heading glyph without #");
+        check(text_has(md, "b and c and a`b and x end"),
+              "md: inline markers hidden, backtick runs matched");
+        // A code span keeps its inner backtick (``a`b`` -> a`b); emphasis
+        // markers and every other backtick must be gone. Code block bodies
+        // stay literal, so only the emphasized sample is checked for "**".
+        check(!text_has(md, "**b**") && !text_has(md, "`c`") &&
+              !text_has(md, "``a`b``") && !text_has(md, "```x```") &&
+              !text_has(md, "```c"),
+              "md: no literal emphasis/backtick delimiters on screen");
+        check(text_has(md, "a`b") && !text_has(md, "`c`"),
+              "md: only the inner backtick of a double-ticked span remains");
+        check(text_has(md, "• i"), "md: bullet glyph without dash");
+        check(text_has(md, "┌─ c") && text_has(md, "└─"),
+              "md: fenced code block has open/close borders");
+        check(text_has(md, "int **x** = 0;"),
+              "md: code block body stays literal");
+        check(text_has(md, "after"), "md: inline fences do not swallow later text");
+        free(md);
+    }
 
     cui_free(u);
     printf("%d failure(s)\n", failures);
