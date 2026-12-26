@@ -785,6 +785,7 @@ mingw-check:
 	for f in $(MINGW_SRCS); do \
 	  $(MINGW_CC) -fsyntax-only -Iinclude -Itools -Isrc -Itests \
 	    -include include/kl_win_paths.h -DKL_WIN_NO_MAIN_RENAME \
+	    -D_WIN32_WINNT=0x0A00 \
 	    -DKEPLER_VERSION='"$(LIB_VERSION)"' -D__USE_MINGW_ANSI_STDIO=1 \
 	    -Wall -Wextra -Wno-unused-parameter -Wno-format-truncation \
 	    -Werror "$$f" || fail=1; \
@@ -798,6 +799,7 @@ MINGW_DIR       := build/mingw
 MINGW_CFLAGS    := -O2 -g -msse4.1 -Iinclude -Itools -Isrc -Wall -Wextra \
                    -Wno-unused-parameter -Wno-format-truncation -Werror \
                    -include include/kl_win_paths.h \
+                   -D_WIN32_WINNT=0x0A00 \
                    -D__USE_MINGW_ANSI_STDIO=1 \
                    -DKEPLER_VERSION='"$(LIB_VERSION)"'
 MINGW_LDLIBS    := -lws2_32 -lshell32 -lgdi32 -lpsapi -luserenv -ladvapi32 \

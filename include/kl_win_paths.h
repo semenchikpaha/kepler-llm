@@ -9,6 +9,16 @@
 #define KLLM_KL_WIN_PATHS_H
 
 #if defined(_WIN32)
+// Force-included before every Windows header (MinGW and MSVC alike): ask the
+// SDK headers for the Windows 10 surface (WSAPoll, SRW locks, condition
+// variables, STARTUPINFOEXW, InetPtonA, ...). Without it an older MinGW-w64
+// header set hides dates past its default and the build fails.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WINVER
+#define WINVER 0x0A00
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #if defined(_MSC_VER)
