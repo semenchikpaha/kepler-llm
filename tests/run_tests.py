@@ -123,6 +123,8 @@ def _run_process(cmd, env, timeout):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
         rc = proc.returncode

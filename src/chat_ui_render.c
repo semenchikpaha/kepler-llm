@@ -1308,7 +1308,10 @@ void cui_render_locked(ChatUI *u) {
         o_printf(&o, "\x1b[%d;%dH\x1b[?25h", u->cur_row, col);
     }
 
-    kl_stdout_write(o.p ? o.p : "", o.n);
+    if (o.n) {
+        int handled = u->ot && cui_ot_present(u->ot, o.p ? o.p : "", o.n, full_w, h);
+        if (!handled) kl_stdout_write(o.p ? o.p : "", o.n);
+    }
     free(o.p);
     for (int i = 0; i < vl.n; i++) free(vl.v[i].own);
     free(vl.v);

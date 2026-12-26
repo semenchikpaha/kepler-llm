@@ -4,6 +4,7 @@
 #define KLLM_CHAT_UI_INTERNAL_H
 
 #include "chat_ui.h"
+#include "chat_ui_opentui.h"
 #include "kl_platform.h"
 #include <stdarg.h>
 #include <stddef.h>
@@ -30,6 +31,7 @@ typedef struct {
 struct ChatUI {
     int on;
     int w, h;
+    CuiOt *ot;               // optional OpenTUI backend, NULL when disabled
 
     char version[32];
     char update[64];

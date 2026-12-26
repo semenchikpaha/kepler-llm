@@ -4,6 +4,7 @@
 #include "agent_tools.h"
 #include <ctype.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,6 +139,80 @@ static int resource_match(const char *pattern, const char *resource) {
             return 1;
     }
     return 0;
+}
+
+// ---- per-call approval fingerprints ---------------------------------------
+
+static uint64_t approval_fnv(uint64_t h, const void *p, size_t n) {
+    const unsigned char *b = p;
+    for (size_t i = 0; i < n; i++) {
+        h ^= b[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+void tool_approval_digest(const char *tool, const char *args,
+                          char out[TOOL_APPROVAL_DIGEST]) {
+    if (!out) return;
+    if (!tool) tool = "";
+    if (!args) args = "";
+    // Two independent FNV-1a lanes give a 128-bit fingerprint. This is an
+    // approval key, not a cryptographic signature; exact arguments still have
+    // to match the parked call.
+    uint64_t a = UINT64_C(1469598103934665603);
+    uint64_t b = UINT64_C(1099511628211);
+    a = approval_fnv(a, "kepler-tool-call\0", 18);
+    b = approval_fnv(b, "approval-v1\0", 12);
+    size_t tn = strlen(tool), an = strlen(args);
+    unsigned char sep = 0x1f;
+    a = approval_fnv(a, &tn, sizeof tn);
+    a = approval_fnv(a, tool, tn);
+    a = approval_fnv(a, &sep, 1);
+    a = approval_fnv(a, args, an);
+    b = approval_fnv(b, &an, sizeof an);
+    b = approval_fnv(b, args, an);
+    b = approval_fnv(b, &sep, 1);
+    b = approval_fnv(b, tool, tn);
+    snprintf(out, TOOL_APPROVAL_DIGEST, "%016llx%016llx",
+             (unsigned long long)a, (unsigned long long)b);
+}
+
+static int approval_has(const char *base, int n, const char *digest) {
+    if (!digest || !*digest) return 0;
+    for (int i = 0; i < n; i++)
+        if (!strcmp(base + (size_t)i * TOOL_APPROVAL_DIGEST, digest)) return 1;
+    return 0;
+}
+
+static int approval_add(char *base, int *n, const char *digest) {
+    if (!digest || !*digest || !n) return 0;
+    if (approval_has(base, *n, digest)) return 1;
+    if (*n >= TOOL_APPROVAL_MAX) return 0;
+    snprintf(base + (size_t)*n * TOOL_APPROVAL_DIGEST, TOOL_APPROVAL_DIGEST,
+             "%s", digest);
+    (*n)++;
+    return 1;
+}
+
+int tool_approval_allowed(const ToolApprovalLog *l, const char *digest) {
+    if (!l) return 0;
+    return approval_has(&l->allow[0][0], l->nallow, digest);
+}
+
+int tool_approval_denied(const ToolApprovalLog *l, const char *digest) {
+    if (!l) return 0;
+    return approval_has(&l->deny[0][0], l->ndeny, digest);
+}
+
+int tool_approval_allow(ToolApprovalLog *l, const char *digest) {
+    if (!l) return 0;
+    return approval_add(&l->allow[0][0], &l->nallow, digest);
+}
+
+int tool_approval_deny(ToolApprovalLog *l, const char *digest) {
+    if (!l) return 0;
+    return approval_add(&l->deny[0][0], &l->ndeny, digest);
 }
 
 ToolPolicyEffect tool_policy_decide(const ToolPolicy *p, const char *tool,

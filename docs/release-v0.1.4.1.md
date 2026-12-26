@@ -7,8 +7,8 @@ GPU/CPU kernels are unchanged from v0.1.4.
 
 ## Full-screen interface
 
-`kepler chat` now uses the alternate screen and one frame renderer, similar
-to OpenCode:
+`kepler chat` now uses the alternate screen and one frame renderer, in the
+style of modern terminal agents:
 
 - a start screen with the block `kepler` wordmark, the model, backend and
   context size;

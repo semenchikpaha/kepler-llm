@@ -260,18 +260,137 @@ int mouse_drag_event(void) {
     return 0;
 }
 
+static int ot_input_active(void) {
+    return ui_on() && g_cui && cui_input_ot_on(g_cui);
+}
+
+// Pull more terminal bytes into g_in. When the OpenTUI backend is active the
+// raw bytes go through ot_session_input_feed() first and the translated legacy
+// sequences are appended; otherwise stdin is read directly. Unread bytes in
+// g_in are compacted to the front, so callers with a partial sequence keep it.
+// Returns 1 when bytes are queued, 0 on timeout, -1 on error, -2 when
+// interrupted and INPUT_EOF when stdin closed.
+#define INPUT_EOF (-3)
+static int input_fill(int wait_ms) {
+    if (g_in_i > 0) {
+        if (g_in_i < g_in_n)
+            memmove(g_in, g_in + g_in_i, g_in_n - g_in_i);
+        g_in_n -= g_in_i;
+        g_in_i = 0;
+    }
+    if (g_in_n >= sizeof g_in) return 1;
+
+    if (ot_input_active()) {
+        uint64_t start = (uint64_t)kl_platform_mono_ns();
+        int fell_back = 0;
+        for (;;) {
+            uint64_t now = (uint64_t)kl_platform_mono_ns();
+            uint64_t deadline = 0;
+            if (!cui_input_ot_feed(g_cui, NULL, 0, now, &deadline)) {
+                fell_back = 1;
+                break;
+            }
+            size_t got = cui_input_ot_take(g_cui, g_in + g_in_n,
+                                           sizeof g_in - g_in_n);
+            if (got > 0) {
+                g_in_n += got;
+                return 1;
+            }
+            if (deadline && now >= deadline) continue;  // flush due timeout
+            int poll_ms;
+            if (wait_ms == 0) {
+                poll_ms = 0;
+            } else {
+                if (wait_ms > 0) {
+                    uint64_t elapsed = (now > start ? now - start : 0) / 1000000ULL;
+                    if (elapsed >= (uint64_t)wait_ms) return 0;
+                    uint64_t rem = (uint64_t)wait_ms - elapsed;
+                    poll_ms = rem > 1000000ULL ? 1000000 : (int)rem;
+                } else {
+                    poll_ms = -1;
+                }
+                if (deadline) {
+                    // now < deadline here: wake up in time to resolve it.
+                    uint64_t dms = (deadline - now + 999999ULL) / 1000000ULL;
+                    if (poll_ms < 0 || dms < (uint64_t)poll_ms)
+                        poll_ms = (int)dms;
+                    if (poll_ms < 1) poll_ms = 1;
+                }
+            }
+            int pr = kl_stdin_poll(poll_ms);
+            if (pr == 0) {
+                if (wait_ms == 0) return 0;
+                if (wait_ms > 0) {
+                    uint64_t now2 = (uint64_t)kl_platform_mono_ns();
+                    if ((now2 > start ? now2 - start : 0) / 1000000ULL >=
+                        (uint64_t)wait_ms)
+                        return 0;
+                }
+                continue;
+            }
+            if (pr == -2) return -2;
+            if (pr < 0) return -1;
+            unsigned char raw[2048];
+            size_t room = sizeof g_in - g_in_n;
+            size_t want = room < sizeof raw ? room : sizeof raw;
+            if (want == 0) return 1;
+            int intr = 0;
+            long n = kl_stdin_read(raw, want, &intr);
+            if (n < 0) return intr ? -2 : -1;
+            if (n == 0) return INPUT_EOF;
+            uint64_t t = (uint64_t)kl_platform_mono_ns();
+            if (!cui_input_ot_feed(g_cui, raw, (size_t)n, t, &deadline)) {
+                // Backend failed after the bytes were read: keep them raw.
+                memcpy(g_in + g_in_n, raw, (size_t)n);
+                g_in_n += (size_t)n;
+                return 1;
+            }
+            got = cui_input_ot_take(g_cui, g_in + g_in_n,
+                                    sizeof g_in - g_in_n);
+            if (got > 0) {
+                g_in_n += got;
+                return 1;
+            }
+            if (wait_ms == 0) return 0;
+            if (wait_ms > 0) {
+                uint64_t now2 = (uint64_t)kl_platform_mono_ns();
+                if ((now2 > start ? now2 - start : 0) / 1000000ULL >=
+                    (uint64_t)wait_ms)
+                    return 0;
+            }
+        }
+        if (!fell_back) return 0;
+    }
+
+    // Legacy stdin path (also used after an OpenTUI input failure).
+    int pr = kl_stdin_poll(wait_ms < 0 ? -1 : wait_ms);
+    if (pr <= 0) return pr;
+    int intr = 0;
+    size_t room = sizeof g_in - g_in_n;
+    size_t want = room < 4096 ? room : 4096;
+    if (!want) return 1;
+    long n = kl_stdin_read(g_in + g_in_n, want, &intr);
+    if (n > 0) { g_in_n += (size_t)n; return 1; }
+    if (n == 0) return INPUT_EOF;
+    return intr ? -2 : -1;
+}
+
 // True when the ESC just read is a bare keypress: no bytes are buffered after
 // it and no follow-up arrives within ms. CSI/Alt keys must stay together for
 // LineEdit's own sequence handling.
 static int esc_is_lone(int ms) {
     if (g_in_i < g_in_n) return 0;
+    // OpenTUI only emits a lone ESC after its own follow-up timeout, so an ESC
+    // at the end of the translated stream is already known to be Escape.
+    if (ot_input_active()) return 1;
     return kl_stdin_poll(ms) == 0;
 }
 
 // Short follow-up read for escape sequences; a lone Esc must not block.
 int key_timeout(unsigned char *c, int ms) {
     if (g_in_i < g_in_n) { *c = g_in[g_in_i++]; return 1; }
-    int pr = kl_stdin_poll(ms);
+    int pr = input_fill(ms);
+    if (pr == INPUT_EOF) return 0;
     if (pr <= 0) return pr;
     return read_key(c);
 }
@@ -282,21 +401,15 @@ static int refill_keys(void) {
         if (g_in_i < g_in_n) return 1;
         // Wait with a timeout so background tabs keep running and their
         // markers stay fresh while the prompt is idle.
-        if (g_tui_idle) {
-            int pr = kl_stdin_poll(200);
-            if (pr == 0) { g_tui_idle(); continue; }
-            if (pr == -2) {
-                if (g_intr) return -2;
-                if (g_winch) { g_winch = 0; if (g_cui) cui_resized(g_cui); }
-                continue;
-            }
-            if (pr < 0) return -1;
+        int pr = input_fill(g_tui_idle ? 200 : -1);
+        if (pr == 1) return 1;
+        if (pr == 0) {
+            if (!g_tui_idle) return 0;
+            g_tui_idle();
+            continue;
         }
-        int intr = 0;
-        long n = kl_stdin_read(g_in, sizeof g_in, &intr);
-        if (n > 0) { g_in_i = 0; g_in_n = (size_t)n; return 1; }
-        if (n == 0) return 0;
-        if (intr) {
+        if (pr == INPUT_EOF) return 0;
+        if (pr == -2) {
             if (g_intr) return -2;
             if (g_winch) { g_winch = 0; if (g_cui) cui_resized(g_cui); }
             continue;
@@ -351,10 +464,7 @@ int read_key(unsigned char *c) {
                 }
                 break;
             }
-            if (kl_stdin_poll(10) <= 0) break;
-            long n = kl_stdin_read(g_in + g_in_n, sizeof g_in - g_in_n, NULL);
-            if (n <= 0) break;
-            g_in_n += (size_t)n;
+            if (input_fill(10) != 1) break;
         }
     }
     if (g_in[g_in_i] == 0x1b && g_in_i + 2 < g_in_n &&
@@ -378,14 +488,10 @@ int read_key(unsigned char *c) {
         }
         if (ok && j >= g_in_n) {
             // A report split across reads: keep the prefix and read the rest.
-            size_t have = g_in_n - g_in_i;
-            memmove(g_in, g_in + g_in_i, have);
-            g_in_i = 0;
-            g_in_n = have;
-            int intr = 0;
-            long n = kl_stdin_read(g_in + g_in_n, sizeof g_in - g_in_n, &intr);
-            if (n > 0) { g_in_n += (size_t)n; return read_key(c); }
-            if (n < 0 && intr && !g_intr) return read_key(c);
+            // input_fill() compacts unread bytes to the front and appends.
+            int r = input_fill(-1);
+            if (r == 1) return read_key(c);
+            if (r == -2 && !g_intr) return read_key(c);
         }
     }
     if (g_in[g_in_i] == 0x10) { g_in_i++; return KEY_CTRL_P; }
@@ -418,6 +524,7 @@ static void line_set(LineEdit *e, const char *s) {
 
 static const CuiCmd g_cmds[] = {
     { "/help",     "show every command", NULL, "все команды" },
+    { "/keys",     "show every key binding", NULL, "все привязки клавиш" },
     { "/settings", "open the settings panel", NULL, "панель настроек" },
     { "/status",   "session, worker and engine status", NULL, "статус сессии, воркера и движка" },
     { "/stop",     "interrupt the current generation", NULL, "прервать генерацию" },
@@ -558,11 +665,7 @@ static int voice_stop_poll(void *ctx) {
     double now = now_ms();
     for (;;) {
         if (g_in_i >= g_in_n) {
-            if (kl_stdin_poll(0) <= 0) break;
-            g_in_i = g_in_n = 0;
-            long n = kl_stdin_read(g_in, sizeof g_in, NULL);
-            if (n <= 0) break;
-            g_in_n = (size_t)n;
+            if (input_fill(0) <= 0) break;
         }
         if (g_in[g_in_i] != 0x07) break;
         g_in_i++;
@@ -600,10 +703,209 @@ static void input_drop_line(LineEdit *e, int *pal, int *dict_parts) {
     }
 }
 
+// ---- prompt keymap --------------------------------------------------------
+// One registry decides which action a key means in the current focus: the
+// input line, the command palette or the shell/commands panel. Key handlers in
+// read_message_tty() dispatch on these actions instead of checking raw bytes.
+// A leader chord (Ctrl+X, then a key) and the per-layer scopes live in the
+// reusable src/chat_keymap.c registry.
+enum {
+    ACT_NONE = 0,
+    ACT_PANEL_TOGGLE,
+    ACT_PALETTE_TOGGLE,
+    ACT_MODE_CYCLE,
+    ACT_PAGE_UP,
+    ACT_PAGE_DOWN,
+    ACT_CANCEL,
+    ACT_MOUSE_TOGGLE,
+    ACT_DICTATE,
+    ACT_SPEAK,
+    ACT_PALETTE_UP,
+    ACT_PALETTE_DOWN,
+    ACT_PALETTE_REFRESH,
+    ACT_PALETTE_ENTER,
+    ACT_PALETTE_COMPLETE,
+    ACT_PALETTE_CLOSE,
+    ACT_PANEL_TAB,
+    ACT_PANEL_BACKTAB,
+    ACT_PANEL_ENTER,
+    ACT_PANEL_UP,
+    ACT_PANEL_DOWN,
+    ACT_PANEL_CLOSE,
+    ACT_INTERRUPT
+};
+
+static Keymap *g_prompt_keymap;
+
+static Keymap *prompt_keymap(void) {
+    if (g_prompt_keymap) return g_prompt_keymap;
+    Keymap *km = km_new();
+    if (!km) return NULL;
+    int app = km_add_layer(km, "app", KM_SCOPE_GLOBAL, 0);
+    int input = km_add_layer(km, "input", KM_SCOPE_INPUT, 10);
+    int lead = km_add_layer(km, "leader", KM_SCOPE_ANY, 20);
+    int pal = km_add_layer(km, "palette", KM_SCOPE_PALETTE, 50);
+    int panel = km_add_layer(km, "panel", KM_SCOPE_PANEL, 60);
+    km_set_timeout(km, 1000);
+    km_set_leader(km, km_make_key('x', KM_MOD_CTRL));
+
+    km_bind_named(km, app, ACT_PANEL_TOGGLE, "panel.toggle",
+                  km_make_key('b', KM_MOD_CTRL));
+    km_bind_named(km, app, ACT_PALETTE_TOGGLE, "palette.toggle",
+                  km_make_key('p', KM_MOD_CTRL));
+    km_bind_named(km, app, ACT_CANCEL, "prompt.cancel",
+                  km_make_key('c', KM_MOD_CTRL));
+    km_bind_named(km, app, ACT_PAGE_UP, "history.page-up",
+                  km_make_key(KM_K_PGUP, 0));
+    km_bind_named(km, app, ACT_PAGE_DOWN, "history.page-down",
+                  km_make_key(KM_K_PGDN, 0));
+
+    km_bind_named(km, input, ACT_MODE_CYCLE, "mode.cycle",
+                  km_make_key(KM_K_TAB, KM_MOD_SHIFT));
+    km_bind_named(km, input, ACT_INTERRUPT, "turn.interrupt",
+                  km_make_key(KM_K_ESC, 0));
+    km_bind_named(km, input, ACT_MOUSE_TOGGLE, "mouse.toggle",
+                  km_make_key('o', KM_MOD_CTRL));
+    km_bind_named(km, input, ACT_DICTATE, "voice.dictate",
+                  km_make_key('g', KM_MOD_CTRL));
+    km_bind_named(km, input, ACT_SPEAK, "voice.speak-last",
+                  km_make_key('t', KM_MOD_CTRL));
+
+    km_bind_leader_named(km, lead, ACT_PANEL_TOGGLE, "leader.panel",
+                         km_make_key('b', 0));
+    km_bind_leader_named(km, lead, ACT_PALETTE_TOGGLE, "leader.palette",
+                         km_make_key('p', 0));
+    km_bind_leader_named(km, lead, ACT_MODE_CYCLE, "leader.mode",
+                         km_make_key('m', 0));
+    km_bind_leader_named(km, lead, ACT_SPEAK, "leader.speak",
+                         km_make_key('t', 0));
+
+    km_bind_named(km, pal, ACT_PALETTE_UP, "palette.up",
+                  km_make_key(KM_K_UP, 0));
+    km_bind_named(km, pal, ACT_PALETTE_DOWN, "palette.down",
+                  km_make_key(KM_K_DOWN, 0));
+    km_bind_named(km, pal, ACT_PALETTE_REFRESH, "palette.left",
+                  km_make_key(KM_K_LEFT, 0));
+    km_bind_named(km, pal, ACT_PALETTE_REFRESH, "palette.right",
+                  km_make_key(KM_K_RIGHT, 0));
+    km_bind_named(km, pal, ACT_PALETTE_COMPLETE, "palette.complete",
+                  km_make_key(KM_K_TAB, 0));
+    km_bind_named(km, pal, ACT_PALETTE_ENTER, "palette.accept",
+                  km_make_key(KM_K_ENTER, 0));
+    km_bind_named(km, pal, ACT_PALETTE_CLOSE, "palette.close",
+                  km_make_key(KM_K_ESC, 0));
+
+    km_bind_named(km, panel, ACT_PANEL_TAB, "panel.next-tab",
+                  km_make_key(KM_K_TAB, 0));
+    km_bind_named(km, panel, ACT_PANEL_BACKTAB, "panel.prev-tab",
+                  km_make_key(KM_K_TAB, KM_MOD_SHIFT));
+    km_bind_named(km, panel, ACT_PANEL_ENTER, "panel.enter",
+                  km_make_key(KM_K_ENTER, 0));
+    km_bind_named(km, panel, ACT_PANEL_UP, "panel.up",
+                  km_make_key(KM_K_UP, 0));
+    km_bind_named(km, panel, ACT_PANEL_DOWN, "panel.down",
+                  km_make_key(KM_K_DOWN, 0));
+    km_bind_named(km, panel, ACT_PANEL_TAB, "panel.right",
+                  km_make_key(KM_K_RIGHT, 0));
+    km_bind_named(km, panel, ACT_PANEL_BACKTAB, "panel.left",
+                  km_make_key(KM_K_LEFT, 0));
+    km_bind_named(km, panel, ACT_PANEL_CLOSE, "panel.close",
+                  km_make_key(KM_K_ESC, 0));
+
+    g_prompt_keymap = km;
+    return km;
+}
+
+// Print the prompt keymap layers and their bindings (the /keys command).
+// The diagnostics come from the registry itself, so the listing cannot drift
+// from the handlers in read_message_tty().
+void keymap_command(void) {
+    Keymap *km = prompt_keymap();
+    if (!km) return;
+    size_t need = km_describe_buf(km, KM_SCOPE_ANY, NULL, 0);
+    char *buf = malloc(need + 1);
+    if (!buf) return;
+    km_describe_buf(km, KM_SCOPE_ANY, buf, need + 1);
+    chat_log("keymap layers (higher priority wins, leader ctrl+x):\n%s", buf);
+    free(buf);
+}
+
+// Raw read_key() codes returned by read_key_within() in place of a timeout.
+#define KEY_WAIT_TIMEOUT (-100)
+
+// read_key() with an optional wall-clock bound. A negative timeout keeps the
+// blocking behaviour; otherwise KEY_WAIT_TIMEOUT is returned once the deadline
+// passes. While a keymap sequence is pending, refill_keys() must not sleep
+// forever waiting for a key that may never come.
+static int read_key_within(unsigned char *c, int timeout_ms) {
+    if (timeout_ms < 0) return read_key(c);
+    uint64_t deadline = (uint64_t)kl_platform_mono_ms() + (uint64_t)timeout_ms;
+    for (;;) {
+        if (g_in_i < g_in_n) return read_key(c);
+        uint64_t now = (uint64_t)kl_platform_mono_ms();
+        if (now >= deadline) return KEY_WAIT_TIMEOUT;
+        uint64_t rem = deadline - now;
+        int pr = input_fill(rem > 1000000ULL ? 1000000 : (int)rem);
+        if (pr == 1) return read_key(c);
+        if (pr == 0) continue;
+        if (pr == INPUT_EOF) return 0;
+        if (pr == -2) {
+            if (g_intr) return -2;
+            if (g_winch) { g_winch = 0; if (g_cui) cui_resized(g_cui); }
+            continue;
+        }
+        return -1;
+    }
+}
+
+// Normalize one raw byte from LineEdit's perspective into a keymap key. The
+// original byte is still passed to le_feed() when no binding claims it, so
+// Enter vs Ctrl+J and all text input behave exactly as before.
+static KmKey raw_key(unsigned char ch) {
+    if (ch == 0x09) return km_make_key(KM_K_TAB, 0);
+    if (ch == 0x0d || ch == 0x0a) return km_make_key(KM_K_ENTER, 0);
+    if (ch == 0x1b) return km_make_key(KM_K_ESC, 0);
+    if (ch == 0x7f || ch == 0x08) return km_make_key(KM_K_BACKSPACE, 0);
+    if (ch >= 0x01 && ch <= 0x1a)
+        return km_make_key((uint32_t)('a' + ch - 1), KM_MOD_CTRL);
+    return km_make_key(ch, 0);
+}
+
+static KmKey csi_final_key(unsigned char final) {
+    switch (final) {
+    case 'A': return km_make_key(KM_K_UP, 0);
+    case 'B': return km_make_key(KM_K_DOWN, 0);
+    case 'C': return km_make_key(KM_K_RIGHT, 0);
+    case 'D': return km_make_key(KM_K_LEFT, 0);
+    case 'H': return km_make_key(KM_K_HOME, 0);
+    case 'F': return km_make_key(KM_K_END, 0);
+    default:  return km_make_key(KM_K_ESC, 0);
+    }
+}
+
+// While a palette or panel has focus, a lone ESC and an arrow key both start
+// with 0x1b. Peek at the follow-up bytes just long enough to tell them apart;
+// LineEdit never needs these sequences in this state.
+static KmKey read_escape_key(void) {
+    unsigned char b = 0;
+    if (key_timeout(&b, 25) != 1) return km_make_key(KM_K_ESC, 0);
+    if (b == 'O') {
+        if (key_timeout(&b, 25) == 1) return csi_final_key(b);
+        return km_make_key(KM_K_ESC, 0);
+    }
+    if (b != '[') return km_make_key(KM_K_ESC, 0);
+    for (;;) {
+        if (key_timeout(&b, 25) != 1) return km_make_key(KM_K_ESC, 0);
+        if (b >= 0x40 && b <= 0x7e) return csi_final_key(b);
+    }
+}
+
 char *read_message_tty(Chat *c, const char *prompt) {
     (void)prompt;
     LineEdit e;
     le_init(&e);
+    Keymap *km = prompt_keymap();
+    if (!km) { le_free(&e); return NULL; }
     int pal = 0, psel = 0;
     int dict_parts = 0;      // Ctrl+G insertions in the current input line
     double last_ctrl_g = -1e9;
@@ -611,217 +913,253 @@ char *read_message_tty(Chat *c, const char *prompt) {
         cui_set_input(g_cui, "", 0, 0);
         cui_clear_palette(g_cui);
     }
+    km_reset(km);
     for (;;) {
-        unsigned char ch;
-        int r = read_key(&ch);
+        int in_pal = pal != 0;
+        int in_panel = ui_on() && cui_panel_on(g_cui);
+        uint32_t scopes = KM_SCOPE_INPUT;
+        if (in_pal) scopes |= KM_SCOPE_PALETTE;
+        if (in_panel) scopes |= KM_SCOPE_PANEL;
+        km_set_scope(km, scopes);
 
-        if (r == KEY_MOUSE) {
-            if (g_mouse_b & 64) {
-                cui_hit(g_cui, g_mouse_x, g_mouse_y, g_mouse_b,
-                        g_mouse_release, NULL);
-                history_after_scroll(c, (g_mouse_b & 3) == 0 ? -1 : 1);
-                continue;
+        int act = 0, have_act = 0;
+        unsigned char ch = 0;
+
+        // Resolve an expired pending sequence before waiting for another key.
+        if (km_pending(km)) {
+            uint64_t now = (uint64_t)kl_platform_mono_ms();
+            if (now >= km_pending_deadline(km) &&
+                km_tick(km, now, &act) == KM_RESULT_BOUND)
+                have_act = 1;
+        }
+        if (!have_act) {
+            int wait = -1;
+            if (km_pending(km)) {
+                uint64_t now = (uint64_t)kl_platform_mono_ms();
+                uint64_t deadline = km_pending_deadline(km);
+                uint64_t rem = now < deadline ? deadline - now : 1;
+                wait = rem > 1000000ULL ? 1000000 : (int)rem;
             }
-            if (mouse_drag_event()) continue;
-            int item = -1;
-            CuiHit hit = cui_hit(g_cui, g_mouse_x, g_mouse_y, g_mouse_b,
-                                 g_mouse_release, &item);
-            if ((g_mouse_b & 3) == 0 && ui_on() &&
-                (hit == CUI_HIT_VIEW || hit == CUI_HIT_CARD)) {
-                g_mouse_drag = 1;
-                g_mouse_drag_x = g_mouse_x;
-                g_mouse_drag_y = g_mouse_y;
-                g_mouse_drag_hit = hit;
-                g_mouse_drag_item = item;
-                cui_select_begin(g_cui, g_mouse_x, g_mouse_y);
-                continue;
-            }
-            if (hit == CUI_HIT_SETTINGS) {
-                if (ui_on()) cui_select_clear(g_cui);
-                open_settings(c);
-                if (c->async) chat_hands_free_sync(c);
-            } else if (hit == CUI_HIT_UPDATE) {
-                update_command(c, 0, 1);
-            } else if (hit == CUI_HIT_CARD) {
-                if (item >= 0) cui_toggle_card(g_cui, item);
-            } else if (hit == CUI_HIT_JUMP) {
-                cui_jump_latest(g_cui);
-            } else if (hit == CUI_HIT_SHELL) {
-                if (ui_on()) cui_select_clear(g_cui);
-                cui_panel_toggle(g_cui, -1);
-            } else if (hit == CUI_HIT_PANEL_TAB) {
-                cui_panel_tab(g_cui, item);
-            } else if (hit == CUI_HIT_PANEL_ROW) {
-                if (item >= 0) cui_toggle_card(g_cui, item);
-                cui_panel_toggle(g_cui, 0);
-                cui_jump_latest(g_cui);
-            } else if (hit == CUI_HIT_PALETTE) {
-                char *cmd = NULL;
-                psel = item;
-                int a = pal_exec(&e, psel, &cmd);
-                if (a == 1) {
-                    if (ui_on()) cui_clear_palette(g_cui);
-                    le_free(&e);
-                    return cmd;
+            int r = read_key_within(&ch, wait);
+            if (r == KEY_WAIT_TIMEOUT) {
+                if (km_tick(km, (uint64_t)kl_platform_mono_ms(), &act) ==
+                    KM_RESULT_BOUND)
+                    have_act = 1;
+                else
+                    continue;
+            } else if (r == KEY_MOUSE) {
+                if (g_mouse_b & 64) {
+                    cui_hit(g_cui, g_mouse_x, g_mouse_y, g_mouse_b,
+                            g_mouse_release, NULL);
+                    history_after_scroll(c, (g_mouse_b & 3) == 0 ? -1 : 1);
+                    continue;
                 }
+                if (mouse_drag_event()) continue;
+                int item = -1;
+                CuiHit hit = cui_hit(g_cui, g_mouse_x, g_mouse_y, g_mouse_b,
+                                     g_mouse_release, &item);
+                if ((g_mouse_b & 3) == 0 && ui_on() &&
+                    (hit == CUI_HIT_VIEW || hit == CUI_HIT_CARD)) {
+                    g_mouse_drag = 1;
+                    g_mouse_drag_x = g_mouse_x;
+                    g_mouse_drag_y = g_mouse_y;
+                    g_mouse_drag_hit = hit;
+                    g_mouse_drag_item = item;
+                    cui_select_begin(g_cui, g_mouse_x, g_mouse_y);
+                    continue;
+                }
+                if (hit == CUI_HIT_SETTINGS) {
+                    if (ui_on()) cui_select_clear(g_cui);
+                    open_settings(c);
+                    if (c->async) chat_hands_free_sync(c);
+                } else if (hit == CUI_HIT_UPDATE) {
+                    update_command(c, 0, 1);
+                } else if (hit == CUI_HIT_CARD) {
+                    if (item >= 0) cui_toggle_card(g_cui, item);
+                } else if (hit == CUI_HIT_JUMP) {
+                    cui_jump_latest(g_cui);
+                } else if (hit == CUI_HIT_SHELL) {
+                    if (ui_on()) cui_select_clear(g_cui);
+                    cui_panel_toggle(g_cui, -1);
+                } else if (hit == CUI_HIT_PANEL_TAB) {
+                    cui_panel_tab(g_cui, item);
+                } else if (hit == CUI_HIT_PANEL_ROW) {
+                    if (item >= 0) cui_toggle_card(g_cui, item);
+                    cui_panel_toggle(g_cui, 0);
+                    cui_jump_latest(g_cui);
+                } else if (hit == CUI_HIT_PALETTE) {
+                    char *cmd = NULL;
+                    psel = item;
+                    int a = pal_exec(&e, psel, &cmd);
+                    if (a == 1) {
+                        if (ui_on()) cui_clear_palette(g_cui);
+                        le_free(&e);
+                        return cmd;
+                    }
+                    pal = 0;
+                    if (ui_on()) cui_clear_palette(g_cui);
+                } else if (hit == CUI_HIT_INPUT) {
+                    size_t vc = item > 0 ? (size_t)item : 0;
+                    e.pos = pos_for_visual(e.buf ? e.buf : "", e.len, vc);
+                }
+                if (ui_on()) cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
+                continue;
+            } else if (r == 0 || (r < 0 && r != -2)) {
+                le_free(&e);
+                return NULL;
+            } else {
+                KmKey k = km_make_key(0, 0);
+                if (r == -2) {
+                    k = km_make_key('c', KM_MOD_CTRL);
+                } else if (r == KEY_SHIFT_TAB) {
+                    k = km_make_key(KM_K_TAB, KM_MOD_SHIFT);
+                } else if (r == KEY_CTRL_P) {
+                    k = km_make_key('p', KM_MOD_CTRL);
+                } else if (r == KEY_PGUP) {
+                    k = km_make_key(KM_K_PGUP, 0);
+                } else if (r == KEY_PGDN) {
+                    k = km_make_key(KM_K_PGDN, 0);
+                } else if (ch == 0x1b) {
+                    if (in_pal || in_panel) {
+                        k = read_escape_key();
+                    } else if (chat_async_busy(c) && esc_is_lone(35)) {
+                        k = km_make_key(KM_K_ESC, 0);
+                    } else {
+                        km_reset(km);     // ESC goes to LineEdit; drop a pending chord
+                        goto editor;      // CSI/Alt sequence for LineEdit
+                    }
+                } else {
+                    k = raw_key(ch);
+                }
+                int fr = km_feed(km, k, (uint64_t)kl_platform_mono_ms(), &act);
+                if (fr == KM_RESULT_PENDING) continue;
+                if (fr == KM_RESULT_BOUND) {
+                    have_act = 1;
+                } else if (r != 1) {
+                    continue;             // unbound special token: swallow
+                }
+                // An unbound raw byte falls through to the line editor.
+            }
+        }
+        if (have_act) {
+            switch (act) {
+            case ACT_PANEL_TOGGLE:
+                if (ui_on()) cui_panel_toggle(g_cui, -1);
+                continue;
+            case ACT_PALETTE_TOGGLE:
+                pal = !pal;
+                psel = 0;
+                if (pal) pal_refresh(&e, 1, &psel);
+                else if (ui_on()) cui_clear_palette(g_cui);
+                continue;
+            case ACT_MODE_CYCLE:
+                cycle_mode(c);
                 pal = 0;
                 if (ui_on()) cui_clear_palette(g_cui);
-            } else if (hit == CUI_HIT_INPUT) {
-                size_t vc = item > 0 ? (size_t)item : 0;
-                e.pos = pos_for_visual(e.buf ? e.buf : "", e.len, vc);
-            }
-            if (ui_on()) cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
-            continue;
-        }
-        if (r == 1 && ch == 0x02) {          // Ctrl+B: shell/commands panel
-            if (ui_on()) cui_panel_toggle(g_cui, -1);
-            continue;
-        }
-        if (ui_on() && cui_panel_on(g_cui) && r == 1) {
-            if (ch == '\t') { cui_panel_key(g_cui, CUI_PK_TAB); continue; }
-            if (ch == '\r' || ch == '\n') { cui_panel_key(g_cui, CUI_PK_ENTER); continue; }
-            if (ch == 0x1b) {
-                unsigned char k2 = 0, k3 = 0;
-                if (key_timeout(&k2, 25) == 1 && k2 == '[' &&
-                    key_timeout(&k3, 25) == 1) {
-                    if (k3 == 'A') { cui_panel_key(g_cui, CUI_PK_UP); continue; }
-                    if (k3 == 'B') { cui_panel_key(g_cui, CUI_PK_DOWN); continue; }
-                    if (k3 == 'C') { cui_panel_key(g_cui, CUI_PK_TAB); continue; }
-                    if (k3 == 'D') { cui_panel_key(g_cui, CUI_PK_BACKTAB); continue; }
+                continue;
+            case ACT_PAGE_UP:
+            case ACT_PAGE_DOWN: {
+                int dir = act == ACT_PAGE_UP ? -1 : 1;
+                if (ui_on()) {
+                    cui_page(g_cui, dir);
+                    history_after_scroll(c, dir);
                 }
-                cui_panel_key(g_cui, CUI_PK_ESC);
                 continue;
             }
-        }
-        if (ui_on() && cui_panel_on(g_cui) && r == KEY_SHIFT_TAB) {
-            cui_panel_key(g_cui, CUI_PK_BACKTAB);
-            continue;
-        }
-        if (r == KEY_SHIFT_TAB) {
-            cycle_mode(c);
-            pal = 0;
-            if (ui_on()) cui_clear_palette(g_cui);
-            continue;
-        }
-        if (r == KEY_CTRL_P) {
-            pal = !pal;
-            psel = 0;
-            if (pal) pal_refresh(&e, 1, &psel);
-            else if (ui_on()) cui_clear_palette(g_cui);
-            continue;
-        }
-        if (r == KEY_PGUP || r == KEY_PGDN) {
-            int dir = r == KEY_PGUP ? -1 : 1;
-            if (ui_on()) {
-                cui_page(g_cui, dir);
-                history_after_scroll(c, dir);
-            }
-            continue;
-        }
-        if (r == -2) {                       // Ctrl-C while editing: drop line
-            if (c->async && c->cfg.hands_free) {
-                // In hands-free Ctrl+C leaves voice mode (stops listening,
-                // speech and a running turn) and returns to the text prompt.
-                c->cfg.hands_free = 0;
-                chat_hands_free_stop(c);
-                if (chat_async_turn_busy(c)) chat_async_cancel(c);
-                chat_speak_stop();
+            case ACT_CANCEL:
+                if (c->async && c->cfg.hands_free) {
+                    // In hands-free Ctrl+C leaves voice mode (stops listening,
+                    // speech and a running turn) and returns to the text prompt.
+                    c->cfg.hands_free = 0;
+                    chat_hands_free_stop(c);
+                    if (chat_async_turn_busy(c)) chat_async_cancel(c);
+                    chat_speak_stop();
+                    g_intr = 0;
+                    chat_log("[hands-free: off]\n");
+                    input_drop_line(&e, &pal, &dict_parts);
+                    continue;
+                }
+                if (chat_async_busy(c)) {
+                    if (chat_async_turn_busy(c)) {
+                        chat_async_cancel(c);
+                        chat_log("[%s]\n", trc("stopping…", "останавливаю…"));
+                    } else {
+                        g_intr = 0;
+                        chat_log("[%s]\n", trc("model loading cannot be cancelled; /status for details",
+                                                 "загрузку модели нельзя отменить; /status — подробнее"));
+                    }
+                    continue;
+                }
                 g_intr = 0;
-                chat_log("[hands-free: off]\n");
                 input_drop_line(&e, &pal, &dict_parts);
                 continue;
-            }
-            if (chat_async_busy(c)) {
-                if (chat_async_turn_busy(c)) {
-                    chat_async_cancel(c);
-                    chat_log("[%s]\n", trc("stopping…", "останавливаю…"));
-                } else {
-                    g_intr = 0;
-                    chat_log("[%s]\n", trc("model loading cannot be cancelled; /status for details",
-                                             "загрузку модели нельзя отменить; /status — подробнее"));
+            case ACT_MOUSE_TOGGLE:
+                c->cfg.mouse = !c->cfg.mouse;
+                mouse_set(c->cfg.mouse);
+                continue;
+            case ACT_DICTATE: {
+                double t = now_ms();
+                if (t - last_ctrl_g < VOICE_KEY_QUIET_MIN) {
+                    last_ctrl_g = t;         // bounce after a stop: swallow
+                    continue;
+                }
+                last_ctrl_g = t;
+                // Hold-to-talk records until the key is released (inferred from
+                // the end of terminal auto-repeat), with a generous ceiling.
+                int max_ms = 60000;
+                if (ui_on())
+                    cui_set_hint(g_cui, trc("release Ctrl+G to stop",
+                                            "отпустите Ctrl+G — стоп"));
+                g_voice_last_key_ms = t;
+                g_voice_repeat_gap_ms = 0.0;
+                g_voice_have_repeat = 0;
+                void *vp = chat_voice_preview_begin(&e, ui_on() ? g_cui : NULL);
+                char *spoken = chat_voice_record_stream(max_ms, &c->cfg,
+                                                        voice_stop_poll, NULL,
+                                                        chat_voice_preview_show, vp);
+                chat_voice_preview_end(vp);
+                last_ctrl_g = now_ms();
+                int got_text = spoken != NULL;
+                if (spoken) {
+                    for (const char *p = spoken; *p; p++)
+                        le_feed(&e, (unsigned char)(*p == '\n' ? ' ' : *p));
+                    free(spoken);
+                    dict_parts++;
+                }
+                if (ui_on()) {
+                    cui_set_hint(g_cui, NULL);
+                    cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
+                }
+                if (got_text) {
+                    // Holding the line in agent/plan keeps a long request whole:
+                    // Enter is the only thing that sends it, and the status line
+                    // says how to add the next phrase.
+                    int hold = c->cfg.dict_hold;
+                    if (hold < 0) hold = c->mode != MODE_CHAT;
+                    if (hold)
+                        chat_log(trc("[dictation: part %d, Enter sends, Ctrl+G adds more]\n",
+                                     "[диктовка: часть %d, Enter — отправить, "
+                                     "Ctrl+G — ещё]\n"), dict_parts);
                 }
                 continue;
             }
-            g_intr = 0;
-            input_drop_line(&e, &pal, &dict_parts);
-            continue;
-        }
-        if (r <= 0) { le_free(&e); return NULL; }
-
-        if (ch == 0x0f) {                    // Ctrl+O: toggle mouse capture silently
-            c->cfg.mouse = !c->cfg.mouse;
-            mouse_set(c->cfg.mouse);
-            continue;
-        }
-
-        if (ch == 0x07) {                    // Ctrl+G: hold-to-talk
-            double t = now_ms();
-            if (t - last_ctrl_g < VOICE_KEY_QUIET_MIN) {
-                last_ctrl_g = t;             // bounce after a stop: swallow
+            case ACT_SPEAK:
+                speak_last(c);
                 continue;
-            }
-            last_ctrl_g = t;
-            // Hold-to-talk records until the key is released (inferred from
-            // the end of terminal auto-repeat), with a generous ceiling.
-            int max_ms = 60000;
-            if (ui_on())
-                cui_set_hint(g_cui, trc("release Ctrl+G to stop",
-                                        "отпустите Ctrl+G — стоп"));
-            g_voice_last_key_ms = t;
-            g_voice_repeat_gap_ms = 0.0;
-            g_voice_have_repeat = 0;
-            void *vp = chat_voice_preview_begin(&e, ui_on() ? g_cui : NULL);
-            char *spoken = chat_voice_record_stream(max_ms, &c->cfg,
-                                                    voice_stop_poll, NULL,
-                                                    chat_voice_preview_show, vp);
-            chat_voice_preview_end(vp);
-            last_ctrl_g = now_ms();
-            int got_text = spoken != NULL;
-            if (spoken) {
-                for (const char *p = spoken; *p; p++)
-                    le_feed(&e, (unsigned char)(*p == '\n' ? ' ' : *p));
-                free(spoken);
-                dict_parts++;
-            }
-            if (ui_on()) {
-                cui_set_hint(g_cui, NULL);
-                cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
-            }
-            if (got_text) {
-                // Holding the line in agent/plan keeps a long request whole:
-                // Enter is the only thing that sends it, and the status line
-                // says how to add the next phrase.
-                int hold = c->cfg.dict_hold;
-                if (hold < 0) hold = c->mode != MODE_CHAT;
-                if (hold)
-                    chat_log(trc("[dictation: part %d, Enter sends, Ctrl+G adds more]\n",
-                                 "[диктовка: часть %d, Enter — отправить, "
-                                 "Ctrl+G — ещё]\n"), dict_parts);
-            }
-            continue;
-        }
-
-        if (ch == 0x14) {                    // Ctrl+T: speak the last answer
-            speak_last(c);
-            continue;
-        }
-
-        // Arrows move the palette selection; Esc closes it.
-        if (pal && ch == 0x1b) {
-            unsigned char k2 = 0, k3 = 0;
-            if (key_timeout(&k2, 25) == 1 && k2 == '[' && key_timeout(&k3, 25) == 1) {
-                if (k3 == 'A' && psel > 0) psel--;
-                else if (k3 == 'B' && psel + 1 < g_pal_n) psel++;
+            case ACT_PALETTE_UP:
+            case ACT_PALETTE_DOWN:
+                if (act == ACT_PALETTE_UP && psel > 0) psel--;
+                else if (act == ACT_PALETTE_DOWN && psel + 1 < g_pal_n) psel++;
                 pal_refresh(&e, 1, &psel);
                 continue;
-            }
-            pal = 0;
-            if (ui_on()) cui_clear_palette(g_cui);
-            continue;
-        }
-
-        if (pal) {
-            if (ch == '\r' || ch == '\n') {
+            case ACT_PALETTE_REFRESH:
+                pal_refresh(&e, 1, &psel);
+                continue;
+            case ACT_PALETTE_CLOSE:
+                pal = 0;
+                if (ui_on()) cui_clear_palette(g_cui);
+                continue;
+            case ACT_PALETTE_ENTER: {
                 char *cmd = NULL;
                 int a = pal_exec(&e, psel, &cmd);
                 if (a == 1) {
@@ -834,11 +1172,11 @@ char *read_message_tty(Chat *c, const char *prompt) {
                     cui_clear_palette(g_cui);
                     cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
                 }
-                // a == 2 completed a command that needs an argument; a == 0
-                // is an unlisted command and Enter should submit it as typed.
                 if (a == 2) continue;
+                // a == 0: an unlisted command is submitted as typed.
+                goto editor;
             }
-            else if (ch == '\t') {
+            case ACT_PALETTE_COMPLETE:
                 if (psel >= 0 && psel < g_pal_n) line_set(&e, g_pal[psel].name);
                 pal = 0;
                 if (ui_on()) {
@@ -846,22 +1184,38 @@ char *read_message_tty(Chat *c, const char *prompt) {
                     cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
                 }
                 continue;
+            case ACT_PANEL_TAB:
+                cui_panel_key(g_cui, CUI_PK_TAB);
+                continue;
+            case ACT_PANEL_BACKTAB:
+                cui_panel_key(g_cui, CUI_PK_BACKTAB);
+                continue;
+            case ACT_PANEL_ENTER:
+                cui_panel_key(g_cui, CUI_PK_ENTER);
+                continue;
+            case ACT_PANEL_UP:
+                cui_panel_key(g_cui, CUI_PK_UP);
+                continue;
+            case ACT_PANEL_DOWN:
+                cui_panel_key(g_cui, CUI_PK_DOWN);
+                continue;
+            case ACT_PANEL_CLOSE:
+                cui_panel_key(g_cui, CUI_PK_ESC);
+                continue;
+            case ACT_INTERRUPT:
+                if (chat_async_turn_busy(c)) {
+                    chat_async_cancel(c);
+                    chat_log("[%s]\n", trc("stopping…", "останавливаю…"));
+                } else {
+                    chat_log("[%s]\n", trc("model loading cannot be cancelled; /status for details",
+                                             "загрузку модели нельзя отменить; /status — подробнее"));
+                }
+                continue;
+            default:
+                continue;
             }
         }
-
-        if (r == 1 && ch == 0x1b && chat_async_busy(c) && esc_is_lone(35)) {
-            // A lone Esc interrupts a background turn. CSI/Alt sequences are
-            // left untouched for the line editor below. Loading is not
-            // cancellable.
-            if (chat_async_turn_busy(c)) {
-                chat_async_cancel(c);
-                chat_log("[%s]\n", trc("stopping…", "останавливаю…"));
-            } else {
-                chat_log("[%s]\n", trc("model loading cannot be cancelled; /status for details",
-                                         "загрузку модели нельзя отменить; /status — подробнее"));
-            }
-            continue;
-        }
+editor:
         if (le_feed(&e, ch)) {
             if (e.submit) {
                 char *line = le_take_line(&e);
@@ -892,4 +1246,3 @@ char *read_message_tty(Chat *c, const char *prompt) {
         }
     }
 }
-

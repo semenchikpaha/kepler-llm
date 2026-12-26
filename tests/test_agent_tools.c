@@ -1046,6 +1046,32 @@ int main(void) {
           !agent_tool_needs_approval("web_search") &&
           !agent_tool_needs_approval("active_window") &&
           !agent_tool_needs_approval("screenshot"), "tools: approval policy");
+    check(agent_tool_needs_approval("mcp_totally_unknown") &&
+          agent_tool_is_read_only("read_file", "{\"path\":\"/tmp/x\"}") &&
+          agent_tool_is_read_only("screenshot", "{}") &&
+          agent_tool_is_read_only("calculate", "{}") &&
+          !agent_tool_is_read_only("read_page", "{}") &&
+          !agent_tool_is_read_only("clipboard_read", "{}") &&
+          !agent_tool_is_read_only("browser_action", "{}") &&
+          !agent_tool_is_read_only("write_file", "{}") &&
+          !agent_tool_is_read_only("mcp_totally_unknown", "{}"),
+          "tools: read-only classification and unknown tools ask");
+    check(agent_tool_is_read_only("run_command", "{\"command\":\"git status\"}") &&
+          agent_tool_is_read_only("run_command", "{\"command\":\"ls -la\"}") &&
+          !agent_tool_is_read_only("run_command", "{\"command\":\"rm -rf /tmp/x\"}") &&
+          !agent_tool_is_read_only("run_command",
+                                   "{\"command\":\"git status && rm -rf /tmp/x\"}") &&
+          !agent_tool_is_read_only("run_command", "{}"),
+          "tools: run_command is read-only only for allowlisted argv");
+    check(agent_tool_is_read_only("volume", "{\"action\":\"get\"}") &&
+          !agent_tool_is_read_only("volume", "{\"action\":\"set\",\"percent\":50}") &&
+          agent_tool_is_read_only("player", "{\"action\":\"status\"}") &&
+          !agent_tool_is_read_only("player", "{\"action\":\"pause\"}") &&
+          agent_tool_is_read_only("brightness", "{\"action\":\"get\"}") &&
+          !agent_tool_is_read_only("brightness", "{\"action\":\"set\"}") &&
+          agent_tool_is_read_only("window", "{\"action\":\"list\"}") &&
+          !agent_tool_is_read_only("window", "{\"action\":\"close\"}"),
+          "tools: mixed desktop getters are read-only per action");
 
     // calculate: pure arithmetic evaluator and its tool wrapper.
     {
@@ -1081,6 +1107,115 @@ int main(void) {
         char *cr = agent_tool_resource("calculate", "{\"expression\":\"2+2\"}");
         check(cr && !strcmp(cr, "2+2"), "calculate: resource");
         free(cr);
+
+        // Units: conversion, arithmetic with dimensions and refusals.
+        check(calc_eval("10 km to mi", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "6.21371192237 mi"),
+              "calculate: length conversion");
+        check(calc_eval("1 h + 30 min", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "1.5 h"),
+              "calculate: compatible units add and keep the left unit");
+        check(calc_eval("60 mph to km/h", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "96.56064 km/h"),
+              "calculate: compound speed conversion");
+        check(calc_eval("10 km/h", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "10 km/h") &&
+              calc_eval("10 km / 2 h to km/h", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "5 km/h"),
+              "calculate: unit suffix and divided quantities convert cleanly");
+        check(calc_eval("100 C to F", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "212 F") &&
+              calc_eval("-40 C to F", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "-40 F") &&
+              calc_eval("0 C to K", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "273.15 K"),
+              "calculate: affine temperature conversions");
+        check(calc_eval("20 C + 5", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "25 C") &&
+              calc_eval("100 C - 20 C", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "80 C") &&
+              calc_eval("20 C * 2", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "40 C"),
+              "calculate: temperature arithmetic keeps the scale");
+        check(calc_eval("20 C + 10 C", val, sizeof val, err, sizeof err) == -1 &&
+              strstr(err, "absolute temperatures"),
+              "calculate: refuses to add two absolute temperatures");
+        check(calc_eval("10 m^2 to ft^2", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "107.639104167 ft^2") &&
+              calc_eval("1 GB to MiB", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "953.674316406 MiB"),
+              "calculate: area and data-size conversions");
+        check(calc_eval("180 deg to rad", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "3.14159265359 rad") &&
+              calc_eval("sin(90 deg)", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "1"),
+              "calculate: angle conversion and trig on degree quantities");
+        check(calc_eval("5 kg + 2 m", val, sizeof val, err, sizeof err) == -1 &&
+              strstr(err, "unit mismatch") &&
+              calc_eval("10 m / 0 s", val, sizeof val, err, sizeof err) == -1 &&
+              strstr(err, "division by zero"),
+              "calculate: dimension mismatch and zero-quantity division fail");
+        check(calc_eval("sqrt(4 m^2)", val, sizeof val, err, sizeof err) == -1 &&
+              strstr(err, "without units"),
+              "calculate: functions reject dimensional arguments");
+
+        // Dates (proleptic Gregorian, calendar-aware months/years).
+        check(calc_eval("date(\"2026-12-26\")", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "2026-12-26"),
+              "calculate: ISO date parsing");
+        check(calc_eval("date_add(\"2026-12-26\", 10 days)", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "2027-01-05") &&
+              calc_eval("date_add(\"2026-12-26\", 10, \"days\")", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "2027-01-05"),
+              "calculate: date_add accepts durations and explicit units");
+        check(calc_eval("date_add(\"2026-01-31\", 1, \"month\")", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "2026-02-28") &&
+              calc_eval("date_add(\"2024-02-29\", 1, \"year\")", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "2025-02-28"),
+              "calculate: month/year addition clamps to the month end");
+        check(calc_eval("date_diff(\"2026-12-26\", \"2027-01-01\")", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "6 days") &&
+              calc_eval("date_diff(\"2026-12-26\", \"2027-01-01\") to hours", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "144 hours") &&
+              calc_eval("date_diff(\"2026-12-26\", \"2027-01-01\", \"weeks\")", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "0.857142857143 weeks"),
+              "calculate: date_diff returns convertible time quantities");
+        check(calc_eval("weekday(\"2026-12-26\")", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "Saturday"),
+              "calculate: weekday names the day of week");
+        check(calc_eval("date(\"2026-02-30\")", val, sizeof val, err, sizeof err) == -1 &&
+              strstr(err, "invalid calendar date") &&
+              calc_eval("date_add(\"9999-12-31\", 1 day)", val, sizeof val, err, sizeof err) == -1 &&
+              strstr(err, "out of range") &&
+              calc_eval("date_add(\"2026-12-26\", 36 hours)", val, sizeof val, err, sizeof err) == -1 &&
+              strstr(err, "whole number of days"),
+              "calculate: invalid dates, range overflow and fractional days fail");
+
+        // Currencies: static reference rates and env overrides.
+        char *saved_rates = save_env("KEPLER_CURRENCY_RATES");
+        kl_env_set("KEPLER_CURRENCY_RATES", NULL);
+        check(calc_eval("10 USD to EUR", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "9.2 EUR (static rates)") &&
+              calc_eval("10 USD / 2 USD", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "5"),
+              "calculate: static currency rates and dimensionless ratio");
+        kl_env_set("KEPLER_CURRENCY_RATES", "USD=1,EUR=0.9,XYZ=2.5");
+        check(calc_eval("10 USD to EUR", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "9 EUR (custom rates)") &&
+              calc_eval("10 USD to XYZ", val, sizeof val, err, sizeof err) == 0 &&
+              !strcmp(val, "25 XYZ (custom rates)") &&
+              calc_eval("5 EUR to USD", val, sizeof val, err, sizeof err) == 0 &&
+              strstr(val, "USD (custom rates)"),
+              "calculate: KEPLER_CURRENCY_RATES overrides and adds currencies");
+        kl_env_set("KEPLER_CURRENCY_RATES", "USD=1,bad=2");
+        check(calc_eval("2 + 2", val, sizeof val, err, sizeof err) == -1 &&
+              strstr(err, "KEPLER_CURRENCY_RATES"),
+              "calculate: malformed KEPLER_CURRENCY_RATES is reported");
+        restore_env("KEPLER_CURRENCY_RATES", saved_rates);
+        check(agent_tool_run("calculate", "{\"expression\":\"10 km to mi\"}", &cres) == 0 &&
+              has(cres, "6.21371192237 mi"),
+              "calculate: tool returns unit conversion");
+        free(cres); cres = NULL;
     }
 
     char args[1024];
@@ -5540,6 +5675,21 @@ int main(void) {
               has(eres, "audit:") && has(eres, "ok edit_file") &&
               has(eres, "edit_file(x)") && has(eres, fpath),
               "change_log: audit shows recorded actions");
+        free(eres); eres = NULL;
+        agent_edit_record_audit_call("write_file", "write_file(x)", fpath,
+                                     "turn1-round1-call1", 0);
+        check(agent_tool_run("change_log", args, &eres) == 0 &&
+              has(eres, "audit:") && has(eres, "fail write_file") &&
+              has(eres, "[turn1-round1-call1]") && has(eres, "write_file(x)"),
+              "change_log: audit records the execution call_id");
+        free(eres); eres = NULL;
+        agent_edit_record_audit_detail("run_command", "run_command($ pwd)",
+                                       fpath, "turn1-round1-call2", 1,
+                                       "exit=0 cwd=/tmp out=abc");
+        check(agent_tool_run("change_log", args, &eres) == 0 &&
+              has(eres, "ok run_command") && has(eres, "[turn1-round1-call2]") &&
+              has(eres, " | exit=0 cwd=/tmp out=abc"),
+              "change_log: audit detail carries shell metadata");
         free(eres); eres = NULL;
         check(agent_tool_run("change_log", "{\"audit\":\"maybe\"}", &eres) == -1 &&
               has(eres, "must be true or false"),

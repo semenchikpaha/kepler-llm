@@ -494,8 +494,6 @@ int audio_gemma4_encode_mel(const AudioEngine *a, const AudioMelChunk *chunk,
     if ((size_t)N * 2 * C > scratch_n) scratch_n = (size_t)N * 2 * C;
     size_t ff_n = nF;
     if ((size_t)N * 2 * C > ff_n) ff_n = (size_t)N * 2 * C;
-    cur = realloc(cur, nC * sizeof *cur);
-    if (!cur) { audio_set_error("out of memory", NULL); goto done; }
     tmp    = malloc(nC * sizeof *tmp);
     norm   = malloc(nC * sizeof *norm);
     q      = malloc(nC * sizeof *q);

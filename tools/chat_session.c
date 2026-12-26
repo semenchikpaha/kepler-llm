@@ -287,6 +287,8 @@ void ctx_clear(Chat *c) {
     c->summary_upto = 0;
     c->compactions = 0;
     c->force_compact = 0;
+    if (c->log && slog_path(c->log)) agent_task_clear(slog_path(c->log));
+    c->task_journal[0] = 0;
     if (c->gen_flags && c->gen_cap > 0) memset(c->gen_flags, 0, (size_t)c->gen_cap);
     if (ui_on()) cui_set_context_used(g_cui, chat_pos(c));
     chat_unlock();

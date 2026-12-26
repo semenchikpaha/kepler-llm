@@ -15,6 +15,7 @@ int main(void) {
 // session_tabs.c implementation.
 #define _GNU_SOURCE
 #include "session_tabs.h"
+#include "tool_policy.h"
 #include "kl_platform.h"
 #include "session_log.h"
 #include <errno.h>
@@ -141,21 +142,35 @@ int main(void) {
     snprintf(p.tool, sizeof p.tool, "run_command");
     snprintf(p.args, sizeof p.args, "{\"command\":\"ls\"}");
     snprintf(p.message, sizeof p.message, "do it\nplease");
+    snprintf(p.call_id, sizeof p.call_id, "turn1-round1-call1");
+    tool_approval_digest(p.tool, p.args, p.hash);
     p.since = 123;
+    check(strlen(p.hash) == 32, "park hash is a 32-digit fingerprint");
     check(session_park_save(j1, &p) == 0 && session_park_pending(j1),
           "park file marks the tab as waiting for approval");
     check(session_queue_push_back(j1, "do it\nplease") == 0, "parked message queued");
     SessionPark lp;
     check(session_park_load(j1, &lp) == 1 && !strcmp(lp.tool, "run_command") &&
-          !strcmp(lp.message, "do it\nplease") && lp.since == 123,
-          "park metadata round-trips");
+          !strcmp(lp.message, "do it\nplease") && lp.since == 123 &&
+          !strcmp(lp.call_id, "turn1-round1-call1") &&
+          !strcmp(lp.hash, p.hash),
+          "park metadata round-trips with call_id and arguments hash");
     check(session_park_approve(j1) == 1, "approve moves park to a one-shot allow");
     check(!session_park_pending(j1), "approval clears the park marker");
-    check(session_allow_pending(j1) && session_allow_check(j1, "other_tool") == 0,
+    char other[TOOL_APPROVAL_DIGEST];
+    tool_approval_digest("run_command", "{\"command\":\"rm -rf /\"}", other);
+    check(session_allow_pending(j1) &&
+          session_allow_check_call(j1, "other_tool", p.hash) == 0,
           "allow for another tool is not consumed");
-    check(session_allow_check(j1, "run_command") == 1 &&
+    check(session_allow_pending(j1) &&
+          session_allow_check_call(j1, "run_command", other) == 0 &&
           !session_allow_pending(j1),
-          "allow matches once and is consumed");
+          "approval for different arguments does not match and is dropped");
+    check(session_park_save(j1, &p) == 0 && session_park_approve(j1) == 1,
+          "re-park and approve for exact arguments");
+    check(session_allow_check_call(j1, "run_command", p.hash) == 1 &&
+          !session_allow_pending(j1),
+          "allow matches the exact arguments once and is consumed");
     check(session_queue_drop_front(j1, "do it\nplease") == 1, "queue cleaned");
 
     check(session_park_save(j1, &p) == 0 &&
@@ -164,6 +179,12 @@ int main(void) {
     check(session_park_deny(j1) == 1 && !session_park_pending(j1) &&
           !session_allow_pending(j1) && session_queue_count(j1) == 0,
           "deny drops the park, any allow and the parked message");
+    check(session_deny_check(j1, p.hash) && !session_deny_check(j1, other),
+          "deny remembers the exact arguments fingerprint");
+    check(session_deny_add(j1, p.hash) == 0 &&
+          session_deny_add(j1, "0123456789abcdef0123456789abcdef") == 0 &&
+          session_deny_check(j1, "0123456789abcdef0123456789abcdef"),
+          "deny list adds new fingerprints once");
 
     // 4. Tab bar markers: active *, parked !, queued +.
     SessionTabSet b;

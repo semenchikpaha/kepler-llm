@@ -58,7 +58,7 @@ OBJ_MODEL := $(SRC_MODEL:.c=.o)
 # tools/chat only and stays out of libkepler.
 LINEEDIT_OBJ := src/lineedit.o
 # Local agent tools (filesystem and shell) for tools/chat; also frontend-only.
-AGENT_OBJ := src/agent_desktop_dir.o src/calc.o src/agent_tools.o src/agent_edit.o src/agent_interrupt.o src/agent_shot.o src/agent_desktop.o src/agent_sysinfo.o src/agent_processes.o src/agent_search.o src/agent_web.o src/agent_browser.o src/agent_docs.o src/agent_pdf.o src/agent_pdf_read.o src/agent_memory.o src/agent_report.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_check.o
+AGENT_OBJ := src/agent_desktop_dir.o src/calc.o src/agent_tools.o src/agent_edit.o src/agent_interrupt.o src/agent_shot.o src/agent_desktop.o src/agent_sysinfo.o src/agent_processes.o src/agent_search.o src/agent_web.o src/agent_browser.o src/agent_docs.o src/agent_pdf.o src/agent_pdf_read.o src/agent_memory.o src/agent_report.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_check.o src/agent_shell.o src/agent_task.o
 # Declarative tool permissions (allow/ask/deny); frontend-only.
 TOOLPOLICY_OBJ := src/tool_policy.o
 # kepler debug paths/config/agents; manager CLI only.
@@ -66,7 +66,7 @@ DEBUG_OBJ := tools/debug_cli.o
 # Chat settings (system + user files); also frontend-only.
 CHATCFG_OBJ := src/chat_config.o
 # Full-screen chat UI (transcript, palette, mouse); frontend-only.
-CHATUI_OBJ := src/chat_ui.o src/chat_ui_render.o
+CHATUI_OBJ := src/chat_ui.o src/chat_ui_render.o src/chat_ui_opentui.o src/chat_keymap.o
 # MCP stdio client for agent mode; frontend-only.
 MCP_OBJ := src/mcp.o src/mcp_http.o
 REMOTE_OBJ := src/remote.o src/remote_cloud.o
@@ -303,6 +303,10 @@ tools/budget: tools/budget.c $(OBJ_MODEL) $(OBJ_CORE)
 
 src/%.o: src/%.c $(wildcard include/*.h src/*.h)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+# Optional OpenTUI backend compiles against the vendored ABI header; the
+# matching shared library is loaded at runtime, never linked.
+src/chat_ui_opentui.o: third_party/opentui/opentui.h
 
 # Tool-local objects compiled by the implicit rule (chat_voice.o/chat_engine.o)
 # still depend on the shared headers so a seam change rebuilds them.

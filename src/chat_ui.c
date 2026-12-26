@@ -132,6 +132,8 @@ void cui_free(ChatUI *u) {
     cui_vis_text_free(u);
     for (int i = 0; i < u->nshell; i++) free(u->shell[i].cmd);
     if (u->on) cui_stop(u);
+    cui_ot_free(u->ot);
+    u->ot = NULL;
     for (int i = 0; i < u->nblk; i++) { free(u->blk[i].s); free(u->blk[i].head); }
     free(u->blk);
     for (int i = 0; i < CUI_MAX_MCP; i++) free((void *)u->mcp[i].name);
@@ -177,6 +179,7 @@ int cui_start(ChatUI *u, const char *version, const char *model,
     }
 
     u->on = 1;
+    u->ot = cui_ot_new();
     static const char enter[] = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
     kl_stdout_write(enter, sizeof enter - 1);
     cui_render(u);
@@ -192,10 +195,34 @@ void cui_stop(ChatUI *u) {
     u->thr_on = 0;
     static const char leave[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
     kl_stdout_write(leave, sizeof leave - 1);
+    cui_ot_free(u->ot);
+    u->ot = NULL;
     u->on = 0;
 }
 
 int cui_on(const ChatUI *u) { return u && u->on; }
+
+int cui_input_ot_on(const ChatUI *u) {
+    return u && u->on && u->ot && cui_ot_input_on(u->ot);
+}
+
+int cui_input_ot_feed(ChatUI *u, const unsigned char *bytes, size_t n,
+                      uint64_t now_ns, uint64_t *deadline_ns) {
+    if (deadline_ns) *deadline_ns = 0;
+    if (!u || !u->on || !u->ot) return 0;
+    kl_mutex_lock(u->mtx);
+    int r = u->ot ? cui_ot_input_feed(u->ot, bytes, n, now_ns, deadline_ns) : 0;
+    kl_mutex_unlock(u->mtx);
+    return r;
+}
+
+size_t cui_input_ot_take(ChatUI *u, unsigned char *out, size_t cap) {
+    if (!u || !u->on || !u->ot || !out || cap == 0) return 0;
+    kl_mutex_lock(u->mtx);
+    size_t n = u->ot ? cui_ot_input_take(u->ot, out, cap) : 0;
+    kl_mutex_unlock(u->mtx);
+    return n;
+}
 
 void cui_set_lang(ChatUI *u, const char *lang) {
     if (!u) return;

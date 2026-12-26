@@ -3,6 +3,7 @@
 #include "kl_platform.h"
 #include "agent_tools.h"
 #include "agent_tools_internal.h"
+#include "agent_shell.h"
 #include "calc.h"
 #include "clocksub.h"
 #include "kl_json.h"
@@ -188,16 +189,16 @@ static const ChatTool g_agent[] = {
       "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"audit\":{\"type\":\"boolean\"}}}" },
     { "run_command",
 #if defined(_WIN32)
-      "Run shell command with cmd.exe /c.",
+      "Run shell command with cmd.exe /c (no persistent shell on Windows).",
 #else
-      "Run shell command with /bin/sh -c.",
+      "Run shell command in a persistent shell: cwd/env persist across calls; timeout/interrupt restarts it. Not a TTY (no interactive programs).",
 #endif
       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}" },
     { "check_command",
       "Run read-only inspect command (git/ls/stat/etc.; no shell metacharacters).",
       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}" },
     { "calculate",
-      "Evaluate math expression safely.",
+      "Evaluate math with units, dates and currencies safely (no code execution).",
       "{\"type\":\"object\",\"properties\":{\"expression\":{\"type\":\"string\"}},\"required\":[\"expression\"]}" },
     { "screenshot",
       "Screenshot desktop/active window or render URL, then view it.",
@@ -290,26 +291,20 @@ AgentToolSet agent_tools(int plan) {
     return s;
 }
 
+// Tools a call may use without asking by default. Pure read-only inspection
+// tools qualify, as does screenshot (existing behaviour); sensitive reads
+// (read_page, clipboard_read) keep asking, and mixed tools are handled per
+// call below. Anything not listed (including unknown/MCP names) counts as
+// mutating and asks.
+static int tool_default_allow(const char *name) {
+    if (!name) return 0;
+    if (!strcmp(name, "clipboard_read") || !strcmp(name, "read_page"))
+        return 0;
+    return tool_read_only(name) || !strcmp(name, "screenshot");
+}
+
 int agent_tool_needs_approval(const char *name) {
-    return name && (!strcmp(name, "write_file") || !strcmp(name, "write_doc") ||
-                    !strcmp(name, "write_report") ||
-                    !strcmp(name, "run_command") ||
-                    !strcmp(name, "clipboard_read") || !strcmp(name, "clipboard_write") ||
-                    !strcmp(name, "type_text") || !strcmp(name, "press_key") ||
-                    !strcmp(name, "mouse") || !strcmp(name, "open") ||
-                    !strcmp(name, "volume") || !strcmp(name, "player") ||
-                    !strcmp(name, "brightness") || !strcmp(name, "notify") ||
-                    !strcmp(name, "window") || !strcmp(name, "kill_process") ||
-                    !strcmp(name, "read_page") ||
-                    !strcmp(name, "browser_action") ||
-                    !strcmp(name, "memory_save") ||
-                    !strcmp(name, "memory_forget") ||
-                    !strcmp(name, "schedule_add") ||
-                    !strcmp(name, "schedule_cancel") ||
-                    !strcmp(name, "queue_add") ||
-                    !strcmp(name, "queue_cancel") ||
-                    !strcmp(name, "edit_file") ||
-                    !strcmp(name, "undo_edit"));
+    return !tool_default_allow(name);
 }
 
 int agent_tool_is_audited(const char *name) {
@@ -897,6 +892,45 @@ char *agent_tool_summary(const char *name, const char *args) {
         return kl_asprintf("mouse(%s x=%d y=%d %s)", action, x, y, button);
     }
     return strdup(name);
+}
+
+// run_command only runs through a shell, so a command is classified as
+// read-only only when it has no shell metacharacters and passes the same
+// strict argv allowlist as check_command (agent_check.c). Anything else is
+// mutating/unknown and asks.
+static int tool_command_read_only(const char *cmd) {
+    if (!cmd || !*cmd) return 0;
+    for (const unsigned char *p = (const unsigned char *)cmd; *p; p++) {
+        if (*p < 0x20 || *p >= 0x7f) return 0;
+        if (strchr("'\"\\$`;&|<>(){}[]*?~#!", *p)) return 0;
+    }
+    return agent_check_command_read_only(cmd);
+}
+
+// Classify one concrete call: 1 when it is provably read-only and needs no
+// approval by default. Unknown/MCP names, sensitive reads (read_page,
+// clipboard_read), browser_action and mutating desktop/git calls are 0. `args`
+// may be NULL/empty; the mixed getters default to their read action.
+int agent_tool_is_read_only(const char *name, const char *args) {
+    if (!name) return 0;
+    if (tool_default_allow(name)) return 1;
+    char *act = tool_arg_trimmed_dup(args, "action");
+    int ro = 0;
+    if (!strcmp(name, "run_command")) {
+        char *cmd = tool_arg_trimmed_dup(args, "command");
+        ro = tool_command_read_only(cmd);
+        free(cmd);
+    } else if (!strcmp(name, "volume")) {
+        ro = !act || !*act || !strcmp(act, "get");
+    } else if (!strcmp(name, "player")) {
+        ro = !act || !*act || !strcmp(act, "status");
+    } else if (!strcmp(name, "brightness")) {
+        ro = !act || !*act || !strcmp(act, "get");
+    } else if (!strcmp(name, "window")) {
+        ro = !act || !*act || !strcmp(act, "list");
+    }
+    free(act);
+    return ro;
 }
 
 // Canonical resource string used by the permission policy: the expanded
@@ -2861,10 +2895,50 @@ static int tool_run_command(const char *args, char **out) {
 #if !defined(_WIN32)
     char *fixed = quote_cd_paths(cmd);
     if (fixed) { free(cmd); cmd = fixed; }
-    const char *sh_argv[] = { "/bin/sh", "-c", cmd, NULL };
+    char *shout = NULL;
+    AgentShellInfo si;
+    char perr[200] = "";
+    int src = agent_shell_run(cmd, RUN_TIMEOUT_MS, RUN_MAX_BYTES,
+                              agent_tools_interrupt_flag(), &shout, &si,
+                              perr, sizeof perr);
+    free(cmd);
+    if (src != 0) {
+        *out = shout ? shout : kl_asprintf("ERROR: %s",
+                   perr[0] ? perr : "shell failed to start");
+        if (!*out) *out = strdup("ERROR: shell failed to start");
+        return -1;
+    }
+    KlBuf r = {0};
+    kl_buf_s(&r, shout ? shout : "");
+    free(shout);
+    if (si.cancelled) {
+        kl_buf_s(&r, "\n[interrupted: command killed; shell will restart]\n");
+    } else if (si.timed_out) {
+        kl_buf_s(&r, "\n[timeout: command killed; shell will restart]\n");
+    } else if (si.shell_exited) {
+        char tail[128];
+        snprintf(tail, sizeof tail, "\n[exit: %d]\n", si.exit_code);
+        kl_buf_s(&r, tail);
+        kl_buf_s(&r, "[shell ended; a new shell starts on the next call]\n");
+    } else {
+        char tail[256];
+        snprintf(tail, sizeof tail, "\n[exit: %d]\n", si.exit_code);
+        kl_buf_s(&r, tail);
+    }
+    if (!si.cancelled && !si.timed_out) {
+        char meta[512];
+        snprintf(meta, sizeof meta, "[cwd: %s] [%lld ms] [out: %s]%s\n",
+                 si.cwd[0] ? si.cwd : "?", si.duration_ms, si.output_hash,
+                 si.truncated ? " [truncated]" : "");
+        kl_buf_s(&r, meta);
+    }
+    int ok = !si.cancelled && !si.timed_out && !si.shell_exited &&
+             si.exit_code == 0;
+    if (!r.p) { *out = strdup("ERROR: out of memory"); return -1; }
+    *out = r.p;
+    return ok ? 0 : -1;
 #else
     const char *sh_argv[] = { "cmd.exe", "/c", cmd, NULL };
-#endif
     KlProcessSpec spec = { 0 };
     spec.argv = sh_argv;
     spec.timeout_ms = RUN_TIMEOUT_MS;
@@ -2901,6 +2975,7 @@ static int tool_run_command(const char *args, char **out) {
     if (!r.p) { *out = strdup("ERROR: out of memory"); return -1; }
     *out = r.p;
     return ok ? 0 : -1;
+#endif
 }
 
 static int tool_check_command(const char *args, char **out) {

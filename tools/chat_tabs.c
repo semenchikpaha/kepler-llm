@@ -91,6 +91,7 @@ static void tab_reset_meta(Chat *c) {
     c->snap_turn = c->turn_no;
     c->started = 0;
     c->park_tool[0] = 0;
+    c->park_hash[0] = 0;
     c->parked = 0;
 }
 
@@ -222,9 +223,12 @@ static void tabs_list(Chat *c) {
         int qn = session_queue_count(p);
         const char *mark = !strcmp(p, active) ? "*" : " ";
         chat_log("  %2d %s %s", i + 1, mark, p);
-        if (parked)
-            chat_log("  [%s: %s]", trc("waiting for approval",
-                                       "ждёт подтверждения"), pk.tool);
+        if (parked) {
+            chat_log("  [%s: %s", trc("waiting for approval",
+                                      "ждёт подтверждения"), pk.tool);
+            if (pk.call_id[0]) chat_log(" (%s)", pk.call_id);
+            chat_log("]");
+        }
         if (qn > 0) chat_log("  [%s: %d]", trc("queued", "в очереди"), qn);
         chat_log("\n");
     }
@@ -338,8 +342,13 @@ void chat_approve_command(Chat *c) {
                                "не удалось сохранить подтверждение"));
         return;
     }
-    chat_log("[%s %s] %s\n", trc("approved", "подтверждено"), pk.tool,
-             trc("continuing the parked task", "задача продолжается"));
+    if (pk.call_id[0])
+        chat_log("[%s %s (%s)] %s\n", trc("approved", "подтверждено"),
+                 pk.tool, pk.call_id,
+                 trc("continuing the parked task", "задача продолжается"));
+    else
+        chat_log("[%s %s] %s\n", trc("approved", "подтверждено"), pk.tool,
+                 trc("continuing the parked task", "задача продолжается"));
     if (c->async) chat_async_resume(c);
     if (c->tabs) session_runtime_tick();
     else if (c->repl) session_runtime_spawn(jp);
@@ -358,8 +367,15 @@ void chat_deny_command(Chat *c) {
         return;
     }
     session_park_deny(jp);
-    chat_log("[%s %s] %s\n", trc("denied", "отклонено"), pk.tool,
-             trc("the parked message was dropped", "сообщение удалено из очереди"));
+    if (pk.call_id[0])
+        chat_log("[%s %s (%s)] %s\n", trc("denied", "отклонено"), pk.tool,
+                 pk.call_id,
+                 trc("the parked message was dropped",
+                     "сообщение удалено из очереди"));
+    else
+        chat_log("[%s %s] %s\n", trc("denied", "отклонено"), pk.tool,
+                 trc("the parked message was dropped",
+                     "сообщение удалено из очереди"));
     if (c->async) chat_async_queue_reload(c);
     if (c->tabs) session_runtime_tick();
     chat_tabs_update(c);

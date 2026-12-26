@@ -9,6 +9,7 @@
 #include "chat_config.h"
 #include "config.h"
 #include "lineedit.h"
+#include "chat_keymap.h"
 #include "chat_ui.h"
 #include "kepler.h"
 #include "chat.h"
@@ -19,6 +20,7 @@
 #include "mcp.h"
 #include "tool_guard.h"
 #include "session_tabs.h"
+#include "agent_task.h"
 #include <limits.h>
 #include <signal.h>
 
@@ -46,7 +48,7 @@ typedef struct {
     int auto_approve;            // --auto: approve ask-level calls unless denied
     int max_steps;               // hard ceiling on tool rounds; 0 = no ceiling
     ToolGuard *guard;            // repeated-call detector, reset per user turn
-    unsigned approved;           // tools the user allowed for this session
+    ToolApprovalLog approvals;   // exact tool+args allow/deny decisions
     int policy_cli_from;         // first cfg.policy rule added by --policy
     ChatConfig cfg;              // settings file values (system + user)
 
@@ -111,9 +113,15 @@ typedef struct {
     int park_on;                 // park ask-level calls instead of prompting
     int parked;                  // current turn stopped for tool approval
     char park_tool[SESSION_PARK_TOOL]; // one-shot tool approved by /approve
+    char park_hash[TOOL_APPROVAL_DIGEST]; // exact tool+args fingerprint
     char park_message[SESSION_PARK_MSG]; // user message of the parked turn
     char session_worker[PATH_MAX]; // --session-worker JOURNAL: drain queue
     char session_journal[PATH_MAX]; // --session-journal FILE: child/side journal
+
+    // Durable agent task for the open journal (<journal>.task): state
+    // machine, persisted budgets and the uncertain-call/request ledgers.
+    AgentTask *task;
+    char task_journal[PATH_MAX];
 } Chat;
 
 
@@ -331,6 +339,7 @@ void mouse_force_off(void);
 int  mouse_drag_event(void);
 int  read_key(unsigned char *c);
 int  key_timeout(unsigned char *c, int ms);
+void keymap_command(void);          // /keys diagnostics from the registry
 char *read_message_tty(Chat *c, const char *prompt);
 void ui_thinking_start(void);
 void ui_thinking_stop(void);

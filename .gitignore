@@ -4,6 +4,8 @@ AGENT.md
 PLAN-DRAFT.md
 *-draft.md
 *.openai.txt
+docs/*research*.md
+notes/
 
 # Build artifacts
 *.o

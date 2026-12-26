@@ -342,9 +342,14 @@ static int check_simple_args(const char *prog, int argc, char **argv,
     return 0;
 }
 
-int agent_check_command(const char *command, char **out) {
-    if (out) *out = NULL;
-    if (!command || !out) return -1;
+// Command resource proof shared by check_command and run_command's
+// read-only classification. Buffer holds the trimmed command; argv points
+// into it. Returns 0 when check_command would accept it.
+static int check_validate(const char *command, char *buf, size_t cap,
+                          char **argv, int *argc_out, char **err) {
+    *err = NULL;
+    if (argc_out) *argc_out = 0;
+    if (!command) command = "";
     const char *s = command;
     while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
     size_t len = strlen(s);
@@ -352,48 +357,66 @@ int agent_check_command(const char *command, char **out) {
                    s[len - 1] == '\r' || s[len - 1] == '\n'))
         len--;
     if (len == 0) {
-        *out = strdup("ERROR: check_command needs a non-empty \"command\".");
+        *err = strdup("check_command needs a non-empty \"command\".");
         return -1;
     }
-    if (len > CHECK_MAX_CMD) {
-        *out = kl_asprintf("ERROR: command is too long (%zu bytes, max %d).",
+    if (len > CHECK_MAX_CMD || len + 1 > cap) {
+        *err = kl_asprintf("command is too long (%zu bytes, max %d).",
                            len, CHECK_MAX_CMD);
         return -1;
     }
-    char buf[CHECK_MAX_CMD + 1];
     memcpy(buf, s, len);
     buf[len] = 0;
 
-    char *argv[CHECK_MAX_ARGS + 1];
-    char *err = NULL;
-    if (split_args(buf, argv, CHECK_MAX_ARGS, &err) != 0) {
-        *out = kl_asprintf("ERROR: %s", err ? err : "bad command");
-        free(err);
-        return -1;
-    }
+    if (split_args(buf, argv, CHECK_MAX_ARGS, err) != 0) return -1;
     int argc = 0;
     while (argv[argc]) argc++;
+    if (argc_out) *argc_out = argc;
     if (strchr(argv[0], '/')) {
-        *out = kl_asprintf("ERROR: check_command takes a program name, not a "
+        *err = kl_asprintf("check_command takes a program name, not a "
                            "path: %s", argv[0]);
         return -1;
     }
     if (!in_list(argv[0], g_check_programs,
                  sizeof g_check_programs / sizeof g_check_programs[0])) {
-        *out = kl_asprintf("ERROR: %s is not allowed in a read-only check. "
+        *err = kl_asprintf("%s is not allowed in a read-only check. "
                            "Allowed: git (status, log, diff, show, branch, "
                            "tag, remote, rev-parse, ...), ls, pwd, stat, "
                            "file, wc, du, df, uname, id, readlink.", argv[0]);
         return -1;
     }
     int bad = !strcmp(argv[0], "git")
-        ? check_git_args(argc, argv, &err)
-        : check_simple_args(argv[0], argc, argv, &err);
+        ? check_git_args(argc, argv, err)
+        : check_simple_args(argv[0], argc, argv, err);
     if (bad != 0) {
+        if (!*err) *err = strdup("command not allowed");
+        return -1;
+    }
+    return 0;
+}
+
+int agent_check_command_read_only(const char *command) {
+    char buf[CHECK_MAX_CMD + 1];
+    char *argv[CHECK_MAX_ARGS + 1];
+    char *err = NULL;
+    int rc = check_validate(command, buf, sizeof buf, argv, NULL, &err);
+    free(err);
+    return rc == 0;
+}
+
+int agent_check_command(const char *command, char **out) {
+    if (out) *out = NULL;
+    if (!out) return -1;
+    char buf[CHECK_MAX_CMD + 1];
+    char *argv[CHECK_MAX_ARGS + 1];
+    char *err = NULL;
+    if (check_validate(command, buf, sizeof buf, argv, NULL, &err) != 0) {
         *out = kl_asprintf("ERROR: %s", err ? err : "command not allowed");
         free(err);
         return -1;
     }
+    int argc = 0;
+    while (argv[argc]) argc++;
 
     // log/diff/show get safe diff flags right after the subcommand so repo
     // or user config cannot launch external diff/textconv programs.

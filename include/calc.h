@@ -1,10 +1,14 @@
-// calc.h — safe arithmetic expression evaluator (no variables, shell or code).
+// calc.h — safe arithmetic, unit, date and currency evaluator (no variables,
+// shell or code).
 #ifndef KEPLER_CALC_H
 #define KEPLER_CALC_H
 
 #include <stddef.h>
 
-// Evaluate an arithmetic expression. Returns 0 and writes the formatted
+// Evaluate an arithmetic expression with optional unit suffixes and
+// conversions ("10 km to mi"), date helpers (date, date_add, date_diff,
+// weekday) and currencies (static reference rates, overridable via
+// KEPLER_CURRENCY_RATES=CODE=RATE,...). Returns 0 and writes the formatted
 // result to out on success; returns -1 and writes a short reason to err on
 // failure (out may be empty). Angles are radians; postfix '%' divides by 100.
 int calc_eval(const char *expr, char *out, size_t cap, char *err, size_t errcap);

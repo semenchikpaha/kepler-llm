@@ -1260,19 +1260,28 @@ int agent_edit_log(const char *args, char **out) {
             if (root.p >= root.e || *root.p != '{') continue;
             long long ts = 0;
             char tool[64] = "", summary[512] = "", resource[1024] = "";
+            char call_id[64] = "", detail[512] = "";
             int ok = 0;
             (void)json_get_ll(&root, "ts", &ts);
             (void)json_get_str(&root, "tool", tool, sizeof tool);
             (void)json_get_str(&root, "summary", summary, sizeof summary);
             (void)json_get_str(&root, "resource", resource, sizeof resource);
+            (void)json_get_str(&root, "call_id", call_id, sizeof call_id);
+            (void)json_get_str(&root, "detail", detail, sizeof detail);
             (void)json_get_bool(&root, "ok", &ok);
             if (has_path && strcmp(resource, path)) continue;
             char tbuf[40];
             format_time_utc(ts, tbuf, sizeof tbuf);
-            if (kl_buf_addf(&b, "%s %s %s: %s", tbuf, ok ? "ok" : "fail",
-                            tool, summary))
+            if (call_id[0]) {
+                if (kl_buf_addf(&b, "%s %s %s [%s]: %s", tbuf,
+                                ok ? "ok" : "fail", tool, call_id, summary))
+                    goto oom;
+            } else if (kl_buf_addf(&b, "%s %s %s: %s", tbuf,
+                                   ok ? "ok" : "fail", tool, summary)) {
                 goto oom;
+            }
             if (resource[0] && kl_buf_addf(&b, " -> %s", resource)) goto oom;
+            if (detail[0] && kl_buf_addf(&b, " | %s", detail)) goto oom;
             if (kl_buf_c(&b, '\n')) goto oom;
             as++;
         }
@@ -1296,8 +1305,9 @@ oom:
     return -1;
 }
 
-int agent_edit_record_audit(const char *tool, const char *summary,
-                            const char *resource, int ok) {
+int agent_edit_record_audit_detail(const char *tool, const char *summary,
+                                   const char *resource, const char *call_id,
+                                   int ok, const char *detail) {
     char *dir = edit_dir_dup();
     if (!dir) return -1;
     char derr[256] = "";
@@ -1309,11 +1319,21 @@ int agent_edit_record_audit(const char *tool, const char *summary,
     KlBuf b = {0};
     if (kl_buf_addf(&b, "{\"ts\":%lld,\"tool\":", (long long)time(NULL)) ||
         buf_json_quote(&b, tool ? tool : "") ||
+        kl_buf_s(&b, ",\"call_id\":") ||
+        buf_json_quote(&b, call_id ? call_id : "") ||
         kl_buf_addf(&b, ",\"ok\":%s,\"summary\":", ok ? "true" : "false") ||
         buf_json_quote(&b, summary ? summary : "") ||
         kl_buf_s(&b, ",\"resource\":") ||
-        buf_json_quote(&b, resource ? resource : "") ||
-        kl_buf_c(&b, '}')) {
+        buf_json_quote(&b, resource ? resource : "")) {
+        kl_buf_free(&b);
+        goto done;
+    }
+    if (detail && *detail &&
+        (kl_buf_s(&b, ",\"detail\":") || buf_json_quote(&b, detail))) {
+        kl_buf_free(&b);
+        goto done;
+    }
+    if (kl_buf_c(&b, '}')) {
         kl_buf_free(&b);
         goto done;
     }
@@ -1323,6 +1343,18 @@ done:
     if (lock) kl_file_unlock(lock);
     free(dir);
     return rc;
+}
+
+int agent_edit_record_audit_call(const char *tool, const char *summary,
+                                 const char *resource, const char *call_id,
+                                 int ok) {
+    return agent_edit_record_audit_detail(tool, summary, resource, call_id,
+                                           ok, NULL);
+}
+
+int agent_edit_record_audit(const char *tool, const char *summary,
+                            const char *resource, int ok) {
+    return agent_edit_record_audit_call(tool, summary, resource, NULL, ok);
 }
 
 int agent_edit_note_write(const char *tool, const char *path, long long bytes) {

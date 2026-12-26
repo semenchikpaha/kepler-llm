@@ -496,6 +496,8 @@ int session_park_save(const char *journal, const SessionPark *p) {
     fputs("tool=", f); esc_put(f, p->tool);
     fputs("args=", f); esc_put(f, p->args);
     fputs("message=", f); esc_put(f, p->message);
+    fputs("call_id=", f); esc_put(f, p->call_id);
+    fputs("hash=", f); esc_put(f, p->hash);
     fprintf(f, "since=%lld\n", p->since);
     if (fclose(f) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
     if (kl_file_rename(tmp, path) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
@@ -518,13 +520,17 @@ int session_park_load(const char *journal, SessionPark *p) {
         if (!strncmp(line, "tool=", 5)) { v = line + 5; field = 1; }
         else if (!strncmp(line, "args=", 5)) { v = line + 5; field = 2; }
         else if (!strncmp(line, "message=", 8)) { v = line + 8; field = 3; }
+        else if (!strncmp(line, "call_id=", 8)) { v = line + 8; field = 4; }
+        else if (!strncmp(line, "hash=", 5)) { v = line + 5; field = 5; }
         else if (!strncmp(line, "since=", 6)) { p->since = atoll(line + 6); continue; }
         else continue;
         char *s = esc_get(v);
         if (!s) continue;
         if (field == 1) snprintf(p->tool, sizeof p->tool, "%s", s);
         else if (field == 2) snprintf(p->args, sizeof p->args, "%s", s);
-        else snprintf(p->message, sizeof p->message, "%s", s);
+        else if (field == 3) snprintf(p->message, sizeof p->message, "%s", s);
+        else if (field == 4) snprintf(p->call_id, sizeof p->call_id, "%s", s);
+        else snprintf(p->hash, sizeof p->hash, "%s", s);
         free(s);
     }
     free(line);
@@ -565,6 +571,15 @@ int session_park_approve(const char *journal) {
     if (!f) return -1;
     fputs("tool=", f);
     esc_put(f, p.tool);
+    if (p.hash[0]) {
+        fputs("\nhash=", f);
+        esc_put(f, p.hash);
+    }
+    if (p.call_id[0]) {
+        fputs("\ncall_id=", f);
+        esc_put(f, p.call_id);
+    }
+    fputc('\n', f);
     if (fclose(f) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
     if (kl_file_rename(tmp, path) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
     session_park_clear(journal);
@@ -575,9 +590,11 @@ int session_park_deny(const char *journal) {
     SessionPark p;
     int had = session_park_load(journal, &p) == 1;
     int removed = 0;
-    if (had)
+    if (had) {
         removed = session_queue_drop_front(journal,
                                            p.message[0] ? p.message : NULL);
+        if (p.hash[0]) session_deny_add(journal, p.hash);
+    }
     session_park_clear(journal);
     session_allow_clear(journal);
     return had || removed;
@@ -609,28 +626,103 @@ int session_allow_take(const char *journal, char *tool, size_t cap) {
     return got;
 }
 
-int session_allow_check(const char *journal, const char *tool) {
-    if (!tool) return 0;
+static int allow_fields(const char *journal, char *tool, size_t tcap,
+                        char *hash, size_t hcap) {
+    if (tool && tcap) tool[0] = 0;
+    if (hash && hcap) hash[0] = 0;
     char path[PATH_MAX];
     if (allow_path(journal, path, sizeof path) != 0) return 0;
     FILE *f = fopen(path, "r");
     if (!f) return 0;
     char *line = NULL;
     size_t lcap = 0;
-    char have[SESSION_PARK_TOOL] = "";
     while (kl_file_getline(&line, &lcap, f) > 0) {
         strip_eol(line);
-        if (strncmp(line, "tool=", 5)) continue;
-        char *s = esc_get(line + 5);
-        if (s) snprintf(have, sizeof have, "%s", s);
-        free(s);
-        break;
+        if (!strncmp(line, "tool=", 5)) {
+            char *s = esc_get(line + 5);
+            if (s && tool && tcap) snprintf(tool, tcap, "%s", s);
+            free(s);
+        } else if (!strncmp(line, "hash=", 5)) {
+            char *s = esc_get(line + 5);
+            if (s && hash && hcap) snprintf(hash, hcap, "%s", s);
+            free(s);
+        }
     }
     free(line);
     fclose(f);
-    if (strcmp(have, tool) != 0) return 0;  // keep an approval for another tool
+    return 1;
+}
+
+int session_allow_check_call(const char *journal, const char *tool,
+                             const char *hash) {
+    if (!tool) return 0;
+    char have[SESSION_PARK_TOOL] = "", have_hash[SESSION_PARK_HASH] = "";
+    if (!allow_fields(journal, have, sizeof have, have_hash, sizeof have_hash))
+        return 0;
+    if (strcmp(have, tool) != 0) return 0;
+    int want_hash = hash && *hash;
+    int stored_hash = have_hash[0] != 0;
+    // A legacy approval file without a hash keeps name-only behaviour; every
+    // approval written by this version includes the exact-arguments hash.
+    if (stored_hash && (!want_hash || strcmp(have_hash, hash) != 0)) {
+        // The user approved different arguments. Drop that stale one-shot so
+        // the tab parks again instead of waking the worker in a loop.
+        session_allow_clear(journal);
+        return 0;
+    }
     session_allow_clear(journal);
     return 1;
+}
+
+int session_allow_check(const char *journal, const char *tool) {
+    return session_allow_check_call(journal, tool, NULL);
+}
+
+static int deny_path(const char *journal, char *out, size_t cap) {
+    return suffix_path(journal, ".deny", out, cap);
+}
+
+int session_deny_add(const char *journal, const char *digest) {
+    if (!digest || !*digest) return -1;
+    char path[PATH_MAX];
+    if (deny_path(journal, path, sizeof path) != 0) return -1;
+    char **v = NULL;
+    int n = 0;
+    if (load_vec(path, &v, &n) != 0) return -1;
+    for (int i = 0; i < n; i++) {
+        if (!strcmp(v[i], digest)) {
+            lines_free(v, n);
+            return 0;
+        }
+    }
+    if (n >= 256) {
+        free(v[0]);
+        memmove(v, v + 1, sizeof *v * (size_t)(n - 1));
+        n--;
+    }
+    char **nv = realloc(v, sizeof *nv * (size_t)(n + 1));
+    if (!nv) { lines_free(v, n); return -1; }
+    v = nv;
+    v[n] = strdup(digest);
+    if (!v[n]) { lines_free(v, n); return -1; }
+    n++;
+    int rc = lines_write(path, v, n);
+    lines_free(v, n);
+    return rc;
+}
+
+int session_deny_check(const char *journal, const char *digest) {
+    if (!digest || !*digest) return 0;
+    char path[PATH_MAX];
+    if (deny_path(journal, path, sizeof path) != 0) return 0;
+    char **v = NULL;
+    int n = 0;
+    if (load_vec(path, &v, &n) != 0) return 0;
+    int found = 0;
+    for (int i = 0; i < n; i++)
+        if (!strcmp(v[i], digest)) { found = 1; break; }
+    lines_free(v, n);
+    return found;
 }
 
 // ---- per-journal lock ------------------------------------------------------
