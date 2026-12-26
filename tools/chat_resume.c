@@ -17,7 +17,7 @@
 #include <errno.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.6.0"
+#define KEPLER_VERSION "0.6.1"
 #endif
 
 // ---- saved sessions: /sessions and /resume -------------------------------

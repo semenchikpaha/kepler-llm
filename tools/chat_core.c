@@ -18,7 +18,7 @@
 #include <time.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.6.0"
+#define KEPLER_VERSION "0.6.1"
 #endif
 
 // Recursive: hist_push() locks, then calls hist_add(); ctx_clear() locks and

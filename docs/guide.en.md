@@ -663,7 +663,7 @@ Windows/MSVC port, a native ONNX runtime, TTS/ASR and VAD, vision preview, the
 full-screen chat, an engine with model control and a replica pool, tabs and a
 background session runtime, hands-free voice mode, a scheduler daemon with a
 task queue and web planner, agent tools, memory and native documents. The
-current release is **v0.6.0**; see [docs/history.md](history.md) for the
+current release is **v0.6.1**; see [docs/history.md](history.md) for the
 changelog and reproducible numbers.
 
 Validated against llama.cpp tensor dumps on the same GGUF and prompt:
