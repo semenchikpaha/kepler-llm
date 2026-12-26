@@ -21,7 +21,17 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+// afunix.h (AF_UNIX on Windows 10+) is a separate header in newer SDKs and
+// MinGW-w64 releases; older cross-toolchains may not ship it, and the
+// local-socket seam below falls back to loopback TCP when AF_UNIX is
+// unavailable anyway.
+#if defined(_MSC_VER)
 #include <afunix.h>
+#elif defined(__has_include)
+#if __has_include(<afunix.h>)
+#include <afunix.h>
+#endif
+#endif
 #include <windows.h>
 #include <errno.h>
 #include <direct.h>
