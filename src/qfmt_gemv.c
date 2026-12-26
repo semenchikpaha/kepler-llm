@@ -31,6 +31,8 @@ static GemvPool g_pool;
 static KlThread *g_workers[8];
 static int g_pool_n = 1;        // threads including the caller
 static int g_pool_once;
+static int g_pool_ready;
+static int g_pool_threads_set;
 
 // Fused quantized dot: dequantise a row and multiply by x in one pass, so the
 // CPU path never materialises a K-float scratch row per weight row. The CPU
@@ -190,10 +192,10 @@ static void xq_build(const float *x, int K) {
     }
     if (g_xs_cap < nb) {
         float *pa = realloc(g_xs, (size_t)nb * 4);
-        if (!pa) { g_xs = NULL; g_xs_cap = 0; g_xq_ok = 0; return; }
+        if (!pa) { g_xq_ok = 0; return; }
         g_xs = pa;
         float *pb = realloc(g_xsum, (size_t)nb * 4);
-        if (!pb) { g_xsum = NULL; g_xs_cap = 0; g_xq_ok = 0; return; }
+        if (!pb) { g_xs_cap = 0; g_xq_ok = 0; return; }
         g_xsum = pb;
         g_xs_cap = nb;
     }
@@ -204,11 +206,23 @@ static void xq_build(const float *x, int K) {
     }
     if (g_x8s_cap < nb) {
         float *p = realloc(g_x8s, (size_t)nb * 4);
-        int32_t *q = realloc(g_x8sum, (size_t)nb * 2 * 4);
-        if (!p || !q) { free(p); free(q); g_x8s = NULL; g_x8sum = NULL; g_x8s_cap = 0; g_x8_ok = 0; }
-        else { g_x8s = p; g_x8sum = q; g_x8s_cap = nb; }
+        if (!p) {
+            g_x8s_cap = 0;
+            g_x8_ok = 0;
+        } else {
+            g_x8s = p;
+            int32_t *q = realloc(g_x8sum, (size_t)nb * 2 * 4);
+            if (!q) {
+                g_x8s_cap = 0;
+                g_x8_ok = 0;
+            } else {
+                g_x8sum = q;
+                g_x8s_cap = nb;
+            }
+        }
     }
-    int can8 = g_x8 && g_x8s && g_x8sum;
+    int can8 = g_x8 && g_x8_cap >= K + 16 &&
+               g_x8s && g_x8sum && g_x8s_cap >= nb;
     for (int blk = 0; blk < nb; blk++) {
         int i0 = blk * 32, n = K - i0 < 32 ? K - i0 : 32;
         float amax = 0, sum = 0;
@@ -1559,9 +1573,11 @@ static int cpu_count(void) {
 }
 
 void qf_set_threads(int n) {
+    if (g_pool_ready) return;
     if (n <= 0) n = cpu_count();
     if (n > 8) n = 8;
     g_pool_n = n < 1 ? 1 : n;
+    g_pool_threads_set = 1;
 }
 
 int qf_threads(void) { return g_pool_n; }
@@ -1575,19 +1591,33 @@ static void pool_init(void) {
 #endif
     const char *e = getenv("KLLM_THREADS");
     if (e && *e) qf_set_threads(atoi(e));
-    else if (g_pool_n <= 1) qf_set_threads(0);
-    if (g_pool_n <= 1) return;
+    else if (!g_pool_threads_set) qf_set_threads(0);
+    if (g_pool_n <= 1) {
+        g_pool_ready = 1;
+        return;
+    }
     g_pool.mu = kl_mutex_new();
     g_pool.cv = kl_cond_new();
-    if (!g_pool.mu || !g_pool.cv) { g_pool_n = 1; return; }
+    if (!g_pool.mu || !g_pool.cv) {
+        kl_cond_free(g_pool.cv);
+        kl_mutex_free(g_pool.mu);
+        g_pool.cv = NULL;
+        g_pool.mu = NULL;
+        g_pool_n = 1;
+        g_pool_ready = 1;
+        return;
+    }
     g_pool.nthr = g_pool_n;
     for (int i = 1; i < g_pool_n; i++) {
         g_workers[i - 1] = kl_thread_start(gemv_worker,
                                            (void *)(intptr_t)i, NULL, 0);
-        if (!g_workers[i - 1])
+        if (!g_workers[i - 1]) {
             g_pool.nthr = i;
+            break;
+        }
     }
     g_pool_n = g_pool.nthr;
+    g_pool_ready = 1;
 }
 
 static void pool_start(void) {
