@@ -1,10 +1,5 @@
-## 2026-12-26 — исследование tgpt/OpenTUI/OpenCode/NOCA и опциональный OpenTUI-рендерер
+## 2026-12-26 — опциональный OpenTUI-рендерер
 
-- Собран каталог `docs/external-research-catalog.md`: 199 идей из tgpt,
-  OpenTUI, OpenCode и NOCA с ID, приоритетами P0–P3, привязкой к модулям
-  Kepler и поэтапным планом; краткий разбор — в
-  `docs/agent-tui-research.md`. Лицензии и ревизии источников зафиксированы,
-  чужие GPL/TS-решения не копируются — переносятся методы и контракты.
 - В TUI добавлен опциональный бэкенд OpenTUI (`src/chat_ui_opentui.[ch]`,
   вендоренный заголовок `third_party/opentui/opentui.h`, ABI v2):
   существующий рендерер продолжает собирать ANSI-кадр, бэкенд разбирает
