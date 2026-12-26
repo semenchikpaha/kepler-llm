@@ -10,6 +10,7 @@
 //   test_isa --expect NAME   # assert the detected level is NAME (KLLM_CPU_ISA
 //                            # can cap it; run in a fresh process to test that)
 #include "cpu_isa.h"
+#include "kl_platform.h"
 #include "qfmt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +53,23 @@ int main(int argc, char **argv) {
             printf("  FAIL at_least(%s)=%d want %d\n", n, ok, want);
             fail++;
         }
+    }
+
+    // The worker pool is fixed at first GEMV use; later settings must not
+    // change the dispatcher count without creating or retiring workers.
+    kl_env_set("KLLM_THREADS", "1");
+    qf_set_threads(1);
+    float weight = 3.0f, input = 2.0f, output = 0.0f;
+    QTensor t = {0};
+    t.fmt = QF_F32;
+    t.M = t.Mp = t.K = 1;
+    t.f32 = &weight;
+    qf_gemv_cpu(&t, &input, &output);
+    qf_set_threads(2);
+    if (output != 6.0f || qf_threads() != 1) {
+        printf("  FAIL thread pool size changed after initialization "
+               "(output %.1f, threads %d)\n", output, qf_threads());
+        fail++;
     }
 
     // This machine can only execute a kernel whose compile-time target is at

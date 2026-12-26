@@ -86,7 +86,8 @@ int  qf_gemv_cpu_b_pre(const QTensor *t, int B, float *y);
 // by KLLM_CPU_ACCURATE=1.
 void qf_gemv_cpu_ref(const QTensor *t, const float *x, float *y);
 // Worker-thread count for qf_gemv_cpu (<= 1 = disabled). Defaults to the
-// online CPU count, capped at 8; KLLM_THREADS overrides.
+// online CPU count, capped at 8; KLLM_THREADS overrides. Set before the first
+// GEMV call: the pool size is fixed when it is initialized.
 void qf_set_threads(int n);
 int  qf_threads(void);
 // 1 when the SSE4.1/SSSE3 dot path is in use, 0 on a CPU (or build) where

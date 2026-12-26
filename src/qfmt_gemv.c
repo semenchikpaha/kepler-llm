@@ -31,6 +31,7 @@ static GemvPool g_pool;
 static KlThread *g_workers[8];
 static int g_pool_n = 1;        // threads including the caller
 static int g_pool_once;
+static int g_pool_ready;
 
 // Fused quantized dot: dequantise a row and multiply by x in one pass, so the
 // CPU path never materialises a K-float scratch row per weight row. The CPU
@@ -1559,6 +1560,7 @@ static int cpu_count(void) {
 }
 
 void qf_set_threads(int n) {
+    if (g_pool_ready) return;
     if (n <= 0) n = cpu_count();
     if (n > 8) n = 8;
     g_pool_n = n < 1 ? 1 : n;
@@ -1576,10 +1578,17 @@ static void pool_init(void) {
     const char *e = getenv("KLLM_THREADS");
     if (e && *e) qf_set_threads(atoi(e));
     else if (g_pool_n <= 1) qf_set_threads(0);
-    if (g_pool_n <= 1) return;
+    if (g_pool_n <= 1) {
+        g_pool_ready = 1;
+        return;
+    }
     g_pool.mu = kl_mutex_new();
     g_pool.cv = kl_cond_new();
-    if (!g_pool.mu || !g_pool.cv) { g_pool_n = 1; return; }
+    if (!g_pool.mu || !g_pool.cv) {
+        g_pool_n = 1;
+        g_pool_ready = 1;
+        return;
+    }
     g_pool.nthr = g_pool_n;
     for (int i = 1; i < g_pool_n; i++) {
         g_workers[i - 1] = kl_thread_start(gemv_worker,
@@ -1588,6 +1597,7 @@ static void pool_init(void) {
             g_pool.nthr = i;
     }
     g_pool_n = g_pool.nthr;
+    g_pool_ready = 1;
 }
 
 static void pool_start(void) {
