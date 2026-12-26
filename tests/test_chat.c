@@ -347,6 +347,14 @@ static void test_compact_agent_prompt(void) {
     check(an > 0 && !contains(big, "\"description\":") &&
           !contains(big, "\"type\":\"function\""),
           "agent: no verbose JSON schema repetition");
+    // Live facts (weather/news/prices) must steer a small model to web_search
+    // before system_info or run_command: the compact tool lines carry it.
+    check(an > 0 && contains(big, "web_search(query,limit?:int,offline?:bool): "
+                                  "Live web search (DuckDuckGo, read-only); offline searches "
+                                  "cache. Use FIRST for weather, news, prices, current events.") &&
+          contains(big, "fetch_url(url,max_chars?:int,offline?:bool): Fetch http(s) URL as "
+                        "text (read-only); offline reads cache. Use after web_search for live facts."),
+          "agent: web tools steer live facts to web_search first");
     int pn = big ? chat_prompt(m, 2, p.v, p.n, CHAT_MODE_QWEN, 0, big, 32768) : -1;
     check(pn > 0 && pn < an, "plan: read-only subset is shorter than agent");
     free(big);

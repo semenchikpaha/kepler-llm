@@ -258,7 +258,12 @@ char *mode_rules_alloc(const Chat *c) {
                "steps; do not claim changes. Ask to switch to agent mode to act.";
     else if (c->mode == MODE_AGENT)
         base = "Agent mode: inspect with tools, complete the task, verify, then "
-               "summarize. Use session_search/session_read for past chat details.";
+               "summarize. Use session_search/session_read for past chat details. "
+               "For live facts (weather, news, prices, current events) call "
+               "web_search first with a concrete query, then fetch_url on a "
+               "result if needed; never claim you lack internet access and "
+               "never use run_command date/system_info for weather. Use the city "
+               "named by the user, or ask which city it is if none is given.";
     if (!base) return NULL;
     char cwd[PATH_MAX] = ".", home[PATH_MAX] = "", desk[PATH_MAX] = "";
     if (kl_platform_cwd(cwd, sizeof cwd) != 0) snprintf(cwd, sizeof cwd, ".");
