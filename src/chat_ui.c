@@ -132,6 +132,8 @@ void cui_free(ChatUI *u) {
     cui_vis_text_free(u);
     for (int i = 0; i < u->nshell; i++) free(u->shell[i].cmd);
     if (u->on) cui_stop(u);
+    cui_ot_free(u->ot);
+    u->ot = NULL;
     for (int i = 0; i < u->nblk; i++) { free(u->blk[i].s); free(u->blk[i].head); }
     free(u->blk);
     for (int i = 0; i < CUI_MAX_MCP; i++) free((void *)u->mcp[i].name);
@@ -177,6 +179,7 @@ int cui_start(ChatUI *u, const char *version, const char *model,
     }
 
     u->on = 1;
+    u->ot = cui_ot_new();
     static const char enter[] = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
     kl_stdout_write(enter, sizeof enter - 1);
     cui_render(u);
@@ -192,6 +195,8 @@ void cui_stop(ChatUI *u) {
     u->thr_on = 0;
     static const char leave[] = "\x1b[0m\x1b[?25h\x1b[?1049l";
     kl_stdout_write(leave, sizeof leave - 1);
+    cui_ot_free(u->ot);
+    u->ot = NULL;
     u->on = 0;
 }
 

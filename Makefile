@@ -66,7 +66,7 @@ DEBUG_OBJ := tools/debug_cli.o
 # Chat settings (system + user files); also frontend-only.
 CHATCFG_OBJ := src/chat_config.o
 # Full-screen chat UI (transcript, palette, mouse); frontend-only.
-CHATUI_OBJ := src/chat_ui.o src/chat_ui_render.o
+CHATUI_OBJ := src/chat_ui.o src/chat_ui_render.o src/chat_ui_opentui.o
 # MCP stdio client for agent mode; frontend-only.
 MCP_OBJ := src/mcp.o src/mcp_http.o
 REMOTE_OBJ := src/remote.o src/remote_cloud.o
@@ -303,6 +303,10 @@ tools/budget: tools/budget.c $(OBJ_MODEL) $(OBJ_CORE)
 
 src/%.o: src/%.c $(wildcard include/*.h src/*.h)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+# Optional OpenTUI backend compiles against the vendored ABI header; the
+# matching shared library is loaded at runtime, never linked.
+src/chat_ui_opentui.o: third_party/opentui/opentui.h
 
 # Tool-local objects compiled by the implicit rule (chat_voice.o/chat_engine.o)
 # still depend on the shared headers so a seam change rebuilds them.
