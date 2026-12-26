@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one end-to-end CPU inference through the production chat CLI."""
+"""Run end-to-end CPU inference through the public API and production CLI."""
 import json
 import os
 import subprocess
@@ -21,6 +21,31 @@ def main():
             "KLLM_CHAT_PREFIX": "0",
             "KLLM_UPDATE_CHECK": "0",
         })
+        api_cmd = [
+            os.path.join(ROOT, "tests", "testsuite"),
+            "test_kl_cpu", model,
+        ]
+        try:
+            api = subprocess.run(
+                api_cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                errors="replace", timeout=120, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            output = exc.stdout or ""
+            if isinstance(output, bytes):
+                output = output.decode("utf-8", "replace")
+            raise SystemExit(
+                f"CPU API inference timed out after 120s:\n{output}"
+            )
+        if (api.returncode != 0 or
+                "cpu backend: passed (0 failures)" not in api.stdout):
+            raise SystemExit(
+                f"public C API CPU inference failed (exit={api.returncode}):\n"
+                f"{api.stdout}"
+            )
+        print("Public C API CPU inference passed")
+
         cmd = [
             os.path.join(ROOT, "tools", "chat"),
             "--model", model, "-p", "hi", "-q", "--raw",
