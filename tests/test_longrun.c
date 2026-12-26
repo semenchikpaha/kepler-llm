@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
     int N = argc > 2 ? atoi(argv[2]) : 240;
     if (N < 2 || N > MAXN) N = 240;
-    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (!kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     double floor_cos = 0.999;
     // The opt-in f16 cache is the tighter reference, but there the incremental

@@ -48,7 +48,7 @@ done:
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
-    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (!kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     RtModel *mdl = rt_model_load(path, 512);
     if (!mdl) { fprintf(stderr, "load failed: %s\n", path); return 1; }

@@ -44,7 +44,7 @@ static void check(int ok, const char *what) {
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
-    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (!kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     if (gpu_init()) { printf("  SKIP (no GPU: %s)\n", gpu_last_error()); return 0; }
     kl_env_set("KLLM_VISION", "0");
     // The direct-handle phase builds four uploads from the same QwModel, so

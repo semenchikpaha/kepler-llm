@@ -107,7 +107,7 @@ static int same_tokens(const RtRun *a, const RtRun *b) {
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
-    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (!kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     if (gpu_init()) { printf("  SKIP (no GPU: %s)\n", gpu_last_error()); return 0; }
     // Both handles use the same model handle: the resident one uploads from
     // the host copies, the streamed one reuses them as its copy source.
