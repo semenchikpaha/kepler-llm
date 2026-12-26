@@ -2,6 +2,7 @@
 //
 // Frontend-private: shared declarations live in chat_internal.h.
 #include "chat_internal.h"
+#include "agent_attach.h"
 #include "agent_tools.h"
 #include "agent_shell.h"
 #include "agent_task.h"
@@ -11,6 +12,7 @@
 #include "speech_text.h"
 #include "think.h"
 #include "clocksub.h"
+#include "kl_platform.h"
 #include "kl_util.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -464,7 +466,7 @@ static void task_end(Chat *c, AgentTask *t, AgentTaskState st,
     task_persist(c, t);
 }
 
-static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
+static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
     int headless = out != NULL;
     c->parked = 0;
     if (out) memset(out, 0, sizeof *out);
@@ -1032,6 +1034,31 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
     }
     g_headless = old_headless;
     return 0;
+}
+
+// Expand @file / @file#a-b prompt references against the current directory.
+char *chat_expand_attachments(const char *line, char **note) {
+    if (note) *note = NULL;
+    if (!line) return NULL;
+    char cwd[PATH_MAX] = "";
+    if (kl_platform_cwd(cwd, sizeof cwd) != 0) cwd[0] = 0;
+    char err[160] = "";
+    return agent_attach_expand(line, cwd, note, err, sizeof err);
+}
+
+// Expand @file / @file#a-b prompt references before the message reaches the
+// model, history and journal, so the attachment is part of the stored turn.
+static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
+    if (!c || !line) return 1;
+    char *note = NULL;
+    char *expanded = chat_expand_attachments(line, &note);
+    if (!expanded) return turn_impl_core(c, line, out);
+    if (note && *note && !out)
+        chat_log("[%s: %s]\n", trc("attached", "вложено"), note);
+    int rc = turn_impl_core(c, expanded, out);
+    free(expanded);
+    free(note);
+    return rc;
 }
 
 // One user turn in the interactive REPL / voice loop. In chat mode output

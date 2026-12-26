@@ -4,7 +4,9 @@
 // Frontend-private: shared declarations live in chat_internal.h, the engine
 // stays in kepler.h.
 #include "chat_internal.h"
+#include "agent_attach.h"
 #include "oneshot.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -560,9 +562,41 @@ static const CuiCmd g_cmds[] = {
 };
 #define NCMDS ((int)(sizeof g_cmds / sizeof g_cmds[0]))
 
-static CuiCmd g_pal[NCMDS];
+#define PAL_FILES_MAX 200
+static CuiCmd g_pal[NCMDS + PAL_FILES_MAX];
 static int g_pal_n;
 static int g_pal_open;
+static int g_pal_file_mode;
+static size_t g_pal_tok_start, g_pal_tok_end;
+static char *g_pal_files[PAL_FILES_MAX];
+static int g_pal_files_n;
+
+static void pal_free_files(void) {
+    for (int i = 0; i < g_pal_files_n; i++) free(g_pal_files[i]);
+    g_pal_files_n = 0;
+    g_pal_file_mode = 0;
+}
+
+// The word under the cursor is an @reference when it starts at a word
+// boundary with '@'. Returns its byte span in the line and the filter needle
+// typed so far (after '@', up to the cursor).
+static int attach_token_at(const LineEdit *e, size_t *start, size_t *end,
+                           const char **needle, size_t *nlen) {
+    const char *b = e->buf ? e->buf : "";
+    size_t len = e->len < e->cap ? e->len : e->cap;
+    size_t pos = e->pos <= len ? e->pos : len;
+    size_t s = pos;
+    while (s > 0 && !isspace((unsigned char)b[s - 1])) s--;
+    if (s >= pos || b[s] != '@') return 0;
+    if (s > 0 && !isspace((unsigned char)b[s - 1])) return 0;
+    size_t t = pos;
+    while (t < len && !isspace((unsigned char)b[t])) t++;
+    *start = s;
+    *end = t;
+    *needle = b + s + 1;
+    *nlen = pos > s + 1 ? pos - (s + 1) : 0;
+    return 1;
+}
 
 static int cmd_needs_arg(const char *name) {
     static const char *const a[] = {
@@ -583,6 +617,46 @@ static void pal_refresh(LineEdit *e, int force, int *psel) {
     int show = 0;
     const char *pat = b;
     size_t plen = 0;
+
+    // An @reference in the input opens the attachment picker regardless of
+    // whether the palette was explicitly requested.
+    size_t ts = 0, te = 0, tn = 0;
+    const char *tneedle = NULL;
+    if (attach_token_at(e, &ts, &te, &tneedle, &tn)) {
+        char needle[1024] = "";
+        if (tn >= sizeof needle) tn = sizeof needle - 1;
+        memcpy(needle, tneedle, tn);
+        needle[tn] = 0;
+        pal_free_files();
+        char cwd[PATH_MAX] = "";
+        if (kl_platform_cwd(cwd, sizeof cwd) != 0) cwd[0] = 0;
+        g_pal_files_n = agent_attach_list_files(cwd, needle, g_pal_files,
+                                                PAL_FILES_MAX);
+        g_pal_file_mode = 1;
+        g_pal_tok_start = ts;
+        g_pal_tok_end = te;
+        g_pal_n = g_pal_files_n;
+        if (g_pal_n <= 0) {
+            g_pal_open = 0;
+            pal_free_files();
+            if (ui_on()) cui_clear_palette(g_cui);
+            return;
+        }
+        for (int i = 0; i < g_pal_files_n; i++) {
+            g_pal[i].name = g_pal_files[i];
+            g_pal[i].desc = trc("attach file", "вложить файл");
+            g_pal[i].detail = NULL;
+            g_pal[i].desc_ru = "файл";
+        }
+        if (*psel >= g_pal_n) *psel = g_pal_n - 1;
+        if (*psel < 0) *psel = 0;
+        g_pal_open = 1;
+        if (ui_on())
+            cui_set_menu(g_cui, trc("Attach file", "Вложить файл"),
+                         g_pal, g_pal_n, *psel);
+        return;
+    }
+    pal_free_files();
 
     if (len > 0 && !memchr(b, '\n', len) && !memchr(b, ' ', len)) {
         if (b[0] == '/') { show = 1; pat = b + 1; plen = len - 1; }
@@ -611,8 +685,30 @@ static void pal_refresh(LineEdit *e, int force, int *psel) {
     if (ui_on()) cui_set_palette(g_cui, g_pal, n, *psel);
 }
 
-// 1 = returned a command to run, 2 = filled the line and needs an argument.
+// 1 = returned a command to run, 2 = filled the line and needs an argument,
+// 3 = replaced an @reference in place.
 static int pal_exec(LineEdit *e, int sel, char **cmd) {
+    if (g_pal_file_mode) {
+        if (sel < 0 || sel >= g_pal_n || !g_pal_files[sel]) return 0;
+        const char *path = g_pal_files[sel];
+        const char *b = e->buf ? e->buf : "";
+        size_t len = e->len;
+        size_t ts = g_pal_tok_start <= len ? g_pal_tok_start : len;
+        size_t te = g_pal_tok_end <= len ? g_pal_tok_end : len;
+        if (te < ts) te = ts;
+        size_t pl = strlen(path);
+        char *nb = malloc(ts + 1 + pl + (len - te) + 1);
+        if (!nb) return 0;
+        memcpy(nb, b, ts);
+        nb[ts] = '@';
+        memcpy(nb + ts + 1, path, pl);
+        memcpy(nb + ts + 1 + pl, b + te, len - te);
+        nb[ts + 1 + pl + (len - te)] = 0;
+        line_set(e, nb);
+        free(nb);
+        e->pos = ts + 1 + pl;
+        return 3;
+    }
     // A fully typed command beats the highlighted prefix match: /sessions
     // must not run /session just because that entry sorts first.
     const char *typed = e->buf ? e->buf : "";
@@ -1172,12 +1268,17 @@ char *read_message_tty(Chat *c, const char *prompt) {
                     cui_clear_palette(g_cui);
                     cui_set_input(g_cui, e.buf ? e.buf : "", e.len, e.pos);
                 }
-                if (a == 2) continue;
+                if (a == 2 || a == 3) continue;
                 // a == 0: an unlisted command is submitted as typed.
                 goto editor;
             }
             case ACT_PALETTE_COMPLETE:
-                if (psel >= 0 && psel < g_pal_n) line_set(&e, g_pal[psel].name);
+                if (g_pal_file_mode) {
+                    char *cmd = NULL;
+                    pal_exec(&e, psel, &cmd);
+                } else if (psel >= 0 && psel < g_pal_n) {
+                    line_set(&e, g_pal[psel].name);
+                }
                 pal = 0;
                 if (ui_on()) {
                     cui_clear_palette(g_cui);

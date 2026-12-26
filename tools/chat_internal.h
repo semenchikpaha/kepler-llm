@@ -389,6 +389,9 @@ int  generate_remote(Chat *c, const char *pre, int stream, int hold_markup,
                      char **asst, size_t *shown,
                      int *ptok, double *pms, int *gtok, double *gms, double *ttfb);
 void run_turn(Chat *c, const char *line);
+// Expand @file / @file#a-b references in a user message (cwd-relative).
+// Returns a malloc'd copy, or NULL when allocation fails.
+char *chat_expand_attachments(const char *line, char **note);
 // One-shot agent/plan turn without the REPL/TUI. Runs the same tool loop
 // (policy, --allow-tools/--auto, --max-steps); on success out->answer is the
 // final visible reply, on failure out->failed is 1 and out->error says why.

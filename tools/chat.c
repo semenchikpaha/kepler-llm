@@ -771,6 +771,8 @@ int main(int argc, char **argv) {
             if (oneshot_json_on()) exit_code = oneshot_emit(exit_code);
             goto done;
         }
+        char *attached = chat_expand_attachments(text, NULL);
+        if (attached) { free(text); text = attached; }
         int journal_chat = c.log != NULL;
         if (journal_chat) hist_push(&c, "user", text);
         char *pre = make_turn_prompt(&c, text, 1);

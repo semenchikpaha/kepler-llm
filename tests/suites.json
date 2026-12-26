@@ -37,6 +37,9 @@
       "bin": "tests/test_agent_task"
     },
     {
+      "bin": "tests/test_agent_attach"
+    },
+    {
       "bin": "tests/test_agent_portable"
     },
     {

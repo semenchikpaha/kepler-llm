@@ -398,6 +398,9 @@ Model, context and sessions:
   `cloud://...` a model via the local OFM gateway.
 - `/sessions`, `/resume` — saved dialogs and KV snapshots; `/tab`, `/tabs` —
   tabs; `/compact` — manual context compaction (automatic at 75% of the window).
+- `@` completes files from the current directory in the TUI input; `@path`
+  attaches the whole file and `@path#12-34` a line range to the sent prompt.
+  The same `@` syntax works for `-p`, piped input and agent turns.
 - In the TUI, model loading and generation run in the background: queue
   requests, interrupt with `Esc`/`Ctrl+C`/`/stop`, check `/status`; the journal
   survives restarts.
