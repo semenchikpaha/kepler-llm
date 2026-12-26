@@ -152,7 +152,10 @@ void tool_guard_finish(ToolGuard *g, const char *name, const char *args,
         e->res = strdup(result ? result : "");
     }
 
-    if (ok && name && !strcmp(name, "write_file")) {
+    if (ok && name &&
+        (!strcmp(name, "write_file") || !strcmp(name, "write_doc") ||
+         !strcmp(name, "write_report") || !strcmp(name, "edit_file") ||
+         !strcmp(name, "undo_edit"))) {
         // Reads and commands from before the write are stale now. Keep only
         // this write in the memo, so an identical second write is still
         // recognised without hiding fresh reads.

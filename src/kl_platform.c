@@ -2514,6 +2514,19 @@ int kl_file_chmod(const char *path, int mode) {
 #endif
 }
 
+int kl_file_mode(const char *path, int *mode) {
+    if (mode) *mode = 0;
+    if (!path || !*path || !mode) return -1;
+#if defined(_WIN32)
+    return kl_file_exists(path) ? 0 : -1;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    *mode = (int)(st.st_mode & 07777);
+    return 0;
+#endif
+}
+
 int kl_file_regular_nofollow(const char *path) {
     if (!path || !*path) return 0;
 #if defined(_WIN32)

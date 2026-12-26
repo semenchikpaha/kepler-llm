@@ -177,6 +177,15 @@ static const ChatTool g_agent[] = {
     { "write_report",
       "Write report/brief/memo/slides with numbered sources (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"},\"template\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"subtitle\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"sources\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"author\":{\"type\":\"string\"},\"date\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"}},\"required\":[\"path\",\"title\"]}" },
+    { "edit_file",
+      "Edit an existing text file: exact old/new replacement or unified diff patch; undoable (needs approval).",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"patch\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}" },
+    { "undo_edit",
+      "Undo a recorded edit_file change by id or path, or the latest; refuses if the file changed since (needs approval).",
+      "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"force\":{\"type\":\"boolean\"}}}" },
+    { "change_log",
+      "List recent file changes (edit_file/write/undo); audit=true adds the action audit; optional path and limit.",
+      "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"},\"audit\":{\"type\":\"boolean\"}}}" },
     { "run_command",
 #if defined(_WIN32)
       "Run shell command with cmd.exe /c.",
@@ -255,7 +264,7 @@ static int tool_read_only(const char *name) {
         "memory_extract", "session_search", "session_read",
         "schedule_list", "queue_list", "check_command", "calculate", "system_info",
         "list_processes", "list_windows", "active_window",
-        "clipboard_read",
+        "clipboard_read", "change_log",
     };
     if (!name) return 0;
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -298,7 +307,14 @@ int agent_tool_needs_approval(const char *name) {
                     !strcmp(name, "schedule_add") ||
                     !strcmp(name, "schedule_cancel") ||
                     !strcmp(name, "queue_add") ||
-                    !strcmp(name, "queue_cancel"));
+                    !strcmp(name, "queue_cancel") ||
+                    !strcmp(name, "edit_file") ||
+                    !strcmp(name, "undo_edit"));
+}
+
+int agent_tool_is_audited(const char *name) {
+    if (!name) return 0;
+    return agent_tool_needs_approval(name) || !strcmp(name, "check_command");
 }
 
 // ---- JSON arguments --------------------------------------------------------
@@ -738,6 +754,39 @@ char *agent_tool_summary(const char *name, const char *args) {
             snprintf(tpl, sizeof tpl, "report");
         if (agent_arg_str(args, "path", path, sizeof path) == 0)
             return kl_asprintf("write_report(%s, %s)", path, tpl);
+    } else if (!strcmp(name, "edit_file")) {
+        char path[512];
+        if (agent_arg_str(args, "path", path, sizeof path) == 0)
+            return kl_asprintf("edit_file(%s)", path);
+    } else if (!strcmp(name, "undo_edit")) {
+        char path[512] = "";
+        long long id = 0;
+        if (tool_arg_ll(args, "id", &id) == 0)
+            return kl_asprintf("undo_edit(#%lld)", id);
+        if (agent_arg_str(args, "path", path, sizeof path) == 0 && path[0]) {
+            for (char *p = path; *p; p++)
+                if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+            return kl_asprintf("undo_edit(%s)", path);
+        }
+        return strdup("undo_edit(latest)");
+    } else if (!strcmp(name, "change_log")) {
+        char path[512] = "";
+        int has_path = agent_arg_str(args, "path", path, sizeof path) == 0 &&
+                       path[0];
+        int audit = tool_arg_bool(args, "audit", 0);
+        long long limit = 0;
+        int has_limit = tool_arg_ll(args, "limit", &limit) == 0 && limit > 0;
+        if (has_path && has_limit)
+            return kl_asprintf("change_log(%s, limit %lld%s)", path, limit,
+                               audit ? ", audit" : "");
+        if (has_path)
+            return kl_asprintf("change_log(%s%s)", path,
+                               audit ? ", audit" : "");
+        if (has_limit)
+            return kl_asprintf("change_log(limit %lld%s)", limit,
+                               audit ? ", audit" : "");
+        if (audit) return strdup("change_log(audit)");
+        return strdup("change_log()");
     } else if (!strcmp(name, "run_command")) {
         char cmd[160];
         if (agent_arg_str(args, "command", cmd, sizeof cmd) == 0) {
@@ -917,6 +966,17 @@ char *agent_tool_resource(const char *name, const char *args) {
         return strdup("");
     }
     char raw[1024];
+    if (!strcmp(name, "edit_file") || !strcmp(name, "undo_edit") ||
+        !strcmp(name, "change_log")) {
+        if (agent_arg_str(args, "path", raw, sizeof raw) == 0 && raw[0]) {
+            char path[PATH_MAX];
+            if (agent_tool_expand_path(raw, path, sizeof path) == 0)
+                return strdup(path);
+            return strdup(raw);
+        }
+        if (!strcmp(name, "edit_file")) return strdup("");
+        return strdup("*");
+    }
     if (!strcmp(name, "read_file") || !strcmp(name, "write_file") ||
         !strcmp(name, "write_doc") || !strcmp(name, "write_report") ||
         !strcmp(name, "view_image")) {
@@ -1808,6 +1868,7 @@ static int tool_write_file(const char *args, char **out) {
         return -1;
     }
     *out = kl_asprintf("wrote %zu bytes to %s", n, path);
+    agent_edit_note_write("write_file", path, (long long)n);
     return 0;
 }
 
@@ -1838,6 +1899,11 @@ static int tool_write_doc(const char *args, char **out) {
         return -1;
     }
     free(err);
+    {
+        KlFileInfo st;
+        if (kl_file_info(path, &st) == 0)
+            agent_edit_note_write("write_doc", path, (long long)st.size);
+    }
     return 0;
 }
 
@@ -1910,6 +1976,11 @@ static int tool_write_report(const char *args, char **out) {
         return -1;
     }
     free(err);
+    {
+        KlFileInfo st;
+        if (kl_file_info(path, &st) == 0)
+            agent_edit_note_write("write_report", path, (long long)st.size);
+    }
     return 0;
 }
 
@@ -3154,6 +3225,9 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "write_doc")) return tool_write_doc(args, out);
     if (!strcmp(name, "write_report")) return tool_write_report(args, out);
+    if (!strcmp(name, "edit_file")) return agent_edit_file(args, out);
+    if (!strcmp(name, "undo_edit")) return agent_edit_undo(args, out);
+    if (!strcmp(name, "change_log")) return agent_edit_log(args, out);
     if (!strcmp(name, "run_command")) return tool_run_command(args, out);
     if (!strcmp(name, "check_command")) return tool_check_command(args, out);
     if (!strcmp(name, "calculate")) return tool_calculate(args, out);
@@ -3180,7 +3254,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
                        "session_search, session_read, "
                        "schedule_add, schedule_list, schedule_cancel, "
                        "queue_add, queue_list, queue_cancel, "
-                       "write_file, write_doc, write_report, run_command, "
+                       "write_file, write_doc, write_report, edit_file, "
+                       "undo_edit, change_log, run_command, "
                        "check_command, calculate, screenshot, open, "
                        "volume, player, brightness, notify, system_info, "
                        "list_processes, kill_process, list_windows, window, "

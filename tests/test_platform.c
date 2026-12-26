@@ -293,6 +293,18 @@ int main(int argc, char **argv) {
             check(kl_file_chmod("", 0600) == -1 &&
                   kl_file_chmod(fpath, 0600) == 0,
                   "file chmod rejects empty paths and updates files");
+            {
+                int fmode = -1;
+                int mok = kl_file_mode(fpath, &fmode) == 0;
+#if defined(_WIN32)
+                mok = mok && fmode == 0;
+#else
+                mok = mok && (fmode & 0777) == 0600;
+#endif
+                check(kl_file_mode("", &fmode) == -1 &&
+                      kl_file_mode(fpath, NULL) == -1 && mok,
+                      "file mode reads POSIX bits and rejects bad arguments");
+            }
             char tpath[768] = "", terr[128] = "";
             int trc = kl_temp_file_create("kepler-test", ".tmp", tpath,
                                           sizeof tpath, terr, sizeof terr);

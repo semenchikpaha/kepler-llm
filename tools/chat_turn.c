@@ -655,6 +655,12 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
                 }
             }
             if (!res) res = strdup("ERROR: tool returned no result.");
+            if (ran && (agent_tool_is_audited(name) || !local_tool(name))) {
+                char *resource = agent_tool_resource(name, args);
+                agent_edit_record_audit(name, sum ? sum : name,
+                                        resource ? resource : "", ok);
+                free(resource);
+            }
             if (ga == TOOL_GUARD_RUN && ran) {
                 if (!ok && res && strstr(res, "ERROR: refusing to overwrite"))
                     tool_guard_block(c->guard, name, args, res);

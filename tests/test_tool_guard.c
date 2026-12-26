@@ -77,6 +77,34 @@ int main(void) {
                 &cached, &cached_ok, &note) == TOOL_GUARD_REUSE,
           "guard: identical write is reused");
 
+    // Other file-changing tools invalidate cached observations as well.
+    static const char *const mut_tools[] = {
+        "write_doc", "write_report", "edit_file", "undo_edit"
+    };
+    for (size_t i = 0; i < sizeof mut_tools / sizeof mut_tools[0]; i++) {
+        const char *m = mut_tools[i];
+        const char *margs = "{\"path\":\"a\"}";
+        char what[128];
+        tool_guard_reset(g);
+        check(begin(g, "read_file", "{\"path\":\"a\"}", &cached, &cached_ok,
+                    &note) == TOOL_GUARD_RUN,
+              "guard: mutation check seeds a read");
+        tool_guard_finish(g, "read_file", "{\"path\":\"a\"}", "old", 1);
+        snprintf(what, sizeof what, "guard: %s invalidates earlier reads", m);
+        check(begin(g, m, margs, &cached, &cached_ok, &note) == TOOL_GUARD_RUN,
+              "guard: mutating call runs");
+        tool_guard_finish(g, m, margs, "changed", 1);
+        check(begin(g, "read_file", "{\"path\":\"a\"}", &cached, &cached_ok,
+                    &note) == TOOL_GUARD_RUN,
+              what);
+        snprintf(what, sizeof what, "guard: identical %s is reused", m);
+        check(begin(g, m, margs, &cached, &cached_ok, &note) ==
+                      TOOL_GUARD_REUSE,
+              what);
+        free(note);
+        note = NULL;
+    }
+
     // A denied call must replay the denial rather than prompt/execute again.
     tool_guard_reset(g);
     check(begin(g, "run_command", "{\"command\":\"rm x\"}", &cached, &cached_ok, &note)

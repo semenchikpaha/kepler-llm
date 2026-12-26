@@ -66,6 +66,14 @@ static void remove_tree(const char *path) {
 }
 
 
+static int write_test_file(const char *path, const char *data) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t n = strlen(data);
+    int ok = fwrite(data, 1, n, f) == n && fclose(f) == 0;
+    return ok ? 0 : -1;
+}
+
 // ---- write_doc helpers ----------------------------------------------------
 
 static char *read_file_all(const char *path, size_t *len) {
@@ -931,6 +939,11 @@ int main(void) {
     snprintf(sub, sizeof sub, "%s/sub", dir);
     mkdir(sub, 0755);
 
+    char editstate[600];
+    snprintf(editstate, sizeof editstate, "%s/editstate", dir);
+    char *saved_edit = save_env("KEPLER_EDIT_DIR");
+    kl_env_set("KEPLER_EDIT_DIR", editstate);
+
     FILE *f = fopen(file, "wb");
     fputs("alpha\nbeta\ngamma\ndelta\n", f);
     fclose(f);
@@ -952,12 +965,13 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 44 && plan.n == 21, "tools: agent has 44, plan has 21");
+    check(all.n == 47 && plan.n == 22, "tools: agent has 47, plan has 22");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
         "memory_extract", "session_search", "session_read",
-        "schedule_list", "queue_list", "check_command", "calculate", "system_info",
+        "schedule_list", "queue_list", "change_log", "check_command",
+        "calculate", "system_info",
         "list_processes", "list_windows", "active_window", "clipboard_read"
     };
     int ro_ok = plan.n == (int)(sizeof ro_names / sizeof ro_names[0]);
@@ -977,6 +991,7 @@ int main(void) {
     check(plan2.n == plan.n && plan2.v == plan.v,
           "tools: plan set is built once and stable");
     const char *mut[] = { "write_file", "write_doc", "write_report",
+                          "edit_file", "undo_edit",
                           "run_command", "screenshot", "open", "volume",
                           "player", "brightness", "notify", "kill_process",
                           "window", "clipboard_write", "type_text", "press_key",
@@ -991,6 +1006,8 @@ int main(void) {
     check(agent_tool_needs_approval("write_file") &&
           agent_tool_needs_approval("write_doc") &&
           agent_tool_needs_approval("write_report") &&
+          agent_tool_needs_approval("edit_file") &&
+          agent_tool_needs_approval("undo_edit") &&
           agent_tool_needs_approval("run_command") &&
           agent_tool_needs_approval("clipboard_read") &&
           agent_tool_needs_approval("clipboard_write") &&
@@ -1013,6 +1030,7 @@ int main(void) {
           agent_tool_needs_approval("queue_add") &&
           agent_tool_needs_approval("queue_cancel") &&
           !agent_tool_needs_approval("queue_list") &&
+          !agent_tool_needs_approval("change_log") &&
           !agent_tool_needs_approval("memory_recall") &&
           !agent_tool_needs_approval("schedule_list") &&
           !agent_tool_needs_approval("check_command") &&
@@ -5133,6 +5151,411 @@ int main(void) {
         remove_tree(qdir);
     }
 
+    // ---- edit_file / undo_edit / change_log --------------------------------
+    {
+        char edroot[600], est[620], fpath[700], ipath[700], lpath[700];
+        char mpath[700], npath[700], chain[700], spath[700], wpath[700];
+        char dpath[700], rpath[700];
+        snprintf(edroot, sizeof edroot, "%s/edtest", dir);
+        mkdir(edroot, 0755);
+        snprintf(est, sizeof est, "%s/state", edroot);
+        kl_env_set("KEPLER_EDIT_DIR", est);
+        snprintf(fpath, sizeof fpath, "%s/doc.txt", edroot);
+        snprintf(ipath, sizeof ipath, "%s/pic.png", edroot);
+        snprintf(lpath, sizeof lpath, "%s/crlf.txt", edroot);
+        snprintf(mpath, sizeof mpath, "%s/multi.txt", edroot);
+        snprintf(npath, sizeof npath, "%s/nonl.txt", edroot);
+        snprintf(chain, sizeof chain, "%s/chain.txt", edroot);
+        snprintf(spath, sizeof spath, "%s/link.txt", edroot);
+        snprintf(wpath, sizeof wpath, "%s/w.txt", edroot);
+        snprintf(dpath, sizeof dpath, "%s/d.md", edroot);
+        snprintf(rpath, sizeof rpath, "%s/rep.md", edroot);
+        const char *body = "alpha\nbeta\ngamma\nbeta\n";
+        write_test_file(fpath, body);
+        write_test_file(ipath, "notreallypng");
+        write_test_file(lpath, "one\r\ntwo\r\nthree\r\n");
+        write_test_file(mpath, "a\nb\nc\nd\ne\nf\n");
+        write_test_file(npath, "a");
+        write_test_file(chain, "a\nb\nc\n");
+        char args[4096];
+        char *eres = NULL;
+
+        char *s1 = agent_tool_summary("edit_file", "{\"path\":\"/tmp/a.txt\"}");
+        check(s1 && !strcmp(s1, "edit_file(/tmp/a.txt)"),
+              "edit_file: summary names the path");
+        free(s1);
+        s1 = agent_tool_summary("undo_edit", "{}");
+        check(s1 && !strcmp(s1, "undo_edit(latest)"),
+              "undo_edit: summary defaults to latest");
+        free(s1);
+        s1 = agent_tool_summary("undo_edit", "{\"id\":7}");
+        check(s1 && !strcmp(s1, "undo_edit(#7)"),
+              "undo_edit: summary names the id");
+        free(s1);
+        s1 = agent_tool_summary("undo_edit", "{\"path\":\"/tmp/a.txt\"}");
+        check(s1 && !strcmp(s1, "undo_edit(/tmp/a.txt)"),
+              "undo_edit: summary names the path");
+        free(s1);
+        s1 = agent_tool_summary("change_log",
+                                "{\"limit\":5,\"audit\":true}");
+        check(s1 && !strcmp(s1, "change_log(limit 5, audit)"),
+              "change_log: summary includes limit and audit");
+        free(s1);
+        s1 = agent_tool_summary("change_log", "{\"path\":\"/tmp/a.txt\"}");
+        check(s1 && !strcmp(s1, "change_log(/tmp/a.txt)"),
+              "change_log: summary names the path");
+        free(s1);
+        s1 = agent_tool_resource("edit_file", "{\"path\":\"/tmp/a.txt\"}");
+        check(s1 && !strcmp(s1, "/tmp/a.txt"),
+              "edit_file: policy resource is the path");
+        free(s1);
+        s1 = agent_tool_resource("undo_edit", "{}");
+        check(s1 && !strcmp(s1, "*"),
+              "undo_edit: policy resource defaults to *");
+        free(s1);
+        s1 = agent_tool_resource("change_log", "{\"path\":\"/tmp/a.txt\"}");
+        check(s1 && !strcmp(s1, "/tmp/a.txt"),
+              "change_log: policy resource is the path");
+        free(s1);
+        check(agent_tool_is_audited("edit_file") &&
+              agent_tool_is_audited("undo_edit") &&
+              agent_tool_is_audited("write_file") &&
+              agent_tool_is_audited("check_command") &&
+              !agent_tool_is_audited("change_log") &&
+              !agent_tool_is_audited("read_file"),
+              "tools: audit set covers mutations and check_command");
+
+        // Exact replacement: ambiguous by default, replace_all overrides.
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"beta\",\"new\":\"B\"}", fpath);
+        check(agent_tool_run("edit_file", args, &eres) == -1 &&
+              has(eres, "occurs 2 times"),
+              "edit_file: ambiguous old text is refused");
+        free(eres); eres = NULL;
+
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"beta\",\"new\":\"B\","
+                 "\"replace_all\":true}", fpath);
+        check(agent_tool_run("edit_file", args, &eres) == 0 &&
+              has(eres, "replaced 2 occurrences") && has(eres, "change #"),
+              "edit_file: replace_all replaces every occurrence");
+        free(eres); eres = NULL;
+        char *ftext = read_file_all(fpath, NULL);
+        check(ftext && !strcmp(ftext, "alpha\nB\ngamma\nB\n"),
+              "edit_file: replace_all result is exact");
+        free(ftext);
+
+        snprintf(args, sizeof args,
+                 "{\"limit\":10,\"path\":\"%s\"}", fpath);
+        check(agent_tool_run("change_log", args, &eres) == 0 &&
+              has(eres, "changes:") && has(eres, "edit_file") &&
+              has(eres, "undoable"),
+              "change_log: lists the edit_file change record");
+        free(eres); eres = NULL;
+
+        check(agent_tool_run("undo_edit", "{}", &eres) == 0 &&
+              has(eres, "undid edit #"),
+              "undo_edit: restores the latest edit");
+        free(eres); eres = NULL;
+        ftext = read_file_all(fpath, NULL);
+        check(ftext && !strcmp(ftext, body),
+              "undo_edit: restored the original bytes");
+        free(ftext);
+        check(agent_tool_run("undo_edit", "{}", &eres) == -1 &&
+              has(eres, "no undoable edits to undo"),
+              "undo_edit: nothing left to undo");
+        free(eres); eres = NULL;
+
+        // Exact single replacement and undo by path.
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"alpha\",\"new\":\"ALPHA\"}",
+                 fpath);
+        check(agent_tool_run("edit_file", args, &eres) == 0 &&
+              has(eres, "replaced 1 occurrence"),
+              "edit_file: exact replacement of one occurrence");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args, "{\"path\":\"%s\"}", fpath);
+        check(agent_tool_run("undo_edit", args, &eres) == 0 &&
+              has(eres, "undid edit #"),
+              "undo_edit: restores the latest edit for a path");
+        free(eres); eres = NULL;
+        ftext = read_file_all(fpath, NULL);
+        check(ftext && !strcmp(ftext, body),
+              "undo_edit: path-scoped undo restored the bytes");
+        free(ftext);
+
+        // A changed file is not clobbered unless force=true is passed.
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"alpha\",\"new\":\"A2\"}", fpath);
+        check(agent_tool_run("edit_file", args, &eres) == 0,
+              "edit_file: edit before stale-undo check");
+        free(eres); eres = NULL;
+        write_test_file(fpath, "externally changed\n");
+        check(agent_tool_run("undo_edit", "{}", &eres) == -1 &&
+              has(eres, "changed since"),
+              "undo_edit: refuses when the file changed after the edit");
+        free(eres); eres = NULL;
+        check(agent_tool_run("undo_edit", "{\"force\":true}", &eres) == 0 &&
+              has(eres, "undid edit #"),
+              "undo_edit: force restores over a changed file");
+        free(eres); eres = NULL;
+        ftext = read_file_all(fpath, NULL);
+        check(ftext && !strcmp(ftext, body),
+              "undo_edit: forced undo restored the snapshot");
+        free(ftext);
+
+        // POSIX mode bits are preserved across edit and undo.
+        chmod(fpath, 0600);
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"gamma\",\"new\":\"GAMMA\"}",
+                 fpath);
+        check(agent_tool_run("edit_file", args, &eres) == 0,
+              "edit_file: edit for mode check");
+        free(eres); eres = NULL;
+        struct stat mst;
+        check(stat(fpath, &mst) == 0 && (mst.st_mode & 0777) == 0600,
+              "edit_file: preserves POSIX permission bits");
+        snprintf(args, sizeof args, "{\"path\":\"%s\"}", fpath);
+        check(agent_tool_run("undo_edit", args, &eres) == 0 &&
+              stat(fpath, &mst) == 0 && (mst.st_mode & 0777) == 0600,
+              "undo_edit: preserves POSIX permission bits");
+        free(eres); eres = NULL;
+
+        // Unified diff patch on a CRLF file keeps the line endings.
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"patch\":"
+                 "\"--- a/crlf.txt\\n+++ b/crlf.txt\\n"
+                 "@@ -1,3 +1,3 @@\\n one\\n-two\\n+TWO\\n three\\n\"}",
+                 lpath);
+        check(agent_tool_run("edit_file", args, &eres) == 0 &&
+              has(eres, "1 patch hunk"),
+              "edit_file: applies a unified diff patch");
+        free(eres); eres = NULL;
+        ftext = read_file_all(lpath, NULL);
+        check(ftext && !strcmp(ftext, "one\r\nTWO\r\nthree\r\n"),
+              "edit_file: CRLF line endings are preserved");
+        free(ftext);
+
+        // Two hunks in one patch.
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"patch\":"
+                 "\"--- a/multi.txt\\n+++ b/multi.txt\\n"
+                 "@@ -1,3 +1,3 @@\\n a\\n-b\\n+B\\n c\\n"
+                 "@@ -4,3 +4,3 @@\\n d\\n-e\\n+E\\n f\\n\"}",
+                 mpath);
+        check(agent_tool_run("edit_file", args, &eres) == 0 &&
+              has(eres, "2 patch hunks"),
+              "edit_file: applies multiple patch hunks");
+        free(eres); eres = NULL;
+        ftext = read_file_all(mpath, NULL);
+        check(ftext && !strcmp(ftext, "a\nB\nc\nd\nE\nf\n"),
+              "edit_file: multi-hunk result is exact");
+        free(ftext);
+
+        // Missing trailing newline marker.
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"patch\":"
+                 "\"--- a/nonl.txt\\n+++ b/nonl.txt\\n@@ -1 +1 @@\\n"
+                 "-a\\n\\\\ No newline at end of file\\n"
+                 "+b\\n\\\\ No newline at end of file\\n\"}",
+                 npath);
+        check(agent_tool_run("edit_file", args, &eres) == 0,
+              "edit_file: patch handles no-newline markers");
+        free(eres); eres = NULL;
+        ftext = read_file_all(npath, NULL);
+        check(ftext && !strcmp(ftext, "b"),
+              "edit_file: no-newline result has no trailing newline");
+        free(ftext);
+
+        // Chained undo and explicit id handling.
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"a\",\"new\":\"A\"}", chain);
+        check(agent_tool_run("edit_file", args, &eres) == 0,
+              "edit_file: first chained edit");
+        long long id1 = -1;
+        const char *hash = eres ? strstr(eres, "change #") : NULL;
+        if (hash) id1 = strtoll(hash + 8, NULL, 10);
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"c\",\"new\":\"C\"}", chain);
+        check(agent_tool_run("edit_file", args, &eres) == 0,
+              "edit_file: second chained edit");
+        free(eres); eres = NULL;
+        check(agent_tool_run("undo_edit", "{}", &eres) == 0,
+              "undo_edit: undo second chained edit");
+        free(eres); eres = NULL;
+        ftext = read_file_all(chain, NULL);
+        check(ftext && !strcmp(ftext, "A\nb\nc\n"),
+              "undo_edit: second edit restored");
+        free(ftext);
+        check(agent_tool_run("undo_edit", "{}", &eres) == 0,
+              "undo_edit: undo first chained edit");
+        free(eres); eres = NULL;
+        ftext = read_file_all(chain, NULL);
+        check(ftext && !strcmp(ftext, "a\nb\nc\n"),
+              "undo_edit: chained undo reaches the original");
+        free(ftext);
+        if (id1 > 0) {
+            snprintf(args, sizeof args, "{\"id\":%lld}", id1);
+            check(agent_tool_run("undo_edit", args, &eres) == -1 &&
+                  has(eres, "already undone"),
+                  "undo_edit: explicit id reports an already-undone edit");
+            free(eres); eres = NULL;
+        }
+        check(agent_tool_run("undo_edit", "{\"id\":999999}", &eres) == -1 &&
+              has(eres, "no undoable edit change #999999 exists"),
+              "undo_edit: unknown id is reported");
+        free(eres); eres = NULL;
+        check(agent_tool_run("undo_edit", "{\"id\":-1}", &eres) == -1 &&
+              has(eres, "positive integer"),
+              "undo_edit: invalid id is rejected");
+        free(eres); eres = NULL;
+        check(agent_tool_run("undo_edit",
+                             "{\"id\":1,\"path\":\"/tmp/x\"}", &eres) == -1 &&
+              has(eres, "either"),
+              "undo_edit: id and path together are rejected");
+        free(eres); eres = NULL;
+
+        // Refusals and validation.
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s/nope.txt\",\"old\":\"a\",\"new\":\"b\"}",
+                 edroot);
+        check(agent_tool_run("edit_file", args, &eres) == -1,
+              "edit_file: missing file is refused");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"not\",\"new\":\"x\"}", ipath);
+        check(agent_tool_run("edit_file", args, &eres) == -1 &&
+              has(eres, "refusing to edit image"),
+              "edit_file: refuses image paths");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"a\",\"new\":\"b\"}", bin);
+        check(agent_tool_run("edit_file", args, &eres) == -1 &&
+              has(eres, "binary"),
+              "edit_file: refuses binary files");
+        free(eres); eres = NULL;
+        if (symlink(fpath, spath) == 0) {
+            snprintf(args, sizeof args,
+                     "{\"path\":\"%s\",\"old\":\"alpha\",\"new\":\"x\"}",
+                     spath);
+            check(agent_tool_run("edit_file", args, &eres) == -1 &&
+                  has(eres, "symlink"),
+                  "edit_file: refuses symlinks");
+            free(eres); eres = NULL;
+        }
+        snprintf(args, sizeof args, "{\"path\":\"%s\"}", fpath);
+        check(agent_tool_run("edit_file", args, &eres) == -1 &&
+              has(eres, "old") && has(eres, "patch"),
+              "edit_file: requires old/new or patch");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"alpha\"}", fpath);
+        check(agent_tool_run("edit_file", args, &eres) == -1 &&
+              has(eres, "both"),
+              "edit_file: old without new is rejected");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"alpha\",\"new\":\"x\","
+                 "\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\\n\"}", fpath);
+        check(agent_tool_run("edit_file", args, &eres) == -1 &&
+              has(eres, "either"),
+              "edit_file: old/new and patch together are rejected");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"alpha\",\"new\":\"alpha\"}",
+                 fpath);
+        check(agent_tool_run("edit_file", args, &eres) == -1 &&
+              has(eres, "identical"),
+              "edit_file: identical replacement is refused");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"old\":\"zzz\",\"new\":\"x\"}", fpath);
+        check(agent_tool_run("edit_file", args, &eres) == -1 &&
+              has(eres, "not found"),
+              "edit_file: missing old text is reported");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"patch\":\"not a diff\"}", fpath);
+        check(agent_tool_run("edit_file", args, &eres) == -1 &&
+              has(eres, "unified diff"),
+              "edit_file: malformed patch is rejected");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"patch\":"
+                 "\"--- a/doc.txt\\n+++ b/doc.txt\\n@@ -1,3 +1,3 @@\\n"
+                 " alpha\\n-beta\\n+BETA\\n gamma\\n\","
+                 "\"replace_all\":true}", fpath);
+        check(agent_tool_run("edit_file", args, &eres) == -1 &&
+              has(eres, "replace_all"),
+              "edit_file: replace_all with patch is rejected");
+        free(eres); eres = NULL;
+
+        // Change journal also records write_file/write_doc/write_report.
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"content\":\"hello\\n\"}", wpath);
+        check(agent_tool_run("write_file", args, &eres) == 0,
+              "change_log: write_file fixture");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"content\":\"# title\\n\"}", dpath);
+        check(agent_tool_run("write_doc", args, &eres) == 0,
+              "change_log: write_doc fixture");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"path\":\"%s\",\"title\":\"T\",\"content\":\"body\"}",
+                 rpath);
+        check(agent_tool_run("write_report", args, &eres) == 0,
+              "change_log: write_report fixture");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"limit\":10,\"path\":\"%s\"}", wpath);
+        check(agent_tool_run("change_log", args, &eres) == 0 &&
+              has(eres, "write_file") && has(eres, "(6 bytes)") &&
+              !has(eres, "hello"),
+              "change_log: records write_file bytes but not content");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"limit\":10,\"path\":\"%s\"}", dpath);
+        check(agent_tool_run("change_log", args, &eres) == 0 &&
+              has(eres, "write_doc"),
+              "change_log: records write_doc");
+        free(eres); eres = NULL;
+        snprintf(args, sizeof args,
+                 "{\"limit\":10,\"path\":\"%s\"}", rpath);
+        check(agent_tool_run("change_log", args, &eres) == 0 &&
+              has(eres, "write_report"),
+              "change_log: records write_report");
+        free(eres); eres = NULL;
+
+        // Action audit section and validation.
+        check(agent_tool_run("change_log", "{\"audit\":true}", &eres) == 0 &&
+              has(eres, "audit:") && has(eres, "(none)"),
+              "change_log: audit section is empty before actions");
+        free(eres); eres = NULL;
+        agent_edit_record_audit("edit_file", "edit_file(x)", fpath, 1);
+        snprintf(args, sizeof args,
+                 "{\"audit\":true,\"limit\":5,\"path\":\"%s\"}", fpath);
+        check(agent_tool_run("change_log", args, &eres) == 0 &&
+              has(eres, "audit:") && has(eres, "ok edit_file") &&
+              has(eres, "edit_file(x)") && has(eres, fpath),
+              "change_log: audit shows recorded actions");
+        free(eres); eres = NULL;
+        check(agent_tool_run("change_log", "{\"audit\":\"maybe\"}", &eres) == -1 &&
+              has(eres, "must be true or false"),
+              "change_log: invalid audit flag is rejected");
+        free(eres); eres = NULL;
+        check(agent_tool_run("change_log", "{\"audit\":true,\"limit\":1}",
+                             &eres) == 0 && has(eres, "audit:"),
+              "change_log: limit applies and audit remains readable");
+        free(eres); eres = NULL;
+
+        remove_tree(edroot);
+        kl_env_set("KEPLER_EDIT_DIR", editstate);
+    }
+
+    restore_env("KEPLER_EDIT_DIR", saved_edit);
+    remove_tree(editstate);
     unlink(report); unlink(cyr);
     unlink(file); unlink(bin); unlink(created); rmdir(sub); rmdir(spaced); rmdir(dir);
     printf("\nagent tools: %s (%d failures)\n", failures ? "FAILED" : "all checks passed", failures);

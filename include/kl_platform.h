@@ -205,6 +205,10 @@ int  kl_file_regular_nofollow(const char *path);
 // Best-effort POSIX permission update (mode bits like 0600/0644). It is a
 // successful no-op on Windows where POSIX mode bits do not apply.
 int  kl_file_chmod(const char *path, int mode);
+// Current POSIX permission bits (masked to 07777) of an existing path. On
+// Windows *mode is set to 0 and an existing path returns 0. Returns -1 when
+// *mode is NULL, the path is empty or metadata cannot be read.
+int  kl_file_mode(const char *path, int *mode);
 // Size in bytes and modification time (Unix seconds) of an existing file.
 int  kl_file_size(const char *path, unsigned long long *out);
 int  kl_file_mtime(const char *path, long long *out);

@@ -18,6 +18,8 @@ typedef struct {
 
 AgentToolSet agent_tools(int plan);          // 1 = read-only subset
 int agent_tool_needs_approval(const char *name);
+// Side-effect, privileged or command tools recorded in the action audit log.
+int agent_tool_is_audited(const char *name);
 
 // Resolve the user's desktop directory (XDG user-dirs.dirs, falling back to
 // ~/Desktop or ~/Рабочий стол). Returns 0 on success, -1 when HOME is unset.

@@ -46,6 +46,19 @@ int agent_system_info(char **out);
 // program/git-subcommand allowlist, no file writes.
 int agent_check_command(const char *command, char **out);
 
+// Text-file editing, undo snapshots and journals (agent_edit.c).
+// edit_file accepts old/new exact replacement or a unified diff patch.
+int agent_edit_file(const char *args, char **out);
+// undo_edit restores a recorded edit by id, path or latest undoable entry.
+int agent_edit_undo(const char *args, char **out);
+// change_log lists recent changes (and the action audit with audit=true).
+int agent_edit_log(const char *args, char **out);
+// Append a side-effect audit event; best-effort (returns 0 or -1).
+int agent_edit_record_audit(const char *tool, const char *summary,
+                            const char *resource, int ok);
+// Append a non-undoable write_file/write_doc/write_report change entry.
+int agent_edit_note_write(const char *tool, const char *path, long long bytes);
+
 // Read-only recursive path search (agent_search.c).
 int agent_find_files(const char *path, const char *query, int limit,
                      char **out);

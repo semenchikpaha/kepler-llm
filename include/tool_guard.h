@@ -24,8 +24,9 @@ void tool_guard_reset(ToolGuard *g);
 ToolGuardAction tool_guard_begin(ToolGuard *g, const char *name, const char *args,
                                  const char **cached, int *cached_ok, char **note);
 
-// Called after a RUN. A successful write_file invalidates earlier entries,
-// because later reads or commands can now return different results.
+// Called after a RUN. A successful file-changing tool (write_file, write_doc,
+// write_report, edit_file, undo_edit) invalidates earlier entries, because
+// later reads or commands can now return different results.
 void tool_guard_finish(ToolGuard *g, const char *name, const char *args,
                        const char *result, int ok);
 
