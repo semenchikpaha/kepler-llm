@@ -209,6 +209,94 @@ def write_tiny_qwen35(path, context_length=2048):
     return path
 
 
+def write_tiny_llama(path, context_length=256):
+    """Write a small Llama-compatible dense GGUF without external weights."""
+    _init_byte_map()
+    emb, ffn, head_dim = 32, 64, 32
+    vocab = 288
+
+    def q8_bytes(rows, cols):
+        return rows * (cols // 32) * 34
+
+    tokens = [BYTE_TO_UNICODE[b] for b in range(256)]
+    tokens += ["<|eos|>", "<|bos|>"]
+    tokens += [f"<|extra{i}|>" for i in range(30)]
+    token_types = [1] * 256 + [3] * 32
+    tensors = [
+        ["token_embd.weight", 2, [emb, vocab], 8, q8_bytes(vocab, emb), 0],
+        ["output.weight", 2, [emb, vocab], 8, q8_bytes(vocab, emb), 0],
+        ["output_norm.weight", 1, [emb, 0], 0, emb * 4, 0],
+        ["blk.0.attn_norm.weight", 1, [emb, 0], 0, emb * 4, 0],
+        ["blk.0.ffn_norm.weight", 1, [emb, 0], 0, emb * 4, 0],
+        ["blk.0.attn_q.weight", 2, [emb, head_dim], 8, q8_bytes(head_dim, emb), 0],
+        ["blk.0.attn_k.weight", 2, [emb, head_dim], 8, q8_bytes(head_dim, emb), 0],
+        ["blk.0.attn_v.weight", 2, [emb, head_dim], 8, q8_bytes(head_dim, emb), 0],
+        ["blk.0.attn_output.weight", 2, [head_dim, emb], 8, q8_bytes(emb, head_dim), 0],
+        ["blk.0.ffn_gate.weight", 2, [emb, ffn], 8, q8_bytes(ffn, emb), 0],
+        ["blk.0.ffn_up.weight", 2, [emb, ffn], 8, q8_bytes(ffn, emb), 0],
+        ["blk.0.ffn_down.weight", 2, [ffn, emb], 8, q8_bytes(emb, ffn), 0],
+    ]
+    offset = 0
+    for tensor in tensors:
+        tensor[5] = offset
+        offset = _align32(offset + tensor[4])
+
+    kv = [
+        (_wkv_str, "general.architecture", "llama"),
+        (_wkv_u32, "llama.embedding_length", emb),
+        (_wkv_u32, "llama.block_count", 1),
+        (_wkv_u32, "llama.feed_forward_length", ffn),
+        (_wkv_u32, "llama.attention.head_count", 1),
+        (_wkv_u32, "llama.attention.head_count_kv", 1),
+        (_wkv_u32, "llama.attention.key_length", head_dim),
+        (_wkv_u32, "llama.rope.dimension_count", head_dim),
+        (_wkv_f32, "llama.rope.freq_base", 100000.0),
+        (_wkv_f32, "llama.attention.layer_norm_rms_epsilon", 1e-5),
+        (_wkv_u32, "llama.context_length", context_length),
+        (_wkv_str, "general.name", "tiny-llama"),
+        (_wkv_str, "tokenizer.ggml.model", "gpt2"),
+        (_wkv_arr_str, "tokenizer.ggml.tokens", tokens),
+        (_wkv_arr_str, "tokenizer.ggml.merges", []),
+        (_wkv_arr_u32, "tokenizer.ggml.token_type", token_types),
+        (_wkv_u32, "tokenizer.ggml.eos_token_id", 256),
+        (_wkv_u32, "tokenizer.ggml.bos_token_id", 257),
+        (_wkv_bool, "tokenizer.ggml.add_bos_token", False),
+    ]
+
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(b"GGUF")
+        _w4(f, 3)
+        _w8(f, len(tensors))
+        _w8(f, len(kv))
+        for fn, key, value in kv:
+            fn(f, key, value)
+        for name, ndim, dims, typ, _nbytes, off in tensors:
+            _wstr(f, name)
+            _w4(f, ndim)
+            for dim in range(ndim):
+                _w8(f, dims[dim])
+            _w4(f, typ)
+            _w8(f, off)
+        pos = f.tell()
+        f.write(b"\x00" * (_align32(pos) - pos))
+        data_start = f.tell()
+        for name, _ndim, dims, typ, nbytes, off in tensors:
+            while f.tell() < data_start + off:
+                f.write(b"\x00")
+            if name == "token_embd.weight":
+                _write_q8(f, vocab, emb, 1.0)
+            elif name == "output.weight":
+                _write_q8(f, vocab, emb, 2.0)
+            elif typ == 8:
+                _write_q8(f, dims[1], dims[0], 1.0)
+            else:
+                _write_f32(f, nbytes // 4, 1.0)
+    return path
+
+
 if __name__ == "__main__":
     import sys
 

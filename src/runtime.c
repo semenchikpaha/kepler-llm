@@ -61,13 +61,17 @@ static int rt_eff_pos(const Runtime *rt) {
 static const KlBackend g_be_split;
 
 
-static int rt_path_is_dense_qwen3(const char *path) {
+static int rt_path_is_arch(const char *path, const char *expected) {
     GgufFile gf;
-    if (!path || gguf_open(&gf, path)) return 0;
+    if (!path || !expected || gguf_open(&gf, path)) return 0;
     const char *a = gguf_str(&gf, "general.architecture");
-    int dense = a && !strcmp(a, "qwen3");
+    int match = a && !strcmp(a, expected);
     gguf_close(&gf);
-    return dense;
+    return match;
+}
+
+static int rt_path_is_dense(const char *path) {
+    return rt_path_is_arch(path, "qwen3") || rt_path_is_arch(path, "llama");
 }
 
 static void rt_clamp_ctx(RtModel *r, int ctx_train) {
@@ -95,7 +99,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
         kc.ctx = 0;
         const char *gl = getenv("KLLM_GPU_LAYERS");
         if (gl && *gl) kc.n_gpu_layers = atoi(gl);
-        rt_plan_cfg_kv(&kc, rt_path_is_dense_qwen3(path));
+        rt_plan_cfg_kv(&kc, rt_path_is_dense(path));
         kc_ctx_auto(path, &kc);
         n_ctx = kc.ctx;
     }
@@ -118,7 +122,8 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
         free(r); return NULL;
     }
 
-    r->arch = gemma4_is_model(path) == 1 ? RT_ARCH_GEMMA4 : RT_ARCH_QWEN;
+    r->arch = gemma4_is_model(path) == 1 ? RT_ARCH_GEMMA4
+            : rt_path_is_arch(path, "llama") ? RT_ARCH_LLAMA : RT_ARCH_QWEN;
     if (r->arch == RT_ARCH_GEMMA4) {
         if (gemma4_load(&r->gm4, path)) {
             rt_set_error("%s: unsupported or corrupt Gemma 4 GGUF (details above)", path);
@@ -142,7 +147,13 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
         if (want > n_layer) want = n_layer;
     }
     HostPlanChoice hp;
-    host_plan_from_env(r->arch == RT_ARCH_QWEN, n_layer, &hp);
+    if (r->arch == RT_ARCH_LLAMA) {
+        memset(&hp, 0, sizeof hp);
+        hp.kind = HOST_PLAN_CPU;
+        hp.layers = 0;
+    } else {
+        host_plan_from_env(r->arch == RT_ARCH_QWEN, n_layer, &hp);
+    }
     int il0 = 0;
     if (hp.kind != HOST_PLAN_CPU) {
       const char *dev_env = getenv("KLLM_DEVICES");
