@@ -2975,7 +2975,7 @@ int main(void) {
         const char *dm = tts_default_model();
         // The CPU fallback executes VITS convolutions very slowly; only run
         // the real-speech smoke when a CUDA device can drive the graph.
-        if (dm && kl_file_readable(dm) == 0 && gpu_device_count() > 0) {
+        if (dm && kl_file_readable(dm) && gpu_device_count() > 0) {
             kl_env_set("KEPLER_TTS_GPU", "1");
             char pcm[PATH_MAX], cmd[PATH_MAX + 64];
             snprintf(pcm, sizeof pcm, "%s/speak.pcm", dir);

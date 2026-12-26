@@ -25,7 +25,7 @@ static int on_token(void *ud, int id, const char *piece, int stop) {
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
-    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (!kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
 
     kl_model_opts mo;
     kl_model_opts_default(&mo);

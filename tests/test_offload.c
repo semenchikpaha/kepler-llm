@@ -33,7 +33,7 @@ static double cosine(const float *a, const float *b, int n, double *maxabs) {
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
-    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (!kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     if (gpu_init()) { printf("  SKIP (no GPU: %s)\n", gpu_last_error()); return 0; }
 
     QwModel m;

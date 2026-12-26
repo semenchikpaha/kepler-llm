@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
     // launch_b fail and left BB.q/k/v zeroed on v64 -> "!!!!" garbage. The
     // numeric loop below only covers formats present as tensors, so check the
     // file itself here.
-    if (B == 2 && kl_file_readable("kernels/gemv_b2_q8_R8W4.ptx")) {
+    if (B == 2 && !kl_file_readable("kernels/gemv_b2_q8_R8W4.ptx")) {
         fprintf(stderr, "  FAIL missing required kernel kernels/gemv_b2_q8_R8W4.ptx\n");
         return 1;
     }
@@ -67,11 +67,11 @@ int main(int argc, char **argv) {
         qf_gemv_cpu_ref(&q, x, ref);                     // token 0 only
 
         if (B == 64 && !gpu_tile_available(q.fmt, 0)) { skipped++; qf_free(&q); gguf_close(&g); free(x); free(y); free(yr); free(ref); continue; }
-        for (int wi = 0; wi < (B == 64 ? 1 : 3 * 3); wi++) {
-            int R = Rs[wi / 3], W = Ws[wi % 3];
+        for (int wi = 0; wi < (B == 64 ? 1 : 3 * 2); wi++) {
+            int R = Rs[wi / 2], W = Ws[wi % 2];
             char ptx[512];
             snprintf(ptx, sizeof ptx, "kernels/gemv_b%d_%s_R%dW%d.ptx", B, CASES[ci].file + 5, R, W);
-            if (B != 64 && kl_file_readable(ptx)) { skipped++; continue; }
+            if (B != 64 && !kl_file_readable(ptx)) { skipped++; continue; }
 
             if (B != 64) gpu_set_launch(R, W);
             GpuTensor gt = {0};

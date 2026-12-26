@@ -41,7 +41,7 @@ static void server_script(char *out, size_t cap, const char *argv0) {
         if (slash) {
             *slash = 0;
             snprintf(out, cap, "%s/fake_mcp_server.py", dir);
-            if (kl_file_readable(out) == 0) return;
+            if (kl_file_readable(out)) return;
         }
     }
     snprintf(out, cap, "tests/fake_mcp_server.py");

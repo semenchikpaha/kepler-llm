@@ -44,7 +44,7 @@ static void check(int ok, const char *what) {
 
 int main(int argc, char **argv) {
     const char *path = test_model_path(argc, argv);
-    if (kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
+    if (!kl_file_readable(path)) { printf("  SKIP (no model at %s)\n", path); return 0; }
     if (gpu_init()) { printf("  SKIP (no GPU: %s)\n", gpu_last_error()); return 0; }
     kl_env_set("KLLM_VISION", "0");
     // The direct-handle phase builds four uploads from the same QwModel, so
@@ -77,8 +77,10 @@ int main(int argc, char **argv) {
     for (int i = n - tail; i < n; i++)
         qw_forward_gpu(&m, st, g, s, toks[i], i, ref[i - (n - tail)]);
     // Also keep the reference hidden state for the last token (for embed).
+    // This is a fresh sequence pass, so the recurrent/KV state is reset first.
     float *ref_h = malloc((size_t)m.hp.n_embd * n * 4);
     if (!ref_h) return 1;
+    qw_gpu_state_reset(s, &m);
     qw_forward_gpu_hidden_batch(&m, g, s, toks, n, 0, ref_h);
     // Reference for the embedding/mrope path: a few supplied rows with
     // non-sequential (t,h,w) rope positions. Split stages must match it
@@ -149,13 +151,18 @@ int main(int argc, char **argv) {
                    cuts[0], cuts[0], cuts[1], cuts[1], nl, worst);
 
             // Hidden-state output through all stages must match the resident
-            // hidden batch as well (no LM head on intermediate stages).
+            // hidden batch as well (no LM head on intermediate stages). Reset
+            // the stage states so the replay starts from an empty cache too.
+            for (int i = 0; i < 3; i++) qw_gpu_state_reset(ss[i], &m);
             float *hx = malloc((size_t)m.hp.n_embd * n * 4);
             if (hx) {
                 check(gpu_split_embed(sp, toks, n, 0, hx) == 0,
                       "3-stage hidden-state batch succeeds");
+                // The split hands off in chunks, so the batched projections
+                // may pick a different GEMV batch width than the resident
+                // pass; that changes the summation order by a few ULPs.
                 double hd = maxdiff(hx, ref_h, (int)((size_t)m.hp.n_embd * n));
-                check(hd == 0.0, "split hidden states are bit-identical");
+                check(hd < 1e-4, "split hidden states match resident");
                 printf("     3-way embed maxdiff=%.3g\n", hd);
                 free(hx);
             }

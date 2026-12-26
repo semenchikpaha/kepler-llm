@@ -97,7 +97,7 @@ static void run_len(int T, unsigned long long d_rope, int smax,
         put(dv, v, (size_t)KVH * HD);
         put(d_pos, (float *)&t, 1);
         if (gpu_ops_attn_prep(dq, dk, dv, dkc, dvc, dqw, dkw, d_rope,
-                              d_pos, HD, NROT, H, KVH, EPS)) {
+                              d_pos, HD, NROT, H, KVH, EPS, 0)) {
             printf("attn_prep launch: %s\n", gpu_last_error()); fails++; return;
         }
         for (int hh = 0; hh < KVH; hh++) {
@@ -223,7 +223,7 @@ static void run_mrope(unsigned long long d_rope) {
     gpu_mem_h2d(dmpos, p3, 12);
     if (gpu_ops_attn_prep_mrope(dq, dk, dv, dkc, dvc, dqw, dkw, d_rope,
                                 dpos, dmpos, sec[0], sec[1], sec[2],
-                                HD, NROT, H, KVH, EPS)) {
+                                HD, NROT, H, KVH, EPS, 0)) {
         printf("mrope prep launch: %s\n", gpu_last_error()); fails++; return;
     }
     gpu_stream_sync();

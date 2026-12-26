@@ -41,8 +41,8 @@ static double cosine(const float *a, const float *b, int n, int *ta, int *tb) {
 int main(int argc, char **argv) {
     const char *mpath = test_model_path(argc, argv);
     const char *refp  = argc > 2 ? argv[2] : "/tmp/opencode/ref240.txt";
-    if (kl_file_readable(mpath)) { printf("  SKIP (no model at %s)\n", mpath); return 0; }
-    if (kl_file_readable(refp))  { printf("  SKIP (no ref at %s)\n", refp); return 0; }
+    if (!kl_file_readable(mpath)) { printf("  SKIP (no model at %s)\n", mpath); return 0; }
+    if (!kl_file_readable(refp))  { printf("  SKIP (no ref at %s)\n", refp); return 0; }
 
     double floor_cos = 0.99;
     const char *fe = getenv("KLLM_DRIFT_MIN");

@@ -251,7 +251,7 @@ static int pdf_xref_ok(const unsigned char *p, size_t n) {
 
 static int pdf_font_available(void) {
     const char *env = getenv("KEPLER_PDF_FONT");
-    if (env && *env) return kl_file_readable(env) == 0;
+    if (env && *env) return kl_file_readable(env);
     static const char *cands[] = {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
@@ -263,7 +263,7 @@ static int pdf_font_available(void) {
         NULL
     };
     for (int i = 0; cands[i]; i++)
-        if (kl_file_readable(cands[i]) == 0) return 1;
+        if (kl_file_readable(cands[i])) return 1;
     const char *home = getenv("HOME");
     if (!home || !*home) return 0;
     static const char *rel[] = {
@@ -274,7 +274,7 @@ static int pdf_font_available(void) {
     for (size_t i = 0; i < sizeof rel / sizeof rel[0]; i++) {
         char path[PATH_MAX];
         if (snprintf(path, sizeof path, "%s%s", home, rel[i]) < (int)sizeof path &&
-            kl_file_readable(path) == 0)
+            kl_file_readable(path))
             return 1;
     }
     return 0;
