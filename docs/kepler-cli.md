@@ -481,10 +481,14 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   после `/approve`; `<journal>.run.lock` гарантирует один worker на журнал,
   припаркованная вкладка без `<journal>.allow` не запускается. Если
   инструменту нужно подтверждение, ход паркуется в `<journal>.park`
-  (`tool=`, `args=`, `message=`, `since=`), сообщение возвращается в начало
-  очереди; `/approve` превращает парк в одноразовый `<journal>.allow`
-  (потребляется только совпавшим инструментом) и будит worker, `/deny`
-  удаляет парк, разрешение и сообщение из очереди.
+  (`tool=`, `args=`, `message=`, `call_id=`, `hash=`, `since=`), сообщение
+  возвращается в начало очереди; `/approve` превращает парк в одноразовый
+  `<journal>.allow` с тем же `tool=`, `hash=` и `call_id=` и будит worker,
+  `/deny` удаляет парк, разрешение и сообщение из очереди и запоминает
+  отпечаток аргументов в `<journal>.deny`, чтобы тот же вызов не спрашивали
+  снова. Отпечаток — 128-битный FNV-1a хеш `tool+args`; одноразовое
+  разрешение и always-подтверждения в памяти действуют только на точное
+  совпадение аргументов, а не на одно имя инструмента.
 - `cloud://MODEL` — локальный OFM-шлюз
   (`KEPLER_CLOUD_URL`/`KEPLER_CLOUD_KEY`, ключ из
   `~/.local/share/ofm/settings.json`); ответы SSE, `tool_calls`
@@ -496,7 +500,13 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `volume`, `player`, `brightness`, `notify`, `kill_process`, `window`,
   `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
   спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
-  `ф`/`a` — always в сессии). `--allow-tools` отключает вопросы, `--auto`
+  `ф`/`a` — always в сессии). Решение по умолчанию принимается по
+  конкретному вызову: read-only действия смешанных инструментов
+  (`run_command` с разрешённой командой вроде `git status`, `volume get`,
+  `player status`, `brightness get`, `window list`) не спрашивают, а
+  изменяющие аргументы, чувствительное чтение (`read_page`,
+  `clipboard_read`), `browser_action` и неизвестные/MCP-инструменты просят
+  подтверждение. `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
   `fetch_url`, `web_search`, `memory_recall`, `memory_extract`, `session_search`,
   `session_read`, `schedule_list`, `queue_list`,
@@ -732,7 +742,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `$KEPLER_EDIT_DIR/audit.jsonl`: подтверждаемые и командные инструменты
   (`write_file`, `edit_file`, `undo_edit`, `run_command`, `check_command`,
   управление рабочим столом, память, напоминания, очередь, браузер, MCP)
-  пишут туда время, имя, сводку, ресурс и `ok`/`fail` после выполнения.
+  пишут туда время, имя, сводку, ресурс, `call_id` выполнения и `ok`/`fail`
+  после выполнения.
 - `check_command` (без подтверждения, доступен в `plan`) запускает одну
   команду проверки без shell: строка делится на argv по пробелам, кавычки
   группируют слова, операторы `; | & < > ( ) $(...)` отвергаются. В

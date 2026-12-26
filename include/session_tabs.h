@@ -20,6 +20,8 @@
 #define SESSION_PARK_TOOL  128
 #define SESSION_PARK_ARGS  1024
 #define SESSION_PARK_MSG   4096
+#define SESSION_PARK_CALL  64
+#define SESSION_PARK_HASH  33
 
 typedef struct {
     char path[PATH_MAX];         // journal file
@@ -64,6 +66,8 @@ typedef struct {
     char tool[SESSION_PARK_TOOL];
     char args[SESSION_PARK_ARGS];
     char message[SESSION_PARK_MSG];
+    char call_id[SESSION_PARK_CALL];   // executor call id for the audit trail
+    char hash[SESSION_PARK_HASH];      // fingerprint of tool + exact args
     long long since;
 } SessionPark;
 
@@ -77,7 +81,15 @@ int  session_park_clear(const char *journal);
 int  session_allow_pending(const char *journal);
 int  session_allow_take(const char *journal, char *tool, size_t cap);
 int  session_allow_check(const char *journal, const char *tool);
+// Fingerprint-bound approval: consumes only when tool and exact-args hash
+// both match (a legacy allow file without a hash still matches by tool).
+int  session_allow_check_call(const char *journal, const char *tool,
+                              const char *hash);
 int  session_allow_clear(const char *journal);
+// Remembered denials for exact tool+args fingerprints (<journal>.deny).
+// A denied digest is refused again without prompting; capped per journal.
+int  session_deny_add(const char *journal, const char *digest);
+int  session_deny_check(const char *journal, const char *digest);
 
 // One worker per journal. The lock is held while a worker runs or owns a tab.
 void *session_lock_try(const char *journal);      // opaque lock or NULL

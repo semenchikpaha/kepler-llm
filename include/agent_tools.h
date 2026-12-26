@@ -17,7 +17,15 @@ typedef struct {
 } AgentToolSet;
 
 AgentToolSet agent_tools(int plan);          // 1 = read-only subset
+// Capability view used for policy defaults and audit: true when a tool is not
+// on the auto-allowed read-only list. Mutating, mixed/sensitive tools and
+// unknown/MCP names return true. For a concrete call including its arguments
+// (read-only git status vs rm, volume get vs set) use the function below.
 int agent_tool_needs_approval(const char *name);
+// C8 per-call classification: 1 = provably read-only call that needs no
+// approval by default, 0 = mutating, sensitive-read, or unknown (ask by
+// default). Unknown/MCP tools are never read-only.
+int agent_tool_is_read_only(const char *name, const char *args);
 // Side-effect, privileged or command tools recorded in the action audit log.
 int agent_tool_is_audited(const char *name);
 

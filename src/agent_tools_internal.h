@@ -45,6 +45,9 @@ int agent_system_info(char **out);
 // Read-only inspection command (agent_check.c): argv without a shell, strict
 // program/git-subcommand allowlist, no file writes.
 int agent_check_command(const char *command, char **out);
+// Same validation without executing: 1 when the command is provably a
+// check_command-style read-only inspection (used to classify run_command).
+int agent_check_command_read_only(const char *command);
 
 // Text-file editing, undo snapshots and journals (agent_edit.c).
 // edit_file accepts old/new exact replacement or a unified diff patch.
@@ -56,6 +59,10 @@ int agent_edit_log(const char *args, char **out);
 // Append a side-effect audit event; best-effort (returns 0 or -1).
 int agent_edit_record_audit(const char *tool, const char *summary,
                             const char *resource, int ok);
+// Same, recording the execution call_id next to the result.
+int agent_edit_record_audit_call(const char *tool, const char *summary,
+                                 const char *resource, const char *call_id,
+                                 int ok);
 // Append a non-undoable write_file/write_doc/write_report change entry.
 int agent_edit_note_write(const char *tool, const char *path, long long bytes);
 

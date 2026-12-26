@@ -1,3 +1,28 @@
+## 2026-12-26 — подтверждения привязаны к аргументам вызова
+
+- Подтверждения инструментов привязаны к точному вызову: `tool_approval_digest`
+  в `include/tool_policy.h` / `src/tool_policy.c` считает 128-битный FNV-1a
+  отпечаток `tool+args`; `ToolApprovalLog` помнит always-разрешения и отказы
+  в сессии только по отпечатку, а не по имени инструмента.
+- `agent_tool_is_read_only(name, args)` в `src/agent_tools.c` классифицирует
+  конкретный вызов: read-only действия смешанных инструментов (git/ls в
+  `run_command`, `volume`/`player`/`brightness`/`window` get/list)
+  разрешены по умолчанию, изменяющие аргументы, `read_page`,
+  `clipboard_read`, `browser_action`, неизвестные и MCP-инструменты просят
+  подтверждение; `check_command` использует общий разбор read-only команд.
+- `<journal>.park`, `<journal>.allow` и новый `<journal>.deny`
+  (`src/session_tabs.c`) хранят/проверяют `hash=` и `call_id=`;
+  одноразовое разрешение потребляется только совпавшим отпечатком, отказ
+  запоминается для точных аргументов, старые allow-файлы без `hash=`
+  сохраняют прежнее совпадение по имени. `/status` и `/approve`/`/deny`
+  показывают `call_id`.
+- Журнал аудита `$KEPLER_EDIT_DIR/audit.jsonl` получил поле `call_id`
+  (`agent_edit_record_audit_call`); цикл инструментов `tools/chat_turn.c`
+  присваивает стабильный `call_id` (`turnN-roundM-callK`) и передаёт его в
+  аудит. Тесты `test_tool_policy`, `test_agent_tools`, `test_session_tabs`
+  дополнены; `make test-fast` (83 проверки), строгий `-Werror -fsyntax-only`,
+  `git diff --check`.
+
 ## 2026-12-26 — слоистый реестр клавиш TUI
 
 - Обработка клавиш основного промпта TUI переведена на нативный реестр

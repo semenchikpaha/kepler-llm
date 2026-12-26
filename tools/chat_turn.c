@@ -124,33 +124,49 @@ static void gen_error_friendly(const char *err, char *out, size_t cap, int ru) {
 }
 
 // Permission decision: policy rules (chat.conf `policy tool pattern effect`,
-// last match wins) override the built-in default (read-only allow, write/exec
-// and every MCP tool ask). deny is final even with --auto/--allow-tools; allow
-// skips the prompt; ask prompts unless --auto/--allow-tools/always. Without a
+// last match wins) override the built-in default (per-call read-only allow;
+// write/exec, sensitive reads and every MCP/unknown tool ask). deny is final
+// even with --auto/--allow-tools; allow skips the prompt; ask prompts unless
+// --auto/--allow-tools/always. Approvals, remembered denials, parked records
+// and the one-shot allow file are all bound to the exact tool+args
+// fingerprint, and the audit trail carries the execution call_id. Without a
 // TTY an unresolved ask is denied.
-static int approve_tool(Chat *c, int idx, const char *name, const char *args) {
+static int approve_tool(Chat *c, const char *name, const char *args,
+                        const char *call_id) {
+    char digest[TOOL_APPROVAL_DIGEST];
+    tool_approval_digest(name, args, digest);
     int danger = !local_tool(name) || agent_tool_needs_approval(name);
+    if (danger && local_tool(name) && agent_tool_is_read_only(name, args))
+        danger = 0;
     char *res = agent_tool_resource(name, args);
     ToolPolicyEffect def = danger ? TP_ASK : TP_ALLOW;
     ToolPolicyEffect eff = tool_policy_decide(&c->cfg.policy, name, res, def);
     free(res);
+    const char *jp = c->log ? slog_path(c->log) : NULL;
+    int jok = jp && *jp;
     if (eff == TP_DENY) {
         chat_log("  denied: %s is blocked by permission policy\n", name);
         return 0;
     }
+    if (tool_approval_denied(&c->approvals, digest) ||
+        (jok && session_deny_check(jp, digest))) {
+        chat_log("  denied: %s with these arguments was denied before\n", name);
+        return 0;
+    }
     if (eff == TP_ALLOW) return 1;
+    if (tool_approval_allowed(&c->approvals, digest)) return 1;
     if (c->allow_tools || c->auto_approve) return 1;
-    if (c->park_tool[0] && !strcmp(c->park_tool, name)) {
+    if (c->park_tool[0] && !strcmp(c->park_tool, name) &&
+        c->park_hash[0] && !strcmp(c->park_hash, digest)) {
         c->park_tool[0] = 0;      // one-shot approval from /approve
+        c->park_hash[0] = 0;
         chat_log("[%s %s]\n", trc("approved once:", "разрешено один раз:"), name);
         return 1;
     }
-    const char *jp = c->log ? slog_path(c->log) : NULL;
-    if (jp && *jp && session_allow_check(jp, name)) {
+    if (jok && session_allow_check_call(jp, name, digest)) {
         chat_log("[%s %s]\n", trc("approved:", "разрешено:"), name);
         return 1;
     }
-    if (idx >= 0 && idx < 32 && (c->approved & (1u << idx))) return 1;
     if (c->park_on) {
         // The background worker never blocks on a keypress: persist the
         // approval request beside the journal, stop the turn and let the
@@ -160,14 +176,20 @@ static int approve_tool(Chat *c, int idx, const char *name, const char *args) {
         snprintf(pk.tool, sizeof pk.tool, "%s", name ? name : "");
         snprintf(pk.args, sizeof pk.args, "%s", args ? args : "");
         snprintf(pk.message, sizeof pk.message, "%s", c->park_message);
+        snprintf(pk.call_id, sizeof pk.call_id, "%s", call_id ? call_id : "");
+        snprintf(pk.hash, sizeof pk.hash, "%s", digest);
         pk.since = (long long)time(NULL);
-        const char *jpg = c->log ? slog_path(c->log) : NULL;
-        if (jpg && *jpg && session_park_save(jpg, &pk) != 0)
+        if (jok && session_park_save(jp, &pk) != 0)
             chat_log("[park: cannot write the approval request]\n");
         c->parked = 1;
-        chat_log("[%s %s — /approve %s /deny]\n",
-                 trc("waiting for approval:", "ждёт подтверждения:"), name,
-                 trc("or", "или"));
+        if (pk.call_id[0])
+            chat_log("[%s %s (%s) — /approve %s /deny]\n",
+                     trc("waiting for approval:", "ждёт подтверждения:"), name,
+                     pk.call_id, trc("or", "или"));
+        else
+            chat_log("[%s %s — /approve %s /deny]\n",
+                     trc("waiting for approval:", "ждёт подтверждения:"), name,
+                     trc("or", "или"));
         return -1;
     }
     if (!g_raw_on) {
@@ -205,7 +227,7 @@ static int approve_tool(Chat *c, int idx, const char *name, const char *args) {
             ok = 1;
             if (decision == 2) {
                 always = 1;
-                if (idx >= 0 && idx < 32) c->approved |= 1u << idx;
+                tool_approval_allow(&c->approvals, digest);
             }
         } else if (failed) {
             chat_log("%s", trc("[voice approval unavailable: microphone or "
@@ -257,11 +279,15 @@ static int approve_tool(Chat *c, int idx, const char *name, const char *args) {
             if (always_k) {
                 ok = 1;
                 always = 1;
-                if (idx >= 0 && idx < 32) c->approved |= 1u << idx;
+                tool_approval_allow(&c->approvals, digest);
                 break;
             }
             if (no) break;
         }
+    }
+    if (!ok && !g_intr) {
+        tool_approval_deny(&c->approvals, digest);
+        if (jok) session_deny_add(jp, digest);
     }
     if (ui_on()) {
         cui_set_ask(g_cui, NULL);
@@ -582,6 +608,9 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
         for (int i = 0; i < tc.n; i++) {
             const char *name = tc.v[i].name ? tc.v[i].name : "";
             const char *args = tc.v[i].args ? tc.v[i].args : "";
+            char call_id[64];
+            snprintf(call_id, sizeof call_id, "turn%d-round%d-call%d",
+                     c->turn_no, rounds + 1, i + 1);
             int is_cmd = !strcmp(name, "run_command");
             char *cmdarg = is_cmd ? agent_arg_dup(args, "command") : NULL;
             int trivial = is_cmd && trivial_file_cmd(cmdarg);
@@ -622,7 +651,7 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
                 tool_guard_block(c->guard, name, args, res);
                 ui_tool_line("\xe2\x9c\x97 %s (unavailable)", sum ? sum : name);
             } else {
-                int ap = approve_tool(c, ti, name, args);
+                int ap = approve_tool(c, name, args, call_id);
                 if (ap < 0) {
                     free(cmdarg);
                     free(sum);
@@ -657,8 +686,9 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
             if (!res) res = strdup("ERROR: tool returned no result.");
             if (ran && (agent_tool_is_audited(name) || !local_tool(name))) {
                 char *resource = agent_tool_resource(name, args);
-                agent_edit_record_audit(name, sum ? sum : name,
-                                        resource ? resource : "", ok);
+                agent_edit_record_audit_call(name, sum ? sum : name,
+                                             resource ? resource : "", call_id,
+                                             ok);
                 free(resource);
             }
             if (ga == TOOL_GUARD_RUN && ran) {

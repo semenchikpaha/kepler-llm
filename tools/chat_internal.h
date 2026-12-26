@@ -47,7 +47,7 @@ typedef struct {
     int auto_approve;            // --auto: approve ask-level calls unless denied
     int max_steps;               // hard ceiling on tool rounds; 0 = no ceiling
     ToolGuard *guard;            // repeated-call detector, reset per user turn
-    unsigned approved;           // tools the user allowed for this session
+    ToolApprovalLog approvals;   // exact tool+args allow/deny decisions
     int policy_cli_from;         // first cfg.policy rule added by --policy
     ChatConfig cfg;              // settings file values (system + user)
 
@@ -112,6 +112,7 @@ typedef struct {
     int park_on;                 // park ask-level calls instead of prompting
     int parked;                  // current turn stopped for tool approval
     char park_tool[SESSION_PARK_TOOL]; // one-shot tool approved by /approve
+    char park_hash[TOOL_APPROVAL_DIGEST]; // exact tool+args fingerprint
     char park_message[SESSION_PARK_MSG]; // user message of the parked turn
     char session_worker[PATH_MAX]; // --session-worker JOURNAL: drain queue
     char session_journal[PATH_MAX]; // --session-journal FILE: child/side journal

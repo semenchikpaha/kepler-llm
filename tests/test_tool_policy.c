@@ -208,6 +208,47 @@ int main(void) {
           !agent_tool_needs_approval("screenshot"),
           "desktop policy: approval defaults match the desktop tools");
 
+    // -- per-call approval fingerprints --------------------------------------
+    char da[TOOL_APPROVAL_DIGEST], db[TOOL_APPROVAL_DIGEST];
+    char dc[TOOL_APPROVAL_DIGEST], dd[TOOL_APPROVAL_DIGEST];
+    tool_approval_digest("write_file", "{\"path\":\"/tmp/a\",\"content\":\"x\"}", da);
+    tool_approval_digest("write_file", "{\"path\":\"/tmp/a\",\"content\":\"y\"}", db);
+    tool_approval_digest("write_file", "{\"path\":\"/tmp/a\",\"content\":\"x\"}", dc);
+    tool_approval_digest("run_command", "{\"path\":\"/tmp/a\",\"content\":\"x\"}", dd);
+    check(strlen(da) == 32 && !strcmp(da, dc),
+          "approval: fingerprint is 32 digits and deterministic");
+    check(strcmp(da, db) != 0 && strcmp(da, dd) != 0,
+          "approval: fingerprint changes with arguments or tool name");
+    char dn[TOOL_APPROVAL_DIGEST];
+    tool_approval_digest("write_file", NULL, dn);
+    tool_approval_digest("write_file", "", dc);
+    check(!strcmp(dn, dc), "approval: NULL args equal empty args");
+
+    ToolApprovalLog al;
+    memset(&al, 0, sizeof al);
+    check(!tool_approval_allowed(&al, da) && !tool_approval_denied(&al, da),
+          "approval log starts empty");
+    check(tool_approval_allow(&al, da) == 1 && al.nallow == 1 &&
+          tool_approval_allowed(&al, da) && !tool_approval_allowed(&al, db),
+          "approval: always allows only the exact fingerprint");
+    check(tool_approval_allow(&al, da) == 1 && al.nallow == 1,
+          "approval: duplicate allow is idempotent");
+    check(tool_approval_deny(&al, db) == 1 && tool_approval_denied(&al, db) &&
+          !tool_approval_denied(&al, da) && tool_approval_allowed(&al, da),
+          "approval: deny remembers its fingerprint without clearing allows");
+    check(tool_approval_deny(&al, db) == 1 && al.ndeny == 1,
+          "approval: duplicate deny is idempotent");
+    ToolApprovalLog cap;
+    memset(&cap, 0, sizeof cap);
+    for (int i = 0; i < TOOL_APPROVAL_MAX; i++) {
+        char d[TOOL_APPROVAL_DIGEST];
+        snprintf(d, sizeof d, "%032d", i);
+        check(tool_approval_allow(&cap, d) == 1, "approval: fills the log");
+    }
+    check(tool_approval_allow(&cap, "ffffffffffffffffffffffffffffffff") == 0 &&
+          cap.nallow == TOOL_APPROVAL_MAX,
+          "approval: log capacity is bounded");
+
     // -- chat.conf roundtrip -------------------------------------------------
     char cfgdir[PATH_MAX];
     snprintf(cfgdir, sizeof cfgdir, "%s/xdg", home);

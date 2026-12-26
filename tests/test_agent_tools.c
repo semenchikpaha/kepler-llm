@@ -1046,6 +1046,32 @@ int main(void) {
           !agent_tool_needs_approval("web_search") &&
           !agent_tool_needs_approval("active_window") &&
           !agent_tool_needs_approval("screenshot"), "tools: approval policy");
+    check(agent_tool_needs_approval("mcp_totally_unknown") &&
+          agent_tool_is_read_only("read_file", "{\"path\":\"/tmp/x\"}") &&
+          agent_tool_is_read_only("screenshot", "{}") &&
+          agent_tool_is_read_only("calculate", "{}") &&
+          !agent_tool_is_read_only("read_page", "{}") &&
+          !agent_tool_is_read_only("clipboard_read", "{}") &&
+          !agent_tool_is_read_only("browser_action", "{}") &&
+          !agent_tool_is_read_only("write_file", "{}") &&
+          !agent_tool_is_read_only("mcp_totally_unknown", "{}"),
+          "tools: read-only classification and unknown tools ask");
+    check(agent_tool_is_read_only("run_command", "{\"command\":\"git status\"}") &&
+          agent_tool_is_read_only("run_command", "{\"command\":\"ls -la\"}") &&
+          !agent_tool_is_read_only("run_command", "{\"command\":\"rm -rf /tmp/x\"}") &&
+          !agent_tool_is_read_only("run_command",
+                                   "{\"command\":\"git status && rm -rf /tmp/x\"}") &&
+          !agent_tool_is_read_only("run_command", "{}"),
+          "tools: run_command is read-only only for allowlisted argv");
+    check(agent_tool_is_read_only("volume", "{\"action\":\"get\"}") &&
+          !agent_tool_is_read_only("volume", "{\"action\":\"set\",\"percent\":50}") &&
+          agent_tool_is_read_only("player", "{\"action\":\"status\"}") &&
+          !agent_tool_is_read_only("player", "{\"action\":\"pause\"}") &&
+          agent_tool_is_read_only("brightness", "{\"action\":\"get\"}") &&
+          !agent_tool_is_read_only("brightness", "{\"action\":\"set\"}") &&
+          agent_tool_is_read_only("window", "{\"action\":\"list\"}") &&
+          !agent_tool_is_read_only("window", "{\"action\":\"close\"}"),
+          "tools: mixed desktop getters are read-only per action");
 
     // calculate: pure arithmetic evaluator and its tool wrapper.
     {
@@ -5649,6 +5675,13 @@ int main(void) {
               has(eres, "audit:") && has(eres, "ok edit_file") &&
               has(eres, "edit_file(x)") && has(eres, fpath),
               "change_log: audit shows recorded actions");
+        free(eres); eres = NULL;
+        agent_edit_record_audit_call("write_file", "write_file(x)", fpath,
+                                     "turn1-round1-call1", 0);
+        check(agent_tool_run("change_log", args, &eres) == 0 &&
+              has(eres, "audit:") && has(eres, "fail write_file") &&
+              has(eres, "[turn1-round1-call1]") && has(eres, "write_file(x)"),
+              "change_log: audit records the execution call_id");
         free(eres); eres = NULL;
         check(agent_tool_run("change_log", "{\"audit\":\"maybe\"}", &eres) == -1 &&
               has(eres, "must be true or false"),

@@ -50,6 +50,28 @@ const char *tool_policy_effect_name(ToolPolicyEffect e);
 // Glob match supporting `*` and `?`; `*` matches any characters including /.
 int tool_policy_glob(const char *pattern, const char *text);
 
+// Approval is bound to one exact call (tool name + arguments), not to a tool
+// name. These helpers keep the per-session allow/deny decisions and provide
+// the 32-hex-digit fingerprint stored beside a parked approval and audit
+// record. A changed argument yields a different fingerprint and is asked
+// again; unknown tools are never treated as read-only.
+#define TOOL_APPROVAL_MAX    32
+#define TOOL_APPROVAL_DIGEST 33
+
+typedef struct {
+    char allow[TOOL_APPROVAL_MAX][TOOL_APPROVAL_DIGEST];
+    int  nallow;
+    char deny[TOOL_APPROVAL_MAX][TOOL_APPROVAL_DIGEST];
+    int  ndeny;
+} ToolApprovalLog;
+
+void tool_approval_digest(const char *tool, const char *args,
+                          char out[TOOL_APPROVAL_DIGEST]);
+int  tool_approval_allowed(const ToolApprovalLog *l, const char *digest);
+int  tool_approval_denied(const ToolApprovalLog *l, const char *digest);
+int  tool_approval_allow(ToolApprovalLog *l, const char *digest);
+int  tool_approval_deny(ToolApprovalLog *l, const char *digest);
+
 // Last matching rule wins; `def` applies when nothing matches. `resource`
 // may be NULL/empty for tools without one.
 ToolPolicyEffect tool_policy_decide(const ToolPolicy *p, const char *tool,
