@@ -6,6 +6,7 @@
 // same next-token distribution as a cold prefill of the same prompt.
 //
 //   test_snapshot [model.gguf] [H ...]
+#define _POSIX_C_SOURCE 200809L
 #include "runtime.h"
 #include "test_model.h"
 #include "chat.h"
@@ -17,7 +18,39 @@
 #include <math.h>
 #include <time.h>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/stat.h>
+#endif
+
+#if !defined(_WIN32)
+static int test_subsecond_fingerprint(Runtime *rt, const char *model,
+                                      const char *path, int n) {
+    KlFileInfo before;
+    if (kl_file_info(model, &before) != 0) return 0;
+
+    struct timespec changed[2] = {
+        { .tv_nsec = UTIME_OMIT },
+        { .tv_sec = (time_t)before.mtime_sec,
+          .tv_nsec = (before.mtime_nsec + 1) % 1000000000 },
+    };
+    if (utimensat(AT_FDCWD, model, changed, 0) != 0) return 0;
+
+    RtSnap *stale = rt_snapshot_load(rt, path);
+    int rejected = stale == NULL;
+    rt_snapshot_free(stale);
+
+    struct timespec restore[2] = {
+        { .tv_nsec = UTIME_OMIT },
+        { .tv_sec = (time_t)before.mtime_sec,
+          .tv_nsec = (long)before.mtime_nsec },
+    };
+    if (utimensat(AT_FDCWD, model, restore, 0) != 0 || !rejected) return 0;
+
+    RtSnap *restored = rt_snapshot_load(rt, path);
+    int valid = restored && rt_snapshot_len(restored) == n;
+    rt_snapshot_free(restored);
+    return valid;
+}
 #endif
 
 static int compare(const float *a, const float *b, int n, double *cos_out) {
@@ -117,7 +150,7 @@ int main(int argc, char **argv) {
     for (int hi = 0; hi < nh; hi++) {
         int h = H[hi];
         static int ids[1024];
-        for (int i = 0; i < h + T; i++) ids[i] = 1 + (i * 37) % 500;
+        for (int i = 0; i < h + T; i++) ids[i] = (i * 37) % V;
 
         rt_reset(rt);
         if (rt_prefill(rt, ids, h + T)) { fprintf(stderr, "prefill failed\n"); return 1; }
@@ -208,6 +241,10 @@ int main(int argc, char **argv) {
                 if (!again || rt_snapshot_len(again) != h) disk_ok = 0;
                 if (again) rt_snapshot_free(again);
             }
+#if !defined(_WIN32)
+            if (disk_ok && !test_subsecond_fingerprint(rt, path, tmp, h))
+                disk_ok = 0;
+#endif
             if (kl_file_exists(tpath)) disk_ok = 0;
             kl_file_remove(tmp, NULL, 0);
             if (!disk_ok) { printf("  FAIL H=%d disk round-trip\n", h); fails++; }

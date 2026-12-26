@@ -30,7 +30,11 @@ static uint64_t snap_fingerprint(const Runtime *rt) {
     h = snap_hash(h, path, strlen(path));
     KlFileInfo fi;
     if (kl_file_info(path, &fi) == 0) {
-        uint64_t meta[2] = { fi.size, (uint64_t)fi.mtime_sec };
+        uint64_t meta[3] = {
+            fi.size,
+            (uint64_t)fi.mtime_sec,
+            (uint64_t)fi.mtime_nsec,
+        };
         h = snap_hash(h, meta, sizeof meta);
     }
     const QwGpu *w = rt->mdl->g;
