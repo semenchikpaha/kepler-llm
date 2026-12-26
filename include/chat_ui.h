@@ -12,6 +12,7 @@
 #define KLLM_CHAT_UI_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct ChatUI ChatUI;
 
@@ -72,6 +73,15 @@ int  cui_start(ChatUI *u, const char *version, const char *model,
                const char *backend, const char *mode, int ctx);
 void cui_stop(ChatUI *u);
 int  cui_on(const ChatUI *u);
+
+// Optional OpenTUI input parser. When the render backend is active these
+// functions feed raw stdin bytes through OpenTUI's parser and return the
+// translated legacy byte sequences; otherwise they report 0 and the caller
+// keeps its own parser. Now/deadline are monotonic nanoseconds.
+int    cui_input_ot_on(const ChatUI *u);
+int    cui_input_ot_feed(ChatUI *u, const unsigned char *bytes, size_t n,
+                         uint64_t now_ns, uint64_t *deadline_ns);
+size_t cui_input_ot_take(ChatUI *u, unsigned char *out, size_t cap);
 
 // Header/status metadata.
 void cui_set_meta(ChatUI *u, const char *model, const char *backend,

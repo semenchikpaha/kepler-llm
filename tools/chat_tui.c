@@ -260,18 +260,137 @@ int mouse_drag_event(void) {
     return 0;
 }
 
+static int ot_input_active(void) {
+    return ui_on() && g_cui && cui_input_ot_on(g_cui);
+}
+
+// Pull more terminal bytes into g_in. When the OpenTUI backend is active the
+// raw bytes go through ot_session_input_feed() first and the translated legacy
+// sequences are appended; otherwise stdin is read directly. Unread bytes in
+// g_in are compacted to the front, so callers with a partial sequence keep it.
+// Returns 1 when bytes are queued, 0 on timeout, -1 on error, -2 when
+// interrupted and INPUT_EOF when stdin closed.
+#define INPUT_EOF (-3)
+static int input_fill(int wait_ms) {
+    if (g_in_i > 0) {
+        if (g_in_i < g_in_n)
+            memmove(g_in, g_in + g_in_i, g_in_n - g_in_i);
+        g_in_n -= g_in_i;
+        g_in_i = 0;
+    }
+    if (g_in_n >= sizeof g_in) return 1;
+
+    if (ot_input_active()) {
+        uint64_t start = (uint64_t)kl_platform_mono_ns();
+        int fell_back = 0;
+        for (;;) {
+            uint64_t now = (uint64_t)kl_platform_mono_ns();
+            uint64_t deadline = 0;
+            if (!cui_input_ot_feed(g_cui, NULL, 0, now, &deadline)) {
+                fell_back = 1;
+                break;
+            }
+            size_t got = cui_input_ot_take(g_cui, g_in + g_in_n,
+                                           sizeof g_in - g_in_n);
+            if (got > 0) {
+                g_in_n += got;
+                return 1;
+            }
+            if (deadline && now >= deadline) continue;  // flush due timeout
+            int poll_ms;
+            if (wait_ms == 0) {
+                poll_ms = 0;
+            } else {
+                if (wait_ms > 0) {
+                    uint64_t elapsed = (now > start ? now - start : 0) / 1000000ULL;
+                    if (elapsed >= (uint64_t)wait_ms) return 0;
+                    uint64_t rem = (uint64_t)wait_ms - elapsed;
+                    poll_ms = rem > 1000000ULL ? 1000000 : (int)rem;
+                } else {
+                    poll_ms = -1;
+                }
+                if (deadline) {
+                    // now < deadline here: wake up in time to resolve it.
+                    uint64_t dms = (deadline - now + 999999ULL) / 1000000ULL;
+                    if (poll_ms < 0 || dms < (uint64_t)poll_ms)
+                        poll_ms = (int)dms;
+                    if (poll_ms < 1) poll_ms = 1;
+                }
+            }
+            int pr = kl_stdin_poll(poll_ms);
+            if (pr == 0) {
+                if (wait_ms == 0) return 0;
+                if (wait_ms > 0) {
+                    uint64_t now2 = (uint64_t)kl_platform_mono_ns();
+                    if ((now2 > start ? now2 - start : 0) / 1000000ULL >=
+                        (uint64_t)wait_ms)
+                        return 0;
+                }
+                continue;
+            }
+            if (pr == -2) return -2;
+            if (pr < 0) return -1;
+            unsigned char raw[2048];
+            size_t room = sizeof g_in - g_in_n;
+            size_t want = room < sizeof raw ? room : sizeof raw;
+            if (want == 0) return 1;
+            int intr = 0;
+            long n = kl_stdin_read(raw, want, &intr);
+            if (n < 0) return intr ? -2 : -1;
+            if (n == 0) return INPUT_EOF;
+            uint64_t t = (uint64_t)kl_platform_mono_ns();
+            if (!cui_input_ot_feed(g_cui, raw, (size_t)n, t, &deadline)) {
+                // Backend failed after the bytes were read: keep them raw.
+                memcpy(g_in + g_in_n, raw, (size_t)n);
+                g_in_n += (size_t)n;
+                return 1;
+            }
+            got = cui_input_ot_take(g_cui, g_in + g_in_n,
+                                    sizeof g_in - g_in_n);
+            if (got > 0) {
+                g_in_n += got;
+                return 1;
+            }
+            if (wait_ms == 0) return 0;
+            if (wait_ms > 0) {
+                uint64_t now2 = (uint64_t)kl_platform_mono_ns();
+                if ((now2 > start ? now2 - start : 0) / 1000000ULL >=
+                    (uint64_t)wait_ms)
+                    return 0;
+            }
+        }
+        if (!fell_back) return 0;
+    }
+
+    // Legacy stdin path (also used after an OpenTUI input failure).
+    int pr = kl_stdin_poll(wait_ms < 0 ? -1 : wait_ms);
+    if (pr <= 0) return pr;
+    int intr = 0;
+    size_t room = sizeof g_in - g_in_n;
+    size_t want = room < 4096 ? room : 4096;
+    if (!want) return 1;
+    long n = kl_stdin_read(g_in + g_in_n, want, &intr);
+    if (n > 0) { g_in_n += (size_t)n; return 1; }
+    if (n == 0) return INPUT_EOF;
+    return intr ? -2 : -1;
+}
+
 // True when the ESC just read is a bare keypress: no bytes are buffered after
 // it and no follow-up arrives within ms. CSI/Alt keys must stay together for
 // LineEdit's own sequence handling.
 static int esc_is_lone(int ms) {
     if (g_in_i < g_in_n) return 0;
+    // OpenTUI only emits a lone ESC after its own follow-up timeout, so an ESC
+    // at the end of the translated stream is already known to be Escape.
+    if (ot_input_active()) return 1;
     return kl_stdin_poll(ms) == 0;
 }
 
 // Short follow-up read for escape sequences; a lone Esc must not block.
 int key_timeout(unsigned char *c, int ms) {
     if (g_in_i < g_in_n) { *c = g_in[g_in_i++]; return 1; }
-    int pr = kl_stdin_poll(ms);
+    int pr = input_fill(ms);
+    if (pr == INPUT_EOF) return 0;
     if (pr <= 0) return pr;
     return read_key(c);
 }
@@ -282,21 +401,15 @@ static int refill_keys(void) {
         if (g_in_i < g_in_n) return 1;
         // Wait with a timeout so background tabs keep running and their
         // markers stay fresh while the prompt is idle.
-        if (g_tui_idle) {
-            int pr = kl_stdin_poll(200);
-            if (pr == 0) { g_tui_idle(); continue; }
-            if (pr == -2) {
-                if (g_intr) return -2;
-                if (g_winch) { g_winch = 0; if (g_cui) cui_resized(g_cui); }
-                continue;
-            }
-            if (pr < 0) return -1;
+        int pr = input_fill(g_tui_idle ? 200 : -1);
+        if (pr == 1) return 1;
+        if (pr == 0) {
+            if (!g_tui_idle) return 0;
+            g_tui_idle();
+            continue;
         }
-        int intr = 0;
-        long n = kl_stdin_read(g_in, sizeof g_in, &intr);
-        if (n > 0) { g_in_i = 0; g_in_n = (size_t)n; return 1; }
-        if (n == 0) return 0;
-        if (intr) {
+        if (pr == INPUT_EOF) return 0;
+        if (pr == -2) {
             if (g_intr) return -2;
             if (g_winch) { g_winch = 0; if (g_cui) cui_resized(g_cui); }
             continue;
@@ -351,10 +464,7 @@ int read_key(unsigned char *c) {
                 }
                 break;
             }
-            if (kl_stdin_poll(10) <= 0) break;
-            long n = kl_stdin_read(g_in + g_in_n, sizeof g_in - g_in_n, NULL);
-            if (n <= 0) break;
-            g_in_n += (size_t)n;
+            if (input_fill(10) != 1) break;
         }
     }
     if (g_in[g_in_i] == 0x1b && g_in_i + 2 < g_in_n &&
@@ -378,14 +488,10 @@ int read_key(unsigned char *c) {
         }
         if (ok && j >= g_in_n) {
             // A report split across reads: keep the prefix and read the rest.
-            size_t have = g_in_n - g_in_i;
-            memmove(g_in, g_in + g_in_i, have);
-            g_in_i = 0;
-            g_in_n = have;
-            int intr = 0;
-            long n = kl_stdin_read(g_in + g_in_n, sizeof g_in - g_in_n, &intr);
-            if (n > 0) { g_in_n += (size_t)n; return read_key(c); }
-            if (n < 0 && intr && !g_intr) return read_key(c);
+            // input_fill() compacts unread bytes to the front and appends.
+            int r = input_fill(-1);
+            if (r == 1) return read_key(c);
+            if (r == -2 && !g_intr) return read_key(c);
         }
     }
     if (g_in[g_in_i] == 0x10) { g_in_i++; return KEY_CTRL_P; }
@@ -558,11 +664,7 @@ static int voice_stop_poll(void *ctx) {
     double now = now_ms();
     for (;;) {
         if (g_in_i >= g_in_n) {
-            if (kl_stdin_poll(0) <= 0) break;
-            g_in_i = g_in_n = 0;
-            long n = kl_stdin_read(g_in, sizeof g_in, NULL);
-            if (n <= 0) break;
-            g_in_n = (size_t)n;
+            if (input_fill(0) <= 0) break;
         }
         if (g_in[g_in_i] != 0x07) break;
         g_in_i++;

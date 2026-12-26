@@ -57,4 +57,38 @@ int cui_ot_present(CuiOt *b, const char *ansi, size_t len, int cols, int rows);
 // Close the session and release the backend. NULL is a no-op.
 void cui_ot_free(CuiOt *b);
 
+// ---- input bridge ---------------------------------------------------------
+//
+// OpenTUI's input parser turns terminal bytes into key/mouse/paste/focus
+// events (Kitty and modifyOtherKeys sequences, SGR mouse, bracketed paste,
+// lone-Escape timeouts). The helpers below translate those events back into
+// the legacy byte sequences the existing line editor and mouse code already
+// understand, so the input loop only has to choose where its bytes come from.
+
+struct ot_input_event;
+
+// Encode one parsed event into legacy terminal bytes. `payload` is the payload
+// buffer returned by the same ot_session_input_feed() call. Returns the number
+// of bytes written to out (0 for ignored events such as focus, key release or
+// protocol replies) or -1 for invalid spans or an output buffer that is too
+// small.
+int cui_ot_input_encode(const struct ot_input_event *ev, const uint8_t *payload,
+                        size_t payload_len, uint8_t *out, size_t cap);
+
+// 1 while the backend has a live session and the input parser is available.
+int cui_ot_input_on(const CuiOt *b);
+
+// Feed raw terminal bytes to OpenTUI's parser and queue the translated legacy
+// bytes for cui_ot_input_take(). A pending timeout (lone Escape, partial
+// sequence) is resolved first when `now_ns` reached its deadline; call with
+// bytes == NULL and len == 0 at or after *deadline_ns to flush it. Returns 1
+// when the input was handled, 0 when the backend is unavailable or failed (the
+// caller should fall back to its own byte parser). `*deadline_ns` receives the
+// next parser deadline, or 0 when nothing is pending.
+int cui_ot_input_feed(CuiOt *b, const uint8_t *bytes, size_t len,
+                      uint64_t now_ns, uint64_t *deadline_ns);
+
+// Copy up to `cap` translated legacy bytes, removing them from the queue.
+size_t cui_ot_input_take(CuiOt *b, uint8_t *out, size_t cap);
+
 #endif

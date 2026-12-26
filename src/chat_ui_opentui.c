@@ -437,6 +437,325 @@ void cui_ot_rows_free(CuiOtRow *rows, int n) {
     memset(rows, 0, sizeof *rows * (size_t)n);
 }
 
+// ---- OpenTUI input bridge -------------------------------------------------
+
+#include <stdarg.h>
+
+static int enc_put(uint8_t *out, size_t cap, size_t *n, const void *p, size_t len) {
+    if (!len) return 0;
+    if (*n > cap || len > cap - *n) return -1;
+    memcpy(out + *n, p, len);
+    *n += len;
+    return 0;
+}
+
+static int enc_putf(uint8_t *out, size_t cap, size_t *n, const char *fmt, ...) {
+    char buf[96];
+    va_list ap;
+    va_start(ap, fmt);
+    int len = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (len < 0 || (size_t)len >= sizeof buf) return -1;
+    return enc_put(out, cap, n, buf, (size_t)len);
+}
+
+static int enc_cp(uint8_t *out, size_t cap, size_t *n, uint32_t cp) {
+    uint8_t b[4];
+    size_t len;
+    if (cp < 0x80) {
+        b[0] = (uint8_t)cp;
+        len = 1;
+    } else if (cp < 0x800) {
+        b[0] = (uint8_t)(0xC0 | (cp >> 6));
+        b[1] = (uint8_t)(0x80 | (cp & 0x3F));
+        len = 2;
+    } else if (cp < 0x10000) {
+        if (cp >= 0xD800 && cp <= 0xDFFF) return -1;
+        b[0] = (uint8_t)(0xE0 | (cp >> 12));
+        b[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        b[2] = (uint8_t)(0x80 | (cp & 0x3F));
+        len = 3;
+    } else if (cp <= 0x10FFFF) {
+        b[0] = (uint8_t)(0xF0 | (cp >> 18));
+        b[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+        b[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        b[3] = (uint8_t)(0x80 | (cp & 0x3F));
+        len = 4;
+    } else {
+        return -1;
+    }
+    return enc_put(out, cap, n, b, len);
+}
+
+static int ev_span(const uint8_t *payload, size_t payload_len, uint32_t off,
+                   uint32_t len, const uint8_t **p) {
+    if ((uint64_t)off > payload_len ||
+        (uint64_t)len > payload_len - (uint64_t)off)
+        return 0;
+    *p = len ? payload + off : NULL;
+    return 1;
+}
+
+static int enc_csi(uint8_t *out, size_t cap, size_t *n, int tilde,
+                   char final, unsigned modbits) {
+    if (tilde > 0) {
+        if (modbits)
+            return enc_putf(out, cap, n, "\x1b[%d;%u~", tilde, modbits + 1);
+        return enc_putf(out, cap, n, "\x1b[%d~", tilde);
+    }
+    if (modbits)
+        return enc_putf(out, cap, n, "\x1b[1;%u%c", modbits + 1, final);
+    return enc_putf(out, cap, n, "\x1b[%c", final);
+}
+
+static int ctrl_byte(uint32_t code) {
+    if (code >= 'a' && code <= 'z') return (int)(code - 'a' + 1);
+    if (code >= 'A' && code <= 'Z') return (int)(code - 'A' + 1);
+    switch (code) {
+    case ' ':
+    case '@':
+    case '2': return 0;
+    case '[': return 27;
+    case '\\': return 28;
+    case ']': return 29;
+    case '^':
+    case '6': return 30;
+    case '_':
+    case '-': return 31;
+    case '?': return 127;
+    default: return -1;
+    }
+}
+
+static int enc_key(const struct ot_input_event *ev, const uint8_t *payload,
+                   size_t plen, uint8_t *out, size_t cap) {
+    size_t n = 0;
+    uint8_t mods = ev->modifiers;
+    uint32_t code = ev->code;
+    unsigned modbits = 0;
+    if (mods & OT_INPUT_MOD_SHIFT) modbits |= 1;
+    if (mods & OT_INPUT_MOD_ALT) modbits |= 2;
+    if (mods & OT_INPUT_MOD_CTRL) modbits |= 4;
+
+    if (ev->action != OT_INPUT_KEY_PRESS && ev->action != OT_INPUT_KEY_REPEAT)
+        return 0;
+
+    const uint8_t *text = NULL, *raw = NULL;
+    if (!ev_span(payload, plen, ev->text_offset, ev->text_len, &text) ||
+        !ev_span(payload, plen, ev->raw_offset, ev->raw_len, &raw))
+        return -1;
+    uint32_t tl = ev->text_len, rl = ev->raw_len;
+
+    if (code == OT_INPUT_KEY_ENTER || code == OT_INPUT_KEY_KP_ENTER) {
+        if (mods & OT_INPUT_MOD_ALT) {
+            if (enc_put(out, cap, &n, "\x1b", 1) != 0 ||
+                enc_put(out, cap, &n, "\r", 1) != 0)
+                return -1;
+            return (int)n;
+        }
+        if (mods & (OT_INPUT_MOD_SHIFT | OT_INPUT_MOD_CTRL))
+            return enc_put(out, cap, &n, "\n", 1) == 0 ? (int)n : -1;
+        if (raw && rl == 1 && raw[0] == '\n')
+            return enc_put(out, cap, &n, "\n", 1) == 0 ? (int)n : -1;
+        return enc_put(out, cap, &n, "\r", 1) == 0 ? (int)n : -1;
+    }
+    if (code == OT_INPUT_KEY_TAB) {
+        if (mods & OT_INPUT_MOD_SHIFT) {
+            if (enc_put(out, cap, &n, "\x1b[Z", 3) != 0) return -1;
+            return (int)n;
+        }
+        return enc_put(out, cap, &n, "\t", 1) == 0 ? (int)n : -1;
+    }
+    if (code == OT_INPUT_KEY_BACKSPACE || code == 0x08) {
+        uint8_t b = (mods & OT_INPUT_MOD_CTRL) ? 0x08 : 0x7f;
+        if (mods & OT_INPUT_MOD_ALT) {
+            if (enc_put(out, cap, &n, "\x1b", 1) != 0) return -1;
+        }
+        return enc_put(out, cap, &n, &b, 1) == 0 ? (int)n : -1;
+    }
+    if (code == OT_INPUT_KEY_ESCAPE) {
+        return enc_put(out, cap, &n, "\x1b", 1) == 0 ? (int)n : -1;
+    }
+
+    // Navigation keys: plain arrows/Home/End use their xterm finals, paging
+    // and editing keys use CSI <n> ~. Modifiers stay in the legacy format.
+    switch (code) {
+    case OT_INPUT_KEY_UP: case OT_INPUT_KEY_KP_UP:
+        return enc_csi(out, cap, &n, 0, 'A', modbits) == 0 ? (int)n : -1;
+    case OT_INPUT_KEY_DOWN: case OT_INPUT_KEY_KP_DOWN:
+        return enc_csi(out, cap, &n, 0, 'B', modbits) == 0 ? (int)n : -1;
+    case OT_INPUT_KEY_RIGHT: case OT_INPUT_KEY_KP_RIGHT:
+        return enc_csi(out, cap, &n, 0, 'C', modbits) == 0 ? (int)n : -1;
+    case OT_INPUT_KEY_LEFT: case OT_INPUT_KEY_KP_LEFT:
+        return enc_csi(out, cap, &n, 0, 'D', modbits) == 0 ? (int)n : -1;
+    case OT_INPUT_KEY_HOME: case OT_INPUT_KEY_KP_HOME:
+        return enc_csi(out, cap, &n, 0, 'H', modbits) == 0 ? (int)n : -1;
+    case OT_INPUT_KEY_END: case OT_INPUT_KEY_KP_END:
+        return enc_csi(out, cap, &n, 0, 'F', modbits) == 0 ? (int)n : -1;
+    case OT_INPUT_KEY_PAGE_UP: case OT_INPUT_KEY_KP_PAGE_UP:
+        return enc_csi(out, cap, &n, 5, 0, modbits) == 0 ? (int)n : -1;
+    case OT_INPUT_KEY_PAGE_DOWN: case OT_INPUT_KEY_KP_PAGE_DOWN:
+        return enc_csi(out, cap, &n, 6, 0, modbits) == 0 ? (int)n : -1;
+    case OT_INPUT_KEY_INSERT: case OT_INPUT_KEY_KP_INSERT:
+        return enc_csi(out, cap, &n, 2, 0, modbits) == 0 ? (int)n : -1;
+    case OT_INPUT_KEY_DELETE: case OT_INPUT_KEY_KP_DELETE:
+        return enc_csi(out, cap, &n, 3, 0, modbits) == 0 ? (int)n : -1;
+    default: break;
+    }
+    if (code >= OT_INPUT_KEY_F1 && code < OT_INPUT_KEY_F1 + 4) {
+        static const char finals[] = "PQRS";
+        char f = finals[code - OT_INPUT_KEY_F1];
+        if (modbits) {
+            if (enc_putf(out, cap, &n, "\x1b[1;%u%c", modbits + 1, f) != 0)
+                return -1;
+        } else if (enc_putf(out, cap, &n, "\x1bO%c", f) != 0) {
+            return -1;
+        }
+        return (int)n;
+    }
+    if (code >= OT_INPUT_KEY_F1 + 4 && code < OT_INPUT_KEY_F1 + 12) {
+        static const int tilde[] = { 15, 17, 18, 19, 20, 21, 23, 24 };
+        if (enc_csi(out, cap, &n, tilde[code - (OT_INPUT_KEY_F1 + 4)], 0,
+                    modbits) != 0)
+            return -1;
+        return (int)n;
+    }
+    if (code >= OT_INPUT_KEY_KP_0 && code <= OT_INPUT_KEY_KP_9) {
+        uint8_t d = (uint8_t)('0' + (code - OT_INPUT_KEY_KP_0));
+        return enc_put(out, cap, &n, &d, 1) == 0 ? (int)n : -1;
+    }
+    switch (code) {
+    case OT_INPUT_KEY_KP_DIVIDE: {
+        uint8_t c = '/';
+        return enc_put(out, cap, &n, &c, 1) == 0 ? (int)n : -1;
+    }
+    case OT_INPUT_KEY_KP_MULTIPLY: {
+        uint8_t c = '*';
+        return enc_put(out, cap, &n, &c, 1) == 0 ? (int)n : -1;
+    }
+    case OT_INPUT_KEY_KP_SUBTRACT: {
+        uint8_t c = '-';
+        return enc_put(out, cap, &n, &c, 1) == 0 ? (int)n : -1;
+    }
+    case OT_INPUT_KEY_KP_ADD: {
+        uint8_t c = '+';
+        return enc_put(out, cap, &n, &c, 1) == 0 ? (int)n : -1;
+    }
+    case OT_INPUT_KEY_KP_DECIMAL: {
+        uint8_t c = '.';
+        return enc_put(out, cap, &n, &c, 1) == 0 ? (int)n : -1;
+    }
+    case OT_INPUT_KEY_KP_EQUAL: {
+        uint8_t c = '=';
+        return enc_put(out, cap, &n, &c, 1) == 0 ? (int)n : -1;
+    }
+    case OT_INPUT_KEY_KP_SEPARATOR: {
+        uint8_t c = ',';
+        return enc_put(out, cap, &n, &c, 1) == 0 ? (int)n : -1;
+    }
+    default: break;
+    }
+
+    if (mods & OT_INPUT_MOD_CTRL) {
+        int cb = ctrl_byte(code);
+        if (cb < 0) return 0;
+        uint8_t b = (uint8_t)cb;
+        if (mods & OT_INPUT_MOD_ALT) {
+            if (enc_put(out, cap, &n, "\x1b", 1) != 0) return -1;
+        }
+        return enc_put(out, cap, &n, &b, 1) == 0 ? (int)n : -1;
+    }
+    if (modbits & 2) {                     // Alt + printable key
+        uint8_t tmp[8];
+        size_t tn = 0;
+        if (tl) {
+            if (enc_put(tmp, sizeof tmp, &tn, text, tl) != 0) return 0;
+        } else if (code >= 0x20 &&
+                   (code < 0xE000 || (ev->flags & OT_INPUT_KEY_TYPED))) {
+            if (enc_cp(tmp, sizeof tmp, &tn, code) != 0) return 0;
+        } else {
+            return 0;
+        }
+        if (enc_put(out, cap, &n, "\x1b", 1) != 0 ||
+            enc_put(out, cap, &n, tmp, tn) != 0)
+            return -1;
+        return (int)n;
+    }
+    if (mods & (OT_INPUT_MOD_SUPER | OT_INPUT_MOD_HYPER | OT_INPUT_MOD_META))
+        return 0;
+    if (tl) return enc_put(out, cap, &n, text, tl) == 0 ? (int)n : -1;
+    if (code >= 0x20 && (code < 0xE000 || (ev->flags & OT_INPUT_KEY_TYPED)))
+        return enc_cp(out, cap, &n, code) == 0 ? (int)n : -1;
+    return 0;
+}
+
+static int enc_mouse(const struct ot_input_event *ev, uint8_t *out, size_t cap) {
+    unsigned modbits = 0;
+    if (ev->modifiers & OT_INPUT_MOD_SHIFT) modbits |= 4;
+    if (ev->modifiers & OT_INPUT_MOD_ALT) modbits |= 8;
+    if (ev->modifiers & OT_INPUT_MOD_CTRL) modbits |= 16;
+    uint32_t code = ev->code;
+    int b, release = 0;
+    switch (ev->action) {
+    case OT_INPUT_MOUSE_SCROLL:
+        b = 64 + (code <= 3 ? (int)code : 0);
+        break;
+    case OT_INPUT_MOUSE_DOWN:
+        b = code <= 2 ? (int)code : (code >= 8 && code <= 11 ? (int)code : 0);
+        break;
+    case OT_INPUT_MOUSE_UP:
+        b = code <= 2 ? (int)code : (code >= 8 && code <= 11 ? (int)code : 0);
+        release = 1;
+        break;
+    case OT_INPUT_MOUSE_DRAG:
+    case OT_INPUT_MOUSE_MOVE:
+        b = 32 | (code <= 2 ? (int)code : 3);
+        break;
+    default:
+        return 0;
+    }
+    b |= (int)modbits;
+    int x = (int)ev->x + 1, y = (int)ev->y + 1;
+    char buf[80];
+    int len = snprintf(buf, sizeof buf, "\x1b[<%d;%d;%d%c", b, x, y,
+                       release ? 'm' : 'M');
+    if (len < 0 || (size_t)len >= sizeof buf) return -1;
+    size_t n = 0;
+    if (enc_put(out, cap, &n, buf, (size_t)len) != 0) return -1;
+    return (int)n;
+}
+
+int cui_ot_input_encode(const struct ot_input_event *ev, const uint8_t *payload,
+                        size_t payload_len, uint8_t *out, size_t cap) {
+    if (!ev || (!out && cap)) return -1;
+    size_t n = 0;
+    switch (ev->kind) {
+    case OT_INPUT_KEY:
+        return enc_key(ev, payload, payload_len, out, cap);
+    case OT_INPUT_MOUSE:
+        return enc_mouse(ev, out, cap);
+    case OT_INPUT_PASTE: {
+        const uint8_t *text = NULL;
+        if (!ev_span(payload, payload_len, ev->text_offset, ev->text_len, &text))
+            return -1;
+        if (ev->flags & OT_INPUT_PASTE_START) {
+            if (enc_put(out, cap, &n, "\x1b[200~", 6) != 0) return -1;
+        }
+        if (ev->text_len) {
+            if (enc_put(out, cap, &n, text, ev->text_len) != 0) return -1;
+        }
+        if (ev->flags & OT_INPUT_PASTE_END) {
+            if (enc_put(out, cap, &n, "\x1b[201~", 6) != 0) return -1;
+        }
+        return (int)n;
+    }
+    case OT_INPUT_FOCUS:
+    case OT_INPUT_REPLY:
+    default:
+        return 0;
+    }
+}
+
 // ---- OpenTUI backend ------------------------------------------------------
 
 typedef ot_status (*ot_context_create_fn)(const ot_context_options *, ot_context **);
@@ -471,6 +790,10 @@ typedef ot_status (*ot_session_read_output_fn)(ot_context *, const ot_handle *,
                                                uint8_t *, uint32_t, ot_output_ticket *);
 typedef ot_status (*ot_session_complete_output_fn)(ot_context *, const ot_handle *,
                                                    const ot_output_ticket *, uint32_t);
+typedef ot_status (*ot_session_input_feed_fn)(ot_context *, const ot_handle *,
+                                              const uint8_t *, uint32_t, uint64_t,
+                                              ot_input_event *, uint32_t, uint8_t *,
+                                              uint32_t, ot_input_drain *);
 typedef ot_status (*ot_session_close_fn)(ot_context *, const ot_handle *);
 typedef ot_status (*ot_session_cancel_fn)(ot_context *, const ot_handle *);
 typedef ot_status (*ot_session_destroy_fn)(ot_context *, const ot_handle *);
@@ -494,6 +817,7 @@ struct CuiOt {
     ot_session_resize_renderer_fn session_resize_renderer;
     ot_session_read_output_fn session_read_output;
     ot_session_complete_output_fn session_complete_output;
+    ot_session_input_feed_fn session_input_feed;   // optional: input bridge
     ot_session_close_fn session_close;
     ot_session_destroy_fn session_destroy;
     ot_session_cancel_fn session_cancel;   // optional
@@ -511,6 +835,11 @@ struct CuiOt {
     size_t textcap;
     ot_styled_text_chunk *chunks;
     size_t chunkcap;
+
+    // Legacy terminal bytes translated from OpenTUI input events.
+    uint8_t *inbuf;
+    size_t inlen, incap;
+    uint64_t in_deadline_ns;
 };
 
 static int ci_equal(const char *a, const char *b) {
@@ -578,6 +907,9 @@ static int ot_load_symbols(CuiOt *b, char *err, size_t errcap) {
     LOAD_SYM(session_destroy, "ot_session_destroy");
     // Cancel is used only to recover a stuck teardown; older builds may lack it.
     b->session_cancel = (void *)kl_dl_sym(b->lib, "ot_session_cancel");
+    // Input parsing is optional so the render path also works with libraries
+    // built without it; the caller then keeps its own byte parser.
+    b->session_input_feed = (void *)kl_dl_sym(b->lib, "ot_session_input_feed");
     return 0;
 }
 
@@ -651,6 +983,8 @@ static void ot_free_session(CuiOt *b) {
     b->nrows = 0;
     b->cols = 0;
     b->have_session = 0;
+    b->inlen = 0;
+    b->in_deadline_ns = 0;
     memset(&b->session, 0, sizeof b->session);
     memset(&b->root, 0, sizeof b->root);
 }
@@ -838,6 +1172,11 @@ static void ot_cleanup(CuiOt *b) {
         (void)st;
     }
     b->ctx = NULL;
+    free(b->inbuf);
+    b->inbuf = NULL;
+    b->inlen = 0;
+    b->incap = 0;
+    b->in_deadline_ns = 0;
     free(b->textbuf);
     b->textbuf = NULL;
     b->textcap = 0;
@@ -1050,6 +1389,120 @@ done:
     cui_ot_rows_free(prows, rows);
     free(prows);
     return handled;
+}
+
+int cui_ot_input_on(const CuiOt *b) {
+    return b && !b->failed && b->have_session && b->session_input_feed;
+}
+
+static int inbuf_append(CuiOt *b, const uint8_t *p, size_t n) {
+    if (!n) return 0;
+    if (n > (size_t)-1 - b->inlen) return -1;
+    size_t need = b->inlen + n;
+    if (need > b->incap) {
+        size_t cap = b->incap ? b->incap : 4096;
+        while (cap < need) {
+            if (cap > (size_t)-1 / 2) { cap = need; break; }
+            cap *= 2;
+        }
+        uint8_t *q = realloc(b->inbuf, cap);
+        if (!q) return -1;
+        b->inbuf = q;
+        b->incap = cap;
+    }
+    memcpy(b->inbuf + b->inlen, p, n);
+    b->inlen += n;
+    return 0;
+}
+
+int cui_ot_input_feed(CuiOt *b, const uint8_t *bytes, size_t len,
+                      uint64_t now_ns, uint64_t *deadline_ns) {
+    if (deadline_ns) *deadline_ns = b ? b->in_deadline_ns : 0;
+    if (!b || !cui_ot_input_on(b) || (len && !bytes)) return 0;
+
+    size_t off = 0;
+    for (int guard = 0; guard < 100000; guard++) {
+        uint64_t prev_deadline = b->in_deadline_ns;
+        int due = prev_deadline && now_ns >= prev_deadline;
+        const uint8_t *in = NULL;
+        uint32_t inlen = 0;
+        if (due) {
+            // Resolve a lone Escape/partial sequence before newer bytes.
+            in = NULL;
+            inlen = 0;
+        } else if (off < len) {
+            size_t rem = len - off;
+            in = bytes + off;
+            inlen = rem > UINT32_MAX ? UINT32_MAX : (uint32_t)rem;
+        } else {
+            break;
+        }
+
+        ot_input_event recs[64];
+        uint8_t payload[16384];
+        ot_input_drain d;
+        memset(&d, 0, sizeof d);
+        d.struct_size = sizeof d;
+        d.abi_version = OT_CONTEXT_ABI_VERSION;
+        ot_status st = b->session_input_feed(b->ctx, &b->session, in, inlen,
+                                             now_ns, recs, 64, payload,
+                                             (uint32_t)sizeof payload, &d);
+        if (st != OT_OK) {
+            ot_fail(b, "ot_session_input_feed failed", st);
+            if (deadline_ns) *deadline_ns = 0;
+            return 0;
+        }
+        if (d.consumed > inlen) {
+            ot_fail(b, "ot_session_input_feed over-consumed input",
+                    OT_INTERNAL_ERROR);
+            if (deadline_ns) *deadline_ns = 0;
+            return 0;
+        }
+        off += d.consumed;
+        b->in_deadline_ns = d.deadline_ns;
+
+        uint8_t enc[sizeof payload + 64];
+        for (uint32_t i = 0; i < d.count; i++) {
+            int m = cui_ot_input_encode(&recs[i], payload, d.payload_len,
+                                        enc, sizeof enc);
+            if (m < 0) {
+                ot_fail(b, "invalid input event from OpenTUI",
+                        OT_INVALID_ARGUMENT);
+                if (deadline_ns) *deadline_ns = 0;
+                return 0;
+            }
+            if (m > 0 && inbuf_append(b, enc, (size_t)m) != 0) {
+                ot_fail(b, "out of memory translating input",
+                        OT_OUT_OF_MEMORY);
+                if (deadline_ns) *deadline_ns = 0;
+                return 0;
+            }
+        }
+
+        if (due) {
+            // A timed-out unit is gone even if the library reported no event.
+            if (d.count == 0 && d.deadline_ns == prev_deadline)
+                b->in_deadline_ns = 0;
+            continue;
+        }
+        if (inlen > 0 && d.consumed == 0) {
+            if (d.count > 0) continue;   // events emitted; retry the same bytes
+            if (d.deadline_ns > now_ns) break;
+            break;
+        }
+    }
+    if (deadline_ns) *deadline_ns = b->in_deadline_ns;
+    return 1;
+}
+
+size_t cui_ot_input_take(CuiOt *b, uint8_t *out, size_t cap) {
+    if (!b || !out || cap == 0 || b->inlen == 0) return 0;
+    size_t n = b->inlen < cap ? b->inlen : cap;
+    memcpy(out, b->inbuf, n);
+    if (n < b->inlen)
+        memmove(b->inbuf, b->inbuf + n, b->inlen - n);
+    b->inlen -= n;
+    return n;
 }
 
 void cui_ot_free(CuiOt *b) {

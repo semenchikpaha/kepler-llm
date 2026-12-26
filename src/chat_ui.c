@@ -202,6 +202,28 @@ void cui_stop(ChatUI *u) {
 
 int cui_on(const ChatUI *u) { return u && u->on; }
 
+int cui_input_ot_on(const ChatUI *u) {
+    return u && u->on && u->ot && cui_ot_input_on(u->ot);
+}
+
+int cui_input_ot_feed(ChatUI *u, const unsigned char *bytes, size_t n,
+                      uint64_t now_ns, uint64_t *deadline_ns) {
+    if (deadline_ns) *deadline_ns = 0;
+    if (!u || !u->on || !u->ot) return 0;
+    kl_mutex_lock(u->mtx);
+    int r = u->ot ? cui_ot_input_feed(u->ot, bytes, n, now_ns, deadline_ns) : 0;
+    kl_mutex_unlock(u->mtx);
+    return r;
+}
+
+size_t cui_input_ot_take(ChatUI *u, unsigned char *out, size_t cap) {
+    if (!u || !u->on || !u->ot || !out || cap == 0) return 0;
+    kl_mutex_lock(u->mtx);
+    size_t n = u->ot ? cui_ot_input_take(u->ot, out, cap) : 0;
+    kl_mutex_unlock(u->mtx);
+    return n;
+}
+
 void cui_set_lang(ChatUI *u, const char *lang) {
     if (!u) return;
     kl_mutex_lock(u->mtx);
