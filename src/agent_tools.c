@@ -197,7 +197,7 @@ static const ChatTool g_agent[] = {
       "Run read-only inspect command (git/ls/stat/etc.; no shell metacharacters).",
       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}" },
     { "calculate",
-      "Evaluate math expression safely.",
+      "Evaluate math with units, dates and currencies safely (no code execution).",
       "{\"type\":\"object\",\"properties\":{\"expression\":{\"type\":\"string\"}},\"required\":[\"expression\"]}" },
     { "screenshot",
       "Screenshot desktop/active window or render URL, then view it.",
