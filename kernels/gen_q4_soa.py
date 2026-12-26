@@ -622,7 +622,7 @@ def gen_tile(out):
         @staticmethod
         def emit_store_lo(e):
             decode_half(e, "%r34", "%f52", {"h": "%h0"})
-            e("    mul.f32 %f53, %f52, 0fCB000008;")
+            e("    mul.f32 %f53, %f52, 0fC1000000;")   # -8.0f * scale
             for i in range(4):
                 if i == 0:
                     e("    and.b32 %r35, %r31, 0xf;")
@@ -631,6 +631,7 @@ def gen_tile(out):
                     e("    and.b32 %r35, %r35, 0xf;")
                 e("    or.b32 %r35, %r35, 0x4b000000;")
                 e(f"    mov.b32 %f{40 + i}, %r35;")
+                e(f"    sub.f32 %f{40 + i}, %f{40 + i}, 0f4b000000;")
                 e(f"    fma.rn.f32 %f{40 + i}, %f{40 + i}, %f52, %f53;")
             e("    st.shared.v4.f32 [%r36], {%f40, %f41, %f42, %f43};")
 
@@ -641,6 +642,7 @@ def gen_tile(out):
                 e("    and.b32 %r35, %r35, 0xf;")
                 e("    or.b32 %r35, %r35, 0x4b000000;")
                 e(f"    mov.b32 %f{40 + i}, %r35;")
+                e(f"    sub.f32 %f{40 + i}, %f{40 + i}, 0f4b000000;")
                 e(f"    fma.rn.f32 %f{40 + i}, %f{40 + i}, %f52, %f53;")
             e("    st.shared.v4.f32 [%r36], {%f40, %f41, %f42, %f43};")
 

@@ -30,7 +30,7 @@ def emit_global(e):
 
 def _emit_unpack(e, pred):
     decode_half(e, "%r34", "%f52", {"h": "%h0"})
-    e("    mul.f32 %f53, %f52, 0fCB000080;")   # -(8388608 + 128) * scale
+    e("    mov.f32 %f53, 0f00000000;")        # no min term
     for half_off, src in [(0, "%r38"), (16, "%r39")]:
         for i in range(4):
             sh = 8 * i
@@ -42,7 +42,10 @@ def _emit_unpack(e, pred):
             e("    xor.b32 %r35, %r35, 0x80;")
             e("    or.b32 %r35, %r35, 0x4b000000;")
             e(f"    mov.b32 %f{40 + i}, %r35;")
-            e(f"    fma.rn.f32 %f{40 + i}, %f{40 + i}, %f52, %f53;")
+            # exact integer -> float, then remove the 128 bias and scale
+            e(f"    sub.f32 %f{40 + i}, %f{40 + i}, 0f4b000000;")
+            e(f"    sub.f32 %f{40 + i}, %f{40 + i}, 0f43000000;")
+            e(f"    mul.f32 %f{40 + i}, %f{40 + i}, %f52;")
         e(f"    @{pred} st.shared.v4.f32 [%r36+{half_off}], {{%f40, %f41, %f42, %f43}};")
 
 

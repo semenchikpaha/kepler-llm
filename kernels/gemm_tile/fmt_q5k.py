@@ -29,7 +29,7 @@ def _emit_unpack(e, pred):
     decode_half(e, "%r34", "%f52", {"h": "%h0"})
     e("    shr.u32 %r34, %r33, 16;")
     decode_half(e, "%r34", "%f53", {"h": "%h1"})
-    e("    fma.rn.f32 %f53, %f52, 0fCB000000, %f53;")  # min - 8388608.0f * scale
+    e("    // nibble -> exact float, then scale*nib + min")
     for half_off, src in [(0, "%r38"), (16, "%r39")]:
         for i in range(4):
             sh = 8 * i
@@ -40,6 +40,7 @@ def _emit_unpack(e, pred):
                 e(f"    and.b32 %r35, {src}, 0xff;")
             e("    or.b32 %r35, %r35, 0x4b000000;")
             e(f"    mov.b32 %f{40 + i}, %r35;")
+            e(f"    sub.f32 %f{40 + i}, %f{40 + i}, 0f4b000000;")
             e(f"    fma.rn.f32 %f{40 + i}, %f{40 + i}, %f52, %f53;")
         e(f"    @{pred} st.shared.v4.f32 [%r36+{half_off}], {{%f40, %f41, %f42, %f43}};")
 
