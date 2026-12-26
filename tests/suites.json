@@ -159,6 +159,8 @@
     {"bin": "tests/test_snapshot", "args": ["{model}"]},
     {"bin": "tests/test_snapshot", "args": ["{model}"], "env": {"KLLM_CPU": "1"}, "name": "test_snapshot [KLLM_CPU=1]"},
     {"bin": "tests/test_snapshot", "args": ["{model}"], "env": {"KLLM_KV_K": "3", "KLLM_KV_V": "1"}, "name": "test_snapshot [KLLM_KV_K=3,KLLM_KV_V=1]"},
+    {"bin": "tests/test_snapshot", "args": ["{model}"], "env": {"KLLM_STREAM": "12"}, "name": "test_snapshot [KLLM_STREAM=12]"},
+    {"bin": "tests/test_snapshot", "args": ["{model}"], "env": {"KLLM_GPU_LAYERS": "8"}, "name": "test_snapshot [KLLM_GPU_LAYERS=8]"},
     {"bin": "tests/test_sessions", "args": ["{model}"]},
     {"bin": "tests/test_kl_api", "args": ["{model}"]},
     {"bin": "tests/test_kl_cpu", "args": ["{model}"]},

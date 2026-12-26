@@ -45,11 +45,12 @@
   `host_plan_choose`/`host_plan_from_env` (`test_host_budget`, включая
   `KLLM_NO_STREAM`), а живой `test_stream` проверяет те же комбинации на
   модели (включая бит-в-бит токены stream→partial/split), повторное
-  использование host-весов и `rt_model_stream_from`. Остаётся закрыть
-  тестами снимки streamed/split/partial-сессий. Идеи FreeToken (кэш активных
-  экспертов, double-buffered подкачка, динамическое перераспределение VRAM
-  между KV и весами, anchor-снимки) учитываем как ориентир для будущих
-  MoE-архитектур, не как зависимость.
+  использование host-весов и `rt_model_stream_from`. Снимки
+  streamed/partial/split-сессий проверяются `test_snapshot` (планы
+  `KLLM_STREAM` и `KLLM_GPU_LAYERS`) и `test_split`. Идеи FreeToken (кэш
+  активных экспертов, double-buffered подкачка, динамическое
+  перераспределение VRAM между KV и весами, anchor-снимки) учитываем как
+  ориентир для будущих MoE-архитектур, не как зависимость.
 - **Общие операции:** `BackendOps` расширять только при реальном дублировании
   между адаптерами. Attention/rope/conv не тащить в таблицу ради полноты:
   в vision attention — это два GEMM, в ONNX — граф.
