@@ -1,3 +1,25 @@
+## 2026-12-26 — durable-состояние агентной задачи, бюджеты и защита от повторов
+
+- Новый `include/agent_task.h` / `src/agent_task.c`: задача хранится в
+  `<journal>.task` (атомарный JSON `0600`, каталог создаётся) и проходит
+  явную машину состояний `planning/running/pausing/paused/awaiting_input/
+  interrupted/succeeded/failed/stopped`; запрещённые переходы и выход из
+  терминальных состояний отклоняются. При загрузке после падения
+  `running/pausing` становятся `interrupted`, активный запрос сбрасывается,
+  а `started`-вызовы — `uncertain`.
+- Запросы к модели получают монотонный `request_id`: `stale`, `mismatch`,
+  `inactive` и дубль принятого ответа отклоняются без повторного списания
+  бюджета. Бюджеты `max_steps`, `max_substeps`, `max_model_requests` и их
+  счётчики сохраняются между `/resume`/рестартом; исчерпание — ошибка, не
+  `succeeded`. Для `run_command` после таймаута/прерывания вызов остаётся
+  `uncertain`, повтор изменяющего вызова с теми же tool+digest блокируется.
+- `chat_turn.c` ведёт задачу в режимах `agent`/`plan` при включённом журнале:
+  `--max-steps` сохраняется как лимит шагов, `KEPLER_MAX_SUBSTEPS` и
+  `KEPLER_MAX_MODEL_REQUESTS` задают остальные лимиты; `/reset` очищает
+  `<journal>.task`. `tests/test_agent_task.c` добавлен в fast-набор;
+  `make test-fast` — 85 проверок, строгий `-Werror -fsyntax-only`,
+  `git diff --check`.
+
 ## 2026-12-26 — постоянный shell для `run_command`
 
 - Новый `include/agent_shell.h` / `src/agent_shell.c`: на POSIX один

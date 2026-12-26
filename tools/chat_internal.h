@@ -20,6 +20,7 @@
 #include "mcp.h"
 #include "tool_guard.h"
 #include "session_tabs.h"
+#include "agent_task.h"
 #include <limits.h>
 #include <signal.h>
 
@@ -116,6 +117,11 @@ typedef struct {
     char park_message[SESSION_PARK_MSG]; // user message of the parked turn
     char session_worker[PATH_MAX]; // --session-worker JOURNAL: drain queue
     char session_journal[PATH_MAX]; // --session-journal FILE: child/side journal
+
+    // Durable agent task for the open journal (<journal>.task): state
+    // machine, persisted budgets and the uncertain-call/request ledgers.
+    AgentTask *task;
+    char task_journal[PATH_MAX];
 } Chat;
 
 

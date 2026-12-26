@@ -4,12 +4,14 @@
 #include "chat_internal.h"
 #include "agent_tools.h"
 #include "agent_shell.h"
+#include "agent_task.h"
 #include "../src/agent_tools_internal.h"
 #include "oneshot.h"
 #include "session_log.h"
 #include "speech_text.h"
 #include "think.h"
 #include "clocksub.h"
+#include "kl_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -410,6 +412,58 @@ char *chat_spoken_summary(const char *answer) {
     return out;
 }
 
+// ---- durable task state for a turn -----------------------------------------
+// The task lives beside the session journal as <journal>.task. It records the
+// explicit agent state, budgets and the request/mutating-call ledgers so a
+// crashed or interrupted turn resumes without replaying finished work.
+static void task_persist(const Chat *c, const AgentTask *t) {
+    const char *jp = c && c->log ? slog_path(c->log) : NULL;
+    if (t && jp && *jp) (void)agent_task_save(jp, t);
+}
+
+static AgentTask *task_begin_turn(Chat *c, const char *line) {
+    const char *jp = c->log ? slog_path(c->log) : NULL;
+    if (!jp || !*jp || c->mode == MODE_CHAT || c->raw) return NULL;
+    if (!c->task) {
+        c->task = calloc(1, sizeof *c->task);
+        if (!c->task) return NULL;
+    }
+    if (strcmp(c->task_journal, jp) != 0) {
+        memset(c->task, 0, sizeof *c->task);
+        snprintf(c->task_journal, sizeof c->task_journal, "%s", jp);
+    }
+    AgentTask loaded;
+    int lr = agent_task_load(jp, &loaded);
+    if (lr == 1 && loaded.state != AT_SUCCEEDED &&
+        loaded.state != AT_FAILED && loaded.state != AT_STOPPED) {
+        *c->task = loaded;
+        if (agent_task_transition(c->task, AT_RUNNING) != 0) {
+            agent_task_init(c->task, line ? line : "");
+            agent_task_transition(c->task, AT_RUNNING);
+        }
+        task_persist(c, c->task);
+        return c->task;
+    }
+    agent_task_init(c->task, line ? line : "");
+    if (c->max_steps > 0) c->task->max_steps = c->max_steps;
+    const char *e = getenv("KEPLER_MAX_SUBSTEPS");
+    if (e && atoi(e) > 0) c->task->max_substeps = atoi(e);
+    e = getenv("KEPLER_MAX_MODEL_REQUESTS");
+    if (e && atoi(e) > 0) c->task->max_model_requests = atoi(e);
+    agent_task_transition(c->task, AT_RUNNING);
+    task_persist(c, c->task);
+    return c->task;
+}
+
+static void task_end(Chat *c, AgentTask *t, AgentTaskState st,
+                     const char *err) {
+    if (!t) return;
+    if (err && *err)
+        snprintf(t->last_error, sizeof t->last_error, "%s", err);
+    if (t->state != (int)st) (void)agent_task_transition(t, st);
+    task_persist(c, t);
+}
+
 static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
     int headless = out != NULL;
     c->parked = 0;
@@ -454,6 +508,8 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
     }
     hist_push(c, "user", line);
     ui_user_message(line);
+    AgentTask *task = task_begin_turn(c, line);
+    int task_failed = 0;
 
     // Speak sentences while the model is still generating instead of waiting
     // for the whole reply. Each generation round has its own stream so audio
@@ -463,10 +519,28 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
                    !c->raw && !g_intr;
     int last_voice_round = 0;
 
-    int total_pt = 0, total_gt = 0, ttfb = -1, rounds = 0, final_step = 0;
+    int total_pt = 0, total_gt = 0, ttfb = -1, final_step = 0;
+    int rounds = task ? task->steps : 0;
     double total_pms = 0, total_gms = 0;
 
     for (;;) {
+        long long task_rid = 0;
+        if (task) {
+            if (agent_task_take_substep(task) != 0) {
+                chat_log("[substep budget exhausted; stopping]\n");
+                headless_fail(out, task->last_error);
+                task_failed = 1;
+                break;
+            }
+            task_rid = agent_task_begin_request(task);
+            if (task_rid == 0) {
+                chat_log("[model request budget exhausted; stopping]\n");
+                headless_fail(out, task->last_error);
+                task_failed = 1;
+                break;
+            }
+            task_persist(c, task);
+        }
         int round_voice = 0;
         if (voice_on && !g_intr && chat_speak_stream_start(&c->cfg) == 0) {
             c->voice_stream = 1;
@@ -495,6 +569,26 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
         if (round_voice) {
             c->voice_stream = 0;
             chat_speak_stream_end();
+        }
+        if (task) {
+            if (grc) {
+                (void)agent_task_abort_request(task, task_rid);
+            } else {
+                int ar = agent_task_accept_response(task, task_rid);
+                if (ar != AT_RESP_OK) {
+                    chat_log("[stale or mismatched model response rejected]\n");
+                    snprintf(task->last_error, sizeof task->last_error,
+                             "stale/mismatch model response rejected (%d)", ar);
+                    headless_fail(out, "stale model response rejected");
+                    task_failed = 1;
+                    free(asst); free(pre);
+                    if (ui_on()) cui_break(g_cui);
+                    task_end(c, task, AT_FAILED, task->last_error);
+                    g_headless = old_headless;
+                    return headless ? (out ? out->failed : 1) : 0;
+                }
+                task_persist(c, task);
+            }
         }
         if (grc) {
             int used = chat_pos(c), cap = chat_ctx(c);
@@ -535,6 +629,9 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
             if (ui_on()) cui_break(g_cui);
             if (!headless)
                 print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
+            if (task)
+                task_end(c, task, g_intr ? AT_INTERRUPTED : AT_FAILED,
+                         c->last_err[0] ? c->last_err : "generation failed");
             g_headless = old_headless;
             return headless && out->failed;
         }
@@ -569,6 +666,7 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
                                      "вызов инструмента оборван (увеличьте /n и повторите)"));
                 chat_log("%.800s\n", raw);
                 headless_fail(out, "tool call was not complete (increase -n and retry)");
+                task_failed = 1;
             }
             if (headless && !out->failed && !g_intr) {
                 out->answer = clean;
@@ -590,9 +688,20 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
             } else {
                 chat_log("[tool budget exhausted; not running more calls]\n");
                 headless_fail(out, "tool budget exhausted");
+                task_failed = 1;
             }
             chat_tool_calls_free(&tc);
             break;
+        }
+        if (task) {
+            if (agent_task_take_step(task) != 0) {
+                chat_log("[step budget exhausted; not running more calls]\n");
+                headless_fail(out, task->last_error);
+                task_failed = 1;
+                chat_tool_calls_free(&tc);
+                break;
+            }
+            task_persist(c, task);
         }
 
         size_t slots = (size_t)tc.n + 1;
@@ -603,6 +712,7 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
             free(results); free(tmsgs); chat_tool_calls_free(&tc);
             chat_log("[out of memory]\n");
             headless_fail(out, "out of memory");
+            task_failed = 1;
             break;
         }
         int loop_stop = 0, parked_abort = 0;
@@ -665,23 +775,73 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
                     tool_guard_block(c->guard, name, args, res);
                     ui_tool_line("\xe2\x9c\x97 %s (denied)", sum ? sum : name);
                 } else {
-                    if (!want_card) ui_tool_line("%s", sum ? sum : name);
-                    char busy[64];
-                    snprintf(busy, sizeof busy, "%s: %s",
-                             trc("running", "выполняю"), sum ? sum : name);
-                    busy[utf8_floor(busy, sizeof busy - 1)] = 0;
-                    ui_busy_text(busy);
-                    int shell_id = 0;
-                    if (is_cmd && !trivial && ui_on())
-                        shell_id = cui_shell_begin(g_cui, cmdarg ? cmdarg : "");
-                    agent_tools_set_journal(c->log ? slog_path(c->log) : NULL);
-                    if (local_tool(name))
-                        ok = agent_tool_run(name, args, &res) == 0;
-                    else
-                        ok = mcp_call(c->mcp, name, args, &res) == 0;
-                    if (shell_id) cui_shell_end(g_cui, shell_id);
-                    ui_busy_text(NULL);
-                    ran = 1;
+                    char ledger_id[96] = "", tool_dig[TOOL_APPROVAL_DIGEST] = "";
+                    int tracked = 0, skip_call = 0;
+                    int mutating = !(local_tool(name) &&
+                                     agent_tool_is_read_only(name, args));
+                    if (task && mutating) {
+                        tool_approval_digest(name, args, tool_dig);
+                        snprintf(ledger_id, sizeof ledger_id,
+                                 "req%lld-r%d-c%d", task_rid, rounds + 1,
+                                 i + 1);
+                        int cr = agent_task_call_begin(task, ledger_id, name,
+                                                       tool_dig);
+                        task_persist(c, task);
+                        tracked = cr == AT_CALL_NEW;
+                        if (!tracked) {
+                            if (cr == AT_CALL_DONE) {
+                                res = strdup("ERROR: this mutating call already finished earlier and is not repeated; use the earlier result and continue.");
+                            } else if (cr == AT_CALL_UNCERTAIN) {
+                                const char *uc = agent_task_uncertain_match(
+                                    task, name, tool_dig);
+                                res = kl_asprintf("ERROR: a %s call with the same arguments has an uncertain outcome (call %s); it is not repeated. Check the current state and reconcile before trying again.", name, uc ? uc : "?");
+                            } else if (cr == AT_CALL_CONFLICT) {
+                                res = strdup("ERROR: task call ledger conflict; the mutating call is not executed.");
+                            } else {
+                                res = strdup("ERROR: the task call ledger is full or invalid; the mutating call is not executed.");
+                            }
+                            ok = 0;
+                            tool_guard_block(c->guard, name, args, res);
+                            ui_tool_line("\xe2\x9c\x97 %s (not repeated)", sum ? sum : name);
+                            skip_call = 1;
+                        }
+                    }
+                    if (!skip_call) {
+                        if (!want_card) ui_tool_line("%s", sum ? sum : name);
+                        char busy[64];
+                        snprintf(busy, sizeof busy, "%s: %s",
+                                 trc("running", "выполняю"), sum ? sum : name);
+                        busy[utf8_floor(busy, sizeof busy - 1)] = 0;
+                        ui_busy_text(busy);
+                        int shell_id = 0;
+                        if (is_cmd && !trivial && ui_on())
+                            shell_id = cui_shell_begin(g_cui, cmdarg ? cmdarg : "");
+                        agent_tools_set_journal(c->log ? slog_path(c->log) : NULL);
+                        if (local_tool(name))
+                            ok = agent_tool_run(name, args, &res) == 0;
+                        else
+                            ok = mcp_call(c->mcp, name, args, &res) == 0;
+                        if (shell_id) cui_shell_end(g_cui, shell_id);
+                        ui_busy_text(NULL);
+                        ran = 1;
+                        if (tracked) {
+                            int uncertain = g_intr ? 1 : 0;
+#if !defined(_WIN32)
+                            if (!strcmp(name, "run_command")) {
+                                AgentShellInfo si;
+                                if (agent_shell_last_info(&si) == 0 &&
+                                    (si.timed_out || si.cancelled))
+                                    uncertain = 1;
+                            }
+#endif
+                            if (uncertain)
+                                agent_task_call_uncertain(task, ledger_id, name,
+                                                          tool_dig);
+                            else
+                                agent_task_call_finish(task, ledger_id, ok);
+                            task_persist(c, task);
+                        }
+                    }
                 }
             }
             if (!res) res = strdup("ERROR: tool returned no result.");
@@ -758,6 +918,7 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
             if (!headless && c->cfg.speak && !g_intr)
                 chat_speak_play(&c->cfg, stopmsg);
             headless_fail(out, "agent stopped: repeated tool call with no progress");
+            task_failed = 1;
             break;
         }
 
@@ -793,6 +954,7 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
         if (!pre) {
             chat_log("[tool response too long]\n");
             headless_fail(out, "tool response too long");
+            task_failed = 1;
             break;
         }
         if (g_intr) {
@@ -801,6 +963,24 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
         }
     }
 
+    if (task) {
+        AgentTaskState tst;
+        const char *terr = NULL;
+        if (c->parked) {
+            tst = AT_AWAITING_INPUT;
+            terr = "waiting for tool approval";
+        } else if (g_intr) {
+            tst = AT_INTERRUPTED;
+            terr = "interrupted";
+        } else if (task_failed || (headless && out && out->failed)) {
+            tst = AT_FAILED;
+            terr = headless && out && out->error ? out->error :
+                   (task->last_error[0] ? task->last_error : "task failed");
+        } else {
+            tst = AT_SUCCEEDED;
+        }
+        task_end(c, task, tst, terr);
+    }
     if (ui_on()) cui_break(g_cui);
     // Deterministic fact suggestions from the user's turn. Nothing is saved:
     // the user sees candidates and confirms before memory_save stores them.
