@@ -9,6 +9,7 @@
 #include "chat_config.h"
 #include "config.h"
 #include "lineedit.h"
+#include "chat_keymap.h"
 #include "chat_ui.h"
 #include "kepler.h"
 #include "chat.h"
@@ -331,6 +332,7 @@ void mouse_force_off(void);
 int  mouse_drag_event(void);
 int  read_key(unsigned char *c);
 int  key_timeout(unsigned char *c, int ms);
+void keymap_command(void);          // /keys diagnostics from the registry
 char *read_message_tty(Chat *c, const char *prompt);
 void ui_thinking_start(void);
 void ui_thinking_stop(void);

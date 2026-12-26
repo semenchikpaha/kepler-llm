@@ -231,6 +231,7 @@ void help(void) {
         chat_log(
           "команды (с префиксом /):\n"
           "  /help            эта справка\n"
+          "  /keys            все привязки клавиш\n"
           "  /status          статус сессии, фоновой загрузки и движка\n"
           "  /stop            прервать текущую генерацию\n"
           "  /exit /quit      выйти\n"
@@ -269,7 +270,8 @@ void help(void) {
           "  /mode chat|agent|plan  сменить режим (контекст сохраняется)\n"
           "  /reset /clear    очистить диалог (настройки остаются)\n"
           "  /stats on|off    строка статистики\n"
-          "  Shift+Tab — режимы; Ctrl+P — палитра команд; Ctrl+B — панель shell.\n"
+          "  Shift+Tab — режимы; Ctrl+P — палитра; Ctrl+B — панель; /keys — все клавиши.\n"
+          "  Префикс Ctrl+X: b — панель, p — палитра, m — режим, t — озвучка.\n"
           "  Мышь: колесо и PgUp/PgDn листают историю; перетаскивание — выделить\n"
           "  и скопировать текст.\n"
           "  Ctrl+G — голосовой ввод: удерживайте и говорите, отпустите — стоп;\n"
@@ -281,6 +283,7 @@ void help(void) {
     chat_log(
       "commands (prefix with /):\n"
       "  /help            this help\n"
+      "  /keys            every key binding\n"
       "  /status          session, background load and engine status\n"
       "  /stop            interrupt the current generation\n"
       "  /exit /quit      leave\n"
@@ -320,6 +323,8 @@ void help(void) {
       "  /reset /clear    drop the conversation (keeps settings)\n"
       "  /stats on|off    toggle the per-turn stats line\n"
       "  Shift+Tab cycles chat/agent/plan; Ctrl+P opens the command palette.\n"
+      "  Ctrl+B toggles the commands panel; /keys lists every binding.\n"
+      "  Ctrl+X is a prefix: b — panel, p — palette, m — mode, t — speak.\n"
       "  Mouse wheel and PgUp/PgDn scroll the transcript; drag selects and copies text.\n"
       "  Ctrl+G is push-to-talk: hold it while speaking, release to stop; the\n"
       "  transcript appears live in the input line and is refined on release.\n"
@@ -348,10 +353,11 @@ int handle_cmd(Chat *c, char *line) {
         int safe = !strcmp(cmd, "stop") || !strcmp(cmd, "status") ||
                    !strcmp(cmd, "settings") || !strcmp(cmd, "lang") ||
                    !strcmp(cmd, "speak") || !strcmp(cmd, "help") ||
+                   !strcmp(cmd, "keys") ||
                    !strcmp(cmd, "exit") || !strcmp(cmd, "quit");
         if (!safe) {
-            chat_log("[%s]\n", trc("busy: only /stop, /status, /settings, /lang and /speak are available",
-                                     "идёт генерация: доступны /stop, /status, /settings, /lang и /speak"));
+            chat_log("[%s]\n", trc("busy: only /stop, /status, /settings, /lang, /speak and /keys are available",
+                                     "идёт генерация: доступны /stop, /status, /settings, /lang, /speak и /keys"));
             return 0;
         }
     }
@@ -369,6 +375,7 @@ int handle_cmd(Chat *c, char *line) {
     } else if (!strcmp(cmd, "status")) {
         chat_status_command(c);
     } else if (!strcmp(cmd, "help")) help();
+    else if (!strcmp(cmd, "keys")) keymap_command();
     else if (!strcmp(cmd, "reset") || !strcmp(cmd, "clear")) {
         // The KV no longer follows the journal, so a saved snapshot would
         // never match a later /resume of this file.
