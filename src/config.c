@@ -71,6 +71,10 @@ static void kv_norm(KeplerConfig *c) {
 }
 
 void kc_export_kv(const KeplerConfig *c) {
+    // Leave the environment untouched when the user kept the built-in q8
+    // default: the forward path then picks the model-aware default (dense
+    // Qwen3 uses f16, hybrid Qwen3.5 keeps q8).
+    if (!c->kv_explicit) return;
     if (!getenv("KLLM_KV_K")) {
         char b[2] = { (char)('0' + kv_code(c->kv_k)), 0 };
         kl_env_set("KLLM_KV_K", b);
@@ -96,14 +100,17 @@ int kc_set(KeplerConfig *c, const char *key, const char *val) {
     } else if (!strcmp(key, "model.backend") || !strcmp(key, "backend")) {
         copy_str(c->backend, sizeof c->backend, val);
     } else if (!strcmp(key, "model.kv_type") || !strcmp(key, "kv_type")) {
+        c->kv_explicit = 1;
         copy_str(c->kv_type, sizeof c->kv_type, val);
         if (!strcmp(val, "f16")) { copy_str(c->kv_k, sizeof c->kv_k, "f16"); copy_str(c->kv_v, sizeof c->kv_v, "f16"); }
         else if (!strcmp(val, "q4_0")) { copy_str(c->kv_k, sizeof c->kv_k, "q8_0"); copy_str(c->kv_v, sizeof c->kv_v, "q4_0"); }
         else if (!strcmp(val, "q6_0")) { copy_str(c->kv_k, sizeof c->kv_k, "q6_0"); copy_str(c->kv_v, sizeof c->kv_v, "q6_0"); }
         else { copy_str(c->kv_k, sizeof c->kv_k, "q8_0"); copy_str(c->kv_v, sizeof c->kv_v, "q8_0"); }
     } else if (!strcmp(key, "model.kv_k") || !strcmp(key, "kv_k")) {
+        c->kv_explicit = 1;
         copy_str(c->kv_k, sizeof c->kv_k, val);
     } else if (!strcmp(key, "model.kv_v") || !strcmp(key, "kv_v")) {
+        c->kv_explicit = 1;
         copy_str(c->kv_v, sizeof c->kv_v, val);
     } else if (!strcmp(key, "model.flash") || !strcmp(key, "flash")) {
         c->flash = parse_bool(val);

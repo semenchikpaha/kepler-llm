@@ -2,6 +2,7 @@
 // (split from runtime.c): full/hybrid/streaming/split plans.
 #include "runtime_internal.h"
 #include "config.h"
+#include "kv_fmt.h"
 #include "host_budget.h"
 #include "clocksub.h"
 #include "gpu.h"
@@ -10,14 +11,18 @@
 #include <string.h>
 
 // Fill the planner's KV format from the environment (0=f16, 1=q8, 2=q4, 3=q6).
-void rt_plan_cfg_kv(KeplerConfig *kc) {
+// When an env override is present, fill in the model-aware default for the
+// other side the same way gpu_model.c will, so planner and allocator agree.
+void rt_plan_cfg_kv(KeplerConfig *kc, int dense_qwen3) {
     const char *ek = getenv("KLLM_KV_K"), *ev = getenv("KLLM_KV_V");
-    if (ek) { int k = atoi(ek);
-              snprintf(kc->kv_k, sizeof kc->kv_k, "%s",
-                       k == 0 ? "f16" : k == 3 ? "q6_0" : "q8_0"); }
-    if (ev) { int v = atoi(ev);
-              snprintf(kc->kv_v, sizeof kc->kv_v, "%s",
-                       v == 0 ? "f16" : v == 2 ? "q4_0" : v == 3 ? "q6_0" : "q8_0"); }
+    if ((!ek || !*ek) && (!ev || !*ev)) return;
+    int k = (ek && *ek) ? atoi(ek) : (dense_qwen3 ? KV_F16 : KV_Q8);
+    int v = (ev && *ev) ? atoi(ev) : (dense_qwen3 ? KV_F16 : KV_Q8);
+    snprintf(kc->kv_k, sizeof kc->kv_k, "%s",
+             k == 0 ? "f16" : k == 3 ? "q6_0" : "q8_0");
+    snprintf(kc->kv_v, sizeof kc->kv_v, "%s",
+             v == 0 ? "f16" : v == 2 ? "q4_0" : v == 3 ? "q6_0" : "q8_0");
+    kc->kv_explicit = 1;
 }
 
 // Pick the smallest GPU-resident suffix (largest il0) that fits free VRAM.
@@ -28,7 +33,7 @@ int rt_pick_il0(RtModel *r, const char *path, int ctx, int *out,
     KeplerConfig kc;
     kc_defaults(&kc);
     kc.ctx = ctx;
-    rt_plan_cfg_kv(&kc);
+    rt_plan_cfg_kv(&kc, !r->m.hp.has_gdn);
     KcPlan pl;
     if (kc_plan_budget(path, &kc, &pl, free_b, total_b) ||
         !pl.budget_bytes || pl.n_layer <= 0) return -1;
@@ -83,7 +88,7 @@ int rt_pick_core_plan(RtModel *r, const char *path, int ctx, unsigned char *ffn_
     KeplerConfig kc;
     kc_defaults(&kc);
     kc.ctx = ctx;
-    rt_plan_cfg_kv(&kc);
+    rt_plan_cfg_kv(&kc, !r->m.hp.has_gdn);
     KcPlan pl;
     if (kc_plan_budget(path, &kc, &pl, free_b, total_b) ||
         !pl.budget_bytes || pl.n_layer <= 0) return 0;
@@ -239,7 +244,7 @@ QwGpu *rt_try_auto_stream(RtModel *r, const char *path,
     KeplerConfig kc;
     kc_defaults(&kc);
     kc.ctx = r->n_ctx;
-    rt_plan_cfg_kv(&kc);
+    rt_plan_cfg_kv(&kc, !r->m.hp.has_gdn);
     KcPlan pl;
     if (kc_plan_budget(path, &kc, &pl, dev_free, dev_total) || !pl.budget_bytes)
         return NULL;

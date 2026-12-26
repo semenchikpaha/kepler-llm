@@ -200,6 +200,16 @@ static void handle_meta(Probe *p, const char *key, uint32_t type, Rd *r) {
     skip_meta_val(r, type);
 }
 
+// Effective KV codes for a plan. Dense Qwen3 defaults to f16 unless the user
+// explicitly configured a KV format; hybrids keep the q8_0 default.
+static void plan_kv_codes(int qwen3, const KeplerConfig *c, int *kk, int *vv) {
+    int dense_default = qwen3 && !c->kv_explicit &&
+                        !strcmp(c->kv_k, "q8_0") && !strcmp(c->kv_v, "q8_0");
+    if (dense_default) { *kk = KV_F16; *vv = KV_F16; return; }
+    *kk = kv_code(c->kv_k);
+    *vv = kv_code(c->kv_v);
+}
+
 static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int probe,
                      unsigned long long free_b, unsigned long long total_b) {
     memset(pl, 0, sizeof *pl);
@@ -261,12 +271,6 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
         fprintf(stderr, "[probe] missing hparams: layers=%d hidden=%d arch=%s\n", p.block_count, p.n_embd, p.arch);
     if (r.err || p.block_count <= 0 || p.n_embd <= 0) return -1;
 
-    int kq = strcmp(c->kv_k, "f16") != 0;
-    int vq = strcmp(c->kv_v, "f16") != 0;
-    int kv_elem = kq ? 1 : 2;
-    if (!vq) kv_elem += 2;
-    else kv_elem += 1;
-
     int n_layer = p.block_count - p.nextn;
     if (n_layer < 1) n_layer = p.block_count;
     int qwen3 = !strcmp(p.arch, "qwen3");
@@ -283,6 +287,12 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
     int kvh = p.n_head_kv;
 
     int g4 = p.gemma4;
+    int kk = KV_Q8, vv = KV_Q8;
+    if (!g4) {
+        plan_kv_codes(qwen3, c, &kk, &vv);
+        kv_normalize(&kk, &vv, (size_t)head_dim);
+    }
+    int kv_elem = (kk == KV_F16 ? 2 : 1) + (vv == KV_F16 ? 2 : 1);
     int g4_ok = g4 && p.n_swa >= n_layer && n_layer <= (int)sizeof p.swa &&
                 p.head_dim_swa > 0 && p.head_dim > 0 &&
                 p.shared_kv >= 0 && p.shared_kv < p.block_count;
@@ -309,12 +319,14 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
     pl->head_dim = head_dim;
     pl->n_layer_full = n_full;
     pl->n_layer_recr = n_recr;
-    pl->kv_elem = kv_elem;
+    pl->kv_elem = g4 ? 4 : kv_elem;
+    snprintf(pl->kv_k, sizeof pl->kv_k, "%s", g4 ? "f32" : kv_name(kk));
+    snprintf(pl->kv_v, sizeof pl->kv_v, "%s", g4 ? "f32" : kv_name(vv));
     snprintf(pl->arch, sizeof pl->arch, "%s", p.arch[0] ? p.arch : "?");
     pl->supported = g4 ? g4_ok
                        : qwen3 ? (p.n_head > 0 && p.head_dim > 0 && p.n_head_kv > 0)
                                : (p.d_state > 0 && p.d_inner > 0 && p.conv_kernel > 0);
-    pl->cpu_only = g4 || qwen3;
+    pl->cpu_only = g4;
     pl->emb_bytes = p.emb_bytes;
     pl->head_bytes = p.head_bytes;
     pl->layer_bytes = pl->weight_bytes > p.emb_bytes + p.head_bytes
@@ -334,8 +346,6 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
     } else if (!g4) {
         // K/V may use different formats; sizes and the q6/q4 fallback live in
         // kv_fmt.h so the planner, allocator and snapshots cannot disagree.
-        int kk = kv_code(c->kv_k), vv = kv_code(c->kv_v);
-        kv_normalize(&kk, &vv, (size_t)head_dim);
         unsigned long long per = (unsigned long long)n_full * kvh * c->ctx;
         pl->kv_bytes = per * (kv_row_bytes(kk, (size_t)head_dim) +
                               kv_row_bytes(vv, (size_t)head_dim));
@@ -483,7 +493,8 @@ void kc_plan_print(FILE *f, const KcPlan *p, const KeplerConfig *c) {
     if (p->cpu_only)
         fprintf(f, "ctx:     %d tokens, kv K=f32 V=f32 (%s total), state %s\n", c->ctx, kv, st);
     else
-        fprintf(f, "ctx:     %d tokens, kv K=%s V=%s (%s total), state %s\n", c->ctx, c->kv_k, c->kv_v, kv, st);
+        fprintf(f, "ctx:     %d tokens, kv K=%s V=%s (%s total), state %s\n", c->ctx,
+                p->kv_k[0] ? p->kv_k : c->kv_k, p->kv_v[0] ? p->kv_v : c->kv_v, kv, st);
     if (p->ctx_train > 0)
         fprintf(f, "model:   context_length %d tokens\n", p->ctx_train);
     if (p->ctx_max_fit > 0)

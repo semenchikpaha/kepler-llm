@@ -61,6 +61,15 @@ static int rt_eff_pos(const Runtime *rt) {
 static const KlBackend g_be_split;
 
 
+static int rt_path_is_dense_qwen3(const char *path) {
+    GgufFile gf;
+    if (!path || gguf_open(&gf, path)) return 0;
+    const char *a = gguf_str(&gf, "general.architecture");
+    int dense = a && !strcmp(a, "qwen3");
+    gguf_close(&gf);
+    return dense;
+}
+
 static void rt_clamp_ctx(RtModel *r, int ctx_train) {
     if (ctx_train > 0 && r->n_ctx > ctx_train) {
         fprintf(stderr, "runtime: requested ctx %d > model context_length %d; clamping\n",
@@ -86,7 +95,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
         kc.ctx = 0;
         const char *gl = getenv("KLLM_GPU_LAYERS");
         if (gl && *gl) kc.n_gpu_layers = atoi(gl);
-        rt_plan_cfg_kv(&kc);
+        rt_plan_cfg_kv(&kc, rt_path_is_dense_qwen3(path));
         kc_ctx_auto(path, &kc);
         n_ctx = kc.ctx;
     }
@@ -134,12 +143,6 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
     }
     HostPlanChoice hp;
     host_plan_from_env(r->arch == RT_ARCH_QWEN, n_layer, &hp);
-    const int dense_cpu_only = r->m.hp.output_gate_type == QW_GATE_NONE;
-    if (dense_cpu_only && hp.kind != HOST_PLAN_CPU) {
-        fprintf(stderr, "runtime: dense qwen3 has no GPU path yet; using CPU (single-threaded)\n");
-        hp.kind = HOST_PLAN_CPU;
-        hp.layers = 0;
-    }
     int il0 = 0;
     if (hp.kind != HOST_PLAN_CPU) {
       const char *dev_env = getenv("KLLM_DEVICES");
@@ -254,7 +257,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
             KeplerConfig kc;
             kc_defaults(&kc);
             kc.ctx = r->n_ctx;
-            rt_plan_cfg_kv(&kc);
+            rt_plan_cfg_kv(&kc, !r->m.hp.has_gdn);
             KcPlan pl;
             if (kc_plan(path, &kc, &pl) == 0 && pl.ctx_max_fit > 0 &&
                 pl.ctx_max_fit < r->n_ctx) {
@@ -295,7 +298,7 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
                             "(single-threaded, ~1 tok/s). Lower --ctx / [model] ctx to fit VRAM "
                             "or set KLLM_GPU_LAYERS.\n", r->n_ctx);
       }
-    } else if (!dense_cpu_only || getenv("KLLM_CPU")) {
+    } else {
         fprintf(stderr, "runtime: KLLM_CPU=1, using CPU (single-threaded)\n");
     }
 
@@ -643,11 +646,10 @@ size_t rt_kv_bytes_per_token(Runtime *rt) {
         return per;
     }
     const QwHparams *h = &rt->mdl->m.hp;
-    // Match the formats gpu_model actually allocates (KLLM_KV_K/V), instead
-    // of assuming f16: q8 halves this and q6/q4 shrink it further.
-    int kk = getenv("KLLM_KV_K") ? atoi(getenv("KLLM_KV_K")) : KV_Q8;
-    int vv = getenv("KLLM_KV_V") ? atoi(getenv("KLLM_KV_V")) : kk;
-    kv_normalize(&kk, &vv, (size_t)h->head_dim);
+    // Match the formats gpu_model actually allocates (KLLM_KV_K/V), including
+    // the dense-qwen3 f16 default; q8 halves this and q6/q4 shrink it further.
+    int kk, vv;
+    kv_formats_for_qwen(!h->has_gdn, (size_t)h->head_dim, &kk, &vv);
     size_t hd = (size_t)h->head_dim;
     int full = 0;
     for (int il = 0; il < h->n_layer; il++) if (!rt->mdl->m.layers[il].is_recr) full++;
@@ -663,6 +665,14 @@ size_t rt_kv_bytes_per_token(Runtime *rt) {
     return per_row * (size_t)h->n_head_kv * (size_t)full;
 }
 int rt_gpu_active(Runtime *rt){ return rt && rt->gs; }
+int rt_kv_formats(const Runtime *rt, int *kk, int *vv) {
+    if (!rt || !rt->mdl || rt->mdl->arch == RT_ARCH_GEMMA4) return 0;
+    const QwGpu *w = rt->mdl->sg[0] ? rt->mdl->sg[0] : rt->mdl->g;
+    if (!w) return 0;
+    if (kk) *kk = w->kv_ktype;
+    if (vv) *vv = w->kv_vtype;
+    return 1;
+}
 int rt_paged_active(const Runtime *rt) {
     return rt && rt->gs && rt->gs->paged;
 }

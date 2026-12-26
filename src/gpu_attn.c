@@ -60,14 +60,15 @@ void gpu_attn_decode_row(QwModel *m, QwGpu *G, QwGpuState *S, int il) {
                                 GL->d_q_norm, GL->d_k_norm, G->d_rope,
                                 S->d_pos, h->imrope ? S->d_mpos : 0, h->rope_sections[0],
                                 h->rope_sections[1], h->rope_sections[2],
-                                D, h->n_rot, H, KVH, h->eps);
+                                D, h->n_rot, H, KVH, h->eps, h->output_gate_type);
     } else {
         gpu_ops_attn_prep_q8_mrope(dqg, dkk, dvv, S->d_kcache[il], S->d_kscale[il],
                                    S->d_vcache[il], S->d_vscale[il],
                                    GL->d_q_norm, GL->d_k_norm, G->d_rope,
                                    S->d_pos, h->imrope ? S->d_mpos : 0, h->rope_sections[0],
                                    h->rope_sections[1], h->rope_sections[2],
-                                   D, h->n_rot, H, KVH, G->kv_vtype, G->kv_ktype, h->eps);
+                                   D, h->n_rot, H, KVH, G->kv_vtype, G->kv_ktype, h->eps,
+                                   h->output_gate_type);
     }
     PMARK(P_GGEMV);
 
@@ -151,14 +152,15 @@ void gpu_attn_prefill_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il, int nb,
                                     GL->d_q_norm, GL->d_k_norm, G->d_rope,
                                     S->d_pos, h->imrope ? S->d_mpos : 0, h->rope_sections[0],
                                     h->rope_sections[1], h->rope_sections[2],
-                                    D, h->n_rot, H, KVH, h->eps);
+                                    D, h->n_rot, H, KVH, h->eps, gt);
         } else {
             gpu_ops_attn_prep_q8_mrope(qj, kj, vj, S->d_kcache[il], S->d_kscale[il],
                                        S->d_vcache[il], S->d_vscale[il],
                                        GL->d_q_norm, GL->d_k_norm, G->d_rope,
                                        S->d_pos, h->imrope ? S->d_mpos : 0, h->rope_sections[0],
                                        h->rope_sections[1], h->rope_sections[2],
-                                       D, h->n_rot, H, KVH, G->kv_vtype, G->kv_ktype, h->eps);
+                                       D, h->n_rot, H, KVH, G->kv_vtype, G->kv_ktype, h->eps,
+                                       gt);
         }
     }
 

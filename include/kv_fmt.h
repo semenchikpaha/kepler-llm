@@ -7,6 +7,7 @@
 #define KEPLER_KV_FMT_H
 
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 // Storage codes shared by KLLM_KV_K / kv_type and the GPU kernels.
@@ -23,6 +24,16 @@ static inline int kv_code(const char *s) {
     if (!strcmp(s, "q4_0")) return KV_Q4;
     if (!strcmp(s, "q6_0")) return KV_Q6;
     return KV_Q8;
+}
+
+// Config spelling of a storage code (unknown values spell as q8_0).
+static inline const char *kv_name(int code) {
+    switch (code) {
+        case KV_F16: return "f16";
+        case KV_Q4:  return "q4_0";
+        case KV_Q6:  return "q6_0";
+        default:     return "q8_0";
+    }
 }
 
 // Packed formats index one warp per 32-value block; the kernels are only
@@ -94,6 +105,21 @@ static inline void kv_normalize(int *kk, int *vv, size_t head_dim) {
         if (k == KV_Q6) k = KV_Q8;
         if (v == KV_Q4 || v == KV_Q6) v = KV_Q8;
     }
+    *kk = k; *vv = v;
+}
+
+// Effective KV formats for a Qwen-family model from KLLM_KV_K/V. Explicit
+// environment codes win; otherwise dense Qwen3 (all layers full attention, no
+// GDN) defaults to f16. Its 28 full-attention layers amplify the per-row q8
+// quantization error beyond the quality bar, while the hybrid Qwen3.5 keeps
+// the q8 default (few full-attention layers, head_dim 256).
+static inline void kv_formats_for_qwen(int dense_qwen3, size_t head_dim,
+                                       int *kk, int *vv) {
+    const char *ek = getenv("KLLM_KV_K"), *ev = getenv("KLLM_KV_V");
+    int def = dense_qwen3 ? KV_F16 : KV_Q8;
+    int k = (ek && *ek) ? atoi(ek) : def;
+    int v = (ev && *ev) ? atoi(ev) : def;
+    kv_normalize(&k, &v, head_dim);
     *kk = k; *vv = v;
 }
 

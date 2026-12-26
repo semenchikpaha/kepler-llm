@@ -27,6 +27,7 @@ typedef struct {
     unsigned long long kpage_stride, vpage_stride, row_stride;
     unsigned long long qstride, kstride, vstride;
     float eps;
+    int gate_type;
 } PagedPrepArgs;
 
 typedef struct {
@@ -93,6 +94,7 @@ static inline void paged_prep_fill(PagedPrepArgs *a,
     a->kstride = kstride;
     a->vstride = vstride;
     a->eps = h->eps;
+    a->gate_type = h->output_gate_type;
 }
 
 static inline int paged_prep_launch(const PagedPrepArgs *a) {
@@ -102,13 +104,13 @@ static inline int paged_prep_launch(const PagedPrepArgs *a) {
             a->qw, a->kw, a->rope, a->pos, a->mpos, a->s0, a->s1, a->s2,
             a->hd, a->nrot, a->nhead, a->nkv, a->bpb, a->B, a->max_blocks,
             a->kpage_stride, a->vpage_stride, a->row_stride, a->qstride,
-            a->kstride, a->vstride, a->eps);
+            a->kstride, a->vstride, a->eps, a->gate_type);
     return gpu_ops_attn_prep_paged_q8(
         a->q, a->k, a->v, a->kblocks, a->vblocks, a->ktable, a->vtable,
         a->qw, a->kw, a->rope, a->pos, a->mpos, a->s0, a->s1, a->s2,
         a->hd, a->nrot, a->nhead, a->nkv, a->bpb, a->B, a->max_blocks,
         a->kpage_stride, a->vpage_stride, a->row_stride, a->qstride,
-        a->kstride, a->vstride, a->eps);
+        a->kstride, a->vstride, a->eps, a->gate_type);
 }
 
 static inline void paged_read_fill(PagedReadArgs *a, const QwModel *m,

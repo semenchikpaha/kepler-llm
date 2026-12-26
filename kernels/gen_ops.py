@@ -876,7 +876,8 @@ e("    .param .u32 hd,")
 e("    .param .u32 nrot,")
 e("    .param .u32 nhead,")
 e("    .param .u32 nkv,")
-e("    .param .f32 eps")
+e("    .param .f32 eps,")
+e("    .param .u32 gate_type")
 e(")")
 e("{")
 e("    .shared .align 4 .f32 sh[1024];")
@@ -893,6 +894,8 @@ e("    ld.param.u32 %r0, [hd];")
 e("    ld.param.u32 %r1, [nrot];")
 e("    ld.param.u32 %r2, [nhead];")
 e("    ld.param.u32 %r3, [nkv];")
+e("    ld.param.u32 %r30, [gate_type];")
+e("    setp.eq.u32 %p13, %r30, 2;")
 e("    ld.param.u64 %rd32, [pos_ptr];")
 e("    ld.global.u32 %r4, [%rd32];")
 e("    mov.u32 %r5, %tid.x;")
@@ -905,7 +908,7 @@ e("    @%p0 bra APK;")
 # ---- q head: x = q + hh*hd*2, weight = q_norm, dst = same
 e("    ld.param.u64 %rd0, [q_ptr];")
 e("    mul.lo.u32 %r9, %r6, %r0;")
-e("    add.u32 %r9, %r9, %r9;")
+e("    @!%p13 add.u32 %r9, %r9, %r9;")
 e("    mul.wide.u32 %rd1, %r9, 4;")
 e("    add.s64 %rd2, %rd0, %rd1;")
 e("    ld.param.u64 %rd3, [qwn_ptr];")
@@ -1074,7 +1077,8 @@ e("")
 
 # ---------------------------------------------------------- attn_decode ------
 # One warp per query head. Scores live in dynamic shared memory (8 warps).
-# out[hh] = gate_act(gate) * softmax(q.K^T / sqrt(hd)) V  (gate_type: 0 sigmoid, 1 swish)
+# out[hh] = gate_act(gate) * softmax(q.K^T / sqrt(hd)) V
+# gate_type: 0 sigmoid, 1 swish, 2 none (compact Q, no gate read)
 e(".visible .entry attn_decode(")
 e("    .param .u64 q_ptr,")
 e("    .param .u64 kc_ptr,")
@@ -1100,6 +1104,7 @@ e("    .reg .u32 %gt;")
 e("    .reg .pred %psw;")
 e("    ld.param.u32 %gt, [gate_type];")
 e("    setp.eq.u32 %psw, %gt, 1;")
+e("    setp.eq.u32 %p8, %gt, 2;")
 e("    ld.param.u32 %r0, [hd];")
 e("    ld.param.u32 %r1, [nkv];")
 e("    ld.param.u32 %r2, [rep];")
@@ -1119,7 +1124,7 @@ e("ADVLD:")
 e("    div.u32 %r11, %r10, %r2;")
 e("    ld.param.u64 %rd0, [q_ptr];")
 e("    mul.lo.u32 %r12, %r10, %r0;")
-e("    add.u32 %r12, %r12, %r12;")
+e("    @!%p8 add.u32 %r12, %r12, %r12;")
 e("    mul.wide.u32 %rd1, %r12, 4;")
 e("    add.s64 %rd2, %rd0, %rd1;")
 e("    ld.param.u32 %r14, [smax];")
@@ -1219,6 +1224,8 @@ e("    fma.rn.f32 %f10, %f11, %f12, %f10;")
 e("    add.u32 %r25, %r25, 1;")
 e("    bra ADV2;")
 e("ADV2D:")
+e("    mov.f32 %f15, 0f3F800000;")
+e("    @%p8 bra ADV2NG;")
 e("    add.u32 %r27, %r24, %r0;")
 e("    mul.wide.u32 %rd17, %r27, 4;")
 e("    add.s64 %rd18, %rd2, %rd17;")
@@ -1229,6 +1236,7 @@ e("    ex2.approx.f32 %f14, %f14;")
 e("    add.f32 %f14, %f14, 0f3F800000;")
 e("    selp.f32 %f15, %f13, 0f3F800000, %psw;")
 e("    div.rn.f32 %f15, %f15, %f14;")
+e("ADV2NG:")
 e("    mul.f32 %f10, %f10, %f15;")
 e("    ld.param.u64 %rd19, [out_ptr];")
 e("    mul.lo.u32 %r28, %r10, %r0;")
@@ -1292,7 +1300,8 @@ _BF_MAX5 = r"""    mov.b32 %r40, %f20;
     shfl.sync.bfly.b32 %r41, %r40, 1, 0x1f, 0xffffffff;
     mov.b32 %f21, %r41;
     max.f32 %f20, %f20, %f21;"""
-_ATTN_V4_TAIL = r"""    add.u32 %r27, %r24, %r0;
+_ATTN_V4_TAIL = r"""    @%p8 bra LOOP_NG;
+    add.u32 %r27, %r24, %r0;
     mul.wide.u32 %rd42, %r27, 4;
     add.s64 %rd43, %rd2, %rd42;
     ld.global.v4.f32 {%f3, %f6, %f19, %f20}, [%rd43];
@@ -1324,6 +1333,7 @@ _ATTN_V4_TAIL = r"""    add.u32 %r27, %r24, %r0;
     mul.f32 %f15, %f15, %f6;
     mul.f32 %f17, %f17, %f19;
     mul.f32 %f18, %f18, %f20;
+LOOP_NG:
     ld.param.u64 %rd44, [out_ptr];
     add.s64 %rd44, %rd44, %rd52;
     mul.lo.u32 %r28, %r10, %r0;
@@ -1474,7 +1484,8 @@ _Q8_SRC = r"""
     .param .u32 nkv,
     .param .u32 vtype,
     .param .u32 ktype,
-    .param .f32 eps
+    .param .f32 eps,
+    .param .u32 gate_type
 )
 {
     .shared .align 4 .f32 sh[1024];
@@ -1494,6 +1505,8 @@ _Q8_SRC = r"""
     ld.param.u32 %r3, [nkv];
     ld.param.u32 %r30, [vtype];
     ld.param.u32 %r31, [ktype];
+    ld.param.u32 %r32, [gate_type];
+    setp.eq.u32 %p17, %r32, 2;
     ld.param.u64 %rd32, [pos_ptr];
     ld.global.u32 %r4, [%rd32];
     mov.u32 %r5, %tid.x;
@@ -1523,7 +1536,7 @@ _Q8_SRC = r"""
 PQ8_Q:
     ld.param.u64 %rd0, [q_ptr];
     mul.lo.u32 %r9, %r6, %r0;
-    add.u32 %r9, %r9, %r9;
+    @!%p17 add.u32 %r9, %r9, %r9;
     mul.wide.u32 %rd1, %r9, 4;
     add.s64 %rd2, %rd0, %rd1;
     ld.param.u64 %rd3, [qwn_ptr];
@@ -2016,6 +2029,7 @@ PQ8_END:
     .reg .pred %psw;
     ld.param.u32 %gt, [gate_type];
     setp.eq.u32 %psw, %gt, 1;
+    setp.eq.u32 %p8, %gt, 2;
     ld.param.u32 %r0, [hd];
     ld.param.u32 %r1, [nkv];
     ld.param.u32 %r2, [rep];
@@ -2052,7 +2066,7 @@ DQ8_H:
     mul.wide.u32 %rd50, %r55, %r56;
     add.s64 %rd0, %rd0, %rd50;
     mul.lo.u32 %r12, %r10, %r0;
-    add.u32 %r12, %r12, %r12;
+    @!%p8 add.u32 %r12, %r12, %r12;
     mul.wide.u32 %rd1, %r12, 4;
     add.s64 %rd2, %rd0, %rd1;
     ld.param.u32 %r14, [smax];
@@ -2405,6 +2419,7 @@ DQ8_V2A:
     add.u32 %r25, %r25, 1;
     bra DQ8_V2;
 DQ8_V2D:
+    @%p8 bra DQ8_V2NG;
     add.u32 %r27, %r24, %r0;
     mul.wide.u32 %rd42, %r27, 4;
     add.s64 %rd43, %rd2, %rd42;
@@ -2416,6 +2431,7 @@ DQ8_V2D:
     selp.f32 %f15, %f13, 0f3F800000, %psw;
     div.rn.f32 %f15, %f15, %f14;
     mul.f32 %f10, %f10, %f15;
+DQ8_V2NG:
     ld.param.u64 %rd44, [out_ptr];
     add.s64 %rd44, %rd44, %rd52;
     mul.lo.u32 %r28, %r10, %r0;
@@ -2552,6 +2568,7 @@ DQ8_V1D:
 
     ld.param.u32 %gt, [gate_type];
     setp.eq.u32 %psw, %gt, 1;
+    setp.eq.u32 %p8, %gt, 2;
     ld.param.u32 %r0, [hd];
     ld.param.u32 %r1, [nkv];
     ld.param.u32 %r2, [rep];
@@ -2589,7 +2606,7 @@ DQ8P_H:
 
     ld.param.u64 %rd0, [q_ptr];
     mul.lo.u32 %r12, %r10, %r0;
-    add.u32 %r12, %r12, %r12;
+    @!%p8 add.u32 %r12, %r12, %r12;
     mul.wide.u32 %rd1, %r12, 4;
     add.s64 %rd2, %rd0, %rd1;
     mul.lo.u32 %r16, %r1, %r0;
@@ -2856,6 +2873,7 @@ DQ8P_V2A:
     add.u32 %r25, %r25, 1;
     bra DQ8P_V2;
 DQ8P_V2D:
+    @%p8 bra DQ8P_V2NG;
     add.u32 %r27, %r24, %r0;
     mul.wide.u32 %rd42, %r27, 4;
     add.s64 %rd43, %rd2, %rd42;
@@ -2867,6 +2885,7 @@ DQ8P_V2D:
     selp.f32 %f15, %f13, 0f3F800000, %psw;
     div.rn.f32 %f15, %f15, %f14;
     mul.f32 %f10, %f10, %f15;
+DQ8P_V2NG:
     ld.param.u64 %rd44, [part_ptr];
     mul.lo.u32 %r28, %r6, %r3;
     add.u32 %r28, %r28, %r10;
@@ -3236,7 +3255,8 @@ def _emit_paged_prep(name, pfx, q8):
     for p in ("kpage_stride", "vpage_stride", "row_stride", "qstride",
               "kstride", "vstride"):
         e(f"    .param .u64 {p},")
-    e("    .param .f32 eps")
+    e("    .param .f32 eps,")
+    e("    .param .u32 gate_type")
     e(")")
     e("{")
     e("    .shared .align 4 .f32 sh[1024];")
@@ -3255,6 +3275,8 @@ def _emit_paged_prep(name, pfx, q8):
     e("    ld.param.u32 %r3, [nkv];")
     e("    ld.param.u32 %r35, [bpb];")
     e("    ld.param.u32 %r50, [max_blocks];")
+    e("    ld.param.u32 %r49, [gate_type];")
+    e("    setp.eq.u32 %p14, %r49, 2;")
     e("    mov.u32 %r5, %tid.x;")
     e("    mov.u32 %r48, %ctaid.x;")
     e("    add.u32 %r47, %r2, %r3;")          # nhead + nkv
@@ -3310,7 +3332,7 @@ def _emit_paged_prep(name, pfx, q8):
     e("    mul.lo.u64 %rd56, %rd56, %rd55;")
     e("    add.s64 %rd0, %rd0, %rd56;")
     e("    mul.lo.u32 %r9, %r6, %r0;")
-    e("    shl.b32 %r9, %r9, 1;")
+    e("    @!%p14 shl.b32 %r9, %r9, 1;")
     e("    mul.wide.u32 %rd1, %r9, 4;")
     e("    add.s64 %rd2, %rd0, %rd1;")
     e("    ld.param.u64 %rd3, [qwn_ptr];")

@@ -50,6 +50,7 @@ def emit():
     e("    ld.param.u32 %r5, [max_t];")
     e("    ld.param.u32 %r6, [max_blocks];")
     e("    ld.param.u32 %r7, [gate_type];")
+    e("    setp.eq.u32 %p7, %r7, 2;")
 
     e("    mov.u32 %r10, %tid.x;")
     e("    mov.u32 %r11, %ctaid.x;")
@@ -62,10 +63,12 @@ def emit():
     e("    ld.global.u32 %r15, [%rd8];")
     e("    add.u32 %r15, %r15, 1;")
 
-    # Per-head bases: q [B][nhead][2*hd], gate follows q at +hd.
+    # Per-head bases: q [B][nhead][2*hd] with gate at +hd; gate_type 2 uses
+    # compact [B][nhead][hd] with no gate.
     e("    mul.lo.u32 %r16, %r12, %r3;")
     e("    add.u32 %r16, %r16, %r13;")      # bh = b*nhead + h
     e("    shl.b32 %r17, %r0, 1;")
+    e("    @%p7 mov.u32 %r17, %r0;")
     e("    mul.lo.u32 %r18, %r16, %r17;")
     e("    mul.wide.u32 %rd9, %r18, 4;")
     e("    add.s64 %rd9, %rd0, %rd9;")      # q head base
@@ -213,7 +216,9 @@ def emit():
         e(f"    add.u32 %r23, %r10, {32 * j};")
         e("    setp.lt.u32 %p5, %r23, %r0;")
         e(f"    @!%p5 bra AP4S{j};")
+        e("    mov.f32 %f34, %f7;")
         e("    mul.wide.u32 %rd18, %r23, 4;")
+        e(f"    @%p7 bra AP4G{j};")
         e("    add.s64 %rd19, %rd11, %rd18;")
         e("    ld.global.f32 %f32, [%rd19];")
         e("    neg.f32 %f33, %f32;")
@@ -224,6 +229,7 @@ def emit():
         e("    setp.eq.u32 %p6, %r7, 1;")
         e("    @%p6 mul.f32 %f34, %f32, %f34;")
         e("    mul.f32 %f34, %f34, %f7;")
+        e(f"AP4G{j}:")
         e(f"    mul.f32 %f35, %f{10 + j}, %f34;")
         e("    add.s64 %rd19, %rd25, %rd18;")
         e("    st.global.f32 [%rd19], %f35;")
@@ -278,6 +284,7 @@ def _emit_q8(e):
     e("    ld.param.u32 %r5, [max_t];")
     e("    ld.param.u32 %r6, [max_blocks];")
     e("    ld.param.u32 %r7, [gate_type];")
+    e("    setp.eq.u32 %p7, %r7, 2;")
     e("    ld.param.u32 %r8, [nkv];")
     e("    shl.b32 %r20, %r8, 2;")        # nkv*4 bytes of scales per row
 
@@ -294,6 +301,7 @@ def _emit_q8(e):
     e("    mul.lo.u32 %r16, %r12, %r3;")
     e("    add.u32 %r16, %r16, %r13;")        # bh = b*nhead + h
     e("    shl.b32 %r17, %r0, 1;")
+    e("    @%p7 mov.u32 %r17, %r0;")
     e("    mul.lo.u32 %r18, %r16, %r17;")
     e("    mul.wide.u32 %rd9, %r18, 4;")
     e("    add.s64 %rd9, %rd0, %rd9;")        # q head base [B][nhead][2*hd]
@@ -456,7 +464,9 @@ def _emit_q8(e):
         e(f"    add.u32 %r23, %r10, {32 * j};")
         e("    setp.lt.u32 %p5, %r23, %r0;")
         e(f"    @!%p5 bra APQ4S{j};")
+        e("    mov.f32 %f34, %f7;")
         e("    mul.wide.u32 %rd18, %r23, 4;")
+        e(f"    @%p7 bra APQ4G{j};")
         e("    add.s64 %rd19, %rd11, %rd18;")
         e("    ld.global.f32 %f32, [%rd19];")
         e("    neg.f32 %f33, %f32;")
@@ -467,6 +477,7 @@ def _emit_q8(e):
         e("    setp.eq.u32 %p6, %r7, 1;")
         e("    @%p6 mul.f32 %f34, %f32, %f34;")
         e("    mul.f32 %f34, %f34, %f7;")
+        e(f"APQ4G{j}:")
         e(f"    mul.f32 %f35, %f{10 + j}, %f34;")
         e("    add.s64 %rd19, %rd25, %rd18;")
         e("    st.global.f32 [%rd19], %f35;")

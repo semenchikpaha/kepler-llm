@@ -77,15 +77,23 @@ static int bb_ensure(const QwHparams *h) {
     BatchBuf *B = &gpu_bb;
     const int E = h->n_embd, F = h->n_ff;
     const int H = h->n_head, KVH = h->n_head_kv, D = h->head_dim;
+    const int AW = H * D;
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
     const int KEYD = KD * h->ssm_n_group;
     const int CD = KEYD * 2 + h->ssm_d_inner;
     // GDN writes one vector per value head (ssm_d_inner); attention writes
     // n_embd. 4B has 4096 vs 2560, so KEYD (grouped q/k) is too small.
-    size_t dx = E, dxn = E, dattn = E, dqr = CD, dq = CD, dz = h->ssm_d_inner,
-           dout = E > h->ssm_d_inner ? E : h->ssm_d_inner,
+    const size_t qwidth = (size_t)H * D *
+                          (h->output_gate_type == QW_GATE_NONE ? 1 : 2);
+    const size_t qbuf = (size_t)CD > qwidth ? (size_t)CD : qwidth;
+    size_t vec = E > h->ssm_d_inner ? (size_t)E : (size_t)h->ssm_d_inner;
+    if (vec < (size_t)AW) vec = (size_t)AW;
+    // dout carries the attention result before w_o (H*D wide), while dattn is
+    // the post-w_o/FFN residual delta and stays n_embd wide.
+    size_t dx = E, dxn = E, dattn = E, dqr = qbuf, dq = qbuf, dz = h->ssm_d_inner,
+           dout = vec,
            dfg = F, dfu = F, ddec = VH, dbt = VH,
-           dqq = (size_t)H * D * 2, dkk = (size_t)KVH * D, dvv = (size_t)KVH * D;
+           dqq = qwidth, dkk = (size_t)KVH * D, dvv = (size_t)KVH * D;
     if (B->cap == BB_CAP && B->dx == dx && B->dxn == dxn &&
         B->dattn == dattn && B->dqr == dqr && B->dq == dq && B->dz == dz &&
         B->dout == dout && B->dfg == dfg && B->dfu == dfu &&
@@ -104,10 +112,10 @@ static int bb_ensure(const QwHparams *h) {
         gpu_ops_alloc(dattn_buf * 4 * BB_CAP, &B->attn) ||
         gpu_ops_alloc(dqr * 4 * BB_CAP, &B->qkv_raw) ||
         gpu_ops_alloc(dq * 4 * BB_CAP, &B->qkv) ||
-        gpu_ops_alloc(dz * 4 * BB_CAP, &B->z) ||
+        (dz && gpu_ops_alloc(dz * 4 * BB_CAP, &B->z)) ||
         gpu_ops_alloc(dout_buf * 4 * BB_CAP, &B->out) ||
-        gpu_ops_alloc(ddec * 4 * BB_CAP, &B->decay) ||
-        gpu_ops_alloc(dbt * 4 * BB_CAP, &B->bt) ||
+        (ddec && gpu_ops_alloc(ddec * 4 * BB_CAP, &B->decay)) ||
+        (dbt && gpu_ops_alloc(dbt * 4 * BB_CAP, &B->bt)) ||
         gpu_ops_alloc(dqq * 4 * BB_CAP, &B->q) ||
         gpu_ops_alloc(dkk * 4 * BB_CAP, &B->k) ||
         gpu_ops_alloc(dvv * 4 * BB_CAP, &B->v)) {

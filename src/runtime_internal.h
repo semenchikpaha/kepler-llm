@@ -106,7 +106,7 @@ struct RtSnap {
 const char *rt_set_error(const char *fmt, ...);
 
 // GPU planning and weight upload (runtime_gpu.c).
-void rt_plan_cfg_kv(KeplerConfig *kc);
+void rt_plan_cfg_kv(KeplerConfig *kc, int dense_qwen3);
 int  rt_pick_il0(RtModel *r, const char *path, int ctx, int *out,
                  unsigned long long free_b, unsigned long long total_b);
 int  rt_pick_core_plan(RtModel *r, const char *path, int ctx, unsigned char *ffn_gpu,

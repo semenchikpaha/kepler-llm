@@ -54,6 +54,9 @@ int      rt_pos(Runtime *rt);
 // receives the number of tokens. Valid until the next feed/reset/restore.
 const int *rt_hist(const Runtime *rt, int *n);
 size_t   rt_kv_bytes_per_token(Runtime *rt);
+// Storage codes (0=f16, 1=q8, 3=q6; V may be 2=q4) this session's GPU
+// weights allocate for K/V; returns 0 on the CPU path or for Gemma 4.
+int      rt_kv_formats(const Runtime *rt, int *kk, int *vv);
 int      rt_gpu_active(Runtime *rt);
 // 1 when this session's full-attention layers use the paged KV cache
 // (KLLM_PAGED=1 accepted by the model plan); 0 for the dense path.

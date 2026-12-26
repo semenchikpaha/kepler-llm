@@ -76,7 +76,7 @@ int gpu_ops_attn_prep(unsigned long long q, unsigned long long k, unsigned long 
                       unsigned long long kc, unsigned long long vc,
                       unsigned long long qw, unsigned long long kw,
                       unsigned long long rope, unsigned long long pos_ptr, int hd, int nrot,
-                      int nhead, int nkv, float eps);
+                      int nhead, int nkv, float eps, int gate_type);
 // Interleaved mrope variant: when mpos_ptr is non-zero it points to the three
 // (t, h, w) positions; the per-pair sector follow rope_sections. pos_ptr is
 // still the scalar KV-cache slot and the fallback when mpos_ptr is null.
@@ -85,7 +85,8 @@ int gpu_ops_attn_prep_mrope(unsigned long long q, unsigned long long k, unsigned
                             unsigned long long qw, unsigned long long kw,
                             unsigned long long rope, unsigned long long pos_ptr,
                             unsigned long long mpos_ptr, int s0, int s1, int s2,
-                            int hd, int nrot, int nhead, int nkv, float eps);
+                            int hd, int nrot, int nhead, int nkv, float eps,
+                            int gate_type);
 int gpu_ops_attn_decode(unsigned long long q, unsigned long long kc, unsigned long long vc,
                         unsigned long long out, unsigned long long scores,
                         unsigned long long pos_ptr, int hd, int nkv, int rep, int nhead,
@@ -97,7 +98,8 @@ int gpu_ops_attn_prep_q8(unsigned long long q, unsigned long long k, unsigned lo
                          unsigned long long vc, unsigned long long vs,
                          unsigned long long qw, unsigned long long kw,
                          unsigned long long rope, unsigned long long pos_ptr, int hd, int nrot,
-                         int nhead, int nkv, int vtype, int ktype, float eps);
+                         int nhead, int nkv, int vtype, int ktype, float eps,
+                         int gate_type);
 int gpu_ops_attn_prep_q8_mrope(unsigned long long q, unsigned long long k, unsigned long long v,
                                unsigned long long kc, unsigned long long ks,
                                unsigned long long vc, unsigned long long vs,
@@ -105,7 +107,7 @@ int gpu_ops_attn_prep_q8_mrope(unsigned long long q, unsigned long long k, unsig
                                unsigned long long rope, unsigned long long pos_ptr,
                                unsigned long long mpos_ptr, int s0, int s1, int s2,
                                int hd, int nrot, int nhead, int nkv, int vtype,
-                               int ktype, float eps);
+                               int ktype, float eps, int gate_type);
 // Paged KV prep: normalise+RoPE Q in place and write K/V into the page row
 // resolved through the device page table. f32 rows are [nkv][hd] floats; q8
 // rows are packed (scales then int8, see paged_attn.h).
@@ -127,7 +129,7 @@ int gpu_ops_attn_prep_paged_f32(unsigned long long q, unsigned long long k,
                                 unsigned long long row_stride,
                                 unsigned long long qstride,
                                 unsigned long long kstride,
-                                unsigned long long vstride, float eps);
+                                unsigned long long vstride, float eps, int gate_type);
 int gpu_ops_attn_prep_paged_q8(unsigned long long q, unsigned long long k,
                                unsigned long long v,
                                unsigned long long kblocks,
@@ -146,7 +148,7 @@ int gpu_ops_attn_prep_paged_q8(unsigned long long q, unsigned long long k,
                                unsigned long long row_stride,
                                unsigned long long qstride,
                                unsigned long long kstride,
-                               unsigned long long vstride, float eps);
+                               unsigned long long vstride, float eps, int gate_type);
 int gpu_ops_attn_decode_q8(unsigned long long q, unsigned long long kc, unsigned long long ks,
                            unsigned long long vc, unsigned long long vs, unsigned long long out,
                            unsigned long long scores, unsigned long long pos_ptr, int hd, int nkv,

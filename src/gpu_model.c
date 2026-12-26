@@ -97,11 +97,7 @@ static int attn_ng(int nhead, int max_t) {
 }
 
 static void gpu_kv_types(const QwHparams *h, int *kk, int *vv) {
-    const char *ev;
-    int k = (ev = getenv("KLLM_KV_K")) ? atoi(ev) : KV_Q8;
-    int v = (ev = getenv("KLLM_KV_V")) ? atoi(ev) : KV_Q8;
-    kv_normalize(&k, &v, (size_t)h->head_dim);
-    *kk = k; *vv = v;
+    kv_formats_for_qwen(!h->has_gdn, (size_t)h->head_dim, kk, vv);
 }
 
 static size_t qt_gpu_bytes(const QTensor *t) {
@@ -251,7 +247,12 @@ size_t qw_gpu_shared_bytes(const QwModel *m, int max_t) {
     const int E = h->n_embd, F = h->n_ff;
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
     const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
-    const int VEC = E > h->ssm_d_inner ? E : h->ssm_d_inner;
+    const int AW = h->n_head * h->head_dim;   // attention output (compact for no-gate)
+    const int VEC = E > h->ssm_d_inner ? (E > AW ? E : AW)
+                                      : (h->ssm_d_inner > AW ? h->ssm_d_inner : AW);
+    const size_t qwidth = (size_t)h->n_head * h->head_dim *
+                          (h->output_gate_type == QW_GATE_NONE ? 1 : 2);
+    const size_t qbuf = (size_t)CD > qwidth ? (size_t)CD : qwidth;
     size_t b = 0;
     const char *hq4 = getenv("KLLM_HEAD_Q4");
     // Only the matrix that acts as the LM head is uploaded. For a tied model
@@ -265,7 +266,7 @@ size_t qw_gpu_shared_bytes(const QwModel *m, int max_t) {
     b += (size_t)max_t * h->n_rot * 4;         // rope
     b += 16;                                   // pos + mpos triple
     b += (size_t)attn_ng(h->n_head, max_t) * h->n_head * max_t * 4; // scores
-    b += (size_t)(E + E + E + CD + CD + h->ssm_d_inner + VEC + F + F + VH + VH +
+    b += (size_t)(E + E + E + qbuf + qbuf + h->ssm_d_inner + VEC + F + F + VH + VH +
                   2 * h->n_head_kv * h->head_dim + h->n_vocab) * 4; // per-token scratch
     b += 8;                                    // argmax pair
     // gpu_alloc_xy(max_k, max_m): largest K and Mlog among resident tensors.
@@ -323,11 +324,6 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int il1,
                               int dev_slot, int has_head, int core_mode,
                               const unsigned char *ffn_gpu, int stream_from) {
     if (dev_slot < 0 || dev_slot >= GPU_MAX_SLOTS) return NULL;
-    if (m->hp.output_gate_type == QW_GATE_NONE) {
-        fprintf(stderr, "gpu: dense qwen3 has no attention output gate; the GPU "
-                        "attention kernels are not wired for it yet (use KLLM_CPU=1)\n");
-        return NULL;
-    }
     if (dev_slot == 0) { if (gpu_init()) return NULL; }
     else if (gpu_slot_select(dev_slot)) return NULL;
     if (gpu_slot_select(dev_slot)) return NULL;
@@ -624,7 +620,12 @@ static int alloc_state(QwGpuState *s, const QwGpu *w, const QwModel *m, int max_
     const int E = h->n_embd, F = h->n_ff;
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
     const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
-    const int VEC = E > h->ssm_d_inner ? E : h->ssm_d_inner;
+    const int AW = h->n_head * h->head_dim;   // attention output (compact for no-gate)
+    const int VEC = E > h->ssm_d_inner ? (E > AW ? E : AW)
+                                      : (h->ssm_d_inner > AW ? h->ssm_d_inner : AW);
+    const size_t qwidth = (size_t)h->n_head * h->head_dim *
+                          (h->output_gate_type == QW_GATE_NONE ? 1 : 2);
+    const size_t qbuf = (size_t)CD > qwidth ? (size_t)CD : qwidth;
     const size_t sbytes = (size_t)VH * KD * KD * 4;
     const size_t cbytes = (size_t)(h->ssm_conv_kernel - 1) * CD * 4;
     size_t zbytes = sbytes > cbytes ? sbytes : cbytes;
@@ -705,7 +706,7 @@ static int alloc_state(QwGpuState *s, const QwGpu *w, const QwModel *m, int max_
 
     struct { unsigned long long *p; size_t n; const char *name; } bufs[] = {
         { &s->d_x, E, "x" }, { &s->d_xn, E, "xn" }, { &s->d_attn, E, "attn" },
-        { &s->d_qkv_raw, CD, "qkv_raw" }, { &s->d_qkv, CD, "qkv" },
+        { &s->d_qkv_raw, qbuf, "qkv_raw" }, { &s->d_qkv, qbuf, "qkv" },
         { &s->d_z, h->ssm_d_inner, "z" },
         { &s->d_out, VEC, "out" },
         { &s->d_k, (size_t)h->n_head_kv * h->head_dim, "k" },
@@ -714,11 +715,13 @@ static int alloc_state(QwGpuState *s, const QwGpu *w, const QwModel *m, int max_
         { &s->d_decay, VH, "decay" }, { &s->d_bt, VH, "bt" },
         { &s->d_logits, (size_t)h->n_vocab, "logits" },
     };
-    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++)
+    for (size_t i = 0; i < sizeof bufs / sizeof bufs[0]; i++) {
+        if (!bufs[i].n) { *bufs[i].p = 0; continue; }
         if (gpu_ops_alloc(bufs[i].n * 4, bufs[i].p)) {
             fprintf(stderr, "alloc %s: %s\n", bufs[i].name, gpu_last_error());
             return 1;
         }
+    }
     if (gpu_ops_alloc(4, &s->d_arg_val) || gpu_ops_alloc(4, &s->d_arg_idx)) {
         fprintf(stderr, "alloc argmax: %s\n", gpu_last_error());
         return 1;
@@ -736,7 +739,12 @@ static size_t state_range_bytes(const QwModel *m, const QwGpu *w,
     const int E = h->n_embd;
     const int KD = h->ssm_d_state, VH = h->ssm_dt_rank;
     const int CD = KD * h->ssm_n_group * 2 + h->ssm_d_inner;
-    const int VEC = E > h->ssm_d_inner ? E : h->ssm_d_inner;
+    const int AW = h->n_head * h->head_dim;   // attention output (compact for no-gate)
+    const int VEC = E > h->ssm_d_inner ? (E > AW ? E : AW)
+                                      : (h->ssm_d_inner > AW ? h->ssm_d_inner : AW);
+    const size_t qwidth = (size_t)h->n_head * h->head_dim *
+                          (h->output_gate_type == QW_GATE_NONE ? 1 : 2);
+    const size_t qbuf = (size_t)CD > qwidth ? (size_t)CD : qwidth;
     int kk, vv;
     if (w) { kk = w->kv_ktype; vv = w->kv_vtype; }
     else gpu_kv_types(h, &kk, &vv);
@@ -790,7 +798,7 @@ static size_t state_range_bytes(const QwModel *m, const QwGpu *w,
     }
     total += (size_t)attn_ng(h->n_head, max_t) * (size_t)h->n_head * (size_t)max_t * 4;
     total += 4 + 12;  // d_pos + d_mpos
-    total += (size_t)(E + E + E + CD + CD + h->ssm_d_inner + VEC +
+    total += (size_t)(E + E + E + qbuf + qbuf + h->ssm_d_inner + VEC +
                       h->n_head_kv * h->head_dim + h->n_head_kv * h->head_dim +
                       h->n_ff + h->n_ff + VH + VH + h->n_vocab) * 4;
     total += 4 + 4;  // argmax value/index

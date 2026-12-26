@@ -480,7 +480,8 @@ static int cmd_doctor(const KeplerConfig *c0, const char *arg) {
     if (pl.ctx_max_fit > 0)
         printf("  fit:      max ctx on this device ~%d tokens (KV alone drives this)\n", pl.ctx_max_fit);
     if (kc.ctx > 0) {
-        printf("  kv:       K=%s V=%s, %.1f KB/token, %.1f MB at ctx %d\n", kc.kv_k, kc.kv_v,
+        printf("  kv:       K=%s V=%s, %.1f KB/token, %.1f MB at ctx %d\n",
+               pl.kv_k[0] ? pl.kv_k : kc.kv_k, pl.kv_v[0] ? pl.kv_v : kc.kv_v,
                (double)pl.kv_bytes / (double)kc.ctx / 1024.0,
                (double)pl.kv_bytes / 1048576.0, kc.ctx);
     }

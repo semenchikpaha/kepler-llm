@@ -97,6 +97,7 @@ def emit():
     e("    .reg .pred %psw;")
     e("    ld.param.u32 %gt, [gate_type];")
     e("    setp.eq.u32 %psw, %gt, 1;")
+    e("    setp.eq.u32 %p7, %gt, 2;")
 
     # --- identity ---------------------------------------------------------
     e("    ld.param.u32 %r0, [pos0];")
@@ -125,7 +126,8 @@ def emit():
     e("    ld.param.u32 %r7, [qstride];")
     e("    mul.wide.u32 %rd1, %r1, %r7;")
     e("    add.s64 %rd0, %rd0, %rd1;")            # q row
-    e("    mul.lo.u32 %r8, %r3, 2048;")           # head * (2*hd*4)
+    e("    shl.b32 %r8, %r3, 10;")                # head * (hd*4)
+    e("    @!%p7 shl.b32 %r8, %r8, 1;")           # gate models use 2*hd
     e("    mul.wide.u32 %rd2, %r8, 1;")
     e("    add.s64 %rd3, %rd0, %rd2;")            # q[head] ; gate at +1024
     e("    ld.param.u64 %rd4, [kc_ptr];")
@@ -296,7 +298,8 @@ def emit():
     for j in range(8):
         e(f"    mul.f32 %f{8 + j}, %f{8 + j}, %f18;")
 
-    # gate for d0..d0+3 and d1..d1+3
+    # gate for d0..d0+3 and d1..d1+3 (absent for gate_type 2)
+    e("    @%p7 bra ATC_NOGATE;")
     e("    add.s64 %rd24, %rd3, 1024;")             # + hd*4
     e("    mul.wide.u32 %rd25, %r10, 4;")
     e("    add.s64 %rd26, %rd24, %rd25;")
@@ -309,6 +312,7 @@ def emit():
     for j in range(4):
         e(f"    mul.f32 %f{8 + j}, %f{8 + j}, %f{19 + j};")
         e(f"    mul.f32 %f{12 + j}, %f{12 + j}, %f{23 + j};")
+    e("ATC_NOGATE:")
 
     e("    ld.param.u64 %rd29, [out_ptr];")
     e("    ld.param.u32 %r27, [ostride];")

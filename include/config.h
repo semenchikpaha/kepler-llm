@@ -16,6 +16,7 @@ typedef struct {
     char kv_type[16];          // legacy alias: writes both kv_k and kv_v
     char kv_k[16];             // K cache: f16 | q8_0 (q4_0 is clamped to q8_0)
     char kv_v[16];             // V cache: f16 | q8_0 | q4_0
+    int  kv_explicit;          // 1 = kv_k/kv_v came from config, not defaults
     int  flash;                // accepted for compatibility; tiled prefill is always on
     int  threads;              // 0 = let the CPU path decide
 
@@ -69,6 +70,7 @@ typedef struct {
     unsigned long long budget_bytes;    // device total (0 = unknown)
     unsigned long long free_bytes;      // device free right now (0 = unknown)
     int  kv_elem;                       // bytes per cache value (4/2/1)
+    char kv_k[8], kv_v[8];              // effective KV formats (e.g. f16, q8_0)
     int  supported;                     // engine knows this architecture
     int  cpu_only;                      // runtime has no GPU path for this arch
     int  fits;
