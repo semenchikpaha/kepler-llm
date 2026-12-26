@@ -18,6 +18,11 @@
 // optional leading v/V, optional -prerelease). Returns <0, 0, >0.
 int update_version_cmp(const char *a, const char *b);
 
+// A read_key() result that must not answer an update [y/N] prompt: mouse
+// reports and decoded special keys are negative codes other than EOF (0),
+// read error (-1) and Ctrl-C (-2).
+int update_confirm_ignored_key(int r);
+
 // Strip a leading v/V and surrounding whitespace; keep the rest if valid.
 // Returns 0 on success, -1 when the string is not a usable version/tag.
 int update_version_normalize(const char *in, char *out, size_t cap);

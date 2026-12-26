@@ -42,6 +42,13 @@ int main(void) {
     check(update_version_cmp("0.2.0-rc1", "0.2.0") < 0,
           "cmp: prerelease is older than the release");
     check(update_version_cmp("0.2.0", "0.10.0") < 0, "cmp: numeric not lexical");
+    check(!update_confirm_ignored_key(1), "confirm: printable key is an answer");
+    check(!update_confirm_ignored_key(0), "confirm: EOF stops the prompt");
+    check(!update_confirm_ignored_key(-1), "confirm: read error stops the prompt");
+    check(!update_confirm_ignored_key(-2), "confirm: Ctrl-C stops the prompt");
+    check(update_confirm_ignored_key(-3), "confirm: mouse report is ignored");
+    check(update_confirm_ignored_key(-4) && update_confirm_ignored_key(-7),
+          "confirm: decoded special keys are ignored");
 
     char v[64];
     check(update_version_normalize(" v0.2.0\n", v, sizeof v) == 0 &&

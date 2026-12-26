@@ -1069,7 +1069,7 @@ char *read_message_tty(Chat *c, const char *prompt) {
                     open_settings(c);
                     if (c->async) chat_hands_free_sync(c);
                 } else if (hit == CUI_HIT_UPDATE) {
-                    update_command(c, 0, 1);
+                    if (!g_mouse_release) update_command(c, 0, 1);
                 } else if (hit == CUI_HIT_CARD) {
                     if (item >= 0) cui_toggle_card(g_cui, item);
                 } else if (hit == CUI_HIT_JUMP) {

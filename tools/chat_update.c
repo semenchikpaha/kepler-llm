@@ -82,14 +82,25 @@ static int update_confirm(const char *tag) {
         for (;;) {
             unsigned char k = 0, k2 = 0;
             int r = read_key(&k);
-            if (r <= 0) break;
+            // EOF, read error and Ctrl-C cancel; mouse reports (including the
+            // release event that follows the badge click which opened this
+            // prompt) and decoded special keys are not answers and must not
+            // cancel the confirmation.
+            if (r <= 0) {
+                if (update_confirm_ignored_key(r)) continue;
+                break;
+            }
             int yes = (k == 'y' || k == 'Y');
             int no = (k == 'n' || k == 'N' || k == '\r' || k == '\n' ||
                       k == 0x1b);
             // Russian layout: physical y -> н/Н (also d/Д), matching the
             // tool-approval prompt; n -> т/Т.
             if (k == 0xD0 || k == 0xD1) {
-                if (read_key(&k2) != 1) break;
+                int r2 = read_key(&k2);
+                if (r2 <= 0) {
+                    if (update_confirm_ignored_key(r2)) continue;
+                    break;
+                }
                 if (k == 0xD0) {
                     if (k2 == 0xBD || k2 == 0x9D ||
                         k2 == 0xB4 || k2 == 0x94) yes = 1;
@@ -158,7 +169,9 @@ void update_command(Chat *c, int check_only, int confirm) {
             return;
         }
     }
-    update_check_stop(&c->upd);
+    // Keep the background checker's cached target alive until update_apply()
+    // actually installs: cancelling the confirmation must not force the next
+    // /update to hit the network again while the release badge is still shown.
     if (update_version_cmp(latest, KEPLER_VERSION) <= 0) {
         if (ui_on()) cui_set_update(g_cui, NULL);
         chat_log("[%s v%s]\n", trc("up to date:", "установлена последняя версия:"),

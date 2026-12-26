@@ -79,6 +79,10 @@ int update_version_cmp(const char *a, const char *b) {
     return 0;
 }
 
+int update_confirm_ignored_key(int r) {
+    return r < 0 && r != -1 && r != -2;
+}
+
 int update_version_normalize(const char *in, char *out, size_t cap) {
     if (!in || !out || cap < 2) return -1;
     while (*in == ' ' || *in == '\t' || *in == '\r' || *in == '\n') in++;
