@@ -1,3 +1,24 @@
+## 2026-12-26 — Плотный Qwen3 на GPU и гибридном разрезе (experimental)
+
+- Убраны CPU-only ограничения плотного `qwen3` (`QW_GATE_NONE`, компактный
+  `attn_q` `H*D`): планировщик, загрузка на GPU, состояние, decode, batched
+  prefill, гибридный offload, paged- и snapshot-пути.
+- Ядра attention (`attn_prep_q8`, `attn_decode_q8`, split-K, batched
+  `decode_q8_b`, tile prefill) принимают `gate_type=2` (без output gate,
+  компактный Q); те же ядра исправлены на точность при распаковке
+  `q4/q4k/q5k/q6k/q4_soa` (вычитание magic bias до масштабирования).
+- Для плотного `qwen3` KV по умолчанию — f16: 28 full-attention слоёв с
+  q8-масштабом на 128-значную голову дают дрейф, заметный на эмбеддингах и
+  batched prefill; q8 остаётся явным выбором и предупреждается в тестах
+  точности. Гибридный `qwen35` сохраняет q8 по умолчанию.
+- Добавлены `tests/test_attn_q8_dense.c` (реальная геометрия H=16/KVH=8/HD=128,
+  `gate_type=2`: prep/decode/batched/split-K против CPU-эталона) и проверки
+  планировщика f16/q8 в `test_qwen3_dense`; `test_embed`, `test_prefill_b`,
+  `test_prefill_hyb`, `test_qwen3_dense` проходят на
+  `qwen3-0.6b-q4_K_M.gguf` (GPU/гибрид, f16 KV), `test_attn_q8` покрывает
+  `gate_type=2` для tile-read, `make test-fast`, строгий
+  `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-26 — Плотный Qwen3 на CPU (experimental)
 
 - Загрузчик и CPU-forward понимают `general.architecture = qwen3`: все слои

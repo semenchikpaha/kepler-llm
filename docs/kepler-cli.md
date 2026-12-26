@@ -395,8 +395,9 @@ device:  NVIDIA GeForce GT 740M total, 2.0 GB free 1.9 GB
 verdict: fits in VRAM
 ```
 
-Поддерживаются гибридный **qwen35** и экспериментальный **gemma4** (E2B;
-текст/звук пока CPU-only, vision-энкодер умеет GPU). Gemma 4 vision — через
+Поддерживаются гибридный **qwen35**, экспериментальный плотный **qwen3**
+(GPU/CPU/гибрид, KV по умолчанию f16) и **gemma4** (E2B; текст/звук пока
+CPU-only, vision-энкодер умеет GPU). Gemma 4 vision — через
 `mmproj` семейства `gemma4v` (`KEPLER_VISION_GPU=1/0`), звук — `gemma4a`
 (библиотечный `audio.h`, `rt_feed_audio`; `--mic`/`--mic-file` — ASR).
 
@@ -1902,12 +1903,12 @@ Qwen3.8-27B проверен юнит-тестами, но не на реаль�
 доступности ОС, терминал/калькулятор, песочница и аудит, автономные
 задачи, голос, коннекторы) — в `docs/open-issues.md`.
 
-## Почему qwen3 отложен
+## Плотный qwen3
 
-`qwen3` — плотный трансформер, а движок написан под гибрид **qwen35**
-(attention + gated delta net). `QwLayer`/`QwHparams` жёстко содержат
-рекуррентные поля, загрузчик требует `post_attention_norm`, `attn_qkv`,
-`attn_gate`, `rope.dimension_count`, а forward/ядра ветвятся по `is_recr` и
-QK-norm + гейту. Нужен отдельный путь (~500–700 строк в 5 файлах) и
-приёмка greedy против CPU; загрузчик честно сообщает
-`architecture 'qwen3' is not supported`.
+`qwen3` — плотный трансформер без gated delta net: все слои full attention,
+компактный `attn_q` `[H*D, E]` без output gate (`QW_GATE_NONE`),
+`q_norm`/`k_norm`, пост-attention норма `ffn_norm.weight`, untied
+`output.weight`. Поддержан экспериментально на GPU, CPU и гибридном
+разрезе. Его KV по умолчанию — f16 (28 full-attention слоёв усиливают
+по-строчную ошибку q8); `kv_k`/`kv_v = q8_0` или `KLLM_KV_K/V=1` остаются
+явным выбором для экономии VRAM.

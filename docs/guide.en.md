@@ -211,7 +211,7 @@ the archive.
 
 Text LLMs are standard GGUF files with `general.architecture = qwen35` (the
 Qwen3.5 family, GPU/CPU/hybrid), `qwen3` (dense Qwen3, e.g. 0.6B; experimental,
-CPU path for now) or `gemma4` (the Gemma 4 text backbone: E2B is
+GPU/CPU/hybrid with f16 KV by default) or `gemma4` (the Gemma 4 text backbone: E2B is
 checked, CPU-only for now and experimental; Gemma 4 image inputs via a
 `gemma4v` `mmproj` and audio via a `gemma4a` `mmproj` are wired). TTS/ASR models are separate ONNX
 graphs (optionally with a `kepler.json` manifest), and vision uses a separate
@@ -499,9 +499,9 @@ same machine).
 ## Features
 
 - Hybrid Qwen3.5 forward: full attention + gated delta-net (GDN) layers.
-- Dense Qwen3 (experimental, CPU): all full-attention layers, compact
-  `attn_q` without an output gate, `q_norm`/`k_norm`; no GPU path for this
-  architecture yet.
+- Dense Qwen3 (experimental, GPU/CPU/hybrid): all full-attention layers,
+  compact `attn_q` without an output gate, `q_norm`/`k_norm`; f16 KV is the
+  default because of its 28 attention layers, `q8_0` is an explicit opt-in.
 - Gemma 4 text backbone (experimental, CPU): sliding/full attention with
   shared K/V, PLE, its native chat template and a tool-call DSL
   (`<|tool_call>`).
@@ -610,8 +610,8 @@ around the engine.
 What works today:
 
 - Qwen3.5-0.8B/2B/4B in GGUF (Q4/Q5/Q6/Q8) on GPU, CPU, or hybrid when
-  weights do not fit in VRAM; experimental dense Qwen3 (e.g. 0.6B) on the
-  CPU path; experimental Gemma 4 E2B (text, chat, tool
+  weights do not fit in VRAM; experimental dense Qwen3 (e.g. 0.6B) on GPU, CPU
+  or hybrid; experimental Gemma 4 E2B (text, chat, tool
   calls and images via `mmproj`, including the GPU vision encoder) with the
   text path on CPU;
 - `kepler serve` as the single owner of models and an OpenAI/Ollama-compatible
@@ -723,7 +723,7 @@ see a gap, open an issue or ask in the chat.
 | Other NVIDIA GPUs | the `sm_XX` target is probed through `libcuda`; only Kepler `sm_30` is tested in depth | run `kepler doctor`, `make test-fast` and a model on Maxwell/Pascal/Turing/Ampere; send the card, driver, OS and result |
 | Windows | the port builds and passes 80 checks in CI (MinGW/Wine, MSVC), a preview archive in releases, with Win32 desktop tools | run reports from real Windows machines, installer and self-update, remaining POSIX test harnesses |
 | Other backends and platforms | the GPU path is NVIDIA only (`libcuda` + PTX), with `include/device_provider.h` as the seam; a CPU path exists | AMD GPU (ROCm/HIP), CPU optimizations, NPU, Apple Silicon/Mac, new runtimes; PRs with a skeleton, manifest and tests are welcome |
-| Other models | Qwen3.5, experimental dense Qwen3 (CPU) and Gemma 4 | new families (Onyx, Llama, Mistral and others), a GPU path for dense Qwen3, `kepler.json` manifests, logit tests |
+| Other models | Qwen3.5, experimental dense Qwen3 (GPU/CPU/hybrid) and Gemma 4 | new families (Onyx, Llama, Mistral and others), testing other dense Qwen3 sizes, `kepler.json` manifests, logit tests |
 | Chat, agent, API | TUI, chat/agent/plan modes, MCP, OpenAI/Ollama API | bug reports, tests, tools, TUI and documentation improvements |
 | Voice and vision | TTS/ASR, hands-free, Qwen3.5-VL and Gemma 4 vision preview | testing on more hardware, new ONNX models and operators |
 | No code needed | — | run reports, benchmarks, README/docs fixes, translations, questions and examples |
