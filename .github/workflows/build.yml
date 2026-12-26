@@ -41,6 +41,8 @@ jobs:
           ./tools/serve --help >/dev/null
           ./tools/bench --help >/dev/null
           make serve-test          # skips without KLLM_MODEL
+      - name: CPU inference smoke test
+        run: python3 tests/cpu_smoke.py
 
   # The default build uses SSE4.1. This one proves the SSE2 fallback still
   # compiles and the CPU-only tests pass on it.
