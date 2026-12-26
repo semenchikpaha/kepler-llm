@@ -208,6 +208,123 @@ int main(void) {
         }
     }
 
+    // A tiny fake engine at /props, /tokenize and /completion lets the real
+    // chat binary exercise the agent turn loop with no model: an empty answer
+    // must fail loudly, and the agent system prompt must steer live facts to
+    // web_search before any generation happens.
+    {
+        char *dir = test_mkdtemp("kllm-agentfake");
+        if (dir) {
+            char script[512], portfile[512], pidfile[512], reqlog[512], conf[512];
+            snprintf(script, sizeof script, "%s/eng.py", dir);
+            snprintf(portfile, sizeof portfile, "%s/port", dir);
+            snprintf(pidfile, sizeof pidfile, "%s/pid", dir);
+            snprintf(reqlog, sizeof reqlog, "%s/req.log", dir);
+            snprintf(conf, sizeof conf, "%s/chat.conf", dir);
+            FILE *sf = fopen(script, "w");
+            if (sf) {
+                fputs("import http.server,json,sys\n"
+                      "portfile, reqlog, mode = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+                      "class H(http.server.BaseHTTPRequestHandler):\n"
+                      " def _j(self,obj):\n"
+                      "  b=json.dumps(obj).encode()\n"
+                      "  self.send_response(200);self.send_header('Content-Type','application/json')\n"
+                      "  self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)\n"
+                      " def do_GET(self):\n"
+                      "  if self.path.startswith('/props'):\n"
+                      "   self._j({'n_ctx':16384,'model_path':'/fake/model.gguf'})\n"
+                      "  else:\n"
+                      "   self.send_response(404);self.end_headers()\n"
+                      " def do_POST(self):\n"
+                      "  n=int(self.headers.get('Content-Length','0') or 0)\n"
+                      "  body=self.rfile.read(n) if n else b''\n"
+                      "  try: open(reqlog,'ab').write(body+b'\\n')\n"
+                      "  except Exception: pass\n"
+                      "  if self.path.startswith('/tokenize'):\n"
+                      "   try: txt=json.loads(body or b'{}').get('content','')\n"
+                      "   except Exception: txt=''\n"
+                      "   cnt=max(1,(len(txt)+3)//4); self._j({'tokens':list(range(cnt))})\n"
+                      "  elif self.path.startswith('/completion'):\n"
+                      "   self.send_response(200)\n"
+                      "   self.send_header('Content-Type','text/event-stream');self.end_headers()\n"
+                      "   if mode=='empty':\n"
+                      "    evs=[{'content':'','stop':True,'tokens_predicted':0,'tokens_evaluated':10}]\n"
+                      "   else:\n"
+                      "    evs=[{'content':'ok','stop':True,'tokens_predicted':1,'tokens_evaluated':10}]\n"
+                      "   for ev in evs:\n"
+                      "    self.wfile.write(('data: '+json.dumps(ev,ensure_ascii=False)+'\\n\\n').encode())\n"
+                      "   self.wfile.write(b'data: [DONE]\\n\\n');self.wfile.flush()\n"
+                      "  else:\n"
+                      "   self.send_response(404);self.end_headers()\n"
+                      " def log_message(self,*a): pass\n"
+                      "s=http.server.ThreadingHTTPServer(('127.0.0.1',0),H)\n"
+                      "open(portfile,'w').write(str(s.server_address[1]))\n"
+                      "s.serve_forever()\n", sf);
+                fclose(sf);
+                char pycmd[4096];
+                snprintf(pycmd, sizeof pycmd,
+                         "python3 %s %s %s empty >/dev/null 2>&1 & echo $! > %s",
+                         script, portfile, reqlog, pidfile);
+                system(pycmd);
+                int port = 0;
+                for (int i = 0; i < 100 && !port; i++) {
+                    FILE *pf = fopen(portfile, "r");
+                    if (pf) {
+                        if (fscanf(pf, "%d", &port) != 1) port = 0;
+                        fclose(pf);
+                    }
+                    if (!port) {
+                        struct timespec ts = { 0, 50000000L };
+                        nanosleep(&ts, NULL);
+                    }
+                }
+                if (port > 0) {
+                    snprintf(cmd, sizeof cmd,
+                             "LC_ALL=C KLLM_CHAT_CONFIG=%s KLLM_CHAT_SYS_CONFIG=/dev/null "
+                             "KLLM_CHAT_PREFIX=0 KLLM_CHAT_ENGINE=1 "
+                             "XDG_DATA_HOME=%s/data XDG_CACHE_HOME=%s/cache "
+                             "XDG_STATE_HOME=%s/state "
+                             "%s -m llama://127.0.0.1:%d --mode agent --no-stats "
+                             "-p 'weather today?' --format json 2>/dev/null",
+                             conf, dir, dir, dir, chat, port);
+                    out = run(cmd, &rc);
+                    ok(rc != 0 && out && strstr(out, "\"exit_code\":1") &&
+                       strstr(out, "\"error\":\"empty model answer\""),
+                       "agent: empty model answer fails loudly in JSON");
+                    free(out);
+                    // The agent system block reached the engine before the
+                    // empty answer: it must steer live facts to web_search.
+                    char rbuf[65536] = "";
+                    FILE *rf = fopen(reqlog, "rb");
+                    size_t rn = rf ? fread(rbuf, 1, sizeof rbuf - 1, rf) : 0;
+                    if (rf) fclose(rf);
+                    rbuf[rn] = 0;
+                    ok(rn > 0 && strstr(rbuf, "live facts") &&
+                       strstr(rbuf, "web_search") &&
+                       strstr(rbuf, "never claim you lack internet access"),
+                       "agent: system prompt steers live facts to web_search");
+                } else {
+                    ok(0, "agent fake engine started");
+                }
+                FILE *pf = fopen(pidfile, "r");
+                int pid = 0;
+                if (pf) { if (fscanf(pf, "%d", &pid) != 1) pid = 0; fclose(pf); }
+                if (pid > 0) {
+                    char kc[64];
+                    snprintf(kc, sizeof kc, "kill %d 2>/dev/null", pid);
+                    system(kc);
+                }
+            } else {
+                ok(0, "agent fake engine script written");
+            }
+            unlink(script); unlink(portfile); unlink(pidfile); unlink(reqlog); unlink(conf);
+            char rb[600];
+            snprintf(rb, sizeof rb, "rm -rf %s", dir);
+            system(rb);
+            free(dir);
+        }
+    }
+
     if (!model || !*model) {
         printf("test_chat_oneshot: no KLLM_TEST_MODEL, skipped model checks (%d failures)\n", fails);
         return fails ? 1 : 0;

@@ -333,6 +333,20 @@ static void headless_fail(HeadlessTurn *out, const char *msg) {
     out->error = strdup(msg ? msg : "agent turn failed");
 }
 
+// A turn that stopped mid-request used to leave only "[interrupted]" in the
+// log and nothing on screen or in the speaker when the model had not produced
+// a visible character yet. State it plainly instead: a short line, plus a
+// spoken notice when speech is on and nothing from the reply was spoken.
+static void turn_say_interrupted(const Chat *c, size_t shown, int spoke) {
+    chat_log("[%s]\n", trc("interrupted", "прервано"));
+    if (g_headless || !c || !c->cfg.speak || !c->cfg.speak_auto) return;
+    if (shown != 0 || spoke) return;
+    const char *say = trc("The answer was interrupted before it could be spoken.",
+                          "Ответ прерван, потому что не успел прозвучать.");
+    chat_log("[%s]\n", say);
+    chat_speak_play(&c->cfg, say);
+}
+
 void headless_turn_free(HeadlessTurn *out) {
     if (!out) return;
     free(out->answer);
@@ -615,7 +629,7 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
             if (headless) {
                 headless_fail(out, emsg);
             } else if (g_intr) {
-                chat_log("[%s]\n", trc("interrupted", "прервано"));
+                turn_say_interrupted(c, 0, chat_speak_busy());
             } else {
                 chat_log("[%s: %s]\n", trc("error", "не получилось"), why);
                 chat_log("[%s]\n", trc("The request was cancelled.",
@@ -653,9 +667,25 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
         if (!clean) clean = strdup("");
 
         if (!tc.n) {
+            const char *cp = clean;
+            while (cp && (*cp == ' ' || *cp == '\t' || *cp == '\n' || *cp == '\r'))
+                cp++;
+            int empty_answer = !had_marker && !g_intr && (!cp || !*cp);
             if (g_intr) {
-                chat_log("[%s]\n", trc("interrupted", "прервано"));
+                turn_say_interrupted(c, shown, chat_speak_busy());
                 headless_fail(out, "interrupted");
+            }
+            if (empty_answer) {
+                // The model generated no answer and no tool call. Do not let
+                // the turn end as a silent, invisible success.
+                const char *why = trc(
+                    "The model returned an empty answer.",
+                    "Модель вернула пустой ответ.");
+                chat_log("[%s]\n", why);
+                if (!headless && c->cfg.speak)
+                    chat_speak_play(&c->cfg, why);
+                headless_fail(out, "empty model answer");
+                task_failed = 1;
             }
             if (had_marker) {
                 // The hold-back path hides everything from the first marker on,
@@ -685,7 +715,7 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
 
         if (final_step || g_intr) {
             if (g_intr) {
-                chat_log("[interrupted]\n");
+                turn_say_interrupted(c, shown, chat_speak_busy());
                 headless_fail(out, "interrupted");
             } else {
                 chat_log("[tool budget exhausted; not running more calls]\n");
