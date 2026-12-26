@@ -1587,6 +1587,10 @@ static void pool_init(void) {
     g_pool.mu = kl_mutex_new();
     g_pool.cv = kl_cond_new();
     if (!g_pool.mu || !g_pool.cv) {
+        kl_cond_free(g_pool.cv);
+        kl_mutex_free(g_pool.mu);
+        g_pool.cv = NULL;
+        g_pool.mu = NULL;
         g_pool_n = 1;
         g_pool_ready = 1;
         return;
@@ -1595,8 +1599,10 @@ static void pool_init(void) {
     for (int i = 1; i < g_pool_n; i++) {
         g_workers[i - 1] = kl_thread_start(gemv_worker,
                                            (void *)(intptr_t)i, NULL, 0);
-        if (!g_workers[i - 1])
+        if (!g_workers[i - 1]) {
             g_pool.nthr = i;
+            break;
+        }
     }
     g_pool_n = g_pool.nthr;
     g_pool_ready = 1;
