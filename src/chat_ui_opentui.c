@@ -1189,7 +1189,7 @@ static void ot_cleanup(CuiOt *b) {
 
 CuiOt *cui_ot_new(void) {
     const char *mode = getenv("KEPLER_TUI_OPENTUI");
-    if (!mode || !*mode) return NULL;
+    if (!mode || !*mode) mode = "auto";
     int required;
     if (ci_equal(mode, "1") || ci_equal(mode, "on") || ci_equal(mode, "true") ||
         ci_equal(mode, "yes"))

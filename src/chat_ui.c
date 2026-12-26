@@ -846,9 +846,12 @@ CuiHit cui_hit(ChatUI *u, int x, int y, int button, int release, int *item) {
     int set0 = u->set_x0, set1 = u->set_x1;
     int upd0 = u->upd_x0, upd1 = u->upd_x1;
     int in_x0 = u->in_x0;
-    size_t in_start = u->in_start;
+    int in_y0 = u->in_y0, in_rows = u->in_rows;
+    size_t in_row_start[4];
+    memcpy(in_row_start, u->in_row_start, sizeof in_row_start);
     int jump0 = u->jump_x0, jump1 = u->jump_x1;
     int shell0 = u->shell_x0, shell1 = u->shell_x1;
+    int new_tab0 = u->tab_new_x0, new_tab1 = u->tab_new_x1;
     int panel_open = u->panel_open && !pal_open, panel_top = u->panel_top;
     int panel_vis = u->panel_vis;
     int panel_tab = u->panel_tab;
@@ -870,6 +873,8 @@ CuiHit cui_hit(ChatUI *u, int x, int y, int button, int release, int *item) {
     kl_mutex_unlock(u->mtx);
 
     (void)w;
+    if (y == 1 && new_tab0 > 0 && x >= new_tab0 && x <= new_tab1)
+        return CUI_HIT_NEW_TAB;
     if (y == h && x >= set0 && x <= set1) return CUI_HIT_SETTINGS;
     if (y == h && upd0 > 0 && x >= upd0 && x <= upd1) return CUI_HIT_UPDATE;
     if (y == h && shell0 > 0 && x >= shell0 && x <= shell1) return CUI_HIT_SHELL;
@@ -901,9 +906,11 @@ CuiHit cui_hit(ChatUI *u, int x, int y, int button, int release, int *item) {
             return CUI_HIT_PALETTE;
         }
     }
-    if (y == h - 3) {
+    if (y >= in_y0 && y < in_y0 + in_rows) {
         if (item) {
-            int col = x < in_x0 ? 0 : (int)(in_start + (size_t)(x - in_x0));
+            int row = y - in_y0;
+            int col = x <= in_x0 + 1 ? 0 : x - in_x0 - 1;
+            col += (int)in_row_start[row];
             *item = col;
         }
         return CUI_HIT_INPUT;

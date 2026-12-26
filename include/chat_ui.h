@@ -51,7 +51,8 @@ typedef enum {
     CUI_HIT_SHELL,
     CUI_HIT_PANEL_TAB,
     CUI_HIT_PANEL_ROW,
-    CUI_HIT_VIEW
+    CUI_HIT_VIEW,
+    CUI_HIT_NEW_TAB
 } CuiHit;
 
 // Shell/commands panel keys for cui_panel_key().
@@ -107,7 +108,8 @@ void cui_set_update(ChatUI *u, const char *version);
 void cui_set_title(ChatUI *u, const char *title);
 void cui_set_context_used(ChatUI *u, int used);
 void cui_set_mcp(ChatUI *u, const CuiMcp *servers, int n);
-// Session tabs shown in the title row, e.g. "1:abc* 2:def!".
+// Session tabs shown in the title row, e.g. "1:abc* 2:def!". The adjacent
+// plus button reports CUI_HIT_NEW_TAB.
 void cui_set_tabs(ChatUI *u, const char *tabs);
 
 // Command palette / picker, shown above the input box. Rows are deliberately
