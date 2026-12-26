@@ -17,7 +17,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 // ---- ANSI frame parser ----------------------------------------------------
 
@@ -36,13 +35,6 @@ typedef struct {
     uint8_t cont;             // 1 = second cell of a wide glyph (emit nothing)
     PStyle st;
 } PCell;
-
-static int style_eq(const PStyle *a, const PStyle *b) {
-    return a->fg_kind == b->fg_kind && a->bg_kind == b->bg_kind &&
-           a->attrs == b->attrs &&
-           !memcmp(a->fg, b->fg, sizeof a->fg) &&
-           !memcmp(a->bg, b->bg, sizeof a->bg);
-}
 
 static size_t utf8_next(const unsigned char *p, size_t n, unsigned *cp) {
     if (n == 0) { *cp = 0; return 0; }
@@ -544,8 +536,7 @@ static void lib_name(char *out, size_t cap) {
 }
 
 static int path_is_dir(const char *path) {
-    struct stat st;
-    return path && *path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    return path && *path && kl_file_directory(path) > 0;
 }
 
 static int join_lib(char *out, size_t cap, const char *dir) {
