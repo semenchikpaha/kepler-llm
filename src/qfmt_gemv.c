@@ -192,10 +192,10 @@ static void xq_build(const float *x, int K) {
     }
     if (g_xs_cap < nb) {
         float *pa = realloc(g_xs, (size_t)nb * 4);
-        if (!pa) { g_xs = NULL; g_xs_cap = 0; g_xq_ok = 0; return; }
+        if (!pa) { g_xq_ok = 0; return; }
         g_xs = pa;
         float *pb = realloc(g_xsum, (size_t)nb * 4);
-        if (!pb) { g_xsum = NULL; g_xs_cap = 0; g_xq_ok = 0; return; }
+        if (!pb) { g_xs_cap = 0; g_xq_ok = 0; return; }
         g_xsum = pb;
         g_xs_cap = nb;
     }
@@ -206,11 +206,23 @@ static void xq_build(const float *x, int K) {
     }
     if (g_x8s_cap < nb) {
         float *p = realloc(g_x8s, (size_t)nb * 4);
-        int32_t *q = realloc(g_x8sum, (size_t)nb * 2 * 4);
-        if (!p || !q) { free(p); free(q); g_x8s = NULL; g_x8sum = NULL; g_x8s_cap = 0; g_x8_ok = 0; }
-        else { g_x8s = p; g_x8sum = q; g_x8s_cap = nb; }
+        if (!p) {
+            g_x8s_cap = 0;
+            g_x8_ok = 0;
+        } else {
+            g_x8s = p;
+            int32_t *q = realloc(g_x8sum, (size_t)nb * 2 * 4);
+            if (!q) {
+                g_x8s_cap = 0;
+                g_x8_ok = 0;
+            } else {
+                g_x8sum = q;
+                g_x8s_cap = nb;
+            }
+        }
     }
-    int can8 = g_x8 && g_x8s && g_x8sum;
+    int can8 = g_x8 && g_x8_cap >= K + 16 &&
+               g_x8s && g_x8sum && g_x8s_cap >= nb;
     for (int blk = 0; blk < nb; blk++) {
         int i0 = blk * 32, n = K - i0 < 32 ? K - i0 : 32;
         float amax = 0, sum = 0;
