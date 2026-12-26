@@ -1040,7 +1040,7 @@ static void draw_sidebar(Out *o, const ChatUI *u, int full_w, int main_w,
         char line[96];
         snprintf(line, sizeof line, "%ld %s", used,
                  L(u, "tokens", "токенов"));
-        o_printf(o, "\x1b[%d;%dH" C_RED "%s" C_RESET, row + 1, x, line);
+        o_printf(o, "\x1b[%d;%dH" C_GRAY "%s" C_RESET, row + 1, x, line);
         int pct = u->ctx > 0 ? (int)(used * 100 / u->ctx) : 0;
         snprintf(line, sizeof line, "%d%% %s", pct, L(u, "used", "занято"));
         o_printf(o, "\x1b[%d;%dH" C_DIM "%s" C_RESET, row + 2, x, line);
