@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
 
     // The worker pool is fixed at first GEMV use; later settings must not
     // change the dispatcher count without creating or retiring workers.
-    kl_env_set("KLLM_THREADS", "1");
+    kl_env_set("KLLM_THREADS", NULL);
     qf_set_threads(1);
     float weight = 3.0f, input = 2.0f, output = 0.0f;
     QTensor t = {0};

@@ -32,6 +32,7 @@ static KlThread *g_workers[8];
 static int g_pool_n = 1;        // threads including the caller
 static int g_pool_once;
 static int g_pool_ready;
+static int g_pool_threads_set;
 
 // Fused quantized dot: dequantise a row and multiply by x in one pass, so the
 // CPU path never materialises a K-float scratch row per weight row. The CPU
@@ -1564,6 +1565,7 @@ void qf_set_threads(int n) {
     if (n <= 0) n = cpu_count();
     if (n > 8) n = 8;
     g_pool_n = n < 1 ? 1 : n;
+    g_pool_threads_set = 1;
 }
 
 int qf_threads(void) { return g_pool_n; }
@@ -1577,7 +1579,7 @@ static void pool_init(void) {
 #endif
     const char *e = getenv("KLLM_THREADS");
     if (e && *e) qf_set_threads(atoi(e));
-    else if (g_pool_n <= 1) qf_set_threads(0);
+    else if (!g_pool_threads_set) qf_set_threads(0);
     if (g_pool_n <= 1) {
         g_pool_ready = 1;
         return;
