@@ -11,6 +11,7 @@
 #include "gpu.h"
 #include "vad.h"
 #include "phrase.h"
+#include "presence.h"
 #include "speaker.h"
 #include "voice_profile.h"
 
@@ -264,8 +265,34 @@ void chat_voice_last_speaker(ChatVoiceSpeaker *out) {
     kl_mutex_unlock(mu);
 }
 
+// Publish the current voice identity to the shared presence snapshot so the
+// scheduler and tools can gate speaker-addressed reminders while the chat
+// process is alive. A cleared speaker keeps the last identified name but marks
+// the turn as no longer speaking.
+static void presence_sync_voice(const ChatVoiceSpeaker *sp) {
+    PresenceVoice v;
+    memset(&v, 0, sizeof v);
+    if (sp && sp->valid) {
+        v.speaking = 1;
+        v.identified = sp->identified;
+        snprintf(v.name, sizeof v.name, "%s", sp->identified ? sp->name : "");
+        snprintf(v.role, sizeof v.role, "%s",
+                 sp->identified && sp->role[0] ? sp->role : "member");
+        v.score = sp->score;
+        (void)presence_write_voice(&v, NULL, 0);
+        return;
+    }
+    PresenceSnapshot s;
+    if (presence_read(&s, NULL, 0) != 0) return;
+    if (!s.voice.updated_ms && !s.voice.name[0]) return;
+    v = s.voice;
+    v.speaking = 0;
+    (void)presence_write_voice(&v, NULL, 0);
+}
+
 void chat_set_voice_speaker(Chat *c, const ChatVoiceSpeaker *sp) {
     if (!c) return;
+    presence_sync_voice(sp);
     if (!sp) {
         memset(c->speaker_name, 0, sizeof c->speaker_name);
         memset(c->speaker_role, 0, sizeof c->speaker_role);

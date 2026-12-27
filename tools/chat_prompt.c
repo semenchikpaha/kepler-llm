@@ -9,6 +9,7 @@
 #include "../src/agent_tools_internal.h"
 #include "clocksub.h"
 #include "kl_util.h"
+#include "presence.h"
 #include "vision_find.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -430,6 +431,22 @@ static void turn_speaker_note(const Chat *c, char *out, size_t cap) {
     }
 }
 
+// Camera/face presence note for the current voice turn. Like the speaker
+// note it lives in the user message, never in the shared system block, and a
+// missing/stale camera simply produces no note.
+static void turn_presence_note(const Chat *c, char *out, size_t cap) {
+    out[0] = 0;
+    if (!c || cap < 2 || !c->speaker_voice) return;
+    PresenceSnapshot s;
+    if (presence_read(&s, NULL, 0) != 0) return;
+    const char *vname = "";
+    int unmatched = 0;
+    if (c->speaker_identified && c->speaker_name[0]) vname = c->speaker_name;
+    else unmatched = 1;
+    presence_format_note(&s, kl_real_ms(), vname, c->speaker_role, unmatched,
+                         out, cap);
+}
+
 char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
     char *rules = mode_rules_alloc(c);
     size_t cap = strlen(user) + (c->sys ? strlen(c->sys) : 0) +
@@ -447,16 +464,18 @@ char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
         free(rules);
         return out;
     }
-    char tnote[512], snote[2304];
+    char tnote[512], snote[2304], pnote[1536];
     turn_time_note(c, when, tnote, sizeof tnote);
     turn_speaker_note(c, snote, sizeof snote);
+    turn_presence_note(c, pnote, sizeof pnote);
     size_t ulen = strlen(user), tlen = strlen(tnote),
-           slen = strlen(snote);
-    char *aug = malloc(ulen + tlen + slen + 1);
+           slen = strlen(snote), plen = strlen(pnote);
+    char *aug = malloc(ulen + tlen + slen + plen + 1);
     if (!aug) { free(rules); free(out); return NULL; }
     memcpy(aug, tnote, tlen);
     memcpy(aug + tlen, snote, slen);
-    memcpy(aug + tlen + slen, user, ulen + 1);
+    memcpy(aug + tlen + slen, pnote, plen);
+    memcpy(aug + tlen + slen + plen, user, ulen + 1);
     const char *u = aug;
     if (first) {
         ChatMsg msgs[2]; int nm = 0;

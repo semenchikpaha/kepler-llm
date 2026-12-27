@@ -95,4 +95,15 @@ int presence_events_clear(void);
 int presence_is_fresh(const PresenceSnapshot *s, long long now_ms,
                       int fresh_ms);
 
+// Format a concise per-turn note for a fresh camera snapshot, fusing visible
+// faces with the current turn's voice identity. `voice_name` is non-empty when
+// the turn's voice speaker was identified; `voice_unmatched` is 1 when voice
+// input existed but could not be identified. Writes a single-line note (ending
+// in a newline) and returns 1 when written, 0 when the snapshot is missing,
+// stale or the camera is inactive, -1 on invalid arguments. Faces are presence
+// hints only, never authorization.
+int presence_format_note(const PresenceSnapshot *s, long long now_ms,
+                         const char *voice_name, const char *voice_role,
+                         int voice_unmatched, char *out, size_t cap);
+
 #endif // KLLM_PRESENCE_H

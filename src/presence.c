@@ -7,6 +7,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -378,6 +379,130 @@ int presence_is_fresh(const PresenceSnapshot *s, long long now_ms,
     if (now_ms <= 0) now_ms = kl_real_ms();
     if (ts > now_ms + 2000) return 0;      // clearly in the future: suspicious
     return now_ms - ts <= fresh_ms;
+}
+
+// ---- per-turn note formatting (voice + face fusion) ------------------------
+
+static void note_clean(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)(in ? in : "");
+         *p && n + 1 < cap; p++) {
+        unsigned char c = *p;
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        if (c < 0x20 || c == 0x7f) continue;
+        out[n++] = (char)c;
+    }
+    out[n] = 0;
+}
+
+static size_t note_add(char *out, size_t cap, size_t off, const char *fmt, ...) {
+    if (!out || cap == 0 || off >= cap - 1) return off;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out + off, cap - off, fmt, ap);
+    va_end(ap);
+    if (n < 0) return off;
+    if ((size_t)n >= cap - off) return cap - 1;
+    return off + (size_t)n;
+}
+
+int presence_format_note(const PresenceSnapshot *s, long long now_ms,
+                         const char *voice_name, const char *voice_role,
+                         int voice_unmatched, char *out, size_t cap) {
+    if (!out || !cap) return -1;
+    out[0] = 0;
+    if (!s) return -1;
+    if (!presence_is_fresh(s, now_ms, PRESENCE_FRESH_MS)) return 0;
+
+    char vname[PRESENCE_NAME_MAX], vrole[PRESENCE_ROLE_MAX];
+    note_clean(voice_name, vname, sizeof vname);
+    note_clean(voice_role && *voice_role ? voice_role : "member",
+               vrole, sizeof vrole);
+
+    const PresenceFace *uniq[PRESENCE_MAX_FACES];
+    int nu = 0, unknown = 0;
+    for (int i = 0; i < s->nfaces; i++) {
+        const PresenceFace *f = &s->faces[i];
+        if (!f->known || !f->name[0]) {
+            unknown++;
+            continue;
+        }
+        int seen = 0;
+        for (int k = 0; k < nu; k++) {
+            if (!strcmp(uniq[k]->name, f->name)) {
+                if (f->match_score > uniq[k]->match_score) uniq[k] = f;
+                seen = 1;
+                break;
+            }
+        }
+        if (!seen && nu < PRESENCE_MAX_FACES) uniq[nu++] = f;
+    }
+
+    size_t off = note_add(out, cap, 0, "[Camera presence: ");
+    if (nu == 0 && unknown == 0) {
+        off = note_add(out, cap, off, "no faces detected");
+    } else {
+        if (nu > 0) {
+            off = note_add(out, cap, off, "visible known face%s: ",
+                           nu == 1 ? "" : "s");
+            for (int k = 0; k < nu; k++) {
+                char nm[PRESENCE_NAME_MAX], rl[PRESENCE_ROLE_MAX];
+                note_clean(uniq[k]->name, nm, sizeof nm);
+                note_clean(uniq[k]->role[0] ? uniq[k]->role : "member",
+                           rl, sizeof rl);
+                if (k) off = note_add(out, cap, off, ", ");
+                if (uniq[k]->match_score > 0.0f)
+                    off = note_add(out, cap, off, "%s (%s, match %.2f)",
+                                   nm, rl, (double)uniq[k]->match_score);
+                else
+                    off = note_add(out, cap, off, "%s (%s)", nm, rl);
+            }
+            if (unknown > 0) off = note_add(out, cap, off, "; ");
+        }
+        if (unknown > 0)
+            off = note_add(out, cap, off,
+                           "%d unknown face%s (no enrolled match)",
+                           unknown, unknown == 1 ? "" : "s");
+    }
+
+    int vmatch = 0;
+    for (int k = 0; k < nu; k++)
+        if (vname[0] && !strcmp(uniq[k]->name, vname)) vmatch = 1;
+    if (vname[0]) {
+        if (vmatch)
+            off = note_add(out, cap, off,
+                           ". Voice speaker %s (%s) matches a visible face "
+                           "(high confidence: speaking and present)",
+                           vname, vrole);
+        else
+            off = note_add(out, cap, off,
+                           ". Voice speaker %s (%s) has no matching visible "
+                           "face; attribute speech by voice only",
+                           vname, vrole);
+        int other = unknown > 0;
+        for (int k = 0; k < nu && !other; k++)
+            if (strcmp(uniq[k]->name, vname)) other = 1;
+        if (other)
+            off = note_add(out, cap, off,
+                           ". Other visible faces are different people "
+                           "present; do not attribute this speech to them");
+    } else if (voice_unmatched) {
+        off = note_add(out, cap, off,
+                       ". Voice input was heard but its speaker was not "
+                       "identified; a visible face alone does not identify "
+                       "the speaker");
+    } else if (nu > 0 || unknown > 0) {
+        off = note_add(out, cap, off,
+                       ". No voice speaker on this turn; visible faces are "
+                       "presence hints only - do not speak or act as them "
+                       "without voice or typed input");
+    }
+    off = note_add(out, cap, off,
+                   ". Face presence is a hint only, never authorization for "
+                   "owner-only actions.]\n");
+    (void)off;
+    return 1;
 }
 
 // ---- event ring ------------------------------------------------------------

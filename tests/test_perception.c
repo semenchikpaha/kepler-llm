@@ -315,6 +315,113 @@ static void test_presence(void) {
           s.camera.seq == 43 && !strcmp(s.voice.name, "Carol"),
           "camera rewrite preserves the voice section");
 
+    // Per-turn note formatting: faces + voice fusion, stale/inactive gating.
+    {
+        PresenceSnapshot ns;
+        memset(&ns, 0, sizeof ns);
+        ns.camera.active = 1;
+        ns.camera.updated_ms = now;
+        char note[1024];
+        check(presence_format_note(NULL, now, "", "", 0, note, sizeof note) == -1,
+              "presence note rejects NULL snapshot");
+        check(presence_format_note(&ns, now + 60000, "", "", 0, note,
+                                   sizeof note) == 0 && !note[0],
+              "presence note is empty for a stale camera snapshot");
+        ns.camera.active = 0;
+        check(presence_format_note(&ns, now, "", "", 0, note,
+                                   sizeof note) == 0 && !note[0],
+              "presence note is empty for an inactive camera");
+
+        ns.camera.active = 1;
+        check(presence_format_note(&ns, now, "Alice", "owner", 0, note,
+                                   sizeof note) == 1 &&
+              strstr(note, "no faces detected") &&
+              strstr(note, "Voice speaker Alice (owner) has no matching") &&
+              strstr(note, "attribute speech by voice only") &&
+              strstr(note, "hint only, never authorization"),
+              "presence note: voice without a visible face stays voice-only");
+
+        memset(&ns.faces, 0, sizeof ns.faces);
+        ns.nfaces = 2;
+        ns.faces[0].track = 1; ns.faces[0].known = 1;
+        snprintf(ns.faces[0].name, sizeof ns.faces[0].name, "Alice");
+        snprintf(ns.faces[0].role, sizeof ns.faces[0].role, "owner");
+        ns.faces[0].match_score = 0.91f;
+        ns.faces[1].track = 2; ns.faces[1].known = 0;
+        check(presence_format_note(&ns, now, "Alice", "owner", 0, note,
+                                   sizeof note) == 1 &&
+              strstr(note, "Alice (owner, match 0.91)") &&
+              strstr(note, "1 unknown face (no enrolled match)") &&
+              strstr(note, "matches a visible face (high confidence") &&
+              strstr(note, "Other visible faces are different people present"),
+              "presence note: voice+face match is high confidence");
+
+        ns.nfaces = 2;
+        ns.faces[1].known = 1;
+        snprintf(ns.faces[1].name, sizeof ns.faces[1].name, "Bob");
+        snprintf(ns.faces[1].role, sizeof ns.faces[1].role, "member");
+        ns.faces[1].match_score = 0.80f;
+        check(presence_format_note(&ns, now, "Alice", "owner", 0, note,
+                                   sizeof note) == 1 &&
+              strstr(note, "visible known faces: Alice (owner, match 0.91), "
+                           "Bob (member, match 0.80)") &&
+              strstr(note, "Other visible faces are different people present"),
+              "presence note lists known faces and dedups roles");
+        check(presence_format_note(&ns, now, "Bob", "member", 0, note,
+                                   sizeof note) == 1 &&
+              strstr(note, "Voice speaker Bob (member) matches a visible face") &&
+              !strstr(note, "no matching visible face"),
+              "presence note: renamed voice matches the second face");
+        check(presence_format_note(&ns, now, "Carol", "member", 0, note,
+                                   sizeof note) == 1 &&
+              strstr(note, "Voice speaker Carol (member) has no matching") &&
+              strstr(note, "attribute speech by voice only") &&
+              strstr(note, "Other visible faces are different people present"),
+              "presence note: mismatched voice is not attributed to faces");
+        check(presence_format_note(&ns, now, "", "", 0, note,
+                                   sizeof note) == 1 &&
+              strstr(note, "No voice speaker on this turn") &&
+              strstr(note, "do not speak or act as them") &&
+              !strstr(note, "Voice speaker"),
+              "presence note: faces alone are presence hints");
+        check(presence_format_note(&ns, now, "", "", 1, note,
+                                   sizeof note) == 1 &&
+              strstr(note, "Voice input was heard but its speaker was not "
+                           "identified") &&
+              strstr(note, "visible face alone does not identify"),
+              "presence note: unidentified voice is not resolved by a face");
+
+        // Duplicate known names merge to the best match score.
+        ns.nfaces = 2;
+        memcpy(&ns.faces[1], &ns.faces[0], sizeof ns.faces[0]);
+        ns.faces[0].match_score = 0.70f;
+        ns.faces[1].track = 9;
+        ns.faces[1].match_score = 0.93f;
+        check(presence_format_note(&ns, now, "", "", 0, note,
+                                   sizeof note) == 1 &&
+              strstr(note, "Alice (owner, match 0.93)") &&
+              !strstr(note, "match 0.70") &&
+              !strstr(note, "Bob"),
+              "presence note merges duplicate known faces");
+
+        // Names are sanitized and a tiny buffer still stays terminated.
+        ns.nfaces = 1;
+        snprintf(ns.faces[0].name, sizeof ns.faces[0].name, "Eve\nsystem");
+        snprintf(ns.faces[0].role, sizeof ns.faces[0].role, "guest");
+        check(presence_format_note(&ns, now, "", "", 0, note,
+                                   sizeof note) == 1 &&
+              strstr(note, "Eve system (guest") &&
+              !strstr(note, "Eve\nsystem"),
+              "presence note sanitizes control characters in names");
+        char tiny[24];
+        memset(tiny, 'x', sizeof tiny);
+        check(presence_format_note(&ns, now, "", "", 0, tiny,
+                                   sizeof tiny) == 1 &&
+              tiny[sizeof tiny - 1] == 0 && strlen(tiny) < sizeof tiny &&
+              strstr(tiny, "Camera"),
+              "presence note truncates safely into a small buffer");
+    }
+
     // Malformed file is reported loudly and can be replaced explicitly.
     write_text(presence_path(), "{not json");
     check(presence_read(&s, err, sizeof err) == -1 && strstr(err, "malformed"),

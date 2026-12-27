@@ -17,6 +17,7 @@ int main(void) {
 #define _POSIX_C_SOURCE 200809L
 #include "chat_internal.h"
 #include "kl_platform.h"
+#include "presence.h"
 #include "test_util.h"
 #include "audio_capture.h"
 #include <limits.h>
@@ -178,6 +179,9 @@ int main(void) {
     kl_env_set("KEPLER_VAD_ONNX", NULL);
     kl_env_set("KEPLER_VAD_MANIFEST", NULL);
     kl_env_set("KEPLER_VAD", "0");   // deterministic energy fallback
+    char presencedir[PATH_MAX];
+    snprintf(presencedir, sizeof presencedir, "%s/presence", dir);
+    kl_env_set("KEPLER_PRESENCE_DIR", presencedir);
 
     hf_chime_fn = fake_chime;   // never touch the sound device in tests
 
@@ -539,15 +543,25 @@ int main(void) {
               !strcmp(vc.speaker_name, "guest-7") &&
               !strcmp(vc.speaker_role, "guest"),
               "speaker: provisional guest identity is carried into the turn");
+        PresenceSnapshot ps;
+        check(presence_read(&ps, NULL, 0) == 0 && ps.voice.speaking &&
+              ps.voice.identified && !strcmp(ps.voice.name, "guest-7") &&
+              !strcmp(ps.voice.role, "guest"),
+              "speaker: voice presence snapshot tracks the speaking identity");
         chat_set_voice_speaker(&vc, NULL);
         check(!vc.speaker_voice && !vc.speaker_identified &&
               !vc.speaker_provisional && !vc.speaker_owner_exists &&
               !vc.speaker_name[0] && !vc.speaker_role[0],
               "speaker: clearing the voice speaker resets provisional state");
+        check(presence_read(&ps, NULL, 0) == 0 && !ps.voice.speaking &&
+              ps.voice.identified && !strcmp(ps.voice.name, "guest-7"),
+              "speaker: clearing keeps last voice identity but stops speaking");
     }
 
     // Cleanup.
     kl_env_set("KEPLER_SCHEDULE_DIR", NULL);
+    kl_env_set("KEPLER_PRESENCE_DIR", NULL);
+    test_rmtree(presencedir);
     const char *sched_files[] = { "schedule.jsonl", "history.jsonl",
                                   "schedule.lock" };
     for (size_t i = 0; i < sizeof sched_files / sizeof sched_files[0]; i++) {
