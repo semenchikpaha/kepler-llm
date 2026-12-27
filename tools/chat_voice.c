@@ -11,6 +11,8 @@
 #include "gpu.h"
 #include "vad.h"
 #include "phrase.h"
+#include "speaker.h"
+#include "voice_profile.h"
 
 #include <limits.h>
 #include <math.h>
@@ -230,6 +232,78 @@ static int native_vad_trim(AudioClip *clip, const ChatConfig *cfg) {
     }
     vad_result_free(&r);
     return windows;
+}
+
+// Speaker access gate (--voice / voice_only): accept a captured clip only
+// when its CAM++ embedding identifies the enrolled profile above threshold
+// with a clear margin over the runner-up. Restricted mode fails closed when
+// the book or the speaker model is unavailable.
+static SpeakerEngine *g_voice_spk;
+static int g_voice_spk_tried;
+static KlMutex *g_voice_spk_mu;
+
+static int voice_access_allow(const AudioClip *clip, const ChatConfig *cfg,
+                              int ru) {
+    if (!cfg || !cfg->voice_only[0]) return 1;
+    const char *want = cfg->voice_only;
+    if (!clip || !clip->pcm || clip->n <= 0) {
+        chat_log(ru ? "[voice: нужен голос «%s», речь не записана]\n"
+                    : "[voice: voice '%s' required, no speech captured]\n",
+                 want);
+        return 0;
+    }
+    char err[512] = {0};
+    VoiceBook *book = voice_book_load(err, sizeof err);
+    if (!book) {
+        chat_log(ru ? "[voice: профили голосов: %s]\n"
+                    : "[voice: voice profiles: %s]\n", err);
+        return 0;
+    }
+    if (!g_voice_spk_mu) g_voice_spk_mu = kl_mutex_new();
+    if (!g_voice_spk_mu) {
+        chat_log(ru ? "[voice: нет памяти для доступа по голосу]\n"
+                    : "[voice: out of memory for voice access]\n");
+        voice_book_free(book);
+        return 0;
+    }
+    kl_mutex_lock(g_voice_spk_mu);
+    if (!g_voice_spk_tried) {
+        g_voice_spk_tried = 1;
+        g_voice_spk = speaker_open(NULL, err, sizeof err);
+    }
+    if (!g_voice_spk) {
+        kl_mutex_unlock(g_voice_spk_mu);
+        chat_log(ru ? "[voice: модель говорящего недоступна: %s]\n"
+                    : "[voice: speaker model unavailable: %s]\n",
+                 err[0] ? err : "not installed");
+        voice_book_free(book);
+        return 0;
+    }
+    int dim = speaker_dim(g_voice_spk);
+    float *emb = dim > 0 ? calloc((size_t)dim, sizeof *emb) : NULL;
+    int rc = emb ? speaker_embed(g_voice_spk, clip->pcm, clip->n, emb,
+                                 err, sizeof err) : -1;
+    kl_mutex_unlock(g_voice_spk_mu);
+    if (rc || !emb) {
+        free(emb);
+        chat_log(ru ? "[voice: не удалось проверить голос: %s]\n"
+                    : "[voice: cannot verify voice: %s]\n",
+                 err[0] ? err : "embedding failed");
+        voice_book_free(book);
+        return 0;
+    }
+    // threshold 0.6, runner-up margin 0.05 (bormotograf)
+    int who = voice_book_identify(book, emb, dim, 0.6f, 0.05f);
+    int ok = who >= 0 && !strcmp(voice_book_unique_name(book, who), want);
+    free(emb);
+    voice_book_free(book);
+    if (!ok) {
+        chat_log(ru ? "[voice: голос не совпадает с профилем «%s»]\n"
+                    : "[voice: speaker does not match profile '%s']\n",
+                 want);
+        return 0;
+    }
+    return 1;
 }
 
 // Native ASR availability and one shared engine for the process. Opening it
@@ -870,18 +944,20 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                      stream_text ? stream_text : "(null)", wake_heard);
         }
         int speech_windows = native_vad_trim(&clip, cfg);
-        audio_clip_free(&clip);
         if (rc) {
+            audio_clip_free(&clip);
             free(stream_text);
             if (failed) *failed = 1;
             return NULL;
         }
         if (!wake_heard) {
+            audio_clip_free(&clip);
             free(stream_text);
             if (wake_missed && had_audio) *wake_missed = 1;
             return NULL;
         }
         if (!stream_text || !*stream_text) {
+            audio_clip_free(&clip);
             chat_log(ru ? "[voice: (пустая расшифровка)]\n"
                         : "[voice: (empty transcript)]\n");
             free(stream_text);
@@ -889,11 +965,18 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
         }
         if (phrase_filter(stream_text, speech_windows, 0.0f,
                           chat_voice_said_text())) {
+            audio_clip_free(&clip);
             chat_log(ru ? "[voice: шум или эхо отфильтрованы]\n"
                         : "[voice: filtered noise/echo]\n");
             free(stream_text);
             return NULL;
         }
+        if (!voice_access_allow(&clip, cfg, ru)) {
+            audio_clip_free(&clip);
+            free(stream_text);
+            return NULL;
+        }
+        audio_clip_free(&clip);
         chat_log("[voice: %s]\n", stream_text);
         return stream_text;
     }
@@ -920,6 +1003,10 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
             chat_log(ru ? "[voice: тихий микрофон, усиление +%.0f дБ]\n"
                         : "[voice: quiet microphone, gain +%.0f dB]\n",
                      gain_db);
+    }
+    if (!voice_access_allow(&clip, cfg, ru)) {
+        audio_clip_free(&clip);
+        return NULL;
     }
     const char *dir = getenv("XDG_RUNTIME_DIR");
     char tdir[PATH_MAX];

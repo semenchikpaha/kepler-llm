@@ -82,8 +82,9 @@ int main(void) {
           "defaults: spoken replies are opt-in");
     check(c.dict_hold == -1,
           "defaults: dictation holds the line in agent/plan (auto)");
-    check(c.hands_free == 0 && c.wake_word[0] == 0 && c.barge_in == 0,
-          "defaults: hands-free off, any speech accepted, barge-in off");
+    check(c.hands_free == 0 && c.wake_word[0] == 0 && c.barge_in == 0 &&
+          c.voice_only[0] == 0,
+          "defaults: hands-free off, any speech/speaker accepted, barge-in off");
     check(!strcmp(c.place, "auto"), "defaults: device layout auto");
 
     // Interface language follows the POSIX locale unless a config/flag wins.
@@ -223,6 +224,16 @@ int main(void) {
     check(chatc_set(&c, "wake_word", "кеплер") == 0 &&
           !strcmp(c.wake_word, "кеплер"),
           "set: wake_word for the save");
+    check(chatc_set(&c, "voice_only", "Anna") == 0 &&
+          !strcmp(c.voice_only, "Anna"), "set: voice_only speaker profile");
+    check(chatc_set(&c, "voice_only", "bad\"name") == 1 &&
+          !strcmp(c.voice_only, "Anna"),
+          "set: invalid voice profile name rejected without changes");
+    check(chatc_set(&c, "voice_only", "any") == 0 && c.voice_only[0] == 0,
+          "set: voice_only any accepts any speaker");
+    check(chatc_set(&c, "voice", "Anna") == 0 &&
+          !strcmp(c.voice_only, "Anna"),
+          "set: voice alias sets voice_only for the save");
     check(chatc_set(&c, "barge_in", "on") == 0 && c.barge_in == 1,
           "set: barge_in on");
     check(chatc_set(&c, "barge_in", "maybe") == 1 && c.barge_in == 1,
@@ -254,14 +265,16 @@ int main(void) {
           !strcmp(d.speak_model, "/tmp/tts") && d.dict_hold == 1 &&
           d.dict_silence == 900 && !strcmp(d.place, "sequential") &&
           d.hands_free == 1 && !strcmp(d.wake_word, "кеплер") &&
+          !strcmp(d.voice_only, "Anna") &&
           d.barge_in == 1 && d.mouse == 1,
           "reload: values round-trip (path with a space, seed, mode, compaction)");
     {
         const char *saved = slurp(user);
         check(strstr(saved, "hands_free on\n") &&
               strstr(saved, "wake_word кеплер\n") &&
+              strstr(saved, "voice_only Anna\n") &&
               strstr(saved, "barge_in on\n"),
-              "save: hands_free, wake_word and barge_in are persisted");
+              "save: hands_free, wake_word, voice_only and barge_in are persisted");
     }
     check(strstr(slurp(user), "settings v2") != NULL,
           "save: file carries the v2 header");
@@ -321,7 +334,8 @@ int main(void) {
           strstr(buf, "compact off") && strstr(buf, "compact_pct 75") &&
           strstr(buf, "mcp off") && strstr(buf, "dict_hold auto") &&
           strstr(buf, "dict_silence 0") && strstr(buf, "hands_free off") &&
-          strstr(buf, "wake_word any") && strstr(buf, "barge_in off"),
+          strstr(buf, "wake_word any") && strstr(buf, "voice_only any") &&
+          strstr(buf, "barge_in off"),
           "print: key value lines");
 
     // Two saves in a row leave no temp file behind.

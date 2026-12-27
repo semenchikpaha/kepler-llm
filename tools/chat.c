@@ -85,6 +85,8 @@ static void usage(const char *a0) {
         "                       $XDG_RUNTIME_DIR/kepler/chatd.sock)\n"
         "      --wake-word W    require this word at the start of a hands-free\n"
         "                       request (off/any = accept any speech)\n"
+        "      --voice NAME     only accept speech from this enrolled voice\n"
+        "                       profile (voice_only; off/any = any speaker)\n"
         "      --barge-in       hands-free: interrupt spoken replies when the\n"
         "                       wake word is heard during playback (opt-in)\n"
         "      --mic-file FILE  transcribe FILE.wav instead of recording (testing)\n"
@@ -337,6 +339,16 @@ int main(int argc, char **argv) {
                 c.cfg.wake_word[0] = 0;
             else
                 snprintf(c.cfg.wake_word, sizeof c.cfg.wake_word, "%s", v);
+            i++;
+        }
+        else if (!strcmp(a, "--voice"))                         {
+            if (!strcmp(v, "off") || !strcmp(v, "any") || !strcmp(v, "-"))
+                c.cfg.voice_only[0] = 0;
+            else if (!voice_profile_valid_name(v)) {
+                fprintf(stderr, "chat: --voice needs a valid profile name\n");
+                return 1;
+            } else
+                snprintf(c.cfg.voice_only, sizeof c.cfg.voice_only, "%s", v);
             i++;
         }
         else if (!strcmp(a, "--mic-file"))                      { mic_file = v; mic_on = 1; i++; }

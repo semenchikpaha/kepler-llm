@@ -11,6 +11,7 @@
 #define KLLM_CHAT_CONFIG_H
 #include <stdio.h>
 #include "tool_policy.h"
+#include "voice_profile.h"
 
 typedef struct {
     char mode[16];        // chat | agent | plan
@@ -46,6 +47,7 @@ typedef struct {
     int  dict_silence;    // ms of silence that ends a dictation turn (0 = 1600)
     int  hands_free;      // continuous listen -> answer -> speak loop
     char wake_word[64];   // required leading word; empty = any speech
+    char voice_only[VP_NAME_MAX]; // only accept this enrolled speaker (--voice)
     int  barge_in;        // hands-free: interrupt TTS on wake word while speaking
     char place[16];       // auto | voice_gpu | voice_cpu | llm_cpu | sequential
 

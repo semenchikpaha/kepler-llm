@@ -87,7 +87,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 
 `kepler voice` не загружает модели и работает без GPU/Python: он смотрит те
 же пути, что `chat --mic` и озвучка, проверяет файлы и скачивает готовые
-пакеты в `~/.local/share/kepler/{asr,tts,vad}/`.
+пакеты в `~/.local/share/kepler/{asr,tts,vad,speaker}/`.
 
 ```sh
 kepler voice status [--json]       # что найдено и готово ли (ASR, TTS, VAD)
@@ -99,7 +99,11 @@ kepler voice pull gigaam-v4-rnnt-stream  # потоковый RNN-T: tar ~251 М
 kepler voice pull gigaam-vad       # GigaAM-v4 VAD (~8 МБ)
 kepler voice pull silero-v5-6-ru   # Silero v5.6, 5 голосов, 48 кГц (~195 МБ)
 kepler voice pull ru-vits          # русский VITS, два голоса, 16 кГц (~51 МБ)
+kepler voice pull speaker-campplus # CAM++ отпечатки голоса для доступа
 kepler voice pull all [--dry-run] [--force] [--mirror URL]
+kepler voice speakers [--json]     # зарегистрированные профили голосов
+kepler voice enroll NAME FILE.wav  # запомнить голос (16 кГц моно PCM16, 0600)
+kepler voice forget NAME           # удалить профиль голоса
 ```
 
 Пакеты закреплены на ревизиях Hugging Face: `gigaam-v4-ctc` и
@@ -1700,6 +1704,7 @@ asr_model   gigaam-v4-e2e-ctc
 asr_auto_pull off       # скачать ASR при первом запуске
 hands_free  off         # непрерывный голосовой цикл (--hands-free)
 wake_word               # слово вызова; пусто/off/any = любая речь
+voice_only  off         # принимать речь только этого профиля (--voice NAME)
 barge_in    off         # перебивать озвучку по слову вызова (--barge-in)
 dict_silence 0          # мс тишины (0 = 1600; при wake_word не меньше 3000)
 place       auto
@@ -1795,7 +1800,15 @@ seed        1234
   английские варианты) подтверждает включённый режим. «Повтори»/`repeat`/
   «ещё раз» повторяют озвучку последнего ответа (`last_answer`) без запроса
   к модели; `wake_word` (`--wake-word`) требует слово в начале
-  фразы, пустое значение принимает любую речь. Слово вызова сравнивается
+  фразы, пустое значение принимает любую речь. `--voice NAME`
+  (или `voice_only NAME`) дополнительно проверяет записанную фразу по
+  приватному профилю голоса (`kepler voice enroll NAME FILE.wav`, файл
+  `~/.local/share/kepler/voices/reference.json` с правами 0600): CAM++
+  должен уверенно узнать именно этого человека (cosine ≥ 0.6 и отрыв от
+  второго кандидата ≥ 0.05). Чужая речь, шум или отсутствие модели
+  говорящего отклоняются без передачи в ASR и модели; `off`/`any` снимает
+  ограничение. Профили перечисляет `kepler voice speakers`, удаляет
+  `kepler voice forget NAME`. Слово вызова сравнивается
   без учёта регистра и с латиницей/кириллицей (`Kepler` совпадает с
   `кеплер`, `Jarvis` — с `джарвис`); для фразы с ним пауза-фолбэк длиннее
   (`dict_silence` не меньше 3000 мс), а пауза после одного только слова
