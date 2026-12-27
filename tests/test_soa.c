@@ -15,6 +15,22 @@
 #include <string.h>
 #include <math.h>
 
+static void set_env(const char *key, const char *val) {
+#if defined(_WIN32)
+    _putenv_s(key, val);
+#else
+    setenv(key, val, 1);
+#endif
+}
+
+static void unset_env(const char *key) {
+#if defined(_WIN32)
+    _putenv_s(key, "");
+#else
+    unsetenv(key);
+#endif
+}
+
 static int check_close(const float *a, const float *b, int M, int B,
                        double tol, double *worst) {
     double w = 0;
@@ -77,8 +93,8 @@ int main(int argc, char **argv) {
         }
         qf_gemv_cpu_ref(&q, x, ref);
 
-        unsetenv("KLLM_NO_SOA");
-        unsetenv(envs[ci]);
+        unset_env("KLLM_NO_SOA");
+        unset_env(envs[ci]);
         GpuTensor gt = {0};
         if (gpu_upload(&gt, &q) || gt.soa != 8) {
             printf("  FAIL %-5s SoA upload: soa=%d %s\n", qf_name(q.fmt), gt.soa, gpu_last_error());
@@ -96,19 +112,19 @@ int main(int argc, char **argv) {
         total++;
 
         // Row-major fallback via the per-format switch.
-        setenv(envs[ci], "1", 1);
+        set_env(envs[ci], "1");
         GpuTensor gr = {0};
         if (gpu_upload(&gr, &q) || gr.soa != 0) {
             printf("  FAIL %-5s row-major upload: soa=%d %s\n", qf_name(q.fmt), gr.soa, gpu_last_error());
             bad++; total++;
-            unsetenv(envs[ci]);
+            unset_env(envs[ci]);
             goto next_fmt;
         }
         gpu_gemv_sync(&gr, x, y1);
         w_cpu = 0;
         double w_row = 0;
         float *ysoa = malloc((size_t)M * 4);
-        unsetenv(envs[ci]);
+        unset_env(envs[ci]);
         GpuTensor gs = {0};
         if (gpu_upload(&gs, &q) || gs.soa != 8) { bad++; total++; gpu_free_tensor(&gs); gpu_free_tensor(&gr); free(ysoa); goto next_fmt; }
         gpu_gemv_sync(&gs, x, ysoa);
@@ -166,7 +182,7 @@ int main(int argc, char **argv) {
         gpu_free_tensor(&gt);
 
         // Global rollback switch also forces row-major.
-        setenv("KLLM_NO_SOA", "1", 1);
+        set_env("KLLM_NO_SOA", "1");
         GpuTensor gg = {0};
         if (gpu_upload(&gg, &q) || gg.soa != 0) {
             printf("  FAIL %-5s KLLM_NO_SOA upload: soa=%d %s\n", qf_name(q.fmt), gg.soa, gpu_last_error());
@@ -176,7 +192,7 @@ int main(int argc, char **argv) {
             total++;
         }
         gpu_free_tensor(&gg);
-        unsetenv("KLLM_NO_SOA");
+        unset_env("KLLM_NO_SOA");
 
 next_fmt:
         free(x); free(y1); free(yb); free(yr); free(ref);
@@ -200,7 +216,7 @@ next_fmt:
                     for (int i = 0; i < K * 64; i++)
                         x[i] = (float)((int)((i * 37) % 200) - 100) * 0.001f;
                     qf_gemv_cpu_ref(&q, x, ref);
-                    unsetenv("KLLM_NO_Q4_SOA");
+                    unset_env("KLLM_NO_Q4_SOA");
                     GpuTensor gt = {0};
                     if (gpu_upload(&gt, &q) || gt.soa != 8) {
                         printf("  FAIL Q4_0 SoA upload: soa=%d %s\n", gt.soa, gpu_last_error());
@@ -227,7 +243,7 @@ next_fmt:
                         printf("  %s Q4_0  B=64 tile vs_single=%.2e\n", ok ? "PASS" : "FAIL", w);
                         bad += !ok; total++;
                         gpu_free_tensor(&gt);
-                        setenv("KLLM_NO_Q4_SOA", "1", 1);
+                        set_env("KLLM_NO_Q4_SOA", "1");
                         GpuTensor gr = {0};
                         if (gpu_upload(&gr, &q) || gr.soa != 0) {
                             printf("  FAIL Q4_0 row-major upload: soa=%d\n", gr.soa);
@@ -240,7 +256,7 @@ next_fmt:
                             bad += !ok; total++;
                         }
                         gpu_free_tensor(&gr);
-                        unsetenv("KLLM_NO_Q4_SOA");
+                        unset_env("KLLM_NO_Q4_SOA");
                     }
                     gpu_free_tensor(&gt);
                     free(x); free(yb); free(yr); free(ref);
