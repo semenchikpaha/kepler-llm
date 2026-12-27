@@ -99,6 +99,16 @@ int main(void) {
     check(phrase_normalize(loud, PHRASE_FRAME * 2) == 0.0 &&
           fabs(loud[0] - 0.5f) < 1e-6f,
           "normalize: loud signal is left untouched");
+    short q16[PHRASE_FRAME * 4];
+    for (int i = 0; i < PHRASE_FRAME * 4; i++) q16[i] = (i % 2 ? -328 : 328);
+    double g16 = phrase_normalize_pcm16(q16, PHRASE_FRAME * 4);
+    check(g16 > 10.0 && g16 < 18.0 && abs(q16[0]) > 1000,
+          "normalize: quiet 16-bit clip is raised and stays unclipped");
+    short loud16[PHRASE_FRAME * 2];
+    for (int i = 0; i < PHRASE_FRAME * 2; i++) loud16[i] = (i % 2 ? -16000 : 16000);
+    check(phrase_normalize_pcm16(loud16, PHRASE_FRAME * 2) == 0.0 &&
+          loud16[0] == 16000,
+          "normalize: loud 16-bit clip is left untouched");
     float too_short[PHRASE_FRAME - 1];
     memset(too_short, 0, sizeof too_short);
     check(phrase_normalize(too_short, PHRASE_FRAME - 1) == 0.0,

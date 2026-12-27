@@ -42,6 +42,9 @@ int phrase_speech_windows(const float *probs, int nprobs, float threshold);
 // and returns the applied gain in dB (0 when unchanged or too short).
 double phrase_normalize(float *pcm, int n);
 
+// Same for captured 16-bit PCM (scaled to [-1, 1] for the loudness estimate).
+double phrase_normalize_pcm16(short *pcm, int n);
+
 // ---- live phrase segmenter ------------------------------------------------
 
 #define PHRASE_RATE 16000

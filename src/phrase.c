@@ -318,6 +318,47 @@ double phrase_normalize(float *pcm, int n) {
     return 20.0 * log10(gain);
 }
 
+double phrase_normalize_pcm16(short *pcm, int n) {
+    if (!pcm || n < PHRASE_FRAME) return 0.0;
+    int nf = n / PHRASE_FRAME;
+    double *levels = malloc((size_t)nf * sizeof *levels);
+    if (!levels) return 0.0;
+    int nl = 0;
+    for (int k = 0; k < nf; k++) {
+        double s = 0;
+        const short *f = pcm + (size_t)k * PHRASE_FRAME;
+        for (int i = 0; i < PHRASE_FRAME; i++) {
+            double x = (double)f[i] / 32768.0;
+            s += x * x;
+        }
+        if (s > 0) levels[nl++] = 10.0 * log10(s / PHRASE_FRAME);
+    }
+    if (nl == 0) { free(levels); return 0.0; }
+    qsort(levels, (size_t)nl, sizeof *levels, cmp_double);
+    double loud = percentile_sorted(levels, nl, 95.0);
+    free(levels);
+    double gain_db = PHRASE_GAIN_TARGET_DB - loud;
+    if (gain_db <= 0.0) return 0.0;
+    if (gain_db > PHRASE_GAIN_MAX_DB) gain_db = PHRASE_GAIN_MAX_DB;
+    double peak = 0.0;
+    for (int i = 0; i < n; i++) {
+        double a = fabs((double)pcm[i]);
+        if (a > peak) peak = a;
+    }
+    if (peak <= 0.0) return 0.0;
+    double gain = pow(10.0, gain_db / 20.0);
+    double lim = 0.97 * 32768.0 / peak;
+    if (gain > lim) gain = lim;
+    if (gain <= 1.0) return 0.0;
+    for (int i = 0; i < n; i++) {
+        double v = (double)pcm[i] * gain;
+        if (v > 32767.0) v = 32767.0;
+        if (v < -32768.0) v = -32768.0;
+        pcm[i] = (short)(v >= 0.0 ? v + 0.5 : v - 0.5);
+    }
+    return 20.0 * log10(gain);
+}
+
 // ---- phrase segmenter -----------------------------------------------------
 
 struct PhraseSegmenter {

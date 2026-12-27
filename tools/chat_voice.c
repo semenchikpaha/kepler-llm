@@ -913,7 +913,14 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
         free(stream_text);
     }
     int speech_windows = 0;
-    if (!rc && clip.n > 0) speech_windows = native_vad_trim(&clip, cfg);
+    if (!rc && clip.n > 0) {
+        speech_windows = native_vad_trim(&clip, cfg);
+        double gain_db = phrase_normalize_pcm16(clip.pcm, clip.n);
+        if (gain_db >= 1.0)
+            chat_log(ru ? "[voice: тихий микрофон, усиление +%.0f дБ]\n"
+                        : "[voice: quiet microphone, gain +%.0f dB]\n",
+                     gain_db);
+    }
     const char *dir = getenv("XDG_RUNTIME_DIR");
     char tdir[PATH_MAX];
     if (!dir || !*dir) {
