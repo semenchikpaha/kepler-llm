@@ -24,6 +24,7 @@
 #endif
 #include "kl_json.h"
 #include "kl_util.h"
+#include "presence.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -48,6 +49,8 @@
 #define SCHED_WEB_FETCH_CHARS 48000
 #define SCHED_MAX_EVENT      AGENT_SCHEDULE_MAX_EVENT
 #define SCHED_EVENT_SIG_MAX  32
+#define SCHED_MAX_SPEAKER    AGENT_SCHEDULE_MAX_SPEAKER
+#define SCHED_DEFER_TTL      AGENT_SCHEDULE_DEFER_TTL
 #define SCHED_MAX_STORE      (4u * 1024u * 1024u)
 #define SCHED_MAX_HISTORY    500
 #define SCHED_MAX_HIST_FILE  (2u * 1024u * 1024u)
@@ -67,6 +70,8 @@ typedef struct {
     char *web_sig;      // FNV-1a content signature observed at last check
     char *event;        // optional system event source (proc:/power:/net:)
     char *event_sig;    // observed event state (running/stopped, ...)
+    char *speaker;      // optional addressee profile/voice name (empty = all)
+    long long defer_until; // one-shot addressee wait deadline (0 = not held)
     long long created;
     long long updated;
     long long last_fired;
@@ -90,7 +95,8 @@ typedef struct {
     char *watch;        // optional watched path for file-change triggers
     char *web;          // optional watched URL for web-change triggers
     char *event;        // optional system event source for event triggers
-    char notify[16];    // sent | unavailable | failed
+    char *speaker;      // optional addressee for targeted reminders
+    char notify[16];    // sent | unavailable | failed | deferred | missed
     char *error;
 } HistEvent;
 
@@ -934,6 +940,7 @@ static int event_refresh_due(SchedJob *j) {
 }
 
 static int job_is_due_now(const SchedJob *j, long long now) {
+    if (j->defer_until > 0) return 1;   // held for an absent addressee
     if (job_is_watch(j)) {
         char sig[SCHED_WATCH_SIG_MAX];
         if (watch_sig_of(j->watch, sig, sizeof sig) != 0) return 0;
@@ -1184,15 +1191,20 @@ static int valid_message(const char *s) {
            !has_bad_control_ws(s);
 }
 
+static int valid_speaker(const char *s) {
+    return s && *s && has_nonspace(s) && strlen(s) <= SCHED_MAX_SPEAKER &&
+           !has_control(s);
+}
+
 static int parse_job_line(const char *p, size_t len, SchedJob *j) {
     memset(j, 0, sizeof *j);
     if (!line_is_object(p, len)) return -1;
     KlJsonCur obj = { p, p + len };
     char *title = NULL, *message = NULL, *cron = NULL, *watch = NULL,
          *watch_sig = NULL, *web = NULL, *web_sig = NULL, *event = NULL,
-         *event_sig = NULL;
+         *event_sig = NULL, *speaker = NULL;
     long long id = 0, due = 0, every = 0, created = 0, updated = 0,
-              last_fired = 0, fired = 0;
+              last_fired = 0, fired = 0, defer_until = 0;
     int bad = get_string(obj, "title", 1, &title) != 0 ||
               get_string(obj, "message", 1, &message) != 0 ||
               get_string(obj, "cron", 0, &cron) != 0 ||
@@ -1202,13 +1214,17 @@ static int parse_job_line(const char *p, size_t len, SchedJob *j) {
               get_string(obj, "web_sig", 0, &web_sig) != 0 ||
               get_string(obj, "event", 0, &event) != 0 ||
               get_string(obj, "event_sig", 0, &event_sig) != 0 ||
+              get_string(obj, "speaker", 0, &speaker) != 0 ||
               get_ll(obj, "id", 0, &id) != 0 ||
               get_ll(obj, "due", 0, &due) != 0 ||
               get_ll(obj, "every", 0, &every) != 0 ||
+              get_ll(obj, "defer_until", 0, &defer_until) != 0 ||
               get_ll(obj, "created", 0, &created) != 0 ||
               get_ll(obj, "updated", 0, &updated) != 0 ||
               get_ll(obj, "last_fired", 0, &last_fired) != 0 ||
               get_ll(obj, "fired", 0, &fired) != 0;
+    if (!bad && speaker && !valid_speaker(speaker)) bad = 1;
+    if (!bad && defer_until > 0 && (!speaker || !*speaker)) bad = 1;
     if (!bad && cron) {
         char cnorm[SCHED_MAX_CRON + 1];
         CronSpec cs;
@@ -1255,6 +1271,7 @@ static int parse_job_line(const char *p, size_t len, SchedJob *j) {
         free(web_sig);
         free(event);
         free(event_sig);
+        free(speaker);
         return -1;
     }
     j->id = id;
@@ -1269,6 +1286,8 @@ static int parse_job_line(const char *p, size_t len, SchedJob *j) {
     j->web_sig = web_sig;
     j->event = event;
     j->event_sig = event_sig;
+    j->speaker = speaker;
+    j->defer_until = defer_until;
     j->created = created;
     j->updated = updated;
     j->last_fired = last_fired;
@@ -1282,7 +1301,7 @@ static int parse_hist_line(const char *p, size_t len, HistEvent *h) {
     if (!line_is_object(p, len)) return -1;
     KlJsonCur obj = { p, p + len };
     char *title = NULL, *message = NULL, *notify = NULL, *error = NULL,
-         *watch = NULL, *web = NULL, *event = NULL;
+         *watch = NULL, *web = NULL, *event = NULL, *speaker = NULL;
     long long at = 0, id = 0, due = 0, next = 0, missed = 0;
     int bad = get_string(obj, "title", 1, &title) != 0 ||
               get_string(obj, "message", 1, &message) != 0 ||
@@ -1291,6 +1310,7 @@ static int parse_hist_line(const char *p, size_t len, HistEvent *h) {
               get_string(obj, "watch", 0, &watch) != 0 ||
               get_string(obj, "web", 0, &web) != 0 ||
               get_string(obj, "event", 0, &event) != 0 ||
+              get_string(obj, "speaker", 0, &speaker) != 0 ||
               get_ll(obj, "at", 0, &at) != 0 ||
               get_ll(obj, "id", 0, &id) != 0 ||
               get_ll(obj, "due", 0, &due) != 0 ||
@@ -1299,16 +1319,19 @@ static int parse_hist_line(const char *p, size_t len, HistEvent *h) {
     if (!error) error = strdup("");
     int ok_notify = notify && (!strcmp(notify, "sent") ||
                                !strcmp(notify, "unavailable") ||
-                               !strcmp(notify, "failed"));
+                               !strcmp(notify, "failed") ||
+                               !strcmp(notify, "deferred") ||
+                               !strcmp(notify, "missed"));
     if (bad || !error || at < 1 || id < 1 || id > SCHED_MAX_ID || due < 1 ||
         (watch && !watch_is_valid_path(watch)) ||
         (web && !web_is_valid_url(web)) ||
         (event && !event_is_valid_spec(event)) ||
+        (speaker && !valid_speaker(speaker)) ||
         (watch && web) || (watch && event) || (web && event) ||
         !ok_notify || !valid_title(title) || !valid_message(message) ||
         strlen(error) > SCHED_MAX_ERROR || has_control(error)) {
         free(title); free(message); free(notify); free(error); free(watch);
-        free(web); free(event);
+        free(web); free(event); free(speaker);
         return -1;
     }
     h->at = at;
@@ -1321,6 +1344,7 @@ static int parse_hist_line(const char *p, size_t len, HistEvent *h) {
     h->watch = watch;
     h->web = web;
     h->event = event;
+    h->speaker = speaker;
     snprintf(h->notify, sizeof h->notify, "%s", notify);
     h->error = error;
     free(notify);
@@ -1339,6 +1363,7 @@ static void job_free(SchedJob *j) {
     free(j->web_sig);
     free(j->event);
     free(j->event_sig);
+    free(j->speaker);
     memset(j, 0, sizeof *j);
 }
 
@@ -1355,6 +1380,7 @@ static void hist_free_one(HistEvent *h) {
     free(h->watch);
     free(h->web);
     free(h->event);
+    free(h->speaker);
     memset(h, 0, sizeof *h);
 }
 
@@ -1523,6 +1549,12 @@ static int job_json(KlBuf *b, const SchedJob *j) {
          kl_buf_s(b, ",\"event_sig\":") ||
          kl_json_quote(b, j->event_sig ? j->event_sig : "")))
         return -1;
+    if (j->speaker && *j->speaker &&
+        (kl_buf_s(b, ",\"speaker\":") || kl_json_quote(b, j->speaker)))
+        return -1;
+    if (j->defer_until > 0 &&
+        kl_buf_addf(b, ",\"defer_until\":%lld", j->defer_until))
+        return -1;
     if (kl_buf_addf(b, ",\"created\":%lld,\"updated\":%lld,"
                        "\"last_fired\":%lld,\"fired\":%lld}",
                     j->created, j->updated, j->last_fired, j->fired))
@@ -1543,6 +1575,8 @@ static int hist_json(KlBuf *b, const HistEvent *h) {
          (kl_buf_s(b, ",\"web\":") || kl_json_quote(b, h->web))) ||
         (h->event && *h->event &&
          (kl_buf_s(b, ",\"event\":") || kl_json_quote(b, h->event))) ||
+        (h->speaker && *h->speaker &&
+         (kl_buf_s(b, ",\"speaker\":") || kl_json_quote(b, h->speaker))) ||
         kl_buf_s(b, ",\"notify\":") || kl_json_quote(b, h->notify) ||
         kl_buf_s(b, ",\"error\":") || kl_json_quote(b, h->error ? h->error : "") ||
         kl_buf_c(b, '}'))
@@ -1792,9 +1826,16 @@ static int append_history_human(KlBuf *b, const HistEvent *h) {
         if (kl_buf_s(b, "notified") != 0) return -1;
     } else if (!strcmp(h->notify, "unavailable")) {
         if (kl_buf_s(b, "notify unavailable") != 0) return -1;
+    } else if (!strcmp(h->notify, "deferred")) {
+        if (kl_buf_s(b, "deferred") != 0) return -1;
+    } else if (!strcmp(h->notify, "missed")) {
+        if (kl_buf_s(b, "missed") != 0) return -1;
     } else {
         if (kl_buf_s(b, "notify failed") != 0) return -1;
     }
+    if (h->speaker && *h->speaker &&
+        kl_buf_addf(b, "; for %s", h->speaker) != 0)
+        return -1;
     if (h->error && *h->error &&
         kl_buf_addf(b, ": %s", h->error) != 0)
         return -1;
@@ -1888,16 +1929,37 @@ static int prep_job_text(const char *title_in, const char *message_in,
     return 0;
 }
 
+// Normalize an optional addressee name. NULL/blank means "everyone" (general
+// reminder); ownership of a non-empty result passes to the caller.
+static int prep_speaker(const char *in, char **out, char **err) {
+    *out = NULL;
+    if (!in) return 0;
+    char *sp = sched_trimmed_dup(in);
+    if (!sp) return sched_err(err, "ERROR: out of memory.");
+    if (!*sp) {
+        free(sp);
+        return 0;
+    }
+    if (!valid_speaker(sp)) {
+        free(sp);
+        return sched_err(err, "ERROR: reminder speaker is empty, too long "
+                             "(limit %d bytes) or contains control characters.",
+                         SCHED_MAX_SPEAKER);
+    }
+    *out = sp;
+    return 0;
+}
+
 // Insert a validated job. Takes ownership of text and trigger fields.
 static int store_new_job(char *title, char *message, char *cron, char *watch,
                          char *watch_sig, char *web, char *web_sig,
-                         char *event, char *event_sig,
+                         char *event, char *event_sig, char *speaker,
                          long long due, long long every, long long now,
                          long long *id_out, int json, char **out, char **err) {
     char *dir = sched_dir();
     if (!dir) {
         free(title); free(message); free(cron); free(watch); free(watch_sig);
-        free(web); free(web_sig); free(event); free(event_sig);
+        free(web); free(web_sig); free(event); free(event_sig); free(speaker);
         return sched_err(err, "ERROR: cannot locate schedule directory "
                              "(set HOME, XDG_DATA_HOME or KEPLER_SCHEDULE_DIR).");
     }
@@ -1905,6 +1967,7 @@ static int store_new_job(char *title, char *message, char *cron, char *watch,
     if (!lock) {
         free(dir); free(title); free(message); free(cron); free(watch);
         free(watch_sig); free(web); free(web_sig); free(event); free(event_sig);
+        free(speaker);
         return -1;
     }
     JobList list;
@@ -1939,6 +2002,7 @@ static int store_new_job(char *title, char *message, char *cron, char *watch,
     j.web_sig = web_sig;
     j.event = event;
     j.event_sig = event_sig;
+    j.speaker = speaker;
     j.created = now;
     j.updated = now;
     if (jobs_push(&list, &j) != 0) {
@@ -1955,6 +2019,7 @@ static int store_new_job(char *title, char *message, char *cron, char *watch,
     web_sig = NULL;
     event = NULL;
     event_sig = NULL;
+    speaker = NULL;
     if (write_jobs(&list, dir, err) != 0) {
         jobs_free(&list);
         goto done;
@@ -2007,6 +2072,21 @@ static int store_new_job(char *title, char *message, char *cron, char *watch,
                 sched_err(err, "ERROR: out of memory.");
                 goto done;
             }
+            if (nj->speaker && *nj->speaker) {
+                size_t n = strlen(*out);
+                while (n && ((*out)[n - 1] == '\n' ||
+                             (*out)[n - 1] == '\r'))
+                    n--;
+                char *with = kl_asprintf("%.*s (for %s)\n", (int)n, *out,
+                                         nj->speaker);
+                free(*out);
+                *out = with;
+                if (!*out) {
+                    jobs_free(&list);
+                    sched_err(err, "ERROR: out of memory.");
+                    goto done;
+                }
+            }
         }
     }
     jobs_free(&list);
@@ -2024,61 +2104,82 @@ done:
     free(web_sig);
     free(event);
     free(event_sig);
+    free(speaker);
     return rc;
+}
+
+int agent_schedule_add_speaker(const char *title_in, const char *message_in,
+                               const char *speaker_in, long long due,
+                               long long every, long long now,
+                               long long *id_out, int json, char **out,
+                               char **err) {
+    if (id_out) *id_out = 0;
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (now <= 0)
+        return sched_err(err, "ERROR: invalid current time.");
+    char *title = NULL, *message = NULL, *speaker = NULL;
+    if (prep_job_text(title_in, message_in, &title, &message, err) != 0)
+        return -1;
+    if (prep_speaker(speaker_in, &speaker, err) != 0) {
+        free(title); free(message);
+        return -1;
+    }
+    if (every < 0 || every > SCHED_MAX_EVERY) {
+        free(title); free(message); free(speaker);
+        return sched_err(err, "ERROR: reminder repeat interval is out of "
+                             "range (0..%lld seconds).", SCHED_MAX_EVERY);
+    }
+    if (due <= 0) {
+        free(title); free(message); free(speaker);
+        return sched_err(err, "ERROR: reminder time must be a positive "
+                             "Unix timestamp.");
+    }
+    if (due > now && due - now > SCHED_MAX_EVERY) {
+        free(title); free(message); free(speaker);
+        return sched_err(err, "ERROR: reminder time is too far in the future "
+                             "(limit 10 years).");
+    }
+    return store_new_job(title, message, NULL, NULL, NULL, NULL, NULL, NULL,
+                         NULL, speaker, due, every, now, id_out, json, out,
+                         err);
 }
 
 int agent_schedule_add(const char *title_in, const char *message_in,
                        long long due, long long every, long long now,
                        long long *id_out, int json, char **out, char **err) {
-    if (id_out) *id_out = 0;
-    if (out) *out = NULL;
-    if (err) *err = NULL;
-    if (now <= 0)
-        return sched_err(err, "ERROR: invalid current time.");
-    char *title = NULL, *message = NULL;
-    if (prep_job_text(title_in, message_in, &title, &message, err) != 0)
-        return -1;
-    if (every < 0 || every > SCHED_MAX_EVERY) {
-        free(title); free(message);
-        return sched_err(err, "ERROR: reminder repeat interval is out of "
-                             "range (0..%lld seconds).", SCHED_MAX_EVERY);
-    }
-    if (due <= 0) {
-        free(title); free(message);
-        return sched_err(err, "ERROR: reminder time must be a positive "
-                             "Unix timestamp.");
-    }
-    if (due > now && due - now > SCHED_MAX_EVERY) {
-        free(title); free(message);
-        return sched_err(err, "ERROR: reminder time is too far in the future "
-                             "(limit 10 years).");
-    }
-    return store_new_job(title, message, NULL, NULL, NULL, NULL, NULL, NULL,
-                         NULL, due, every, now, id_out, json, out, err);
+    return agent_schedule_add_speaker(title_in, message_in, NULL, due, every,
+                                      now, id_out, json, out, err);
 }
 
-int agent_schedule_add_cron(const char *title_in, const char *message_in,
-                            const char *cron_in, long long now,
-                            long long *id_out, int json, char **out,
-                            char **err) {
+int agent_schedule_add_cron_speaker(const char *title_in,
+                                    const char *message_in,
+                                    const char *cron_in,
+                                    const char *speaker_in, long long now,
+                                    long long *id_out, int json, char **out,
+                                    char **err) {
     if (id_out) *id_out = 0;
     if (out) *out = NULL;
     if (err) *err = NULL;
     if (now <= 0)
         return sched_err(err, "ERROR: invalid current time.");
-    char *title = NULL, *message = NULL;
+    char *title = NULL, *message = NULL, *speaker = NULL;
     if (prep_job_text(title_in, message_in, &title, &message, err) != 0)
         return -1;
+    if (prep_speaker(speaker_in, &speaker, err) != 0) {
+        free(title); free(message);
+        return -1;
+    }
     char norm[SCHED_MAX_CRON + 1];
     CronSpec cs;
     if (!cron_in || cron_normalize(cron_in, norm, sizeof norm) != 0) {
-        free(title); free(message);
+        free(title); free(message); free(speaker);
         return sched_err(err, "ERROR: cron expression is empty, too long "
                              "(limit %d bytes) or contains control characters.",
                          SCHED_MAX_CRON);
     }
     if (cron_parse_norm(norm, &cs) != 0) {
-        free(title); free(message);
+        free(title); free(message); free(speaker);
         return sched_err(err, "ERROR: invalid cron expression: %s "
                              "(expected 5 fields: minute hour day-of-month "
                              "month day-of-week, or @hourly/@daily/@weekly/"
@@ -2086,86 +2187,113 @@ int agent_schedule_add_cron(const char *title_in, const char *message_in,
     }
     long long due = cron_next_after(norm, now);
     if (due <= now || due - now > SCHED_MAX_EVERY) {
-        free(title); free(message);
+        free(title); free(message); free(speaker);
         return sched_err(err, "ERROR: cron expression has no upcoming run "
                              "within 10 years: %s", norm);
     }
     char *cron = strdup(norm);
     if (!cron) {
-        free(title); free(message);
+        free(title); free(message); free(speaker);
         return sched_err(err, "ERROR: out of memory.");
     }
     return store_new_job(title, message, cron, NULL, NULL, NULL, NULL, NULL,
-                         NULL, due, 0, now, id_out, json, out, err);
+                         NULL, speaker, due, 0, now, id_out, json, out, err);
 }
 
-int agent_schedule_add_watch(const char *title_in, const char *message_in,
-                             const char *watch_in, long long now,
-                             long long *id_out, int json, char **out,
-                             char **err) {
+int agent_schedule_add_cron(const char *title_in, const char *message_in,
+                            const char *cron_in, long long now,
+                            long long *id_out, int json, char **out,
+                            char **err) {
+    return agent_schedule_add_cron_speaker(title_in, message_in, cron_in, NULL,
+                                           now, id_out, json, out, err);
+}
+
+int agent_schedule_add_watch_speaker(const char *title_in,
+                                     const char *message_in,
+                                     const char *watch_in,
+                                     const char *speaker_in, long long now,
+                                     long long *id_out, int json, char **out,
+                                     char **err) {
     if (id_out) *id_out = 0;
     if (out) *out = NULL;
     if (err) *err = NULL;
     if (now <= 0)
         return sched_err(err, "ERROR: invalid current time.");
-    char *title = NULL, *message = NULL;
+    char *title = NULL, *message = NULL, *speaker = NULL;
     if (prep_job_text(title_in, message_in, &title, &message, err) != 0)
         return -1;
+    if (prep_speaker(speaker_in, &speaker, err) != 0) {
+        free(title); free(message);
+        return -1;
+    }
     char *path = NULL;
     if (watch_resolve(watch_in, &path, err) != 0) {
-        free(title); free(message);
+        free(title); free(message); free(speaker);
         return -1;
     }
     KlFileInfo fi;
     if (kl_file_info(path, &fi) != 0) {
         int e = errno;
         sched_err(err, "ERROR: cannot watch %s: %s.", path, strerror(e));
-        free(title); free(message); free(path);
+        free(title); free(message); free(speaker); free(path);
         return -1;
     }
     char sig[SCHED_WATCH_SIG_MAX];
     if (watch_sig_of(path, sig, sizeof sig) != 0) {
-        free(title); free(message); free(path);
+        free(title); free(message); free(speaker); free(path);
         return sched_err(err, "ERROR: cannot read stat of watched path.");
     }
     char *wsig = strdup(sig);
     if (!wsig) {
-        free(title); free(message); free(path);
+        free(title); free(message); free(speaker); free(path);
         return sched_err(err, "ERROR: out of memory.");
     }
     return store_new_job(title, message, NULL, path, wsig, NULL, NULL, NULL,
-                         NULL, 0, 0, now, id_out, json, out, err);
+                         NULL, speaker, 0, 0, now, id_out, json, out, err);
 }
 
-int agent_schedule_add_web(const char *title_in, const char *message_in,
-                           const char *url_in, long long now,
-                           long long *id_out, int json, char **out,
-                           char **err) {
+int agent_schedule_add_watch(const char *title_in, const char *message_in,
+                             const char *watch_in, long long now,
+                             long long *id_out, int json, char **out,
+                             char **err) {
+    return agent_schedule_add_watch_speaker(title_in, message_in, watch_in,
+                                            NULL, now, id_out, json, out, err);
+}
+
+int agent_schedule_add_web_speaker(const char *title_in,
+                                   const char *message_in,
+                                   const char *url_in, const char *speaker_in,
+                                   long long now, long long *id_out, int json,
+                                   char **out, char **err) {
     if (id_out) *id_out = 0;
     if (out) *out = NULL;
     if (err) *err = NULL;
     if (now <= 0)
         return sched_err(err, "ERROR: invalid current time.");
-    char *title = NULL, *message = NULL;
+    char *title = NULL, *message = NULL, *speaker = NULL;
     if (prep_job_text(title_in, message_in, &title, &message, err) != 0)
         return -1;
-    if (!url_in || !*url_in) {
+    if (prep_speaker(speaker_in, &speaker, err) != 0) {
         free(title); free(message);
+        return -1;
+    }
+    if (!url_in || !*url_in) {
+        free(title); free(message); free(speaker);
         return sched_err(err, "ERROR: schedule_add needs a non-empty "
                              "\"web\" URL.");
     }
     if (has_control(url_in)) {
-        free(title); free(message);
+        free(title); free(message); free(speaker);
         return sched_err(err, "ERROR: web URL contains control characters.");
     }
     char *canon = NULL;
     if (agent_web_canonical_url(url_in, &canon) != 0 || !canon) {
-        free(title); free(message); free(canon);
+        free(title); free(message); free(speaker); free(canon);
         return sched_err(err, "ERROR: schedule_add \"web\" needs a valid "
                              "http:// or https:// URL.");
     }
     if (strlen(canon) > SCHED_MAX_WEB) {
-        free(title); free(message); free(canon);
+        free(title); free(message); free(speaker); free(canon);
         return sched_err(err, "ERROR: web URL is too long (limit %d bytes).",
                          SCHED_MAX_WEB);
     }
@@ -2174,67 +2302,89 @@ int agent_schedule_add_web(const char *title_in, const char *message_in,
         sched_err(err, "ERROR: cannot watch URL %s: %s", canon,
                   reason ? reason : "fetch failed.");
         free(reason);
-        free(title); free(message); free(canon);
+        free(title); free(message); free(speaker); free(canon);
         return -1;
     }
     free(reason);
     char *wsig = strdup(sig);
     if (!wsig) {
-        free(title); free(message); free(canon);
+        free(title); free(message); free(speaker); free(canon);
         return sched_err(err, "ERROR: out of memory.");
     }
     return store_new_job(title, message, NULL, NULL, NULL, canon, wsig, NULL,
-                         NULL, 0, 0, now, id_out, json, out, err);
+                         NULL, speaker, 0, 0, now, id_out, json, out, err);
 }
 
-int agent_schedule_add_event(const char *title_in, const char *message_in,
-                             const char *event_in, long long now,
-                             long long *id_out, int json, char **out,
-                             char **err) {
+int agent_schedule_add_web(const char *title_in, const char *message_in,
+                           const char *url_in, long long now,
+                           long long *id_out, int json, char **out,
+                           char **err) {
+    return agent_schedule_add_web_speaker(title_in, message_in, url_in, NULL,
+                                          now, id_out, json, out, err);
+}
+
+int agent_schedule_add_event_speaker(const char *title_in,
+                                     const char *message_in,
+                                     const char *event_in,
+                                     const char *speaker_in, long long now,
+                                     long long *id_out, int json, char **out,
+                                     char **err) {
     if (id_out) *id_out = 0;
     if (out) *out = NULL;
     if (err) *err = NULL;
     if (now <= 0)
         return sched_err(err, "ERROR: invalid current time.");
-    char *title = NULL, *message = NULL;
+    char *title = NULL, *message = NULL, *speaker = NULL;
     if (prep_job_text(title_in, message_in, &title, &message, err) != 0)
         return -1;
-    if (!event_in || !*event_in) {
+    if (prep_speaker(speaker_in, &speaker, err) != 0) {
         free(title); free(message);
+        return -1;
+    }
+    if (!event_in || !*event_in) {
+        free(title); free(message); free(speaker);
         return sched_err(err, "ERROR: schedule_add needs a non-empty "
                              "\"event\" source.");
     }
     if (has_control(event_in)) {
-        free(title); free(message);
+        free(title); free(message); free(speaker);
         return sched_err(err, "ERROR: event source contains control "
                              "characters.");
     }
     if (strlen(event_in) > SCHED_MAX_EVENT) {
-        free(title); free(message);
+        free(title); free(message); free(speaker);
         return sched_err(err, "ERROR: event source is too long (limit %d "
                              "bytes).", SCHED_MAX_EVENT);
     }
     SchedEventKind kind = SCHED_EV_NONE;
     const char *why = NULL;
     if (event_parse(event_in, &kind, NULL, &why) != 0) {
-        free(title); free(message);
+        free(title); free(message); free(speaker);
         return sched_err(err, "ERROR: invalid event source \"%s\": %s.",
                          event_in, why ? why : "unsupported");
     }
     char sig[SCHED_EVENT_SIG_MAX], reason[256];
     if (event_probe(event_in, sig, reason, sizeof reason) != 0) {
-        free(title); free(message);
+        free(title); free(message); free(speaker);
         return sched_err(err, "ERROR: cannot watch event %s: %s", event_in,
                          reason);
     }
     char *event = strdup(event_in);
     char *esig = strdup(sig);
     if (!event || !esig) {
-        free(title); free(message); free(event); free(esig);
+        free(title); free(message); free(speaker); free(event); free(esig);
         return sched_err(err, "ERROR: out of memory.");
     }
     return store_new_job(title, message, NULL, NULL, NULL, NULL, NULL, event,
-                         esig, 0, 0, now, id_out, json, out, err);
+                         esig, speaker, 0, 0, now, id_out, json, out, err);
+}
+
+int agent_schedule_add_event(const char *title_in, const char *message_in,
+                             const char *event_in, long long now,
+                             long long *id_out, int json, char **out,
+                             char **err) {
+    return agent_schedule_add_event_speaker(title_in, message_in, event_in,
+                                            NULL, now, id_out, json, out, err);
 }
 
 int agent_schedule_cancel(long long id, int json, char **out, char **err) {
@@ -2364,28 +2514,30 @@ int agent_schedule_list(long long now, int limit, int history, int json,
         }
         for (int i = 0; i < shown; i++) {
             SchedJob *j = sorted[i];
-            char tb[40], db[48], eb[48];
+            char tb[40], db[48], eb[48], spk[96] = "";
             fmt_time(j->due, tb, sizeof tb);
             if (j->due > now) fmt_delta(j->due - now, db, sizeof db);
             else snprintf(db, sizeof db, "due now");
+            if (j->speaker && *j->speaker)
+                snprintf(spk, sizeof spk, " (for %s)", j->speaker);
             int bad;
             if (job_is_watch(j)) {
-                bad = kl_buf_addf(&b, "#%lld watch %s [%s]\n", j->id,
-                                  j->watch, j->title) != 0;
+                bad = kl_buf_addf(&b, "#%lld watch %s [%s]%s\n", j->id,
+                                  j->watch, j->title, spk) != 0;
             } else if (job_is_web(j)) {
-                bad = kl_buf_addf(&b, "#%lld web %s [%s]\n", j->id,
-                                  j->web, j->title) != 0;
+                bad = kl_buf_addf(&b, "#%lld web %s [%s]%s\n", j->id,
+                                  j->web, j->title, spk) != 0;
             } else if (job_is_event(j)) {
-                bad = kl_buf_addf(&b, "#%lld event %s [%s]\n", j->id,
-                                  j->event, j->title) != 0;
+                bad = kl_buf_addf(&b, "#%lld event %s [%s]%s\n", j->id,
+                                  j->event, j->title, spk) != 0;
             } else if (j->cron && *j->cron) {
-                bad = kl_buf_addf(&b, "#%lld %s (%s, cron \"%s\") [%s]\n",
-                                  j->id, tb, db, j->cron, j->title) != 0;
+                bad = kl_buf_addf(&b, "#%lld %s (%s, cron \"%s\") [%s]%s\n",
+                                  j->id, tb, db, j->cron, j->title, spk) != 0;
             } else {
                 if (j->every > 0) fmt_delta(j->every, eb, sizeof eb);
-                bad = kl_buf_addf(&b, "#%lld %s (%s%s%s) [%s]\n", j->id, tb,
+                bad = kl_buf_addf(&b, "#%lld %s (%s%s%s) [%s]%s\n", j->id, tb,
                                   db, j->every > 0 ? ", every " : "",
-                                  j->every > 0 ? eb : "", j->title) != 0;
+                                  j->every > 0 ? eb : "", j->title, spk) != 0;
             }
             if (bad || buf_indented(&b, j->message, "  ") != 0)
                 goto oom;
@@ -2464,6 +2616,48 @@ done:
     return rc;
 }
 
+// True when the addressee is present in a fresh presence snapshot, or when
+// the reminder is untargeted.
+static int sched_speaker_ready(const char *speaker, long long now) {
+    if (!speaker || !*speaker) return 1;
+    PresenceSnapshot ps;
+    if (presence_read(&ps, NULL, 0) != 0) return 0;
+    return presence_speaker_present(&ps, now * 1000LL, speaker);
+}
+
+// Record a deferred/missed targeted reminder in the bounded history.
+static int push_gate_history(HistList *hist, const SchedJob *j, long long now,
+                             int is_trigger, long long next, long long missed,
+                             const char *notify, const char *error) {
+    HistEvent he;
+    memset(&he, 0, sizeof he);
+    he.at = now;
+    he.id = j->id;
+    he.title = strdup(j->title);
+    he.message = strdup(j->message);
+    he.due = is_trigger ? now : j->due;
+    he.next = next;
+    he.missed = missed;
+    he.watch = job_is_watch(j) ? strdup(j->watch) : NULL;
+    he.web = job_is_web(j) ? strdup(j->web) : NULL;
+    he.event = job_is_event(j) ? strdup(j->event) : NULL;
+    he.speaker = (j->speaker && *j->speaker) ? strdup(j->speaker) : NULL;
+    snprintf(he.notify, sizeof he.notify, "%s", notify);
+    he.error = strdup(error ? error : "");
+    if (!he.title || !he.message || !he.error ||
+        (job_is_watch(j) && !he.watch) || (job_is_web(j) && !he.web) ||
+        (job_is_event(j) && !he.event) ||
+        (j->speaker && *j->speaker && !he.speaker)) {
+        hist_free_one(&he);
+        return -1;
+    }
+    if (hist_push_capped(hist, &he) != 0) {
+        hist_free_one(&he);
+        return -1;
+    }
+    return 0;
+}
+
 int agent_schedule_run(long long now, AgentScheduleRunStats *stats, int json,
                        char **out, char **err) {
     return agent_schedule_run_ex(now, stats, json, NULL, NULL, out, err);
@@ -2499,6 +2693,7 @@ int agent_schedule_run_ex(long long now, AgentScheduleRunStats *stats, int json,
     }
     AgentScheduleRunStats st;
     memset(&st, 0, sizeof st);
+    int jobs_dirty = 0;
     int ndue = 0;
     if (list.n > 0) {
         due = malloc(sizeof *due * (size_t)list.n);
@@ -2510,7 +2705,9 @@ int agent_schedule_run_ex(long long now, AgentScheduleRunStats *stats, int json,
         for (int i = 0; i < list.n; i++) {
             SchedJob *j = &list.v[i];
             int isdue;
-            if (job_is_web(j)) {
+            if (j->defer_until > 0) {
+                isdue = 1;   // already held; do not refetch web/event
+            } else if (job_is_web(j)) {
                 isdue = web_refresh_due(j);
                 if (isdue < 0) {
                     sched_err(err, "ERROR: out of memory.");
@@ -2583,15 +2780,94 @@ int agent_schedule_run_ex(long long now, AgentScheduleRunStats *stats, int json,
                     next = now > LLONG_MAX - j->every
                                ? LLONG_MAX : now + j->every;
             }
+            int has_speaker = j->speaker && *j->speaker;
+            int was_deferred = j->defer_until > 0;
+            int while_away = 0;
+            if (has_speaker && !sched_speaker_ready(j->speaker, now)) {
+                if (j->defer_until == 0) {
+                    long long ttl = now > LLONG_MAX - SCHED_DEFER_TTL
+                                        ? LLONG_MAX
+                                        : now + SCHED_DEFER_TTL;
+                    j->defer_until = ttl;
+                    char why[SCHED_MAX_ERROR];
+                    snprintf(why, sizeof why,
+                             "speaker %s is not present; deferred",
+                             j->speaker);
+                    if (push_gate_history(&hist, j, now, is_trigger, next,
+                                          missed, "deferred", why) != 0 ||
+                        kl_buf_addf(&outb, "reminder #%lld \"%s\": deferred "
+                                           "(speaker %s is not present)\n",
+                                    j->id, j->title, j->speaker) != 0) {
+                        sched_err(err, "ERROR: out of memory.");
+                        goto run_fail;
+                    }
+                    st.deferred++;
+                    jobs_dirty = 1;
+                    continue;
+                }
+                if (now <= j->defer_until) {
+                    // Still waiting for the addressee; stay quiet.
+                    continue;
+                }
+                char why[SCHED_MAX_ERROR];
+                snprintf(why, sizeof why,
+                         "speaker %s did not appear before the deferral "
+                         "window expired", j->speaker);
+                if (push_gate_history(&hist, j, now, is_trigger, next, missed,
+                                      "missed", why) != 0 ||
+                    kl_buf_addf(&outb, "reminder #%lld \"%s\": missed "
+                                       "(speaker %s did not appear)\n",
+                                j->id, j->title, j->speaker) != 0) {
+                    sched_err(err, "ERROR: out of memory.");
+                    goto run_fail;
+                }
+                st.expired++;
+                j->defer_until = 0;
+                if (is_trigger) {
+                    j->updated = now;
+                } else if (is_cron) {
+                    if (next <= 0) {
+                        j->drop = 1;
+                    } else {
+                        j->due = next;
+                        j->updated = now;
+                    }
+                } else if (j->every > 0) {
+                    j->due = next;
+                    j->updated = now;
+                } else {
+                    j->drop = 1;
+                }
+                jobs_dirty = 1;
+                continue;
+            }
+            if (has_speaker && was_deferred) {
+                while_away = 1;
+                j->defer_until = 0;
+                jobs_dirty = 1;
+            }
+
             char nerr[SCHED_MAX_ERROR];
             int nr = sched_notify(j->title, j->message, nerr, sizeof nerr);
             if (nr == 0) nerr[0] = 0;
             char aerr[SCHED_MAX_ERROR];
             int ar = 0;
             if (announce) {
+                char *away_msg = NULL;
+                const char *ann_msg = j->message;
+                if (while_away) {
+                    away_msg = kl_asprintf("While you were away: %s",
+                                           j->message);
+                    if (!away_msg) {
+                        sched_err(err, "ERROR: out of memory.");
+                        goto run_fail;
+                    }
+                    ann_msg = away_msg;
+                }
                 aerr[0] = 0;
-                ar = announce(j->title, j->message, aerr, sizeof aerr,
+                ar = announce(j->title, ann_msg, aerr, sizeof aerr,
                               announce_ctx);
+                free(away_msg);
                 if (ar == 0) {
                     aerr[0] = 0;
                 } else if (!aerr[0]) {
@@ -2612,12 +2888,15 @@ int agent_schedule_run_ex(long long now, AgentScheduleRunStats *stats, int json,
             he.watch = is_watch ? strdup(j->watch) : NULL;
             he.web = is_web ? strdup(j->web) : NULL;
             he.event = is_event ? strdup(j->event) : NULL;
+            he.speaker = has_speaker ? strdup(j->speaker) : NULL;
             snprintf(he.notify, sizeof he.notify, "%s",
                      nr == 0 ? "sent" : nr == 1 ? "unavailable" : "failed");
-            he.error = strdup(nerr);
+            const char *hist_err = nerr[0]
+                ? nerr : (while_away ? "delivered after deferral" : "");
+            he.error = strdup(hist_err);
             if (!he.title || !he.message || !he.error ||
                 (is_watch && !he.watch) || (is_web && !he.web) ||
-                (is_event && !he.event)) {
+                (is_event && !he.event) || (has_speaker && !he.speaker)) {
                 hist_free_one(&he);
                 sched_err(err, "ERROR: out of memory.");
                 goto run_fail;
@@ -2672,6 +2951,7 @@ int agent_schedule_run_ex(long long now, AgentScheduleRunStats *stats, int json,
                 goto run_fail;
             }
             (void)tb;
+            jobs_dirty = 1;
             st.fired++;
             st.missed += missed;
             if (nr == 0) st.notified++;
@@ -2703,7 +2983,7 @@ int agent_schedule_run_ex(long long now, AgentScheduleRunStats *stats, int json,
             }
     }
     st.next_due = jobs_next_due(&list);
-    if (st.fired > 0) {
+    if (jobs_dirty) {
         if (write_history(&hist, dir, err) != 0) goto run_fail;
         int keep = 0;
         for (int i = 0; i < list.n; i++) {
@@ -2723,9 +3003,11 @@ int agent_schedule_run_ex(long long now, AgentScheduleRunStats *stats, int json,
                              "\"fired\":%d,\"notified\":%d,"
                              "\"notify_failed\":%d,\"missed\":%lld,"
                              "\"next_due\":%lld,\"spoken\":%d,"
-                             "\"speak_failed\":%d}\n",
+                             "\"speak_failed\":%d,\"deferred\":%d,"
+                             "\"expired\":%d}\n",
                         st.fired, st.notified, st.notify_failed, st.missed,
-                        st.next_due, st.spoken, st.speak_failed) != 0) {
+                        st.next_due, st.spoken, st.speak_failed,
+                        st.deferred, st.expired) != 0) {
             kl_buf_free(&jb);
             sched_err(err, "ERROR: out of memory.");
             goto run_fail;
@@ -2783,12 +3065,13 @@ void agent_schedule_snapshot_free(AgentScheduleSnapshot *s) {
         AgentScheduleJobInfo *j = &s->jobs[i];
         free(j->title); free(j->message);
         free(j->cron); free(j->watch); free(j->web);
-        free(j->event); free(j->event_sig);
+        free(j->event); free(j->event_sig); free(j->speaker);
     }
     for (int i = 0; i < s->nhistory; i++) {
         AgentScheduleHistInfo *h = &s->history[i];
         free(h->title); free(h->message);
-        free(h->watch); free(h->web); free(h->event); free(h->error);
+        free(h->watch); free(h->web); free(h->event); free(h->speaker);
+        free(h->error);
     }
     free(s->jobs);
     free(s->history);
@@ -2832,6 +3115,7 @@ int agent_schedule_snapshot(long long now, int history_limit,
         dst->id = src->id;
         dst->due = src->due;
         dst->every = src->every;
+        dst->defer_until = src->defer_until;
         dst->created = src->created;
         dst->updated = src->updated;
         dst->last_fired = src->last_fired;
@@ -2843,10 +3127,12 @@ int agent_schedule_snapshot(long long now, int history_limit,
         dst->web = sched_view_dup(src->web);
         dst->event = sched_view_dup(src->event);
         dst->event_sig = sched_view_dup(src->event_sig);
+        dst->speaker = sched_view_dup(src->speaker);
         if ((src->title && !dst->title) || (src->message && !dst->message) ||
             (src->cron && !dst->cron) || (src->watch && !dst->watch) ||
             (src->web && !dst->web) || (src->event && !dst->event) ||
-            (src->event_sig && !dst->event_sig))
+            (src->event_sig && !dst->event_sig) ||
+            (src->speaker && !dst->speaker))
             goto oom_cleanup;
     }
     int hstart = 0;
@@ -2872,10 +3158,12 @@ int agent_schedule_snapshot(long long now, int history_limit,
         dst->watch = sched_view_dup(src->watch);
         dst->web = sched_view_dup(src->web);
         dst->event = sched_view_dup(src->event);
+        dst->speaker = sched_view_dup(src->speaker);
         dst->error = sched_view_dup(src->error);
         if ((src->title && !dst->title) || (src->message && !dst->message) ||
             (src->watch && !dst->watch) || (src->web && !dst->web) ||
-            (src->event && !dst->event) || (src->error && !dst->error))
+            (src->event && !dst->event) || (src->speaker && !dst->speaker) ||
+            (src->error && !dst->error))
             goto oom_cleanup;
     }
     jobs_free(&jobs);

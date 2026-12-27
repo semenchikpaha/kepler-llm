@@ -230,8 +230,8 @@ static const ChatTool g_agent[] = {
       "Read full journal records by session and record or offset/limit.",
       "{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\"},\"record\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}}}" },
     { "schedule_add",
-      "Schedule reminder: one trigger in/at/cron/watch/web/event, repeat every; in/at with every; needs approval.",
-      "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"in\":{\"type\":\"integer\"},\"at\":{\"type\":\"integer\"},\"every\":{\"type\":\"integer\"},\"cron\":{\"type\":\"string\"},\"watch\":{\"type\":\"string\"},\"web\":{\"type\":\"string\"},\"event\":{\"type\":\"string\"}},\"required\":[\"message\"]}" },
+      "Schedule reminder: one trigger in/at/cron/watch/web/event, repeat every; in/at with every; optional speaker targets it at that enrolled person (default active speaker; use \"all\" for everyone); needs approval.",
+      "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"in\":{\"type\":\"integer\"},\"at\":{\"type\":\"integer\"},\"every\":{\"type\":\"integer\"},\"cron\":{\"type\":\"string\"},\"watch\":{\"type\":\"string\"},\"web\":{\"type\":\"string\"},\"event\":{\"type\":\"string\"},\"speaker\":{\"type\":\"string\"}},\"required\":[\"message\"]}" },
     { "schedule_list",
       "List scheduled reminders; history=true includes fired.",
       "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"},\"history\":{\"type\":\"boolean\"}}}" },
@@ -2647,6 +2647,21 @@ static int tool_schedule_add(const char *args, char **out) {
     char *watch = tool_arg_trimmed_dup(args, "watch");
     char *web = tool_arg_trimmed_dup(args, "web");
     char *event = tool_arg_trimmed_dup(args, "event");
+    char *speaker_arg = tool_arg_trimmed_dup(args, "speaker");
+    char speaker_buf[VP_NAME_MAX];
+    const char *speaker = NULL;
+    if (speaker_arg) {
+        if (*speaker_arg && strcasecmp(speaker_arg, "all") &&
+            strcasecmp(speaker_arg, "everyone") &&
+            strcasecmp(speaker_arg, "general") && strcmp(speaker_arg, "*"))
+            speaker = speaker_arg;
+    } else {
+        const char *active = agent_tools_active_speaker();
+        if (active && *active) {
+            snprintf(speaker_buf, sizeof speaker_buf, "%s", active);
+            speaker = speaker_buf;
+        }
+    }
     char *err = NULL;
     int rc = -1;
     if (!message || !*message) {
@@ -2675,8 +2690,8 @@ static int tool_schedule_add(const char *args, char **out) {
             goto done;
         }
         long long now = (long long)time(NULL);
-        rc = agent_schedule_add_event(title, message, event, now, NULL, 0,
-                                      out, &err);
+        rc = agent_schedule_add_event_speaker(title, message, event, speaker,
+                                              now, NULL, 0, out, &err);
         goto finish;
     }
     if (watch) {
@@ -2691,8 +2706,8 @@ static int tool_schedule_add(const char *args, char **out) {
             goto done;
         }
         long long now = (long long)time(NULL);
-        rc = agent_schedule_add_watch(title, message, watch, now, NULL, 0,
-                                      out, &err);
+        rc = agent_schedule_add_watch_speaker(title, message, watch, speaker,
+                                              now, NULL, 0, out, &err);
         goto finish;
     }
     if (web) {
@@ -2702,8 +2717,8 @@ static int tool_schedule_add(const char *args, char **out) {
             goto done;
         }
         long long now = (long long)time(NULL);
-        rc = agent_schedule_add_web(title, message, web, now, NULL, 0, out,
-                                    &err);
+        rc = agent_schedule_add_web_speaker(title, message, web, speaker, now,
+                                            NULL, 0, out, &err);
         goto finish;
     }
     if (cron && *cron) {
@@ -2713,8 +2728,8 @@ static int tool_schedule_add(const char *args, char **out) {
             goto done;
         }
         long long now = (long long)time(NULL);
-        rc = agent_schedule_add_cron(title, message, cron, now, NULL, 0, out,
-                                     &err);
+        rc = agent_schedule_add_cron_speaker(title, message, cron, speaker,
+                                             now, NULL, 0, out, &err);
         goto finish;
     }
     if (cron) {
@@ -2752,8 +2767,8 @@ static int tool_schedule_add(const char *args, char **out) {
         }
         due = now + in;
     }
-    rc = agent_schedule_add(title, message, due, every, now, NULL, 0, out,
-                            &err);
+    rc = agent_schedule_add_speaker(title, message, speaker, due, every, now,
+                                    NULL, 0, out, &err);
 finish:
     if (rc != 0) {
         if (err) *out = err;
@@ -2770,6 +2785,7 @@ done:
     free(watch);
     free(web);
     free(event);
+    free(speaker_arg);
     return rc;
 }
 

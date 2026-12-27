@@ -109,7 +109,7 @@ static int parse_duration(const char *s, int allow_zero, long long *out) {
 
 static int cmd_add(int argc, char **argv, int json) {
     const char *title = NULL, *message = NULL, *cron = NULL, *watch = NULL,
-               *web = NULL, *event = NULL;
+               *web = NULL, *event = NULL, *speaker = NULL;
     long long in = 0, at = 0, every = 0;
     int have_in = 0, have_at = 0, have_every = 0, have_cron = 0,
         have_watch = 0, have_web = 0, have_event = 0, endopts = 0;
@@ -129,6 +129,11 @@ static int cmd_add(int argc, char **argv, int json) {
                          !strcmp(a, "--body"))) {
             if (++i >= argc) { cli_err("add: --message needs a value"); goto done; }
             message = argv[i];
+            continue;
+        }
+        if (!endopts && (!strcmp(a, "--speaker") || !strcmp(a, "--to"))) {
+            if (++i >= argc) { cli_err("add: --speaker needs a value"); goto done; }
+            speaker = argv[i];
             continue;
         }
         if (!endopts && !strcmp(a, "--cron")) {
@@ -262,19 +267,19 @@ static int cmd_add(int argc, char **argv, int json) {
     char *out = NULL, *err = NULL;
     long long id = 0;
     int arc = have_event
-        ? agent_schedule_add_event(title, msg, event, now, &id, json, &out,
-                                   &err)
+        ? agent_schedule_add_event_speaker(title, msg, event, speaker, now,
+                                           &id, json, &out, &err)
         : have_watch
-          ? agent_schedule_add_watch(title, msg, watch, now, &id, json, &out,
-                                     &err)
+          ? agent_schedule_add_watch_speaker(title, msg, watch, speaker, now,
+                                             &id, json, &out, &err)
           : have_web
-            ? agent_schedule_add_web(title, msg, web, now, &id, json, &out,
-                                     &err)
+            ? agent_schedule_add_web_speaker(title, msg, web, speaker, now,
+                                             &id, json, &out, &err)
             : have_cron
-              ? agent_schedule_add_cron(title, msg, cron, now, &id, json, &out,
-                                        &err)
-              : agent_schedule_add(title, msg, due, every, now, &id, json, &out,
-                                   &err);
+              ? agent_schedule_add_cron_speaker(title, msg, cron, speaker,
+                                                now, &id, json, &out, &err)
+              : agent_schedule_add_speaker(title, msg, speaker, due, every,
+                                           now, &id, json, &out, &err);
     if (arc != 0) {
         api_err(err);
         free(err);
@@ -382,7 +387,7 @@ static int cmd_run(int argc, char **argv, int json) {
         return 1;
     }
     free(err);
-    if (!json && st.fired == 0) {
+    if (!json && st.fired == 0 && st.deferred == 0 && st.expired == 0) {
         fputs("(no reminders due)\n", stdout);
     } else {
         print_message(out);
@@ -687,7 +692,7 @@ static void usage(FILE *f) {
         "  add MESSAGE|--message TEXT\n"
         "      (--in DURATION | --at UNIX_TIME | --cron EXPR | --watch PATH |\n"
         "       --web URL | --event SPEC)\n"
-        "      [--title TITLE] [--every DURATION] [--json]\n"
+        "      [--title TITLE] [--every DURATION] [--speaker NAME] [--json]\n"
         "  cancel ID [--json]\n"
         "  run [--speak] [--json]             fire due reminders once\n"
         "  log [--limit N] [--json]           fired-reminder history\n"
@@ -715,6 +720,10 @@ static void usage(FILE *f) {
         "~/.local/share/kepler/schedule/, override KEPLER_SCHEDULE_DIR).\n"
         "`run` and `daemon` deliver due reminders with notify-send and log\n"
         "them to history; missed repeats collapse into one firing.\n"
+        "--speaker NAME targets a reminder at an enrolled voice/face profile;\n"
+        "it is only delivered while that person is present in the fresh\n"
+        "presence snapshot (voice or camera), is deferred for up to 30 minutes\n"
+        "while they are away and recorded as missed if the window expires.\n"
         "--speak (or KEPLER_SCHEDULE_SPEAK=1) also announces fired reminders\n"
         "through the native TTS voice and audio backend; in daemon mode\n"
         "speech runs on a background queue so reminders and watchdog\n"
@@ -1020,7 +1029,8 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
         }
         free(err);
         err = NULL;
-        if (st.fired > 0 && out) print_stdout_locked(out);
+        if ((st.fired > 0 || st.deferred > 0 || st.expired > 0) && out)
+            print_stdout_locked(out);
         free(out);
         int qrc = 0;
         kl_mutex_lock(g_queue_mu);

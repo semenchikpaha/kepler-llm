@@ -24,6 +24,8 @@
 
 // A camera update older than this is stale for fusion/reminder decisions.
 #define PRESENCE_FRESH_MS 15000
+// A recent voice identity stays usable for speaker-targeted reminders.
+#define PRESENCE_VOICE_FRESH_MS 120000
 
 typedef struct {
     int active;                    // camera worker is currently running
@@ -94,6 +96,13 @@ int presence_events_clear(void);
 // 1 when the snapshot is an active, recent camera update.
 int presence_is_fresh(const PresenceSnapshot *s, long long now_ms,
                       int fresh_ms);
+
+// 1 when `name` matches a recent identified voice turn or a known face in a
+// fresh camera snapshot (case-insensitive). Used only to decide whether a
+// speaker-targeted reminder may be delivered now; a face match remains a
+// presence hint and never authorizes owner-only actions.
+int presence_speaker_present(const PresenceSnapshot *s, long long now_ms,
+                             const char *name);
 
 // Format a concise per-turn note for a fresh camera snapshot, fusing visible
 // faces with the current turn's voice identity. `voice_name` is non-empty when

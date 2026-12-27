@@ -381,6 +381,36 @@ int presence_is_fresh(const PresenceSnapshot *s, long long now_ms,
     return now_ms - ts <= fresh_ms;
 }
 
+static int presence_name_eq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+int presence_speaker_present(const PresenceSnapshot *s, long long now_ms,
+                             const char *name) {
+    if (!s || !name || !*name) return 0;
+    if (now_ms <= 0) now_ms = kl_real_ms();
+    if (s->voice.identified && s->voice.name[0] &&
+        presence_name_eq(s->voice.name, name)) {
+        long long ts = s->voice.updated_ms;
+        if (ts > 0 && ts <= now_ms + 2000 &&
+            now_ms - ts <= PRESENCE_VOICE_FRESH_MS)
+            return 1;
+    }
+    if (presence_is_fresh(s, now_ms, PRESENCE_FRESH_MS)) {
+        for (int i = 0; i < s->nfaces; i++)
+            if (s->faces[i].known && s->faces[i].name[0] &&
+                presence_name_eq(s->faces[i].name, name))
+                return 1;
+    }
+    return 0;
+}
+
 // ---- per-turn note formatting (voice + face fusion) ------------------------
 
 static void note_clean(const char *in, char *out, size_t cap) {

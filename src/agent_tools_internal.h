@@ -186,6 +186,8 @@ int agent_memory_import(const char *json, size_t len, int replace,
 #define AGENT_SCHEDULE_MAX_WATCH 4096
 #define AGENT_SCHEDULE_MAX_WEB 2048
 #define AGENT_SCHEDULE_MAX_EVENT 64
+#define AGENT_SCHEDULE_MAX_SPEAKER 64
+#define AGENT_SCHEDULE_DEFER_TTL 1800LL
 
 typedef struct {
     int fired;          // reminders delivered (or logged) this run
@@ -193,6 +195,8 @@ typedef struct {
     int notify_failed;  // notify-send missing or failed; reminder still logged
     int spoken;         // optional announce callback accepted/played
     int speak_failed;   // optional announce callback unavailable or failed
+    int deferred;       // speaker-targeted reminders held for an absent addressee
+    int expired;        // deferred reminders dropped after the TTL elapsed
     long long missed;   // missed repeat occurrences collapsed into one firing
     long long next_due; // earliest remaining due time after the run (0 = none)
 } AgentScheduleRunStats;
@@ -223,6 +227,32 @@ int agent_schedule_add_event(const char *title, const char *message,
                              const char *event, long long now,
                              long long *id_out, int json, char **out,
                              char **err);
+
+// Speaker-targeted variants: when `speaker` is non-empty the reminder is only
+// announced while that identity is present in the fresh presence snapshot;
+// otherwise delivery is deferred (one-shot) or skipped until the addressee
+// appears. Empty/NULL speaker behaves exactly like the untargeted calls above.
+int agent_schedule_add_speaker(const char *title, const char *message,
+                               const char *speaker, long long due,
+                               long long every, long long now,
+                               long long *id_out, int json, char **out,
+                               char **err);
+int agent_schedule_add_cron_speaker(const char *title, const char *message,
+                                    const char *cron, const char *speaker,
+                                    long long now, long long *id_out, int json,
+                                    char **out, char **err);
+int agent_schedule_add_watch_speaker(const char *title, const char *message,
+                                     const char *watch, const char *speaker,
+                                     long long now, long long *id_out, int json,
+                                     char **out, char **err);
+int agent_schedule_add_web_speaker(const char *title, const char *message,
+                                   const char *url, const char *speaker,
+                                   long long now, long long *id_out, int json,
+                                   char **out, char **err);
+int agent_schedule_add_event_speaker(const char *title, const char *message,
+                                     const char *event, const char *speaker,
+                                     long long now, long long *id_out,
+                                     int json, char **out, char **err);
 int agent_schedule_list(long long now, int limit, int history, int json,
                         char **out, char **err);
 int agent_schedule_cancel(long long id, int json, char **out, char **err);
@@ -250,6 +280,8 @@ typedef struct {
     char *web;
     char *event;
     char *event_sig;
+    char *speaker;
+    long long defer_until;
     long long created;
     long long updated;
     long long last_fired;
@@ -267,6 +299,7 @@ typedef struct {
     char *watch;
     char *web;
     char *event;
+    char *speaker;
     char notify[16];
     char *error;
 } AgentScheduleHistInfo;

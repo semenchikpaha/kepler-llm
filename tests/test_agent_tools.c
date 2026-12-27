@@ -5426,6 +5426,89 @@ int main(void) {
               "schedule: cancel policy resource is id:N");
         free(sr);
 
+        {   // speaker-targeted reminders through the tool
+            char *spres = NULL;
+            agent_tools_set_active_speaker("Anna", "owner");
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"take pills\",\"title\":\"Pills\","
+                  "\"in\":60}", &spres) == 0 &&
+                  has(spres, "scheduled reminder #1 \"Pills\"") &&
+                  has(spres, "(for Anna)"),
+                  "schedule speaker: add defaults to the active voice speaker");
+            free(spres); spres = NULL;
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"walk dog\",\"title\":\"Walk\","
+                  "\"in\":60,\"speaker\":\"Boris\"}", &spres) == 0 &&
+                  has(spres, "(for Boris)") && !has(spres, "(for Anna)"),
+                  "schedule speaker: explicit speaker overrides active speaker");
+            free(spres); spres = NULL;
+            char *spfile = read_file_all(schedfile, NULL);
+            int spcount = 0;
+            for (const char *q = spfile; q;) {
+                q = strstr(q, "\"speaker\":");
+                if (!q) break;
+                spcount++;
+                q += 10;
+            }
+            check(spfile && spcount == 2,
+                  "schedule speaker: store records both targeted mentions");
+            free(spfile);
+
+            const char *general[] = { "all", "everyone", "general", "*", "" };
+            int general_ok = 1;
+            for (size_t gi = 0; gi < sizeof general / sizeof *general; gi++) {
+                snprintf(sargs, sizeof sargs,
+                         "{\"message\":\"shared\",\"title\":\"Shared%zu\","
+                         "\"in\":60,\"speaker\":\"%s\"}",
+                         gi, general[gi]);
+                if (agent_tool_run("schedule_add", sargs, &spres) != 0 ||
+                    !spres || has(spres, "(for")) {
+                    general_ok = 0;
+                }
+                free(spres); spres = NULL;
+            }
+            check(general_ok,
+                  "schedule speaker: all/everyone/general/*/empty mean general");
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"tea\",\"title\":\"Tea\",\"in\":60,"
+                  "\"speaker\":\"  Dina  \"}", &spres) == 0 &&
+                  has(spres, "(for Dina)"),
+                  "schedule speaker: explicit speaker is trimmed");
+            free(spres); spres = NULL;
+            check(agent_tool_run("schedule_add",
+                  "{\"message\":\"x\",\"in\":60,\"speaker\":\"Bad\\nName\"}",
+                  &spres) == -1 && has(spres, "reminder speaker is empty"),
+                  "schedule speaker: control characters are rejected");
+            free(spres); spres = NULL;
+            char longspk[80];
+            memset(longspk, 'a', 65);
+            longspk[65] = 0;
+            snprintf(sargs, sizeof sargs,
+                     "{\"message\":\"x\",\"in\":60,\"speaker\":\"%s\"}",
+                     longspk);
+            check(agent_tool_run("schedule_add", sargs, &spres) == -1 &&
+                  has(spres, "limit 64 bytes"),
+                  "schedule speaker: names over 64 bytes are rejected");
+            free(spres); spres = NULL;
+            check(agent_schedule_list((long long)time(NULL), 0, 0, 0,
+                  &spres, NULL) == 0 && has(spres, "(for Anna)") &&
+                  has(spres, "(for Boris)") && has(spres, "(for Dina)"),
+                  "schedule speaker: list shows targeted speakers");
+            free(spres); spres = NULL;
+            spfile = read_file_all(schedfile, NULL);
+            spcount = 0;
+            for (const char *q = spfile; q;) {
+                q = strstr(q, "\"speaker\":");
+                if (!q) break;
+                spcount++;
+                q += 10;
+            }
+            check(spfile && spcount == 3,
+                  "schedule speaker: general reminders persist no speaker");
+            free(spfile);
+            agent_tools_set_active_speaker(NULL, NULL);
+        }
+
         if (saved_sch_copy) kl_env_set("KEPLER_SCHEDULE_DIR", saved_sch_copy);
         else kl_env_set("KEPLER_SCHEDULE_DIR", NULL);
         free(saved_sch_copy);

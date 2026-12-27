@@ -382,8 +382,13 @@ static int hf_schedule_run(Chat *c, const char *request, char **reply) {
             char *title = hf_title_from_message(cmd.message);
             long long id = 0;
             char *out = NULL, *err = NULL;
-            int rc = agent_schedule_add(title, cmd.message, cmd.due, cmd.every,
-                                        now, &id, 0, &out, &err);
+            const char *speaker = (c && c->speaker_voice &&
+                                   c->speaker_identified &&
+                                   c->speaker_name[0])
+                                      ? c->speaker_name : NULL;
+            int rc = agent_schedule_add_speaker(title, cmd.message, speaker,
+                                                cmd.due, cmd.every, now, &id,
+                                                0, &out, &err);
             free(out);
             if (rc != 0) {
                 const char *e = hf_api_err(err);

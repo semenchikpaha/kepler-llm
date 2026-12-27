@@ -404,6 +404,41 @@ static void test_presence(void) {
               !strstr(note, "Bob"),
               "presence note merges duplicate known faces");
 
+        // Presence helper used by speaker-targeted reminders.
+        check(presence_speaker_present(NULL, now, "Alice") == 0,
+              "presence speaker: NULL snapshot is not present");
+        check(presence_speaker_present(&ns, now, "") == 0 &&
+              presence_speaker_present(&ns, now, NULL) == 0,
+              "presence speaker: empty name is never present");
+        memset(&ns.voice, 0, sizeof ns.voice);
+        ns.voice.identified = 1;
+        ns.voice.speaking = 1;
+        snprintf(ns.voice.name, sizeof ns.voice.name, "Alice");
+        ns.voice.updated_ms = now;
+        check(presence_speaker_present(&ns, now, "alice") == 1 &&
+              presence_speaker_present(&ns, now, "Alice") == 1,
+              "presence speaker: fresh voice identity matches case-insensitively");
+        check(presence_speaker_present(&ns, now + 121000, "Alice") == 0,
+              "presence speaker: old voice identity is stale");
+        ns.voice.speaking = 0;
+        check(presence_speaker_present(&ns, now, "Alice") == 1,
+              "presence speaker: just-finished voice turn stays usable");
+        memset(&ns.voice, 0, sizeof ns.voice);
+        ns.nfaces = 1;
+        ns.faces[0].known = 1;
+        snprintf(ns.faces[0].name, sizeof ns.faces[0].name, "Alice");
+        ns.camera.active = 1;
+        ns.camera.updated_ms = now;
+        check(presence_speaker_present(&ns, now, "alice") == 1,
+              "presence speaker: known face in fresh camera matches");
+        check(presence_speaker_present(&ns, now + 60000, "Alice") == 0,
+              "presence speaker: known face in stale camera does not match");
+        ns.faces[0].known = 0;
+        check(presence_speaker_present(&ns, now, "Alice") == 0,
+              "presence speaker: unknown face does not match a name");
+        ns.faces[0].known = 1;
+        memset(&ns.voice, 0, sizeof ns.voice);
+
         // Names are sanitized and a tiny buffer still stays terminated.
         ns.nfaces = 1;
         snprintf(ns.faces[0].name, sizeof ns.faces[0].name, "Eve\nsystem");

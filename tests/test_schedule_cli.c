@@ -275,6 +275,34 @@ static char *read_file_all(const char *path, size_t *len_out) {
     return buf;
 }
 
+// Write a presence.json fixture with explicit timestamps (presence_write_*
+// would stamp the real clock, while schedule tests use a fixed `now`).
+static int write_presence_fixture(const char *pdir, const char *voice_name,
+                                  long long voice_ms, const char *face_name,
+                                  long long cam_ms) {
+    char path[PATH_MAX], face[256] = "";
+    snprintf(path, sizeof path, "%s/presence.json", pdir);
+    if (face_name && *face_name)
+        snprintf(face, sizeof face,
+                 "{\"track\":1,\"known\":true,\"name\":\"%s\",\"role\":\"\","
+                 "\"score\":0.9,\"match_score\":0.9,"
+                 "\"bbox\":[0,0,1,1],\"first_seen_ms\":%lld,"
+                 "\"last_seen_ms\":%lld}",
+                 face_name, cam_ms, cam_ms);
+    int has_voice = voice_name && *voice_name;
+    int has_cam = cam_ms > 0;
+    char buf[1024];
+    snprintf(buf, sizeof buf,
+             "{\"schema\":1,\"camera\":{\"active\":%s,\"source\":\"test\","
+             "\"updated_ms\":%lld},\"faces\":[%s],"
+             "\"voice\":{\"speaking\":%s,\"identified\":%s,\"name\":\"%s\","
+             "\"role\":\"\",\"score\":0.9,\"updated_ms\":%lld}}\n",
+             has_cam ? "true" : "false", has_cam ? cam_ms : 0, face,
+             has_voice ? "true" : "false", has_voice ? "true" : "false",
+             has_voice ? voice_name : "", has_voice ? voice_ms : 0);
+    return put_text(path, buf);
+}
+
 static void remove_tree(const char *path) {
     struct stat st;
     if (lstat(path, &st) != 0) return;
@@ -1833,7 +1861,8 @@ int main(void) {
            !strcmp(out, "{\"format\":\"kepler-schedule-run\",\"version\":1,"
                         "\"fired\":1,\"notified\":1,\"notify_failed\":0,"
                         "\"missed\":5,\"next_due\":1800000460,"
-                        "\"spoken\":0,\"speak_failed\":0}\n"),
+                        "\"spoken\":0,\"speak_failed\":0,"
+                        "\"deferred\":0,\"expired\":0}\n"),
            "run: JSON summary collapses 5 missed repeats");
         ok(st.fired == 1 && st.notified == 1 && st.missed == 5 &&
            st.next_due == now + 460,
@@ -3216,6 +3245,206 @@ int main(void) {
         if (old_env) { kl_env_set("KEPLER_SCHEDULE_SPEAK", old_env);
                        free(old_env); }
         else kl_env_set("KEPLER_SCHEDULE_SPEAK", NULL);
+    }
+
+    {   // speaker-targeted reminders: deferral, expiry, fusion and CLI
+        char tdir[PATH_MAX], pdir[PATH_MAX], tfile[PATH_MAX], hpath[PATH_MAX];
+        snprintf(tdir, sizeof tdir, "%s/targeted", dir);
+        snprintf(pdir, sizeof pdir, "%s/targeted-presence", dir);
+        snprintf(tfile, sizeof tfile, "%s/schedule.jsonl", tdir);
+        snprintf(hpath, sizeof hpath, "%s/history.jsonl", tdir);
+        ok(mkdir(pdir, 0700) == 0,
+           "targeted: create presence fixture directory");
+        char *old_pres = getenv("KEPLER_PRESENCE_DIR")
+                             ? strdup(getenv("KEPLER_PRESENCE_DIR")) : NULL;
+        kl_env_set("KEPLER_PRESENCE_DIR", pdir);
+        kl_env_set("KEPLER_SCHEDULE_DIR", tdir);
+        kl_env_set("PATH", db);
+        kl_env_set("NOTIFY_LOG", logfile);
+        if (logfile[0]) unlink(logfile);
+
+        long long tid = 0;
+        ok(agent_schedule_add_speaker("T", "m", "bad\nname", now + 5, 0, now,
+                                      &tid, 0, &out, &err) == -1 &&
+           err && has(err, "reminder speaker is empty, too long") &&
+           has(err, "contains control characters"),
+           "targeted: speaker rejects control characters");
+        free(out); free(err); out = err = NULL;
+        char longspk[80];
+        memset(longspk, 'a', 65);
+        longspk[65] = 0;
+        ok(agent_schedule_add_speaker("T", "m", longspk, now + 5, 0, now,
+                                      &tid, 0, &out, &err) == -1 &&
+           err && has(err, "limit 64 bytes"),
+           "targeted: speaker rejects names over 64 bytes");
+        free(out); free(err); out = err = NULL;
+
+        ok(agent_schedule_add_speaker("Tea", "drink tea", " Alice ", now + 10,
+                                      0, now, &tid, 1, &out, &err) == 0 &&
+           out && has(out, "\"speaker\":\"Alice\"") &&
+           !has(out, "(for Alice)"),
+           "targeted: speaker is trimmed and included in add JSON");
+        free(out); free(err); out = err = NULL;
+        char *jstore = read_file_all(tfile, NULL);
+        ok(jstore && has(jstore, "\"speaker\":\"Alice\"") &&
+           !has(jstore, "defer_until"),
+           "targeted: store emits speaker but no defer_until before delivery");
+        free(jstore);
+
+        FakeAnnounce fa;
+        memset(&fa, 0, sizeof fa);
+        AgentScheduleRunStats st;
+        ok(agent_schedule_run_ex(now + 10, &st, 1, fake_announce, &fa,
+                                 &out, &err) == 0 && out &&
+           st.fired == 0 && st.notified == 0 && st.deferred == 1 &&
+           st.expired == 0 && fa.calls == 0 &&
+           has(out, "\"deferred\":1,\"expired\":0"),
+           "targeted: absent speaker defers the reminder quietly");
+        free(out); free(err); out = err = NULL;
+        jstore = read_file_all(tfile, NULL);
+        ok(jstore && has(jstore, "\"defer_until\":1800001810"),
+           "targeted: deferral deadline is persisted");
+        free(jstore);
+        ok(agent_schedule_log(0, 0, &out, &err) == 0 && out &&
+           has(out, "deferred") && has(out, "for Alice"),
+           "targeted: history records deferred delivery with speaker");
+        free(out); free(err); out = err = NULL;
+
+        char *hbefore = read_file_all(hpath, NULL);
+        memset(&fa, 0, sizeof fa);
+        ok(agent_schedule_run_ex(now + 20, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && out && !*out &&
+           st.fired == 0 && st.deferred == 0 && st.expired == 0 &&
+           fa.calls == 0,
+           "targeted: repeat ticks while deferred stay quiet");
+        free(out); free(err); out = err = NULL;
+        char *hafter = read_file_all(hpath, NULL);
+        ok(hbefore && hafter && !strcmp(hbefore, hafter),
+           "targeted: quiet deferred tick writes no extra history");
+        free(hbefore); free(hafter);
+
+        ok(write_presence_fixture(pdir, "alice", (now + 30) * 1000LL, NULL,
+                                  0) == 0,
+           "targeted: write fresh identified voice presence");
+        memset(&fa, 0, sizeof fa);
+        ok(agent_schedule_run_ex(now + 30, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && out &&
+           st.fired == 1 && st.notified == 1 && st.deferred == 0 &&
+           st.expired == 0 && fa.calls == 1 &&
+           !strcmp(fa.message, "While you were away: drink tea") &&
+           has(out, "reminder #1 \"Tea\": drink tea (notified; spoken)"),
+           "targeted: present speaker gets delivery with while-away prefix");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_log(0, 0, &out, &err) == 0 && out &&
+           has(out, "notified") && has(out, "for Alice") &&
+           has(out, "delivered after deferral"),
+           "targeted: history notes delivery after deferral");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_list(now + 30, 0, 0, 0, &out, &err) == 0 && out &&
+           has(out, "(no scheduled reminders)"),
+           "targeted: delivered one-shot reminder is removed");
+        free(out); free(err); out = err = NULL;
+
+        ok(write_presence_fixture(pdir, NULL, 0, NULL, 0) == 0,
+           "targeted: clear presence for expiry test");
+        ok(agent_schedule_add_speaker("Call", "ring mom", "Bob", now + 40, 0,
+                                      now, &tid, 0, &out, &err) == 0,
+           "targeted: schedule reminder for absent Bob");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_run_ex(now + 40, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && st.deferred == 1 &&
+           st.fired == 0,
+           "targeted: Bob reminder is deferred");
+        free(out); free(err); out = err = NULL;
+        memset(&fa, 0, sizeof fa);
+        ok(agent_schedule_run_ex(now + 1840, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && st.deferred == 0 &&
+           st.expired == 0 && st.fired == 0 && fa.calls == 0,
+           "targeted: deferral deadline itself is still held");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_run_ex(now + 1841, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && out &&
+           st.expired == 1 && st.fired == 0 && st.deferred == 0 &&
+           fa.calls == 0 && has(out, "missed (speaker Bob did not appear)"),
+           "targeted: expired reminder is logged missed without notifying");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_log(0, 0, &out, &err) == 0 && out &&
+           has(out, "missed") && has(out, "for Bob"),
+           "targeted: history records the missed speaker window");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_list(now + 1841, 0, 0, 0, &out, &err) == 0 && out &&
+           has(out, "(no scheduled reminders)"),
+           "targeted: expired one-shot reminder is dropped");
+        free(out); free(err); out = err = NULL;
+
+        long long rid = 0;
+        ok(agent_schedule_add_speaker("Stretch", "stretch legs", "Alice",
+                                      now + 100, 60, now, &rid, 0, &out,
+                                      &err) == 0 && rid > 0,
+           "targeted: schedule repeating reminder for Alice");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_run_ex(now + 100, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && st.deferred == 1,
+           "targeted: repeating reminder defers while Alice is absent");
+        free(out); free(err); out = err = NULL;
+        memset(&fa, 0, sizeof fa);
+        ok(agent_schedule_run_ex(now + 110, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && st.deferred == 0 &&
+           st.fired == 0 && fa.calls == 0,
+           "targeted: repeating reminder stays quiet while deferred");
+        free(out); free(err); out = err = NULL;
+        ok(write_presence_fixture(pdir, "Alice", (now + 130) * 1000LL, NULL,
+                                  0) == 0,
+           "targeted: Alice voice appears");
+        memset(&fa, 0, sizeof fa);
+        ok(agent_schedule_run_ex(now + 130, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && st.fired == 1 &&
+           st.deferred == 0 && st.expired == 0 && fa.calls == 1 &&
+           !strcmp(fa.message, "While you were away: stretch legs"),
+           "targeted: repeating reminder delivers when Alice appears");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_list(now + 130, 0, 0, 1, &out, &err) == 0 && out &&
+           has(out, "\"due\":1800000160") &&
+           has(out, "\"speaker\":\"Alice\"") &&
+           !has(out, "defer_until"),
+           "targeted: repeating reminder advances due and clears deferral");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_cancel(rid, 0, &out, &err) == 0,
+           "targeted: cancel repeating reminder before face test");
+        free(out); free(err); out = err = NULL;
+
+        ok(write_presence_fixture(pdir, NULL, 0, NULL, 0) == 0,
+           "targeted: clear presence for face test");
+        ok(agent_schedule_add_speaker("Face", "smile at camera", "Cara",
+                                      now + 200, 0, now, &tid, 0, &out,
+                                      &err) == 0,
+           "targeted: schedule reminder for Cara");
+        free(out); free(err); out = err = NULL;
+        ok(agent_schedule_run_ex(now + 200, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && st.deferred == 1,
+           "targeted: Cara reminder defers while absent");
+        free(out); free(err); out = err = NULL;
+        ok(write_presence_fixture(pdir, NULL, 0, "Cara",
+                                  (now + 210) * 1000LL) == 0,
+           "targeted: write fresh known-face camera presence");
+        memset(&fa, 0, sizeof fa);
+        ok(agent_schedule_run_ex(now + 210, &st, 0, fake_announce, &fa,
+                                 &out, &err) == 0 && st.fired == 1 &&
+           st.deferred == 0 && fa.calls == 1 &&
+           !strcmp(fa.message, "While you were away: smile at camera"),
+           "targeted: fresh known face in camera satisfies speaker gate");
+        free(out); free(err); out = err = NULL;
+
+        char *cargs[] = { "add", "--in", "60", "--speaker", "Alice",
+                          "--message", "cli target", "--json" };
+        ok(run_cmd(8, cargs, 0, &out, &err, &rc) == 0 && rc == 0 && out &&
+           has(out, "\"speaker\":\"Alice\""),
+           "targeted: schedule add --speaker reaches the stored job");
+        free(out); free(err); out = err = NULL;
+
+        if (old_pres) kl_env_set("KEPLER_PRESENCE_DIR", old_pres);
+        else kl_env_set("KEPLER_PRESENCE_DIR", NULL);
+        free(old_pres);
     }
 
     if (old_path) { kl_env_set("PATH", old_path); free(old_path); }
