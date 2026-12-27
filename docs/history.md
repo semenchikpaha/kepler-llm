@@ -14,7 +14,10 @@
   `KLLM_NO_SOA`; потоковые слои остаются row-major.
 - Windows: исправлены ссылки CLI на vision/face, проверка источника камеры
   до ffmpeg, монотонный дедлайн `kl_cond_wait_until` по QPC, переносимые
-  temp-dir и `setenv`/`_putenv_s` в тестах.
+  temp-dir и `setenv`/`_putenv_s` в тестах; `kl_file_read_all` открывает файл
+  с `FILE_SHARE_DELETE`, а атомарная замена повторяет `MoveFileExW` при
+  конфликте с открытым читателем, чтобы presence-снимки не терялись при
+  параллельном чтении в Wine.
 - Версия поднята до 0.6.2 (`LIB_VERSION`, встроенные `KEPLER_VERSION`,
   MSVC-скрипты), добавлены `docs/release-v0.6.2.md`, обновлены гайды и
   счётчики fast-набора (94 проверки).

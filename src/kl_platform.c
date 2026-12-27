@@ -183,6 +183,22 @@ static BOOL win_move_file(const char *from, const char *to, DWORD flags) {
     return ok;
 }
 
+// A reader that forgot FILE_SHARE_DELETE makes MoveFileExW fail transiently.
+// Retry briefly so atomic replacement survives standard Windows readers too.
+static BOOL win_move_file_retry(const char *from, const char *to, DWORD flags) {
+    for (int attempt = 0; ; attempt++) {
+        if (win_move_file(from, to, flags)) return TRUE;
+        DWORD e = GetLastError();
+        if (attempt >= 19 ||
+            (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION &&
+             e != ERROR_LOCK_VIOLATION)) {
+            SetLastError(e);
+            return FALSE;
+        }
+        Sleep(5);
+    }
+}
+
 static int win_mkdir(const char *path) {
     wchar_t *w = win_utf8_to_wide(path);
     if (!w) return -1;
@@ -2298,7 +2314,7 @@ static int atomic_write_impl(const char *path, KlAtomicWriteFn write,
         return -1;
     }
 #if defined(_WIN32)
-    if (!win_move_file(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!win_move_file_retry(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         if (err && cap) snprintf(err, cap, "replace %s failed: %lu", path,
                                  (unsigned long)GetLastError());
         win_delete_file(tmp);
@@ -2616,24 +2632,64 @@ int kl_file_read_all(const char *path, size_t max, int nofollow,
         return -1;
     }
 #if defined(_WIN32)
-    if (!kl_file_exists(path) && !kl_file_exists_nofollow(path)) return -2;
-    if (nofollow) {
-        DWORD a = win_file_attrs(path);
-        if (a == INVALID_FILE_ATTRIBUTES ||
-            (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
-            if (err && cap) snprintf(err, cap, "%s", "not a regular file");
-            return -1;
-        }
-    }
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        if (err && cap) snprintf(err, cap, "open %s: %s", path, strerror(errno));
+    wchar_t *wpath = win_utf8_to_wide(path);
+    if (!wpath) {
+        if (err && cap) snprintf(err, cap, "open %s: invalid path", path);
         return -1;
     }
-    size_t cap_alloc = max < 4096 ? max : 4096;
+    DWORD flags = FILE_ATTRIBUTE_NORMAL;
+    if (nofollow) flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    // Readers must share delete access: the atomic writers replace files with
+    // MoveFileExW, which fails if another handle opened the target without
+    // FILE_SHARE_DELETE (the CRT fopen default). Concurrent presence reads and
+    // snapshots therefore raced on Windows before this handle carried it.
+    HANDLE h = CreateFileW(wpath, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE |
+                           FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, flags, NULL);
+    DWORD open_err = GetLastError();
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (open_err == ERROR_FILE_NOT_FOUND ||
+            open_err == ERROR_PATH_NOT_FOUND)
+            return -2;
+        if (err && cap)
+            snprintf(err, cap, "open %s: error %lu", path,
+                     (unsigned long)open_err);
+        return -1;
+    }
+    if (GetFileType(h) != FILE_TYPE_DISK) {
+        if (err && cap) snprintf(err, cap, "%s", "not a regular file");
+        CloseHandle(h);
+        return -1;
+    }
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (!GetFileInformationByHandle(h, &fi)) {
+        if (err && cap)
+            snprintf(err, cap, "stat %s: error %lu", path,
+                     (unsigned long)GetLastError());
+        CloseHandle(h);
+        return -1;
+    }
+    if ((fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (nofollow && (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))) {
+        if (err && cap) snprintf(err, cap, "%s", "not a regular file");
+        CloseHandle(h);
+        return -1;
+    }
+    LARGE_INTEGER fsize;
+    if (!GetFileSizeEx(h, &fsize) || fsize.QuadPart < 0 ||
+        (unsigned long long)fsize.QuadPart > (unsigned long long)max) {
+        if (err && cap) snprintf(err, cap, "%s", "file too large");
+        CloseHandle(h);
+        return -1;
+    }
+    size_t cap_alloc = fsize.QuadPart > 0
+        ? (size_t)fsize.QuadPart
+        : (max < 4096 ? max : 4096);
     char *buf = malloc(cap_alloc + 1);
     if (!buf) {
-        fclose(f);
+        CloseHandle(h);
         if (err && cap) snprintf(err, cap, "%s", "out of memory");
         return -1;
     }
@@ -2641,10 +2697,19 @@ int kl_file_read_all(const char *path, size_t max, int nofollow,
     for (;;) {
         if (got == cap_alloc) {
             if (got >= max) {
-                int extra = fgetc(f);
-                if (extra == EOF) break;
+                char extra = 0;
+                DWORD nread = 0;
+                if (!ReadFile(h, &extra, 1, &nread, NULL)) {
+                    if (err && cap)
+                        snprintf(err, cap, "read %s: error %lu", path,
+                                 (unsigned long)GetLastError());
+                    free(buf);
+                    CloseHandle(h);
+                    return -1;
+                }
+                if (nread == 0) break;
                 free(buf);
-                fclose(f);
+                CloseHandle(h);
                 if (err && cap) snprintf(err, cap, "%s", "file too large");
                 return -1;
             }
@@ -2653,7 +2718,7 @@ int kl_file_read_all(const char *path, size_t max, int nofollow,
             char *nb = realloc(buf, ncap + 1);
             if (!nb) {
                 free(buf);
-                fclose(f);
+                CloseHandle(h);
                 if (err && cap) snprintf(err, cap, "%s", "out of memory");
                 return -1;
             }
@@ -2661,19 +2726,20 @@ int kl_file_read_all(const char *path, size_t max, int nofollow,
             cap_alloc = ncap;
         }
         size_t room = cap_alloc - got;
-        size_t r = fread(buf + got, 1, room, f);
-        got += r;
-        if (r < room) {
-            if (ferror(f)) {
-                free(buf);
-                fclose(f);
-                if (err && cap) snprintf(err, cap, "%s", "short read");
-                return -1;
-            }
-            break;
+        if (room > 0x40000000u) room = 0x40000000u;
+        DWORD nread = 0;
+        if (!ReadFile(h, buf + got, (DWORD)room, &nread, NULL)) {
+            if (err && cap)
+                snprintf(err, cap, "read %s: error %lu", path,
+                         (unsigned long)GetLastError());
+            free(buf);
+            CloseHandle(h);
+            return -1;
         }
+        if (nread == 0) break;
+        got += nread;
     }
-    fclose(f);
+    CloseHandle(h);
     buf[got] = 0;
     *out = buf;
     *len = got;
@@ -3033,7 +3099,7 @@ int kl_file_truncate(const char *path, unsigned long long size) {
 int kl_file_rename(const char *from, const char *to) {
     if (!from || !*from || !to || !*to) return -1;
 #if defined(_WIN32)
-    return win_move_file(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+    return win_move_file_retry(from, to, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
 #else
     return rename(from, to) == 0 ? 0 : -1;
 #endif

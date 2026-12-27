@@ -54,6 +54,29 @@ static void *once_worker(void *arg) {
     kl_once(flag, once_probe);
     return NULL;
 }
+
+typedef struct {
+    const char *path;
+    volatile int stop;
+    volatile int failed;
+    volatile int reads;
+} AtomicReader;
+
+static void *atomic_reader_worker(void *arg) {
+    AtomicReader *r = arg;
+    while (!r->stop) {
+        char *buf = NULL;
+        size_t len = 0;
+        char err[128] = "";
+        int rc = kl_file_read_all(r->path, 4096, 0, &buf, &len, err,
+                                  sizeof err);
+        if (rc != 0 || !buf || len == 0) r->failed = 1;
+        free(buf);
+        r->reads++;
+        kl_sleep_ms(1);
+    }
+    return NULL;
+}
 static volatile sig_atomic_t g_sig_seen;
 static void test_sig_handler(int sig) { g_sig_seen = sig; }
 
@@ -1874,6 +1897,33 @@ int main(int argc, char **argv) {
     check(kl_write_file_atomic_mode(apath, atomic_ok, (void *)"hello", 0600,
                                     aerr, sizeof aerr) == 0,
           "atomic write with an explicit mode succeeds");
+    {
+        char racp[1024] = "";
+        int race_ok = abase &&
+            snprintf(racp, sizeof racp, "%s/atomic-race.txt", abase) > 0 &&
+            kl_write_file_atomic_bytes(racp, "initial", 7, 0600, aerr,
+                                       sizeof aerr) == 0;
+        AtomicReader rd = { racp, 0, 0, 0 };
+        char rterr[128] = "";
+        KlThread *rt = race_ok
+            ? kl_thread_start(atomic_reader_worker, &rd, rterr,
+                              sizeof rterr)
+            : NULL;
+        race_ok = race_ok && rt != NULL;
+        for (int i = 0; race_ok && i < 100; i++) {
+            if (kl_write_file_atomic_bytes(racp, "payload", 7, 0600, aerr,
+                                           sizeof aerr) != 0)
+                race_ok = 0;
+        }
+        rd.stop = 1;
+        if (rt) {
+            if (kl_thread_join(rt, rterr, sizeof rterr) != 0) race_ok = 0;
+            kl_thread_free(rt);
+        }
+        race_ok = race_ok && !rd.failed && rd.reads > 0;
+        if (racp[0]) kl_file_remove(racp, NULL, 0);
+        check(race_ok, "concurrent reads do not block atomic replacement");
+    }
 #if !defined(_WIN32)
     {
         struct stat mst;

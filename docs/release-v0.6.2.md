@@ -22,11 +22,11 @@ v0.6.2 follows v0.6.1 with speaker profiles and native voice embeddings, Silero 
 
 ## Windows and CI
 
-- Windows CLI links include the vision and face sources; camera source validation happens before ffmpeg lookup; `kl_cond_wait_until` uses the QPC monotonic clock deadline; portable temporary directories and environment handling keep the perception and SoA tests building under MinGW and MSVC.
+- Windows CLI links include the vision and face sources; camera source validation happens before ffmpeg lookup; `kl_cond_wait_until` uses the QPC monotonic clock deadline; portable temporary directories and environment handling keep the perception and SoA tests building under MinGW and MSVC. Whole-file reads share delete access and atomic replacement retries transient sharing conflicts, so concurrent presence reads no longer drop worker snapshots on Windows.
 
 ## Verification
 
-- `make test-fast` — **94/94** model-free checks passed.
+- `make test-fast` — **94/94** model-free checks passed; the same suite passed on MinGW/Wine, including `test_perception` and a concurrent atomic-replacement check in `test_platform`.
 - `tests/test_soa` — **38 checks, 0 failures** across Q4_0/Q4_K/Q6_K for B=1, B=2..8, B=64 tile and row-major rollback.
 - Strict `-Werror -fsyntax-only -std=gnu11` on changed files, `make baseline` (SSE2), and `git diff --check` are clean.
 - `tools/lint_ptx` accepts all 18 new SoA-8 PTX kernels with no local memory; `test_gemv_b` (B=2 and B=64) and `test_prefill_b` pass.
