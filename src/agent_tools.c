@@ -206,7 +206,7 @@ static const ChatTool g_agent[] = {
       "Control Chromium tab: navigate/reload/back/forward/click/fill (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"tab\":{\"type\":\"integer\"},\"action\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"action\"]}" },
     { "memory_save",
-      "Save durable memory; same scope+key keeps history. Optional speaker scopes the entry to that person (defaults to the active voice speaker) (needs approval).",
+      "Save durable memory; same scope+key keeps history. Optional speaker scopes the entry to that person (defaults to the active voice speaker). For a person's profile use tags \"profile\" (and \"media\" for photo/video/file evidence, with the path in content) (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\"},\"speaker\":{\"type\":\"string\"},\"ttl\":{\"type\":\"integer\"}},\"required\":[\"key\",\"content\"]}" },
     { "memory_recall",
       "Search/list durable memory; omit query to list. With an active voice speaker returns their entries plus shared global ones.",
@@ -215,7 +215,7 @@ static const ChatTool g_agent[] = {
       "Delete memory by key/scope or all=true (needs approval). Scoped to the active speaker unless speaker is given.",
       "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"speaker\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}}}" },
     { "enroll_speaker",
-      "Enroll the current voice speaker: average recent speech phrases into a CAM++ fingerprint with role owner/member/guest. Confirm name and role with the user first; the first speaker becomes the primary owner, later people join as member/guest and ownership changes only via transfer_owner (needs approval).",
+      "Enroll or name the current voice speaker. Unrecognized voices already get a provisional guest-N profile from their voice; calling this with their real name renames/promotes that profile and migrates their facts (otherwise it enrolls recent speech phrases). Confirm name and role with the user first; the first person becomes owner, others join as member/guest and ownership changes only via transfer_owner (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}},\"required\":[\"name\"]}" },
     { "transfer_owner",
       "Explicitly transfer the primary owner voice role from the current owner to another enrolled speaker (needs approval).",
@@ -2238,6 +2238,95 @@ static int tool_memory_extract(const char *args, char **out) {
     return 0;
 }
 
+static unsigned long long profile_media_hash(const char *s) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)(s ? s : "");
+         *p; p++) {
+        h ^= (unsigned long long)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+int agent_profile_note_media(const char *speaker, const char *kind,
+                             const char *detail) {
+    if (!speaker || !*speaker || !detail || !*detail) return 0;
+    char sp[VP_NAME_MAX];
+    snprintf(sp, sizeof sp, "%.60s", speaker);
+    const char *k = kind && *kind ? kind : "media";
+    char key[64];
+    snprintf(key, sizeof key, "profile-media-%016llx",
+             profile_media_hash(detail));
+    char content[4096];
+    snprintf(content, sizeof content, "%s %s", k, detail);
+    char *o = NULL, *e = NULL;
+    int rc = agent_memory_save_speaker(key, content, "global",
+                                       "profile,media", sp, 0, &o, &e);
+    free(o);
+    free(e);
+    return rc;
+}
+
+// Staged voice profile enrichment: voice -> provisional guest profile ->
+// conversation facts (speaker-scoped memory) -> optional name promotion.
+// Photo/video/file evidence follows through memory_save with tags
+// "profile,media" under the same active speaker.
+int agent_profile_observe(const char *speaker, const char *text,
+                          char *new_name, size_t name_cap,
+                          char *new_role, size_t role_cap,
+                          int *facts_saved) {
+    if (new_name && name_cap) new_name[0] = 0;
+    if (new_role && role_cap) new_role[0] = 0;
+    if (facts_saved) *facts_saved = 0;
+    if (!speaker || !*speaker || !text || !*text) return 0;
+    char sp_copy[VP_NAME_MAX];
+    snprintf(sp_copy, sizeof sp_copy, "%s", speaker);
+    AgentMemoryCandidate *cands = NULL;
+    int n = 0;
+    char *err = NULL;
+    int rc = agent_memory_extract(text, NULL, NULL, &cands, &n, &err);
+    free(err);
+    if (rc != 0) return -1;
+    int guest = voice_profile_is_guest_name(sp_copy);
+    char proposed[VP_NAME_MAX] = "";
+    int saved = 0;
+    for (int i = 0; i < n; i++) {
+        if (guest && !proposed[0] && cands[i].key &&
+            !strcmp(cands[i].key, "user-name")) {
+            if (agent_memory_profile_name(cands[i].content, proposed,
+                                          sizeof proposed) != 0)
+                proposed[0] = 0;
+        }
+        char *o = NULL, *e = NULL;
+        if (agent_memory_save_speaker(cands[i].key, cands[i].content,
+                                      cands[i].scope, cands[i].tags, sp_copy,
+                                      0, &o, &e) == 0)
+            saved++;
+        free(o);
+        free(e);
+    }
+    agent_memory_candidates_free(cands, n);
+    if (facts_saved) *facts_saved = saved;
+    if (guest && proposed[0] && strcmp(proposed, sp_copy) != 0 &&
+        voice_profile_valid_name(proposed) &&
+        voice_profile_is_guest_name(proposed) == 0) {
+        char eff[VP_ROLE_MAX] = "", perr[256] = "";
+        if (voice_profile_promote_guest(sp_copy, proposed, NULL, eff,
+                                        sizeof eff, perr, sizeof perr) == 0) {
+            int moved = 0;
+            char *rerr = NULL;
+            (void)agent_memory_rename_speaker(sp_copy, proposed, &moved,
+                                              &rerr);
+            free(rerr);
+            if (new_name && name_cap)
+                snprintf(new_name, name_cap, "%s", proposed);
+            if (new_role && role_cap)
+                snprintf(new_role, role_cap, "%s", eff[0] ? eff : "member");
+        }
+    }
+    return 0;
+}
+
 static int tool_memory_forget(const char *args, char **out) {
     char *key = agent_arg_dup(args, "key");
     char *scope = agent_arg_dup(args, "scope");
@@ -2275,9 +2364,27 @@ static int tool_enroll_speaker(const char *args, char **out) {
         }
     }
     char eff_role[VP_ROLE_MAX] = "", verr[256] = "";
-    int rc = voice_profile_enroll_recent(name, role && *role ? role : NULL,
+    char active[VP_NAME_MAX] = "";
+    snprintf(active, sizeof active, "%s", agent_tools_active_speaker());
+    int promoted = 0, moved = 0;
+    int rc;
+    if (voice_profile_is_guest_name(active)) {
+        rc = voice_profile_promote_guest(active, name,
+                                         role && *role ? role : NULL,
                                          eff_role, sizeof eff_role,
                                          verr, sizeof verr);
+        if (rc == 0) {
+            promoted = 1;
+            char *rerr = NULL;
+            (void)agent_memory_rename_speaker(active, name, &moved, &rerr);
+            free(rerr);
+            agent_tools_set_active_speaker(name, eff_role);
+        }
+    } else {
+        rc = voice_profile_enroll_recent(name, role && *role ? role : NULL,
+                                         eff_role, sizeof eff_role,
+                                         verr, sizeof verr);
+    }
     if (rc != 0) {
         *out = kl_asprintf("ERROR: %s", verr[0] ? verr
                            : "enroll_speaker failed.");
@@ -2286,11 +2393,27 @@ static int tool_enroll_speaker(const char *args, char **out) {
     }
     // First-run/unrecognized voice turn: subsequent memory tools in the same
     // turn should attribute facts to the person just enrolled.
-    if (!*agent_tools_active_speaker())
+    if (!promoted && !*agent_tools_active_speaker())
         agent_tools_set_active_speaker(name, eff_role);
     char owner[VP_NAME_MAX] = "";
     int has_owner = voice_profile_owner_name(owner, sizeof owner);
-    if (!strcmp(eff_role, "owner"))
+    if (promoted) {
+        if (!strcmp(eff_role, "owner"))
+            *out = kl_asprintf("promoted provisional speaker \"%s\" to "
+                               "\"%s\" as owner (%d %s moved; primary voice "
+                               "profile saved)", active, name, moved,
+                               moved == 1 ? "memory" : "memories");
+        else if (has_owner && owner[0])
+            *out = kl_asprintf("promoted provisional speaker \"%s\" to "
+                               "\"%s\" as %s (%d %s moved; owner remains \"%s\")",
+                               active, name, eff_role, moved,
+                               moved == 1 ? "memory" : "memories", owner);
+        else
+            *out = kl_asprintf("promoted provisional speaker \"%s\" to "
+                               "\"%s\" as %s (%d %s moved)", active, name,
+                               eff_role, moved,
+                               moved == 1 ? "memory" : "memories");
+    } else if (!strcmp(eff_role, "owner"))
         *out = kl_asprintf("enrolled speaker \"%s\" as owner (primary voice "
                            "profile saved)", name);
     else if (has_owner && owner[0])
@@ -3206,6 +3329,14 @@ static int tool_view_image(const char *args, char **out) {
     if (st.size == 0) {
         *out = kl_asprintf("ERROR: image %s is empty.", path);
         return -1;
+    }
+    char sp[VP_NAME_MAX];
+    snprintf(sp, sizeof sp, "%s", agent_tools_active_speaker());
+    if (sp[0]) {
+        char detail[PATH_MAX + 64];
+        snprintf(detail, sizeof detail, "%s (%llu bytes)", path,
+                 (unsigned long long)st.size);
+        (void)agent_profile_note_media(sp, "image", detail);
     }
     *out = kl_asprintf("Image %s (%llu bytes):\n" RT_IMG_OPEN "%s" RT_IMG_CLOSE,
                      path, st.size, path);

@@ -827,6 +827,206 @@ int voice_profile_owner_name(char *out, size_t cap) {
     return ok;
 }
 
+int voice_profile_is_guest_name(const char *name) {
+    if (!name || strncmp(name, "guest-", 6) != 0) return 0;
+    const char *p = name + 6;
+    if (!*p) return 0;
+    for (; *p; p++)
+        if (*p < '0' || *p > '9') return 0;
+    return 1;
+}
+
+int voice_profile_auto_guest(const float *vec, int dim,
+                             char *name_out, size_t name_cap,
+                             char *role_out, size_t role_cap,
+                             char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (name_out && name_cap) name_out[0] = 0;
+    if (role_out && role_cap) role_out[0] = 0;
+    if (!vec || dim <= 0 || dim > VP_MAX_DIM) {
+        if (err) snprintf(err, cap, "voice profile: bad embedding");
+        return -1;
+    }
+    KlMutex *bmu = vp_book_mu();
+    if (!bmu) {
+        if (err) snprintf(err, cap, "voice profile: out of memory");
+        return -1;
+    }
+    kl_mutex_lock(bmu);
+    void *flk = vp_take_file_lock(err, cap);
+    if (!flk) { kl_mutex_unlock(bmu); return -1; }
+    VoiceBook *b = voice_book_load(err, cap);
+    if (!b) { kl_file_unlock(flk); kl_mutex_unlock(bmu); return -1; }
+    float score = -2.0f;
+    int who = voice_book_identify_ex(b, vec, dim, 0.6f, 0.05f, &score);
+    if (who >= 0) {
+        const char *nm = voice_book_unique_name(b, who);
+        const char *rl = nm ? voice_book_role(b, nm) : NULL;
+        if (nm && *nm) {
+            if (name_out && name_cap) snprintf(name_out, name_cap, "%s", nm);
+            if (role_out && role_cap)
+                snprintf(role_out, role_cap, "%s",
+                         rl && *rl ? rl : "guest");
+            voice_book_free(b);
+            kl_file_unlock(flk);
+            kl_mutex_unlock(bmu);
+            return 0;
+        }
+    }
+    if (score >= 0.6f) {
+        if (err) snprintf(err, cap,
+                          "voice profile: voice is ambiguous between profiles");
+        voice_book_free(b);
+        kl_file_unlock(flk);
+        kl_mutex_unlock(bmu);
+        return 1;
+    }
+    char guest[VP_NAME_MAX] = "";
+    for (int n = 1; n < 100000; n++) {
+        char cand[VP_NAME_MAX];
+        snprintf(cand, sizeof cand, "guest-%d", n);
+        if (!book_has_person(b, cand)) {
+            snprintf(guest, sizeof guest, "%s", cand);
+            break;
+        }
+    }
+    if (!guest[0]) {
+        if (err) snprintf(err, cap, "voice profile: too many guest profiles");
+        voice_book_free(b);
+        kl_file_unlock(flk);
+        kl_mutex_unlock(bmu);
+        return -1;
+    }
+    int rc = voice_book_add_role(b, guest, "guest", vec, dim, err, cap);
+    if (rc == 0) rc = book_save_unlocked(b, err, cap);
+    if (rc == 0) {
+        if (name_out && name_cap) snprintf(name_out, name_cap, "%s", guest);
+        if (role_out && role_cap) snprintf(role_out, role_cap, "guest");
+    }
+    voice_book_free(b);
+    kl_file_unlock(flk);
+    kl_mutex_unlock(bmu);
+    return rc;
+}
+
+int voice_profile_promote_guest(const char *guest_name, const char *new_name,
+                                const char *role,
+                                char *role_out, size_t role_cap,
+                                char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (role_out && role_cap) role_out[0] = 0;
+    char from[VP_NAME_MAX], to[VP_NAME_MAX];
+    if (!guest_name || !*guest_name || !new_name || !*new_name) {
+        if (err) snprintf(err, cap, "voice profile: promote needs guest and name");
+        return -1;
+    }
+    trim_name(guest_name, from);
+    trim_name(new_name, to);
+    if (!voice_profile_valid_name(to)) {
+        if (err) snprintf(err, cap,
+                          "voice profile: name must be 1..60 printable chars without : \" \\ [ ]");
+        return -1;
+    }
+    if (!voice_profile_is_guest_name(from)) {
+        if (err) snprintf(err, cap,
+                          "voice profile: \"%s\" is not a provisional guest", from);
+        return -1;
+    }
+    if (!strcmp(from, to)) {
+        if (err) snprintf(err, cap,
+                          "voice profile: choose a real name different from \"%s\"", from);
+        return -1;
+    }
+    char requested[VP_ROLE_MAX] = {0};
+    if (role_norm(role, requested) != 0) {
+        if (err) snprintf(err, cap,
+                          "voice profile: role must be owner, member or guest");
+        return -1;
+    }
+    KlMutex *bmu = vp_book_mu();
+    if (!bmu) {
+        if (err) snprintf(err, cap, "voice profile: out of memory");
+        return -1;
+    }
+    kl_mutex_lock(bmu);
+    void *flk = vp_take_file_lock(err, cap);
+    if (!flk) { kl_mutex_unlock(bmu); return -1; }
+    VoiceBook *b = voice_book_load(err, cap);
+    if (!b) { kl_file_unlock(flk); kl_mutex_unlock(bmu); return -1; }
+    const char *old_role = voice_book_role(b, from);
+    if (!old_role) {
+        if (err) snprintf(err, cap, "voice profile: unknown guest \"%s\"", from);
+        voice_book_free(b);
+        kl_file_unlock(flk);
+        kl_mutex_unlock(bmu);
+        return -1;
+    }
+    if (strcmp(old_role, "guest") != 0) {
+        if (err) snprintf(err, cap,
+                          "voice profile: \"%s\" is already %s", from, old_role);
+        voice_book_free(b);
+        kl_file_unlock(flk);
+        kl_mutex_unlock(bmu);
+        return -1;
+    }
+    const char *owner = book_owner_name(b);
+    if (requested[0] && !strcmp(requested, "owner") &&
+        owner && strcmp(owner, to) != 0) {
+        if (err) snprintf(err, cap,
+                          "voice profile: owner \"%s\" already exists; "
+                          "transfer ownership explicitly first", owner);
+        voice_book_free(b);
+        kl_file_unlock(flk);
+        kl_mutex_unlock(bmu);
+        return -1;
+    }
+    char eff[VP_ROLE_MAX] = {0};
+    int rc = 0;
+    const char *existing_role = voice_book_role(b, to);
+    if (existing_role) {
+        snprintf(eff, sizeof eff, "%s", existing_role);
+        if (requested[0] && strcmp(requested, existing_role) != 0) {
+            if (!strcmp(requested, "owner") ||
+                !strcmp(existing_role, "owner")) {
+                if (err) snprintf(err, cap,
+                                  "voice profile: \"%s\" is already %s; use "
+                                  "explicit role transfer", to, existing_role);
+                rc = -1;
+            } else {
+                rc = voice_book_set_role(b, to, requested, err, cap);
+                if (rc == 0) snprintf(eff, sizeof eff, "%s", requested);
+            }
+        }
+        if (rc == 0) {
+            int old_n = b->n;
+            for (int i = 0; i < old_n && rc == 0; i++) {
+                if (strcmp(b->e[i].name, from) != 0) continue;
+                rc = voice_book_add_role(b, to, eff, b->e[i].vec, b->e[i].dim,
+                                         err, cap);
+            }
+            if (rc == 0) (void)voice_book_forget(b, from);
+        }
+    } else {
+        if (requested[0])
+            snprintf(eff, sizeof eff, "%s", requested);
+        else
+            snprintf(eff, sizeof eff, "%s", owner ? "member" : "owner");
+        // Rename the guest's prints in place, then apply the role so the
+        // owner/member/guest rules stay in one place.
+        for (int i = 0; i < b->n; i++) {
+            if (strcmp(b->e[i].name, from) != 0) continue;
+            snprintf(b->e[i].name, sizeof b->e[i].name, "%s", to);
+        }
+        rc = voice_book_set_role(b, to, eff, err, cap);
+    }
+    if (rc == 0) rc = book_save_unlocked(b, err, cap);
+    if (rc == 0 && role_out && role_cap) snprintf(role_out, role_cap, "%s", eff);
+    voice_book_free(b);
+    kl_file_unlock(flk);
+    kl_mutex_unlock(bmu);
+    return rc;
+}
+
 int voice_profile_transfer_owner(const char *from, const char *to,
                                  char *err, size_t cap) {
     if (err && cap) err[0] = 0;

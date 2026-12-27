@@ -522,6 +522,30 @@ int main(void) {
     agent_schedule_snapshot_free(&snap);
     free(serr); serr = NULL;
 
+    // Speaker state: provisional guest flag survives copying into Chat and
+    // clears with the speaker at the end of the turn.
+    {
+        Chat vc;
+        memset(&vc, 0, sizeof vc);
+        ChatVoiceSpeaker sp;
+        memset(&sp, 0, sizeof sp);
+        snprintf(sp.name, sizeof sp.name, "guest-7");
+        snprintf(sp.role, sizeof sp.role, "guest");
+        sp.valid = sp.identified = sp.provisional = sp.owner_exists = 1;
+        sp.score = 0.71f;
+        chat_set_voice_speaker(&vc, &sp);
+        check(vc.speaker_voice && vc.speaker_identified &&
+              vc.speaker_provisional && vc.speaker_owner_exists &&
+              !strcmp(vc.speaker_name, "guest-7") &&
+              !strcmp(vc.speaker_role, "guest"),
+              "speaker: provisional guest identity is carried into the turn");
+        chat_set_voice_speaker(&vc, NULL);
+        check(!vc.speaker_voice && !vc.speaker_identified &&
+              !vc.speaker_provisional && !vc.speaker_owner_exists &&
+              !vc.speaker_name[0] && !vc.speaker_role[0],
+              "speaker: clearing the voice speaker resets provisional state");
+    }
+
     // Cleanup.
     kl_env_set("KEPLER_SCHEDULE_DIR", NULL);
     const char *sched_files[] = { "schedule.jsonl", "history.jsonl",

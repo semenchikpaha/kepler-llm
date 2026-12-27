@@ -301,6 +301,75 @@ int main(void) {
         voice_profile_reset_recent();
     }
 
+    // ---- provisional guest profiles: voice stage -> named promotion --------
+    {
+        char gp[1280];
+        snprintf(gp, sizeof gp, "%s/guests.json", saved_home);
+        kl_env_set("KEPLER_VOICE_PROFILE", gp);
+        char gerr[256] = "", gname[64] = "", grole[16] = "", gowner[64] = "";
+        float ga[4] = { 1, 0, 0, 0 };
+        float gb[4] = { 0, 1, 0, 0 };
+        float gq[4] = { 0.98f, 0.2f, 0, 0 };
+        check(voice_profile_auto_guest(ga, 4, gname, sizeof gname, grole,
+                                       sizeof grole, gerr, sizeof gerr) == 0 &&
+              !strcmp(gname, "guest-1") && !strcmp(grole, "guest") &&
+              !voice_profile_owner_name(gowner, sizeof gowner),
+              "guest: unknown voice auto-creates provisional guest, no owner");
+        check(voice_profile_auto_guest(gq, 4, gname, sizeof gname, grole,
+                                       sizeof grole, gerr, sizeof gerr) == 0 &&
+              !strcmp(gname, "guest-1"),
+              "guest: similar voice reuses the same provisional profile");
+        char g2[64] = "", r2[16] = "";
+        check(voice_profile_auto_guest(gb, 4, g2, sizeof g2, r2, sizeof r2,
+                                       gerr, sizeof gerr) == 0 &&
+              !strcmp(g2, "guest-2") && !strcmp(r2, "guest"),
+              "guest: a different voice gets its own guest-N profile");
+        char prole[16] = "";
+        check(voice_profile_promote_guest("guest-1", "Анна", NULL, prole,
+                                          sizeof prole, gerr,
+                                          sizeof gerr) == 0 &&
+              !strcmp(prole, "owner"),
+              "guest: naming the first guest makes them owner");
+        check(voice_profile_promote_guest("guest-2", "Boris", NULL, prole,
+                                          sizeof prole, gerr,
+                                          sizeof gerr) == 0 &&
+              !strcmp(prole, "member"),
+              "guest: later named guest joins as member");
+        b = voice_book_load(gerr, sizeof gerr);
+        int who_a = b ? voice_book_identify(b, ga, 4, 0.6f, 0.05f) : -1;
+        check(b && !voice_book_role(b, "guest-1") &&
+              !voice_book_role(b, "guest-2") &&
+              !strcmp(voice_book_owner(b), "Анна") &&
+              !strcmp(voice_book_role(b, "Boris"), "member") &&
+              who_a >= 0 &&
+              !strcmp(voice_book_unique_name(b, who_a), "Анна"),
+              "guest: promoted names replace guests and still identify");
+        voice_book_free(b);
+        check(voice_profile_promote_guest("Анна", "Other", NULL, prole,
+                                          sizeof prole, gerr,
+                                          sizeof gerr) != 0,
+              "guest: promoting a non-guest profile is rejected");
+        float gc[4] = { 0, 0, 1, 0 };
+        char g3[64] = "";
+        check(voice_profile_auto_guest(gc, 4, g3, sizeof g3, r2, sizeof r2,
+                                       gerr, sizeof gerr) == 0 &&
+              voice_profile_is_guest_name(g3),
+              "guest: third voice gets its own provisional profile");
+        b = voice_book_load(gerr, sizeof gerr);
+        int before_n = b ? voice_book_count(b) : 0;
+        voice_book_free(b);
+        check(voice_profile_promote_guest(g3, "Анна", NULL, prole,
+                                          sizeof prole, gerr,
+                                          sizeof gerr) == 0 &&
+              !strcmp(prole, "owner"),
+              "guest: merging into existing name keeps role");
+        b = voice_book_load(gerr, sizeof gerr);
+        check(b && voice_book_count(b) == before_n &&
+              !voice_book_role(b, g3),
+              "guest: merged guest entry is removed after print merge");
+        voice_book_free(b);
+    }
+
     kl_env_set("KEPLER_VOICE_PROFILE", NULL);
     free(saved_home);
     free(home);

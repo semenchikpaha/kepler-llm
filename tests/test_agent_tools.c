@@ -4269,10 +4269,13 @@ int main(void) {
 
             check(agent_tool_run("memory_save",
                   "{\"key\":\"fav\",\"speaker\":\"Anna\",\"content\":\"green\"}",
-                  &mres) == 0 && agent_tool_run("memory_save",
+                  &mres) == 0,
+                  "memory speaker: save Anna's key");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_save",
                   "{\"key\":\"fav\",\"speaker\":\"Boris\",\"content\":\"red\"}",
                   &mres) == 0,
-                  "memory speaker: save two people with the same key");
+                  "memory speaker: save same key for Boris");
             free(mres); mres = NULL;
             char *snap = NULL, *sexp_err = NULL;
             check(agent_memory_export("", NULL, NULL, 0, &snap, &sexp_err) == 0 &&
@@ -4382,6 +4385,116 @@ int main(void) {
         voice_profile_reset_recent();
         restore_env("KEPLER_VOICE_PROFILE", sv_vp);
         kl_file_remove(vp_path, NULL, 0);
+    }
+
+    // ---- staged voice profile: voice -> facts -> name/media ----------------
+    {
+        char vp_path[PATH_MAX];
+        snprintf(vp_path, sizeof vp_path, "%s/voices/staged.json", dir);
+        char mp_dir[PATH_MAX];
+        snprintf(mp_dir, sizeof mp_dir, "%s/voice-mem", dir);
+        char *sv_vp = save_env("KEPLER_VOICE_PROFILE");
+        char *sv_mem = save_env("KEPLER_MEMORY_DIR");
+        kl_env_set("KEPLER_VOICE_PROFILE", vp_path);
+        kl_env_set("KEPLER_MEMORY_DIR", mp_dir);
+        voice_profile_reset_recent();
+        agent_tools_set_active_speaker(NULL, NULL);
+        char pn[64] = "";
+        check(agent_memory_profile_name("Меня зовут Иван, я живу в Москве",
+                                        pn, sizeof pn) == 0 &&
+              !strcmp(pn, "Иван") &&
+              agent_memory_profile_name("my name is Alice", pn,
+                                        sizeof pn) == 0 &&
+              !strcmp(pn, "Alice") &&
+              agent_memory_profile_name("Меня зовут Иван и я живу в Москве",
+                                        pn, sizeof pn) == 0 &&
+              !strcmp(pn, "Иван") &&
+              agent_memory_profile_name("просто текст", pn, sizeof pn) != 0,
+              "profile: name parser handles Russian/English profile phrases");
+
+        float gva[4] = { 1, 0, 0, 0 };
+        char gname[64] = "", grole[16] = "", gerr[256] = "";
+        check(voice_profile_auto_guest(gva, 4, gname, sizeof gname, grole,
+                                       sizeof grole, gerr, sizeof gerr) == 0 &&
+              !strcmp(gname, "guest-1") && !strcmp(grole, "guest"),
+              "profile: voice stage auto-creates guest-1 profile");
+        agent_tools_set_active_speaker(gname, grole);
+        char *pres = NULL;
+        check(agent_tool_run("memory_save",
+              "{\"key\":\"profile-photo\",\"content\":\"photo /tmp/ivan.jpg: short hair\",\"tags\":\"profile,media\"}",
+              &pres) == 0 && has(pres, "@guest-1"),
+              "profile: photo/video evidence saved under active provisional guest");
+        free(pres); pres = NULL;
+        char vargs[PATH_MAX + 32];
+        snprintf(vargs, sizeof vargs, "{\"path\":\"%s\"}", vp_path);
+        check(agent_tool_run("view_image", vargs, &pres) == 0,
+              "profile: viewed image succeeds for active voice speaker");
+        free(pres); pres = NULL;
+        check(agent_profile_note_media(gname, "attachment",
+                                       "clip.mp4 (123 bytes)") == 0,
+              "profile: attachment media evidence recorded");
+        check(agent_tool_run("memory_recall",
+              "{\"query\":\"clip.mp4\",\"speaker\":\"guest-1\"}",
+              &pres) == 0 && has(pres, "profile,media") &&
+              has(pres, "clip.mp4"),
+              "profile: attachment evidence stored in guest profile with media tag");
+        free(pres); pres = NULL;
+        check(agent_tool_run("memory_recall",
+              "{\"query\":\"staged.json\",\"speaker\":\"guest-1\"}",
+              &pres) == 0 && has(pres, "profile,media"),
+              "profile: viewed image automatically recorded in guest profile");
+        free(pres); pres = NULL;
+        char nn[64] = "", nr[16] = "";
+        int saved = 0;
+        check(agent_profile_observe(gname,
+              "Меня зовут Иван. Я живу в Москве. Я предпочитаю чай.",
+              nn, sizeof nn, nr, sizeof nr, &saved) == 0 &&
+              !strcmp(nn, "Иван") && !strcmp(nr, "owner") && saved == 3,
+              "profile: conversation facts saved; guest promoted by stated name");
+        check(agent_tool_run("memory_recall",
+              "{\"speaker\":\"Иван\"}", &pres) == 0 &&
+              has(pres, "Меня зовут Иван") && has(pres, "Москве") &&
+              has(pres, "чай") && has(pres, "photo /tmp/ivan.jpg") &&
+              has(pres, "clip.mp4") && has(pres, "staged.json"),
+              "profile: facts and media migrate to named profile");
+        free(pres); pres = NULL;
+        check(agent_tool_run("memory_recall",
+              "{\"query\":\"photo\",\"speaker\":\"guest-1\"}",
+              &pres) == 0 && has(pres, "(no matching memories)"),
+              "profile: old provisional speaker has no leftover entries");
+        free(pres); pres = NULL;
+
+        float gvb[4] = { 0, 1, 0, 0 };
+        char g2[64] = "";
+        check(voice_profile_auto_guest(gvb, 4, g2, sizeof g2, grole,
+                                       sizeof grole, gerr, sizeof gerr) == 0 &&
+              voice_profile_is_guest_name(g2) && strcmp(g2, "Иван") != 0,
+              "profile: second voice auto-creates its own provisional guest");
+        agent_tools_set_active_speaker(g2, "guest");
+        check(agent_tool_run("memory_save",
+              "{\"key\":\"user-work\",\"content\":\"работает врачом\",\"tags\":\"profile\"}",
+              &pres) == 0 && has(pres, g2),
+              "profile: conversation fact saved under the new guest");
+        free(pres); pres = NULL;
+        check(agent_tool_run("enroll_speaker", "{\"name\":\"Борис\"}",
+              &pres) == 0 && has(pres, "promoted provisional speaker") &&
+              has(pres, "member") && has(pres, "owner remains"),
+              "profile: enroll_speaker names/promotes guest without displacing owner");
+        free(pres); pres = NULL;
+        check(!strcmp(agent_tools_active_speaker(), "Борис") &&
+              !strcmp(agent_tools_active_speaker_role(), "member"),
+              "profile: active speaker switches to promoted name");
+        check(agent_tool_run("memory_recall",
+              "{\"query\":\"врачом\",\"speaker\":\"Борис\"}",
+              &pres) == 0 && has(pres, "работает врачом"),
+              "profile: guest facts follow the promoted name");
+        free(pres); pres = NULL;
+        agent_tools_set_active_speaker(NULL, NULL);
+        voice_profile_reset_recent();
+        restore_env("KEPLER_VOICE_PROFILE", sv_vp);
+        restore_env("KEPLER_MEMORY_DIR", sv_mem);
+        kl_file_remove(vp_path, NULL, 0);
+        remove_tree(mp_dir);
     }
 
     // ---- memory hybrid search with optional embeddings --------------------

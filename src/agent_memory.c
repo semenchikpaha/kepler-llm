@@ -1620,6 +1620,80 @@ int agent_memory_save(const char *key_in, const char *content_in,
                                      NULL, ttl, out, err);
 }
 
+// Rename every memory entry of one speaker to another (used when a
+// provisional voice guest is promoted to a real name). Entries that would
+// collide with an existing scope+key of the target speaker are dropped so the
+// store keeps its unique key invariant. Returns 0 or -1 with err filled.
+int agent_memory_rename_speaker(const char *old_in, const char *new_in,
+                                int *moved_out, char **err) {
+    if (moved_out) *moved_out = 0;
+    if (err) *err = NULL;
+    char *old_s = dup_trimmed(old_in ? old_in : "");
+    char *new_s = dup_trimmed(new_in ? new_in : "");
+    if (!old_s || !new_s) {
+        free(old_s); free(new_s);
+        return mem_err(err, "ERROR: out of memory.");
+    }
+    if (!*old_s || !*new_s) {
+        free(old_s); free(new_s);
+        return mem_err(err, "ERROR: memory speaker rename needs non-empty names.");
+    }
+    if (strlen(old_s) > MEM_MAX_SPEAKER || has_control(old_s) ||
+        strlen(new_s) > MEM_MAX_SPEAKER || has_control(new_s)) {
+        free(old_s); free(new_s);
+        return mem_err(err, "ERROR: memory speaker is invalid or too long "
+                            "(limit %d bytes).", MEM_MAX_SPEAKER);
+    }
+    if (!strcmp(old_s, new_s)) { free(old_s); free(new_s); return 0; }
+    MemList list;
+    if (mem_load(&list, err) != 0) { free(old_s); free(new_s); return -1; }
+    int changed = 0, moved = 0;
+    for (int i = 0; i < list.n;) {
+        const char *sp = list.v[i].speaker ? list.v[i].speaker : "";
+        if (strcmp(sp, old_s) != 0) { i++; continue; }
+        int dup = -1;
+        for (int j = 0; j < list.n; j++) {
+            if (j == i) continue;
+            const char *sj = list.v[j].speaker ? list.v[j].speaker : "";
+            if (!strcmp(sj, new_s) &&
+                !strcmp(list.v[j].scope, list.v[i].scope) &&
+                !strcmp(list.v[j].key, list.v[i].key)) {
+                dup = j;
+                break;
+            }
+        }
+        if (dup >= 0) {
+            entry_free(&list.v[i]);
+            if (i + 1 < list.n)
+                memmove(&list.v[i], &list.v[i + 1],
+                        sizeof list.v[0] * (size_t)(list.n - i - 1));
+            list.n--;
+            changed = 1;
+            continue;
+        }
+        char *ns = strdup(new_s);
+        if (!ns) {
+            list_free(&list); free(old_s); free(new_s);
+            return mem_err(err, "ERROR: out of memory.");
+        }
+        free(list.v[i].speaker);
+        list.v[i].speaker = ns;
+        moved++;
+        changed = 1;
+        i++;
+    }
+    int rc = 0;
+    if (changed) {
+        if (mem_write(&list, err) != 0) rc = -1;
+        else vec_sync(&list, NULL, NULL, NULL);
+    }
+    list_free(&list);
+    free(old_s); free(new_s);
+    if (rc == 0 && moved_out) *moved_out = moved;
+    return rc;
+}
+
+
 static int tag_matches(const char *tags, const char *want_folded) {
     char *copy = strdup(tags ? tags : "");
     if (!copy) return 0;
@@ -2133,30 +2207,30 @@ int agent_memory_forget_speaker(const char *key_in, const char *scope_in,
     }
     if (!all) {
         if (!key[0]) {
-            free(key); free(scope);
+            free(key); free(scope); free(speaker);
             return mem_err(err, "ERROR: memory_forget needs a non-empty "
                                 "\"key\" (or all=true).");
         }
         if (valid_ident(key, MEM_MAX_KEY, "key", err) != 0) {
-            free(key); free(scope);
+            free(key); free(scope); free(speaker);
             return -1;
         }
         if (!scope[0]) {
             free(scope);
             scope = strdup("global");
             if (!scope) {
-                free(key);
+                free(key); free(speaker);
                 return mem_err(err, "ERROR: out of memory.");
             }
         }
         if (strlen(scope) > MEM_MAX_SCOPE || has_control(scope)) {
-            free(key); free(scope);
+            free(key); free(scope); free(speaker);
             return mem_err(err, "ERROR: memory scope is invalid or too long "
                                 "(limit %d bytes).", MEM_MAX_SCOPE);
         }
     } else if (scope[0] && (strlen(scope) > MEM_MAX_SCOPE ||
                             has_control(scope))) {
-        free(key); free(scope);
+        free(key); free(scope); free(speaker);
         return mem_err(err, "ERROR: memory scope is invalid or too long "
                             "(limit %d bytes).", MEM_MAX_SCOPE);
     }
@@ -2220,19 +2294,6 @@ int agent_memory_forget_speaker(const char *key_in, const char *scope_in,
         list_free(&list);
         free(key); free(scope); free(speaker);
         return 0;
-    }
-    if (!speaker[0]) {
-        free(scope);
-        scope = strdup("global");
-        if (!scope) {
-            free(key); free(speaker);
-            return mem_err(err, "ERROR: out of memory.");
-        }
-        if (strlen(scope) > MEM_MAX_SCOPE || has_control(scope)) {
-            free(key); free(scope); free(speaker);
-            return mem_err(err, "ERROR: memory scope is invalid or too long "
-                                "(limit %d bytes).", MEM_MAX_SCOPE);
-        }
     }
     int idx = mem_find(&list, scope, key, speaker);
     if (idx < 0) {
@@ -2954,5 +3015,65 @@ int agent_memory_extract(const char *text, const char *scope_in,
     free(tags_raw);
     *cands_out = cands;
     *ncands_out = ncands;
+    return 0;
+}
+
+// Extract the person's name from a normalized user-name profile sentence
+// ("Меня зовут Иван", "my name is Alice"). Used by the staged voice profile
+// enrichment to promote a provisional guest when they state their name.
+int agent_memory_profile_name(const char *content, char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (!content || !out || cap < 2) return -1;
+    char *fold = mem_fold_dup(content);
+    if (!fold) return -1;
+    const char *p = fold;
+    while (*p == ' ' || *p == '\t') p++;
+    static const char *const prefixes[] = { "меня зовут", "my name is" };
+    size_t off = 0;
+    int found = 0;
+    for (size_t k = 0; k < sizeof prefixes / sizeof prefixes[0]; k++) {
+        size_t pl = strlen(prefixes[k]);
+        if (!strncmp(p, prefixes[k], pl) &&
+            (p[pl] == 0 || p[pl] == ' ' || p[pl] == ':' ||
+             p[pl] == ',' || p[pl] == '-')) {
+            off = (size_t)(p - fold) + pl;
+            found = 1;
+            break;
+        }
+    }
+    if (!found) { free(fold); return -1; }
+    // Folding preserves UTF-8 byte lengths for ASCII and Cyrillic, so the
+    // prefix byte offset is valid in the original content.
+    const char *r = content + off;
+    while (*r && (isspace((unsigned char)*r) || *r == ':' || *r == '-' ||
+                  *r == '"' || *r == '\''))
+        r++;
+    size_t len = strlen(r);
+    for (size_t i = 0; i < len; i++) {
+        if (r[i] == ',' || r[i] == ';' || r[i] == '.' || r[i] == '!' ||
+            r[i] == '?' || r[i] == '\n') {
+            len = i;
+            break;
+        }
+    }
+    // Cut a trailing clause joined without punctuation: "Меня зовут Иван и
+    // я живу в Москве" should propose "Иван", not the whole sentence.
+    static const char *const cuts[] = { " и ", " and ", " я ", " a ", " а ",
+                                        " но ", " but " };
+    const char *fr = fold + (size_t)(r - content);
+    for (size_t k = 0; k < sizeof cuts / sizeof cuts[0]; k++) {
+        const char *hit = strstr(fr, cuts[k]);
+        if (hit) {
+            size_t pos = (size_t)(hit - fr);
+            if (pos < len) len = pos;
+        }
+    }
+    while (len > 0 && (isspace((unsigned char)r[len - 1]) ||
+                       r[len - 1] == '"' || r[len - 1] == '\''))
+        len--;
+    if (len == 0 || len >= cap) { free(fold); return -1; }
+    memcpy(out, r, len);
+    out[len] = 0;
+    free(fold);
     return 0;
 }

@@ -157,9 +157,13 @@ int agent_memory_recall_speaker(const char *query, const char *scope,
 int agent_memory_forget_speaker(const char *key, const char *scope,
                                 const char *speaker, int all, char **out,
                                 char **err);
+int agent_memory_rename_speaker(const char *old_speaker,
+                                const char *new_speaker, int *moved_out,
+                                char **err);
 int agent_memory_extract(const char *text, const char *scope,
                          const char *tags, AgentMemoryCandidate **cands,
                          int *ncands, char **err);
+int agent_memory_profile_name(const char *content, char *out, size_t cap);
 void agent_memory_candidates_free(AgentMemoryCandidate *cands, int ncands);
 int agent_memory_recall(const char *query, const char *scope, const char *tag,
                         int limit, int history, char **out, char **err);

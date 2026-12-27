@@ -234,11 +234,12 @@ static int native_vad_trim(AudioClip *clip, const ChatConfig *cfg) {
     return windows;
 }
 
-// Speaker identity (CAM++) for every captured clip, plus the optional voice
-// access gate (--voice / voice_only): restricted mode accepts a clip only when
-// the embedding identifies the requested enrolled profile above threshold
-// with a clear margin. Identification also feeds speaker-scoped memory,
-// adaptive centroid updates and the dialog enrollment buffer.
+// Speaker identity (CAM++) for every captured clip. Restricted mode
+// (--voice / voice_only) still prefers the requested profile, but other
+// speakers are heard too: a known person keeps their own profile and an
+// unknown voice gets a provisional guest-N profile committed with the clip.
+// Identification also feeds speaker-scoped memory, adaptive centroid updates
+// and the dialog enrollment buffer.
 static SpeakerEngine *g_voice_spk;
 static int g_voice_spk_tried;
 static KlMutex *g_voice_spk_mu;
@@ -271,6 +272,7 @@ void chat_set_voice_speaker(Chat *c, const ChatVoiceSpeaker *sp) {
         c->speaker_score = 0;
         c->speaker_voice = c->speaker_identified = 0;
         c->speaker_owner_exists = 0;
+        c->speaker_provisional = 0;
         return;
     }
     snprintf(c->speaker_name, sizeof c->speaker_name, "%s", sp->name);
@@ -279,6 +281,7 @@ void chat_set_voice_speaker(Chat *c, const ChatVoiceSpeaker *sp) {
     c->speaker_voice = sp->valid;
     c->speaker_identified = sp->identified;
     c->speaker_owner_exists = sp->owner_exists;
+    c->speaker_provisional = sp->provisional;
 }
 
 typedef struct {
@@ -381,6 +384,7 @@ static void voice_identity_eval(const AudioClip *clip, const ChatConfig *cfg,
             snprintf(id->spk.role, sizeof id->spk.role, "%s",
                      role && *role ? role : "member");
             id->spk.identified = 1;
+            id->spk.provisional = voice_profile_is_guest_name(name);
         }
     }
     id->emb = emb;
@@ -400,24 +404,47 @@ static void voice_identity_eval(const AudioClip *clip, const ChatConfig *cfg,
             }
         } else if (!id->spk.identified ||
                    strcmp(id->spk.name, want) != 0) {
-            chat_log(ru ? "[voice: голос не совпадает с профилем «%s»]\n"
-                        : "[voice: speaker does not match profile '%s']\n",
-                     want);
-            if (deny) *deny = 1;
+            // Other household/person speakers are still heard. A known
+            // person keeps their own identity; an unknown voice becomes a
+            // provisional guest profile in voice_identity_commit.
+            static int mismatch_logged;
+            if (!mismatch_logged) {
+                mismatch_logged = 1;
+                chat_log(ru ? "[voice: голос не совпадает с профилем «%s»; "
+                              "слышу его как отдельного пользователя]\n"
+                            : "[voice: speaker does not match profile '%s'; "
+                              "hearing them as a separate user]\n",
+                         want);
+            }
         }
     }
     voice_book_free(book);
 }
 
 // Commit an accepted clip: publish the identity for the upcoming turn, adapt
-// the matched centroid asynchronously for confident matches, or buffer an
-// unknown voice for dialog enrollment. Rejected clips are discarded.
+// the matched centroid asynchronously for confident matches, create a
+// provisional guest-N voice profile for a new speaker, or buffer an ambiguous
+// voice for later dialog enrollment. Rejected clips are discarded.
 static void voice_identity_commit(VoiceClipId *id, int accepted) {
     ChatVoiceSpeaker spk;
     memset(&spk, 0, sizeof spk);
     if (accepted && id) {
         spk = id->spk;
         spk.valid = 1;
+        if (!(spk.identified && spk.name[0]) && id->emb && id->dim > 0) {
+            char gname[64] = "", grole[16] = "", gerr[256] = "";
+            int grc = voice_profile_auto_guest(id->emb, id->dim, gname,
+                                               sizeof gname, grole,
+                                               sizeof grole, gerr,
+                                               sizeof gerr);
+            if (grc == 0 && gname[0]) {
+                snprintf(spk.name, sizeof spk.name, "%s", gname);
+                snprintf(spk.role, sizeof spk.role, "%s",
+                         grole[0] ? grole : "guest");
+                spk.identified = 1;
+                spk.provisional = voice_profile_is_guest_name(gname);
+            }
+        }
     }
     KlMutex *mu = speaker_state_mu();
     if (mu) {
@@ -431,7 +458,9 @@ static void voice_identity_commit(VoiceClipId *id, int accepted) {
             // confidence stays an anchor so enrollment does not drift.
             if (id->spk.score >= 0.65f)
                 voice_profile_adapt_async(id->spk.name, id->emb, id->dim, 0.1f);
-        } else {
+        } else if (!spk.identified) {
+            // Ambiguous/failed auto-profiling: keep the sample for dialog
+            // enrollment if the speaker gives their name.
             voice_profile_note_embedding(id->emb, id->dim);
         }
     }

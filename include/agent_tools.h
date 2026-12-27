@@ -55,6 +55,23 @@ void agent_tools_set_active_speaker(const char *name, const char *role);
 const char *agent_tools_active_speaker(void);
 const char *agent_tools_active_speaker_role(void);
 
+// Staged voice profile enrichment for the active speaker: deterministically
+// extracts anchored profile statements and explicit memory requests from the
+// user's utterance, stores them under `speaker` (speaker-scoped memory), and
+// when a provisional guest states their name, promotes/renames the voice
+// profile and migrates the speaker's memory entries. Returns 0 on success
+// (including no candidates); optional outputs receive the renamed profile.
+int agent_profile_observe(const char *speaker, const char *text,
+                          char *new_name, size_t name_cap,
+                          char *new_role, size_t role_cap,
+                          int *facts_saved);
+
+// Store speaker-scoped photo/video/file evidence (viewed image, attachment
+// descriptor) in the profile with tags "profile,media". No-op when speaker is
+// empty. Returns 0 when saved or skipped, -1 on error.
+int agent_profile_note_media(const char *speaker, const char *kind,
+                             const char *detail);
+
 // Permission-policy resource for a call: expanded path for file tools, the
 // command for run_command, URL/path for screenshot. Caller frees.
 char *agent_tool_resource(const char *name, const char *args);

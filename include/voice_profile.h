@@ -108,6 +108,26 @@ int voice_profile_enroll_recent(const char *name, const char *role,
 void voice_profile_adapt_async(const char *name, const float *vec, int dim,
                                float alpha);
 
+// Provisional guest profiles. An unrecognized accepted voice is enrolled as
+// "guest-N" with role "guest" right away so every speaker is heard and keeps
+// a profile before they give a name. voice_profile_auto_guest returns 0 when
+// a profile was created (or an existing match was found; name/role filled),
+// 1 when the voice is too ambiguous to enroll a new person, -1 on error.
+int voice_profile_auto_guest(const float *vec, int dim,
+                             char *name_out, size_t name_cap,
+                             char *role_out, size_t role_cap,
+                             char *err, size_t cap);
+int voice_profile_is_guest_name(const char *name);
+
+// Promote/rename a provisional "guest-N" profile to a real name and role
+// (NULL/empty role: keep owner if none exists, else member). If a profile
+// with new_name already exists its prints and role are kept and the guest
+// prints are merged into it. Returns 0 or -1 with err filled.
+int voice_profile_promote_guest(const char *guest_name, const char *new_name,
+                                const char *role,
+                                char *role_out, size_t role_cap,
+                                char *err, size_t cap);
+
 // 1 and the owner name when a profile book has an owner, else 0.
 int voice_profile_owner_name(char *out, size_t cap);
 

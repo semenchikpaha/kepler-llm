@@ -133,6 +133,7 @@ typedef struct {
     int speaker_voice;
     int speaker_identified;
     int speaker_owner_exists;
+    int speaker_provisional;   // voice-only guest-N profile, not yet named
 } Chat;
 // Value to pass as `think` to chat_prompt_mode(): -1 when the loaded model has
 // no Qwen3 thinking block (qwen2, llama), else c->think.
@@ -147,8 +148,9 @@ typedef struct {
     char role[16];       // owner | member | guest
     float score;         // best CAM++ cosine similarity
     int valid;           // an accepted voice clip produced this identity
-    int identified;      // matched an enrolled profile above threshold+margin
+    int identified;      // matched/enrolled in the voice book
     int owner_exists;    // the voice book already has a primary owner
+    int provisional;     // auto-created guest-N profile until named/promoted
 } ChatVoiceSpeaker;
 
 // Speaker identity of the most recently accepted voice clip (thread-safe).

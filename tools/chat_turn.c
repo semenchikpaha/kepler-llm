@@ -1014,9 +1014,14 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
         task_end(c, task, tst, terr);
     }
     if (ui_on()) cui_break(g_cui);
-    // Deterministic fact suggestions from the user's turn. Nothing is saved:
-    // the user sees candidates and confirms before memory_save stores them.
-    if (!c->parked && !headless && !c->raw && !g_intr) {
+    // Deterministic fact suggestions from typed turns. Nothing is saved
+    // here: the user sees candidates and confirms before memory_save stores
+    // them. Voice turns already stored speaker-scoped profile facts above,
+    // so the confirmation hint would be misleading there.
+    int voice_profile_turn = c->speaker_voice && c->speaker_identified &&
+                             c->speaker_name[0];
+    if (!c->parked && !headless && !c->raw && !g_intr &&
+        !voice_profile_turn) {
         const char *off = getenv("KEPLER_MEMORY_EXTRACT");
         if (!off || strcmp(off, "0") != 0) {
             AgentMemoryCandidate *mcands = NULL;
@@ -1086,14 +1091,40 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
         agent_tools_set_active_speaker(c->speaker_name, c->speaker_role);
     else
         agent_tools_set_active_speaker(NULL, NULL);
+    // Staged voice profile enrichment: facts/profile statements from this
+    // utterance are stored under the active speaker before the prompt/card is
+    // built; a provisional guest naming themselves is promoted and their
+    // speaker-scoped memories move to the real name.
+    if (c->speaker_voice && c->speaker_identified && c->speaker_name[0]) {
+        char old_name[64] = "", new_name[64] = "", new_role[16] = "";
+        snprintf(old_name, sizeof old_name, "%s", c->speaker_name);
+        int saved = 0;
+        if (agent_profile_observe(old_name, line, new_name, sizeof new_name,
+                                  new_role, sizeof new_role, &saved) == 0 &&
+            new_name[0]) {
+            snprintf(c->speaker_name, sizeof c->speaker_name, "%s", new_name);
+            snprintf(c->speaker_role, sizeof c->speaker_role, "%s",
+                     new_role[0] ? new_role : "member");
+            c->speaker_provisional = 0;
+            agent_tools_set_active_speaker(c->speaker_name, c->speaker_role);
+            chat_log("[%s: %s -> %s (%s)]\n",
+                     trc("profile", "профиль"), old_name, new_name,
+                     new_role[0] ? new_role : "member");
+        }
+    }
     char *note = NULL;
     char *expanded = chat_expand_attachments(line, &note);
     int rc;
     if (!expanded) {
         rc = turn_impl_core(c, line, out);
     } else {
-        if (note && *note && !out)
-            chat_log("[%s: %s]\n", trc("attached", "вложено"), note);
+        if (note && *note) {
+            char sp[64];
+            snprintf(sp, sizeof sp, "%s", agent_tools_active_speaker());
+            if (sp[0]) (void)agent_profile_note_media(sp, "attachment", note);
+            if (!out)
+                chat_log("[%s: %s]\n", trc("attached", "вложено"), note);
+        }
         rc = turn_impl_core(c, expanded, out);
         free(expanded);
         free(note);

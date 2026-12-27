@@ -5,6 +5,7 @@
 #include "chat_internal.h"
 #include "kl_platform.h"
 #include "agent_tools.h"
+#include "voice_profile.h"
 #include "../src/agent_tools_internal.h"
 #include "clocksub.h"
 #include "kl_util.h"
@@ -357,31 +358,75 @@ static void turn_speaker_note(const Chat *c, char *out, size_t cap) {
         }
         free(mem);
         free(merr);
-        snprintf(out, cap,
-                 "[Voice speaker: %s (role: %s, confidence %.2f). Address them "
-                 "by name. Memory tools default to speaker \"%s\"; recall "
-                 "includes shared global memories.]\n%s%s%s",
-                 c->speaker_name,
-                 c->speaker_role[0] ? c->speaker_role : "member",
-                 (double)c->speaker_score, c->speaker_name,
-                 card[0] ? "Personal memory card for this speaker:\n" : "",
-                 card[0] ? card : "",
-                 card[0] ? "\n" : "");
+        char card_block[1600];
+        if (card[0])
+            snprintf(card_block, sizeof card_block,
+                     "Personal memory card for this speaker:\n%s\n", card);
+        else
+            card_block[0] = 0;
+        const char *role = c->speaker_role[0] ? c->speaker_role : "member";
+        int provisional = c->speaker_provisional ||
+                          voice_profile_is_guest_name(c->speaker_name);
+        if (provisional) {
+            if (!c->speaker_owner_exists) {
+                snprintf(out, cap,
+                         "[Voice speaker: %s (provisional voice profile created "
+                         "from the voice, role: %s, confidence %.2f; no primary "
+                         "owner is enrolled yet). You hear this person; greet "
+                         "them and ask their name if natural. Memory tools "
+                         "default to speaker \"%s\": save durable facts and "
+                         "preferences from the conversation with memory_save, "
+                         "and save photo/video/file evidence you examine with "
+                         "tags \"profile,media\" under the same speaker. When "
+                         "they state their name, confirm it and call "
+                         "enroll_speaker(name=\"...\", role=\"owner\") to "
+                         "rename/promote this provisional profile.]\n%s",
+                         c->speaker_name, role, (double)c->speaker_score,
+                         c->speaker_name, card_block);
+            } else {
+                snprintf(out, cap,
+                         "[Voice speaker: %s (provisional voice profile created "
+                         "from the voice, role: %s, confidence %.2f). You hear "
+                         "this person; greet them and ask their name if natural. "
+                         "Memory tools default to speaker \"%s\": save durable "
+                         "facts and preferences from the conversation with "
+                         "memory_save, and save photo/video/file evidence you "
+                         "examine with tags \"profile,media\" under the same "
+                         "speaker. When they state their name, confirm it and "
+                         "call enroll_speaker(name=\"...\", role=\"member\") "
+                         "to rename/promote this provisional profile; the "
+                         "existing owner stays primary.]\n%s",
+                         c->speaker_name, role, (double)c->speaker_score,
+                         c->speaker_name, card_block);
+            }
+        } else {
+            snprintf(out, cap,
+                     "[Voice speaker: %s (role: %s, confidence %.2f). Address "
+                     "them by name. Memory tools default to speaker \"%s\"; "
+                     "recall includes shared global memories. Save durable "
+                     "facts/preferences about them and any photo/video/file "
+                     "evidence you examine under this speaker (tags "
+                     "\"profile,media\").]\n%s",
+                     c->speaker_name, role, (double)c->speaker_score,
+                     c->speaker_name, card_block);
+        }
     } else if (c->speaker_owner_exists) {
         snprintf(out, cap,
-                 "[Voice input from an unrecognized speaker (not enrolled). "
-                 "Do not attribute facts to an enrolled person and do not use "
-                 "speaker-scoped memory unless they enroll. If they want to be "
-                 "recognized, ask their name, confirm it, then call "
-                 "enroll_speaker with that name and role owner/member/guest.]\n");
+                 "[Voice input from a speaker whose voice could not be matched "
+                 "or auto-profiled (ambiguous or speaker model unavailable). "
+                 "You still hear them. Ask their name and call enroll_speaker "
+                 "to enroll their recent phrases if they want recognition; do "
+                 "not attribute facts to an enrolled person and use shared "
+                 "memory until they enroll.]\n");
     } else {
         snprintf(out, cap,
-                 "[Voice input; no primary speaker is enrolled yet (first-run "
-                 "mode). If the speaker wants voice recognition, ask their "
-                 "name, confirm it, then call enroll_speaker(name, role=\"owner\") "
-                 "to enroll their voice as the primary owner; ownership stays "
-                 "with that person until an explicit transfer_owner. They may "
-                 "also decline and keep using unscoped global memory.]\n");
+                 "[Voice input; no primary speaker is enrolled yet and this "
+                 "voice could not be auto-profiled. If they want voice "
+                 "recognition, ask their name, confirm it, then call "
+                 "enroll_speaker(name=\"...\", role=\"owner\") to enroll "
+                 "their voice as the primary owner; ownership stays with that "
+                 "person until an explicit transfer_owner. They may also "
+                 "decline and keep using unscoped global memory.]\n");
     }
 }
 
