@@ -163,6 +163,9 @@
       "bin": "tests/test_vad"
     },
     {
+      "bin": "tests/test_phrase"
+    },
+    {
       "bin": "tests/test_front"
     },
     {
@@ -508,6 +511,9 @@
     },
     {
       "bin": "tests/test_vad"
+    },
+    {
+      "bin": "tests/test_phrase"
     },
     {
       "bin": "tests/test_front"
