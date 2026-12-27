@@ -280,9 +280,13 @@ static void test_presence(void) {
           nearf(s.faces[0].match_score, 0.77f, 1e-4f) &&
           nearf(s.faces[0].w, 30.0f, 0.01f),
           "snapshot reloads camera and face fields");
+#if defined(_WIN32)
+    check(kl_file_exists(presence_path()), "presence snapshot exists");
+#else
     struct stat st;
     check(stat(presence_path(), &st) == 0 && (st.st_mode & 0777) == 0600,
           "presence snapshot mode is 0600");
+#endif
 
     PresenceVoice voice;
     memset(&voice, 0, sizeof voice);

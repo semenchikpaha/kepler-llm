@@ -1692,6 +1692,11 @@ int main(int argc, char **argv) {
         kl_mutex_lock(mu);
         int woken = kl_cond_wait_until(cv, mu, 1);
         check(woken == 0, "timed wait returns 0 after the deadline");
+        long long tw0 = kl_platform_mono_ms();
+        woken = kl_cond_wait_until(cv, mu, tw0 + 25);
+        long long tw = kl_platform_mono_ms() - tw0;
+        check(woken == 0 && tw >= 5 && tw < 2000,
+              "timed wait uses the monotonic deadline clock");
         kl_mutex_unlock(mu);
         kl_cond_broadcast(cv);
     }

@@ -4619,12 +4619,11 @@ int kl_cond_wait_until(KlCond *c, KlMutex *m, long long mono_deadline_ms) {
     if (!c || !m) return 0;
     DWORD ms = INFINITE;
     if (mono_deadline_ms > 0) {
-        ULONGLONG now = GetTickCount64();
-        if ((ULONGLONG)mono_deadline_ms <= now) ms = 0;
-        else {
-            ULONGLONG d = (ULONGLONG)mono_deadline_ms - now;
-            ms = d > 0x7fffffffULL ? 0x7fffffffUL : (DWORD)d;
-        }
+        // The deadline shares kl_platform_mono_ms()'s clock (QPC on Windows).
+        long long now = kl_platform_mono_ms();
+        long long d = mono_deadline_ms - now;
+        if (d <= 0) ms = 0;
+        else ms = d > 0x7fffffffLL ? 0x7fffffffUL : (DWORD)d;
     }
     BOOL ok = m->recursive
         ? SleepConditionVariableCS(&c->cv, &m->u.cs, ms)

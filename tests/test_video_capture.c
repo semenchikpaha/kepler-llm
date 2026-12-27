@@ -127,11 +127,22 @@ int main(void) {
     unsigned char *fast = malloc(bytes);
     VideoFrame f1 = {0}, f2 = {0};
     rc = video_capture_wait(cap, 0, fast, bytes, &f1, 1000);
-    kl_sleep_ms(120);
+    check(rc == 1, "fast source yields an initial frame");
+    // Wait until the producer has advanced several frames, then ask for a
+    // frame newer than f1. A latest-only ring returns the newest one, not the
+    // oldest queued one; polling the sequence avoids depending on scheduler
+    // tick granularity on Windows.
+    unsigned long long target = f1.seq + 4;
+    long long poll_deadline = kl_mono_ms() + 2000;
+    while (video_capture_seq(cap) < target &&
+           kl_mono_ms() < poll_deadline)
+        kl_sleep_ms(5);
+    unsigned long long seen = video_capture_seq(cap);
     rc = video_capture_wait(cap, f1.seq, fast, bytes, &f2, 1000);
-    check(rc == 1 && f2.seq > f1.seq && marker_matches(fast, f2.seq),
+    check(seen >= target && rc == 1 && f2.seq > f1.seq &&
+          marker_matches(fast, f2.seq),
           "fast source yields a newer frame after sleeping");
-    check(f2.seq - f1.seq >= 4,
+    check(rc == 1 && f2.seq >= seen,
           "latest-frame ring drops intermediate frames instead of queuing");
     rc = video_capture_wait(cap, f2.seq, fast, bytes, &f2, 0);
     check(rc == 0, "non-blocking wait reports no newer frame");

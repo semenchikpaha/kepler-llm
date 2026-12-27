@@ -145,9 +145,13 @@ int main(void) {
           !strcmp(face_book_role(b, "Alice"), "member"),
           "re-enrolled person becomes member once owner exists");
     check(face_book_save(b, err, sizeof err) == 0, "book saves");
+#if defined(_WIN32)
+    check(kl_file_exists(path), "book file exists");
+#else
     struct stat st;
     check(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600,
           "book file mode is 0600");
+#endif
     FILE *f = fopen(path, "rb");
     char buf[4096] = {0};
     size_t got = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
@@ -176,9 +180,11 @@ int main(void) {
 
     // Default path under the platform data dir when no env override.
     kl_env_set("KEPLER_FACE_PROFILE", NULL);
-    kl_env_set("HOME", root);
+    char data_dir[1024], expected[1200];
+    int have_data = test_set_data_root(root, data_dir, sizeof data_dir) == 0;
+    snprintf(expected, sizeof expected, "%s/faces/reference.json", data_dir);
     const char *dp = face_profile_path();
-    check(strstr(dp, "/kepler/faces/reference.json") != NULL,
+    check(have_data && strcmp(dp, expected) == 0,
           "default path is under kepler data dir");
     kl_env_set("KEPLER_FACE_PROFILE", path);
 
