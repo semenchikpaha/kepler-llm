@@ -2,12 +2,15 @@
 // identification with margin, forget and 0600 permissions.
 #include "voice_profile.h"
 #include "kl_platform.h"
+#include "test_util.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <sys/stat.h>
+#endif
 
 static int fails;
 static void check(int cond, const char *what) {
@@ -18,12 +21,15 @@ static void check(int cond, const char *what) {
 static int near(float a, float b) { return fabsf(a - b) < 1e-5f; }
 
 int main(void) {
-    char home[] = "/tmp/kllm-vp-XXXXXX";
-    if (!mkdtemp(home)) { printf("mkdtemp failed\n"); return 1; }
-    kl_env_set("HOME", home);
+    char *home = test_mkdtemp("kllm-vp");
+    if (!home) { printf("temp dir failed\n"); return 1; }
+    char kepler_dir[1024];
+    if (test_set_data_root(home, kepler_dir, sizeof kepler_dir) != 0) {
+        printf("data root failed\n"); free(home); return 1;
+    }
     kl_env_set("KEPLER_VOICE_PROFILE", NULL);
-    char path[512];
-    snprintf(path, sizeof path, "%s/.local/share/kepler/voices/reference.json", home);
+    char path[1280];
+    snprintf(path, sizeof path, "%s/voices/reference.json", kepler_dir);
     check(strstr(voice_profile_path(), "voices/reference.json") != NULL,
           "default path lives under the app data dir");
 
@@ -59,9 +65,17 @@ int main(void) {
           "zero/non-finite vectors and invalid names are rejected");
 
     check(voice_book_save(b, err, sizeof err) == 0, "save writes the reference file");
+#if !defined(_WIN32)
     struct stat st;
     check(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600,
           "reference file is private (0600)");
+#else
+    {
+        FILE *pf = fopen(path, "rb");
+        check(pf != NULL, "reference file exists");
+        if (pf) fclose(pf);
+    }
+#endif
     char *before = NULL;
     {
         FILE *f = fopen(path, "rb");
@@ -135,6 +149,7 @@ int main(void) {
     voice_book_free(b);
     kl_env_set("KEPLER_VOICE_PROFILE", NULL);
     free(saved_home);
+    free(home);
 
     printf(fails ? "test_voice_profile: %d failure(s)\n"
                  : "test_voice_profile: all checks passed\n", fails);
