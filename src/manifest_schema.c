@@ -11,11 +11,12 @@
 
 static const KllmManifestKeyInfo k_keys[] = {
     { "kind", KLLM_MKIND_ALL, KLLM_MANIFEST_STRING,
-      "pipeline kind: tts, asr, vad, vision, audio or speaker" },
+      "pipeline kind: tts, asr, vad, vision, audio, speaker or perception" },
     { "family", KLLM_MKIND_ALL, KLLM_MANIFEST_STRING,
       "model family from include/families.h" },
     { "graph", KLLM_MKIND_TTS | KLLM_MKIND_ASR | KLLM_MKIND_VAD |
-      KLLM_MKIND_SPEAKER, KLLM_MANIFEST_STRING, "main ONNX graph file" },
+      KLLM_MKIND_SPEAKER | KLLM_MKIND_PERCEPTION, KLLM_MANIFEST_STRING,
+      "main ONNX graph file" },
     { "mmproj", KLLM_MKIND_VISION | KLLM_MKIND_AUDIO, KLLM_MANIFEST_STRING,
       "multimodal projector GGUF file" },
     { "vocab", KLLM_MKIND_ASR, KLLM_MANIFEST_STRING,
@@ -74,12 +75,16 @@ static const KllmManifestKeyInfo k_keys[] = {
       "embedding model framework (e.g. 3d-speaker)" },
     { "sample_rate", KLLM_MKIND_SPEAKER, KLLM_MANIFEST_INT,
       "expected input sample rate in Hz" },
-    { "output_dim", KLLM_MKIND_SPEAKER, KLLM_MANIFEST_INT,
-      "embedding vector length" },
+    { "output_dim", KLLM_MKIND_SPEAKER | KLLM_MKIND_PERCEPTION,
+      KLLM_MANIFEST_INT, "embedding vector length" },
     { "normalize_samples", KLLM_MKIND_SPEAKER, KLLM_MANIFEST_INT,
       "1 when samples must be scaled to [-1, 1]" },
     { "feature_normalize_type", KLLM_MKIND_SPEAKER, KLLM_MANIFEST_STRING,
       "feature normalisation (e.g. global-mean)" },
+    { "input_width", KLLM_MKIND_PERCEPTION, KLLM_MANIFEST_INT,
+      "graph input width in pixels" },
+    { "input_height", KLLM_MKIND_PERCEPTION, KLLM_MANIFEST_INT,
+      "graph input height in pixels" },
 };
 #define K_KEY_N ((int)(sizeof k_keys / sizeof k_keys[0]))
 
@@ -104,6 +109,7 @@ unsigned kllm_manifest_kind_bit(const char *kind) {
     if (!strcmp(kind, "vision")) return KLLM_MKIND_VISION;
     if (!strcmp(kind, "audio"))  return KLLM_MKIND_AUDIO;
     if (!strcmp(kind, "speaker")) return KLLM_MKIND_SPEAKER;
+    if (!strcmp(kind, "perception")) return KLLM_MKIND_PERCEPTION;
     return 0;
 }
 

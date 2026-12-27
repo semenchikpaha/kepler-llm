@@ -50,7 +50,7 @@ KDIR    ?= kernels
 R ?= 4
 W ?= 4
 
-SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/host_budget.c src/idle_gate.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/format_contracts.c src/op_registry.c src/resolved_plan.c src/manifest_schema.c src/device_provider.c src/kl_platform.c src/cpu_isa.c src/gpu.c src/gpu_tune.c src/tokenizer.c src/config.c src/config_plan.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_exec_cpu.c src/onnx_exec_cpu_shape.c src/onnx_exec_gpu.c src/onnx_gpu.c src/backend_ops.c src/gigaam_mel.c src/asr.c src/vad.c src/phrase.c src/speaker.c src/voice_profile.c src/tts.c src/tts_text.c src/tts_silero.c src/tts_silero_text.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c src/kl_device.c src/gpu_pool.c src/gpu_inventory.c src/engine_rpc.c src/engine_client.c src/engine_proc.c src/engine_server.c src/kv_pool.c src/paged_attn.c
+SRC_CORE := src/speech_text.c src/slots.c src/slot_pool.c src/host_budget.c src/idle_gate.c src/gguf.c src/qfmt.c src/qfmt_gemv.c src/format_contracts.c src/op_registry.c src/resolved_plan.c src/manifest_schema.c src/device_provider.c src/kl_platform.c src/cpu_isa.c src/gpu.c src/gpu_tune.c src/tokenizer.c src/config.c src/config_plan.c src/jsongram.c src/think.c src/onnx.c src/onnx_exec.c src/onnx_exec_cpu.c src/onnx_exec_cpu_shape.c src/onnx_exec_gpu.c src/onnx_gpu.c src/backend_ops.c src/gigaam_mel.c src/asr.c src/vad.c src/phrase.c src/speaker.c src/voice_profile.c src/perception.c src/tts.c src/tts_text.c src/tts_silero.c src/tts_silero_text.c src/pipeline.c src/pipelines.c src/manifest.c src/families.c src/model_dir.c src/par.c src/gemm_f32.c src/kl_queue.c src/kl_device.c src/gpu_pool.c src/gpu_inventory.c src/engine_rpc.c src/engine_client.c src/engine_proc.c src/engine_server.c src/kv_pool.c src/paged_attn.c
 SRC_MODEL := src/model.c src/gemma4.c src/forward_gemma4.c src/gpu_gemma4.c src/runtime.c src/runtime_gpu.c src/runtime_snap.c src/runtime_spec.c src/runtime_media.c src/ngram.c src/chat.c src/chat_render.c src/sampler.c src/forward_cpu.c src/forward_gpu.c src/gpu_decode.c src/gpu_prefill.c src/gpu_gdn.c src/gpu_attn.c src/gpu_model.c src/gpu_batch.c src/gpu_batch_stage.c src/gpu_ops.c src/gpu_stream.c src/gpu_split.c src/vision.c src/vision_image.c src/vision_gpu.c src/vision_gemma4.c src/vision_gemma4_gpu.c src/audio.c src/audio_gemma4.c src/audio_gemma4_mel.c
 OBJ_CORE := $(SRC_CORE:.c=.o)
 OBJ_MODEL := $(SRC_MODEL:.c=.o)
@@ -290,7 +290,7 @@ tools/queue_cli.o: tools/queue_cli.c tools/queue_cli.h src/agent_tools_internal.
 tools/chatd_cli.o: tools/chatd_cli.c tools/chatd_cli.h tools/chatd_proto.h src/kl_json.h include/kl_util.h include/config.h tools/kepler_internal.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/kepler_voice.c tools/kepler_voice.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h tools/chatd_cli.h tools/chatd_proto.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) $(CHATD_CLI_OBJ) tools/schedule_speak.o src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_web.o src/agent_interrupt.o $(CHATCFG_OBJ) $(TOOLPOLICY_OBJ) src/agent_desktop_dir.o tools/chat_engine.o $(OBJ_CORE) src/audio_output.o $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
+tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/kepler_voice.c tools/kepler_voice.h tools/kepler_vision.c tools/kepler_vision.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h tools/chatd_cli.h tools/chatd_proto.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) $(CHATD_CLI_OBJ) tools/schedule_speak.o src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_web.o src/agent_interrupt.o $(CHATCFG_OBJ) $(TOOLPOLICY_OBJ) src/agent_desktop_dir.o tools/chat_engine.o $(OBJ_CORE) src/audio_output.o $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine: tools/engine.c tools/net_util.h $(OBJ_CORE)
@@ -839,11 +839,11 @@ $(MINGW_DIR)/tools/%.o: tools/%.c
 	$(MINGW_CC) $(MINGW_CFLAGS) -c -o $@ $<
 
 $(MINGW_DIR)/kepler.exe: tools/kepler.c tools/kepler_runs.c tools/kepler_pull.c \
-                         tools/kepler_voice.c $(MINGW_DIR)/tools/win_main.o \
+                         tools/kepler_voice.c tools/kepler_vision.c $(MINGW_DIR)/tools/win_main.o \
                          $(MINGW_KEPLER_OBJS) $(MINGW_CORE_OBJS)
 	@mkdir -p $(dir $@)
 	$(MINGW_CC) $(MINGW_CFLAGS) -o $@ tools/kepler.c tools/kepler_runs.c \
-	    tools/kepler_pull.c tools/kepler_voice.c $(MINGW_DIR)/tools/win_main.o \
+	    tools/kepler_pull.c tools/kepler_voice.c tools/kepler_vision.c $(MINGW_DIR)/tools/win_main.o \
 	    $(MINGW_KEPLER_OBJS) $(MINGW_CORE_OBJS) $(MINGW_LDLIBS)
 
 $(MINGW_DIR)/chat.exe: $(MINGW_CHAT_SRCS) $(MINGW_DIR)/tools/win_main.o \

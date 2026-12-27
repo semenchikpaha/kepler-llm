@@ -50,6 +50,18 @@ static const KllmFamily families[] = {
     { "audio", "gemma4a", "experimental",
       "Gemma 4 audio Conformer + gemma4a projector (CPU; 128-bin log-mel)",
       "audio_load/audio_encode + rt_feed_audio (library API; no CLI flag yet)" },
+    { "perception", "yunet", "supported",
+      "YuNet face detector (640x640 RGB -> cls/obj/bbox/kps grids; MIT)",
+      "kepler vision pull yunet; perception_resolve(\"yunet\")" },
+    { "perception", "sface", "supported",
+      "SFace MobileFaceNet 112x112 RGB -> 128-d L2 embedding (Apache-2.0)",
+      "kepler vision pull sface; perception_resolve(\"sface\")" },
+    { "perception", "mediapipe-person", "experimental",
+      "MediaPipe person detector 224x224 -> anchors/keypoints (Apache-2.0)",
+      "kepler vision pull person; perception_resolve(\"mediapipe-person\")" },
+    { "perception", "nanodet", "supported",
+      "NanoDet-m 416x416 -> 80 COCO classes (Apache-2.0)",
+      "kepler vision pull nanodet; perception_resolve(\"nanodet\")" },
 };
 
 int kllm_family_count(void) {

@@ -32,6 +32,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler pull qwen3.5-0.8b    # скачать GGUF
 ./tools/kepler pull --list          # встроенный список
 ./tools/kepler voice status|list|check|pull   # ASR/TTS/VAD пакеты и готовность
+./tools/kepler vision status|list|check|pull  # лёгкие perception-модели (ONNX)
 ./tools/kepler run [model]          # меню/сервер (занятый порт -> следующий)
 ./tools/kepler chat [model]         # интерактивный чат
 ./tools/kepler ps                   # запущенные инстансы и слоты
@@ -177,6 +178,35 @@ VAD (`gigaam-vad`) проверяется отдельно (`vad` в JSON ста
 `stream`/`rnnt-stream` = `gigaam-v4-rnnt-stream`, `vad` = `gigaam-vad`,
 `tts` = `silero-v5-6-ru` (также `silero`, `silero-v5`, `silero-v5-6`,
 `silero-tts`, `v5-6`, `v5-6-ru`); `ru-vits` (или `ru_vits`) ставится явно.
+
+## Зрение: `kepler vision`
+
+Лёгкие постоянные perception-головы (детектор лиц YuNet, эмбеддинги лиц
+SFace, детектор людей MediaPipe, детектор объектов NanoDet) ставятся в
+`~/.local/share/kepler/perception/<пакет>/` с плоским `kepler.json`
+(`kind: perception`, `family`, `graph`, `input_width`, `input_height`,
+`output_dim`). Команда не открывает ONNX-сессию: `status`/`check` проверяют
+манифест и наличие графа, `pull` скачивает закреплённые ревизии с
+проверкой размера и SHA-256.
+
+```sh
+kepler vision status [--json]        # готовность yunet, sface, person, nanodet
+kepler vision list [--json]          # каталог пакетов, лицензии, размеры, пути
+kepler vision check [KEY...] [--json]  # 0 — готово, 1 — нет (KEY: yunet|sface|person|nanodet)
+kepler vision pull yunet             # YuNet 2023mar, 640×640, MIT (~227 КБ)
+kepler vision pull sface             # SFace MobileFaceNet, 112×112 → 128-d, Apache-2.0 (~37 МБ)
+kepler vision pull person            # MediaPipe person, 224×224, Apache-2.0 (~11 МБ)
+kepler vision pull nanodet           # NanoDet-m-plus 1.5x, 416×416, Apache-2.0 (~3,6 МБ)
+kepler vision pull all [--dry-run] [--force] [--mirror URL]
+```
+
+Пакеты закреплены на ревизиях Hugging Face (`opencv/*`), зеркало —
+`--mirror URL` или `KEPLER_VISION_MIRROR` (по умолчанию
+`https://huggingface.co`; поддерживается `file://`). Явные пути к графам:
+`KEPLER_YUNET_MODEL`, `KEPLER_SFACE_MODEL`, `KEPLER_PERSON_MODEL`,
+`KEPLER_NANODET_MODEL`; готовность также видна в `kepler vision status --json`.
+Ошибки (битый манифест, чужой `kind`/`family`, отсутствующий граф)
+показываются в поле `problem`, а не скрываются.
 
 ## Диагностика: `kepler debug`
 

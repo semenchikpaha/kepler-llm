@@ -26,6 +26,9 @@ static const KllmPipelineKind kinds[] = {
       "KEPLER_VISION_GPU", "mmproj", "mmproj.gguf", NULL, NULL },
     { "audio", "audio", "KEPLER_AUDIO_MMPROJ", "KEPLER_AUDIO_MANIFEST",
       "KEPLER_AUDIO_GPU", "mmproj", "mmproj.gguf", NULL, NULL },
+    { "perception", "perception", "KEPLER_PERCEPTION_MODEL",
+      "KEPLER_PERCEPTION_MANIFEST", "KEPLER_PERCEPTION_GPU", "graph",
+      "model.onnx", NULL, NULL },
 };
 
 int kllm_pipeline_count(void) {

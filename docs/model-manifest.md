@@ -14,7 +14,7 @@
 | файл `model.onnx` | `kepler.json` рядом с файлом |
 | `KEPLER_TTS_MANIFEST`, `KEPLER_ASR_MANIFEST`, `KEPLER_VAD_MANIFEST`, `KEPLER_VISION_MANIFEST`, `KEPLER_AUDIO_MANIFEST` | явный путь (приоритет) |
 
-Правила общие для TTS, ASR, VAD, vision и audio (`src/model_dir.c`). Пути,
+Правила общие для TTS, ASR, VAD, vision, audio и perception (`src/model_dir.c`). Пути,
 названные в манифесте (`graph`, `vocab`, `mel`, `mmproj`), разрешаются относительно
 каталога модели — даже если сам `graph` лежит в подкаталоге; абсолютные пути
 берутся как есть.
@@ -50,6 +50,11 @@ TTS возвращает найденный каталог, поэтому гр�
 `KEPLER_VISION_MMPROJ` задаёт путь или каталог явно. Audio использует
 `~/.local/share/kepler/audio` (по `mmproj`, по умолчанию `mmproj.gguf`) и
 `KEPLER_AUDIO_MMPROJ`; `rt_feed_audio` подключает его к Gemma 4.
+Perception-головы ищутся в `~/.local/share/kepler/perception/<пакет>/`
+(`kepler.json` с `kind: perception`, `family` из `yunet`, `sface`,
+`mediapipe-person`, `nanodet`, граф `model.onnx`); явный граф задают
+`KEPLER_YUNET_MODEL`, `KEPLER_SFACE_MODEL`, `KEPLER_PERSON_MODEL`,
+`KEPLER_NANODET_MODEL`, а `kepler vision pull` пишет манифест рядом с графом.
 Явный аргумент, `KEPLER_TTS_ONNX`/`KEPLER_ASR_ONNX`/`KEPLER_VAD_ONNX`/
 `KEPLER_VISION_MMPROJ`/`KEPLER_AUDIO_MMPROJ` и `KEPLER_*_MANIFEST` всегда
 имеют приоритет.
@@ -75,9 +80,9 @@ TTS возвращает найденный каталог, поэтому гр�
 
 | ключ | пайплайн | смысл | умолчание |
 |---|---|---|---|
-| `kind` | все | `tts`, `asr`, `vad`, `vision`, `audio` | не проверяется |
-| `family` | все | `vits`, `silero`, `gigaam`, `gigaam-vad`, `qwen3vl`, `gemma4v`, `gemma4a` | не проверяется |
-| `graph` | tts, asr, vad | файл графа в каталоге | tts: `model.onnx` → `model_zero.onnx` (Silero: `acoustic_v5_6_ru.onnx`); asr: `v4_ctc.int8.onnx`; vad: `vad.onnx` |
+| `kind` | все | `tts`, `asr`, `vad`, `vision`, `audio`, `perception` | не проверяется |
+| `family` | все | `vits`, `silero`, `gigaam`, `gigaam-vad`, `qwen3vl`, `gemma4v`, `gemma4a`, `yunet`, `sface`, `mediapipe-person`, `nanodet` | не проверяется |
+| `graph` | tts, asr, vad, perception | файл графа в каталоге | tts: `model.onnx` → `model_zero.onnx` (Silero: `acoustic_v5_6_ru.onnx`); asr: `v4_ctc.int8.onnx`; vad: `vad.onnx`; perception: `model.onnx` |
 | `mmproj` | vision, audio | файл проектора в каталоге | `mmproj.gguf` |
 | `vocab` | asr | словарь (CTC или RNN-T, индекс → строка) | CTC: кэш HF; RNN-T: `v4_rnnt_e2e_vocab.txt` рядом или в кэше |
 | `mel` | asr | матрица мел-фильтров | встроенная 161×64; иначе файл `~/.local/share/kepler/asr/gigaam_v4_mel.f32` или `KEPLER_ASR_MEL` |
@@ -105,6 +110,9 @@ TTS возвращает найденный каталог, поэтому гр�
 | `rate` | tts | частота дискретизации | Silero: 48000; VITS: из `config.json`, иначе 16000 |
 | `text_profile` | tts | `mms` или `grapheme` | авто по модели |
 | `speaker` | tts | номер или имя голоса | Silero: `xenia` (4); VITS: 0 |
+| `input_width` | perception | ширина входа графа в пикселях | по семейству (`yunet` 640, `sface` 112, `mediapipe-person` 224, `nanodet` 416) |
+| `input_height` | perception | высота входа графа в пикселях | по семейству (см. выше) |
+| `output_dim` | speaker, perception | длина эмбеддинга | speaker: по модели; perception `sface`: 128 |
 
 `vocab.json` и `config.json` для VITS задаются переменными
 `KEPLER_TTS_VOCAB`/`KEPLER_TTS_CONFIG` или лежат рядом с графом; это не ключи

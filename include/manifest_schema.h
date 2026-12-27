@@ -18,9 +18,10 @@
 #define KLLM_MKIND_VISION (1u << 3)
 #define KLLM_MKIND_AUDIO  (1u << 4)
 #define KLLM_MKIND_SPEAKER (1u << 5)
+#define KLLM_MKIND_PERCEPTION (1u << 6)
 #define KLLM_MKIND_ALL    (KLLM_MKIND_TTS | KLLM_MKIND_ASR | KLLM_MKIND_VAD | \
                            KLLM_MKIND_VISION | KLLM_MKIND_AUDIO | \
-                           KLLM_MKIND_SPEAKER)
+                           KLLM_MKIND_SPEAKER | KLLM_MKIND_PERCEPTION)
 
 typedef enum {
     KLLM_MANIFEST_STRING = 0,   // scalar text
