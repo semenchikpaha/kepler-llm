@@ -642,7 +642,7 @@ What works today:
   self-update yet, and reports from real Windows machines are very welcome;
 - quality gates: `make test` compares logits with llama.cpp, with separate
   tests for quants, offload, long context and HTTP; `make test-fast` runs the
-  model-free suite (80 checks, including Windows CI and the ported
+  model-free suite (94 checks, including Windows CI and the ported
   `test_debug_cli`, `test_memory_cli` and `test_planner_settings` harnesses).
 
 Where it is still rough:
@@ -665,7 +665,7 @@ Windows/MSVC port, a native ONNX runtime, TTS/ASR and VAD, vision preview, the
 full-screen chat, an engine with model control and a replica pool, tabs and a
 background session runtime, hands-free voice mode, a scheduler daemon with a
 task queue and web planner, agent tools, memory and native documents. The
-current release is **v0.6.1**; see [docs/history.md](history.md) for the
+current release is **v0.6.2**; see [docs/history.md](history.md) for the
 changelog and reproducible numbers.
 
 Validated against llama.cpp tensor dumps on the same GGUF and prompt:
@@ -690,7 +690,7 @@ hardware here; reports from other cards are very welcome.
 
 The main platform is Linux x86-64. The Windows port builds and passes tests
 in CI (MinGW-w64 + Wine and native MSVC): five executables, the fast suite
-(80 checks) and smoke scenarios with a synthetic CPU model; the `kl_platform`
+(94 checks) and smoke scenarios with a synthetic CPU model; the `kl_platform`
 seam covers paths, processes, sockets, threads, files and locks, and Win32
 desktop tools cover the clipboard, `SendInput`, Core Audio, Shell_NotifyIcon,
 WMI and GDI. Releases include a preliminary Windows archive
@@ -727,7 +727,7 @@ see a gap, open an issue or ask in the chat.
 | area | where it stands | what would help |
 |---|---|---|
 | Other NVIDIA GPUs | the `sm_XX` target is probed through `libcuda`; only Kepler `sm_30` is tested in depth | run `kepler doctor`, `make test-fast` and a model on Maxwell/Pascal/Turing/Ampere; send the card, driver, OS and result |
-| Windows | the port builds and passes 80 checks in CI (MinGW/Wine, MSVC), a preview archive in releases, with Win32 desktop tools | run reports from real Windows machines, installer and self-update, remaining POSIX test harnesses |
+| Windows | the port builds and passes 94 checks in CI (MinGW/Wine, MSVC), a preview archive in releases, with Win32 desktop tools | run reports from real Windows machines, installer and self-update, remaining POSIX test harnesses |
 | Other backends and platforms | the GPU path is NVIDIA only (`libcuda` + PTX), with `include/device_provider.h` as the seam; a CPU path exists | AMD GPU (ROCm/HIP), CPU optimizations, NPU, Apple Silicon/Mac, new runtimes; PRs with a skeleton, manifest and tests are welcome |
 | Other models | Qwen3.5, experimental dense Qwen3 (GPU/CPU/hybrid) and Gemma 4 | new families (Onyx, Llama, Mistral and others), testing other dense Qwen3 sizes, `kepler.json` manifests, logit tests |
 | Chat, agent, API | TUI, chat/agent/plan modes, MCP, OpenAI/Ollama API | bug reports, tests, tools, TUI and documentation improvements |

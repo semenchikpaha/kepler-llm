@@ -26,10 +26,6 @@ v0.6.1 follows v0.6.0 with a polished terminal chat (Markdown rendering, tabs, a
 
 ## Inference
 
-- Q4_K and Q6_K use the same SoA-8 row-interleaved GPU layout as Q4_0 for
-  single-token (`R=8 W=4`), batched B=2..8 (`R=2 W=32` shared-memory) and
-  B=64 tiled prefill kernels; row-major fallbacks stay available via
-  `KLLM_NO_Q4K_SOA` / `KLLM_NO_Q6K_SOA` / `KLLM_NO_SOA`.
 - Dense Qwen3 works on the CPU path and the GPU/hybrid path with f16 KV by default.
 - Experimental CPU-only dense Llama GGUF loader/forward path (PR #18): output gate fixed, `llama.attention.key_length` defaults to `n_embd / n_head`, optional q/k norms handled. Real SmolLM2 is not supported yet (`tokenizer.ggml.pre=smollm`).
 
@@ -41,7 +37,5 @@ v0.6.1 follows v0.6.0 with a polished terminal chat (Markdown rendering, tabs, a
 
 - `make test-fast` — **86/86** model-free checks passed.
 - Strict `-Werror -fsyntax-only -std=gnu11` on the changed files and `git diff --check` are clean.
-- `tests/test_soa` covers Q4_0/Q4_K/Q6_K SoA-8 parity for B=1, B=2..8, B=64
-  tile and row-major rollback against the CPU reference.
 - `tests/test_chat_ui` covers the Markdown rendering headlessly (markers hidden, backtick runs matched, fences); a PTY run with a fake engine confirmed the rendered frame.
 - `make release-tarball` builds `kepler-llm-linux-x86_64.tar.gz` whose `VERSION` reports `0.6.1`.

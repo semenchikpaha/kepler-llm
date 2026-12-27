@@ -15,7 +15,7 @@
 #include <limits.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.6.1"
+#define KEPLER_VERSION "0.6.2"
 #endif
 
 // ---- session journal and scrollback --------------------------------------

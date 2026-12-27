@@ -25,7 +25,7 @@ def makefile_version():
             return m.group(1)
     except OSError:
         pass
-    return "0.6.1"
+    return "0.6.2"
 
 
 def sources():

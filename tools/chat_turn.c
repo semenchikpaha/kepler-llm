@@ -21,7 +21,7 @@
 #include <time.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.6.1"
+#define KEPLER_VERSION "0.6.2"
 #endif
 
 int gen_esc_poll(Chat *c) {

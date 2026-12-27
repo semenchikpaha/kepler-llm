@@ -19,7 +19,7 @@
 #include <time.h>
 
 #ifndef KEPLER_VERSION
-#define KEPLER_VERSION "0.6.1"
+#define KEPLER_VERSION "0.6.2"
 #endif
 
 // Prefix snapshot: the KV and recurrent state after the start of the last

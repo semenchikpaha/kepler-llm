@@ -1,3 +1,24 @@
+## 2026-12-28 — v0.6.2: голосовые профили, зрение и камера, SoA-8 Q4_K/Q6_K, Windows CI
+
+- Релиз v0.6.2 собирает изменения после v0.6.1: нативные эмбеддинги CAM++,
+  `kepler voice`, speaker-scoped память и доступ `--voice`/`voice_only`;
+  Silero VAD v5, фильтрация по confidence/VAD/эху, нормализация тихого
+  микрофона; Qwen2/Qwen2.5 на CPU/GPU, Q5_0/Q5_1 → Q8, Gemma 4 GPU GEMV.
+- Зрение и камера: `kepler vision` (YuNet/SFace, presence store, tracking
+  worker, synthetic/ffmpeg capture), приватная книга лиц `0600` и `kepler
+  face`, presence/face-подсказка в пользовательском сообщении,
+  speaker-targeted напоминания, `kepler daemon --camera` и эфемерный
+  `view_camera` с бюджетом и очисткой временного кадра из истории.
+- GPU: SoA-8 для Q4_K/Q6_K (`gemv_*_soa8_R8W4`, smem `B=2..8 R2W32`,
+  `gemm_tile_*_soa8`) с откатами `KLLM_NO_Q4K_SOA` / `KLLM_NO_Q6K_SOA` /
+  `KLLM_NO_SOA`; потоковые слои остаются row-major.
+- Windows: исправлены ссылки CLI на vision/face, проверка источника камеры
+  до ffmpeg, монотонный дедлайн `kl_cond_wait_until` по QPC, переносимые
+  temp-dir и `setenv`/`_putenv_s` в тестах.
+- Версия поднята до 0.6.2 (`LIB_VERSION`, встроенные `KEPLER_VERSION`,
+  MSVC-скрипты), добавлены `docs/release-v0.6.2.md`, обновлены гайды и
+  счётчики fast-набора (94 проверки).
+
 ## 2026-12-28 — SoA-8 для Q4_K/Q6_K на GPU
 
 - Q4_K и Q6_K теперь пакуются в SoA-8 (row-interleaved, 8-строчные группы,
