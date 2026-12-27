@@ -103,7 +103,7 @@ enum { EW_ADD, EW_SUB, EW_MUL, EW_DIV, EW_WHERE, EW_EQ, EW_LESS,
 enum { UN_SQRT, UN_RECIP, UN_SIGMOID, UN_NOT, UN_ISNAN, UN_NOT_F32,
        UN_TANH, UN_EXP, UN_NEG, UN_CEIL, UN_ERF, UN_RELU, UN_LEAKY,
        UN_SOFTPLUS, UN_FLOOR, UN_ABS, UN_SIN, UN_COS, UN_ROUND, UN_LOG };
-enum { RD_MEAN, RD_SUM, RD_MIN, RD_MAX, RD_L2 };
+enum { RD_MEAN, RD_SUM, RD_MIN, RD_MAX, RD_L2, RD_PROD };
 enum { SM_SOFTMAX, SM_LOGSOFTMAX };
 
 void ox_mi_cache_free(OnnxExec *x);
@@ -147,6 +147,7 @@ int ox_exec_gather(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_slice(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_split(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_pad(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_batch_norm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_expand(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_range(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_clip(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);

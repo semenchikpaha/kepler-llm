@@ -557,6 +557,104 @@ static Buf node_scatter_add(const char *data, const char *idx,
     return n;
 }
 
+// Ops needed by the CAM++ speaker-embedding model: 2-D convolution,
+// 2-D average pooling, BatchNormalization and ReduceProd.
+static void check_campplus_ops(void) {
+    Shape sbn = {{1, 2, 1, 2}, 4}, sc2 = {{2}, 1};
+    Shape scx = {{1, 1, 2, 2}, 4}, scw = {{1, 1, 2, 2}, 4};
+    Shape ssc = {{1, 1, 1, 1}, 4}, spx = {{2}, 1}, scc = {{1, 1, 1}, 1};
+
+    static const float bn_x[4] = { 1, 2, 3, 4 };
+    static const float bn_scale[2] = { 2, 0.5f };
+    static const float bn_bias[2] = { 1, -1 };
+    static const float bn_mean[2] = { 1, 3 };
+    static const float bn_var[2] = { 4, 1 };
+    static const float cx[4] = { 1, 2, 3, 4 };
+    static const float cw[4] = { 1, 0, 0, 1 };
+    static const float px[2] = { 3, 4 };
+
+    Buf t_scale = tensor_proto("bn_scale", ONNX_FLOAT, &sc2, bn_scale, sizeof bn_scale);
+    Buf t_bias = tensor_proto("bn_bias", ONNX_FLOAT, &sc2, bn_bias, sizeof bn_bias);
+    Buf t_mean = tensor_proto("bn_mean", ONNX_FLOAT, &sc2, bn_mean, sizeof bn_mean);
+    Buf t_var = tensor_proto("bn_var", ONNX_FLOAT, &sc2, bn_var, sizeof bn_var);
+    Buf t_cw = tensor_proto("cw2", ONNX_FLOAT, &scw, cw, sizeof cw);
+
+    Buf in_bn = value_info("bn_x", ONNX_FLOAT, &sbn);
+    Buf in_cx = value_info("cx", ONNX_FLOAT, &scx);
+    Buf in_px = value_info("px", ONNX_FLOAT, &spx);
+    Buf o_bn = value_info("bn_out", ONNX_FLOAT, &sbn);
+    Buf o_conv = value_info("conv_out", ONNX_FLOAT, &ssc);
+    Buf o_pool = value_info("pool_out", ONNX_FLOAT, &ssc);
+    Buf o_prod = value_info("prod_out", ONNX_FLOAT, &scc);
+
+    const char *bn_in[5] = { "bn_x", "bn_scale", "bn_bias", "bn_mean", "bn_var" };
+    const char *cx_in[1] = { "cx" };
+    const char *conv_in[2] = { "cx", "cw2" };
+    const char *px_in[1] = { "px" };
+    Buf n_bn = node_ins("BatchNormalization", bn_in, 5, "bn_out");
+    Buf n_conv = node_ins("Conv", conv_in, 2, "conv_out");
+    Buf n_pool = node_ins("AveragePool", cx_in, 1, "pool_out");
+    Buf n_prod = node_ins("ReduceProd", px_in, 1, "prod_out");
+    const int64_t kshape[2] = { 2, 2 }, kstrides[1] = { 1 };
+    add_ints_attr(&n_pool, "kernel_shape", kshape, 2);
+    add_ints_attr(&n_pool, "strides", kstrides, 1);
+
+    Buf graph = {0}, model = {0}, opset = {0};
+    Buf nodes[4] = { n_bn, n_conv, n_pool, n_prod };
+    for (int i = 0; i < 4; i++) fld_msg(&graph, 1, &nodes[i]);
+    Buf inits[5] = { t_scale, t_bias, t_mean, t_var, t_cw };
+    for (int i = 0; i < 5; i++) fld_msg(&graph, 5, &inits[i]);
+    Buf ins[3] = { in_bn, in_cx, in_px };
+    for (int i = 0; i < 3; i++) fld_msg(&graph, 11, &ins[i]);
+    Buf outs[4] = { o_bn, o_conv, o_pool, o_prod };
+    for (int i = 0; i < 4; i++) fld_msg(&graph, 12, &outs[i]);
+    fld_varint(&model, 1, 13);
+    fld_msg(&model, 7, &graph);
+    fld_varint(&opset, 2, 13);
+    fld_msg(&model, 8, &opset);
+
+    char *path = write_tmp(model.p, model.n);
+    check(path != NULL, "campplus ops: temp file");
+    free(n_bn.p); free(n_conv.p); free(n_pool.p); free(n_prod.p);
+    free(t_scale.p); free(t_bias.p); free(t_mean.p); free(t_var.p); free(t_cw.p);
+    free(in_bn.p); free(in_cx.p); free(in_px.p);
+    free(o_bn.p); free(o_conv.p); free(o_pool.p); free(o_prod.p);
+    free(graph.p); free(model.p); free(opset.p);
+    if (!path) return;
+
+    char err[256];
+    OnnxModel *g = onnx_load(path, err, sizeof err);
+    check(g != NULL, "campplus ops: model loads");
+    OnnxExec *x = g ? ox_create(g, err, sizeof err) : NULL;
+    check(x != NULL, "campplus ops: exec create");
+    if (!x) { if (g) onnx_free(g); kl_file_remove(path, NULL, 0); free(path); return; }
+
+    int64_t dbn[4] = { 1, 2, 1, 2 }, dcx[4] = { 1, 1, 2, 2 }, dpx[1] = { 2 };
+    check(ox_set_input(x, "bn_x", ONNX_FLOAT, dbn, 4, bn_x) == 0, "campplus ops: bn input");
+    check(ox_set_input(x, "cx", ONNX_FLOAT, dcx, 4, cx) == 0, "campplus ops: conv input");
+    check(ox_set_input(x, "px", ONNX_FLOAT, dpx, 1, px) == 0, "campplus ops: prod input");
+    check(ox_run(x, err, sizeof err) == 0, "campplus ops: run");
+
+    const OtTensor *t = ox_get(x, "bn_out");
+    float w_bn[4] = { 1, 2, -1, -0.5f };
+    check(t && t->nelem == 4 && close_enough(t->data, w_bn, 4),
+          "campplus ops: BatchNormalization inference formula");
+    t = ox_get(x, "conv_out");
+    check(t && t->nelem == 1 && close_enough(t->data, (const float[]){ 5 }, 1),
+          "campplus ops: 2-D Conv with 2x2 kernel");
+    t = ox_get(x, "pool_out");
+    check(t && t->nelem == 1 && close_enough(t->data, (const float[]){ 2.5f }, 1),
+          "campplus ops: 2-D AveragePool");
+    t = ox_get(x, "prod_out");
+    check(t && t->nelem == 1 && close_enough(t->data, (const float[]){ 12 }, 1),
+          "campplus ops: ReduceProd multiplies elements");
+
+    ox_free(x);
+    onnx_free(g);
+    kl_file_remove(path, NULL, 0);
+    free(path);
+}
+
 static void check_regressions(void) {
     const int64_t pconv[2] = { 1, 2 };
     const int64_t pct[2] = { 1, 2 }, sct[1] = { 2 }, opct[1] = { 1 };
@@ -2288,6 +2386,7 @@ int main(void) {
     kl_file_remove(path, NULL, 0);
     free(m.p);
     free(path);
+    check_campplus_ops();
     check_regressions();
     check_conv_fast();
     check_math_regressions();

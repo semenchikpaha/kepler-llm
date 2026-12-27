@@ -2456,6 +2456,51 @@ static int nonzero_at(const OtTensor *a, size_t i) {
     }
 }
 
+// BatchNormalization inference (opset 9-15): y = (x - mean) /
+// sqrt(var + eps) * scale + B, with the channel axis defaulting to 1.
+int ox_exec_batch_norm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    if (n->n_inputs < 5) return ox_fail(err, cap, "BatchNormalization inputs");
+    const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
+    const OtTensor *scale = ox_map_find(x, n->inputs[1])->t;
+    const OtTensor *bias = ox_map_find(x, n->inputs[2])->t;
+    const OtTensor *mean = ox_map_find(x, n->inputs[3])->t;
+    const OtTensor *var = ox_map_find(x, n->inputs[4])->t;
+    int64_t training = 0;
+    ox_attr_i(n, "training_mode", &training);
+    if (training) return ox_fail(err, cap, "BatchNormalization training mode unsupported");
+    if (a->dtype != ONNX_FLOAT || scale->dtype != ONNX_FLOAT ||
+        bias->dtype != ONNX_FLOAT || mean->dtype != ONNX_FLOAT ||
+        var->dtype != ONNX_FLOAT)
+        return ox_fail(err, cap, "BatchNormalization requires float32");
+    if (a->ndim < 1) return ox_fail(err, cap, "BatchNormalization scalar input");
+    int64_t axis = 1;
+    ox_attr_i(n, "axis", &axis);
+    if (axis < 0) axis += a->ndim;
+    if (axis < 0 || axis >= a->ndim)
+        return ox_fail(err, cap, "BatchNormalization axis out of range");
+    int64_t C = a->dim[axis];
+    if (scale->nelem != (size_t)C || bias->nelem != (size_t)C ||
+        mean->nelem != (size_t)C || var->nelem != (size_t)C)
+        return ox_fail(err, cap, "BatchNormalization channel size mismatch");
+    double eps = 1e-5;
+    const OnnxAttr *ea = onnx_attr(n, "epsilon");
+    if (ea) eps = ea->f;
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, a->ndim, a->dim);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    size_t stride = 1;
+    for (int d = (int)axis + 1; d < a->ndim; d++) stride *= (size_t)a->dim[d];
+    const float *src = fp(a);
+    const float *sc = fp(scale), *bi = fp(bias), *me = fp(mean), *va = fp(var);
+    float *dst = fw(o);
+    for (size_t i = 0; i < a->nelem; i++) {
+        size_t c = C ? (i / stride) % (size_t)C : 0;
+        double inv = (double)sc[c] / sqrt((double)va[c] + eps);
+        dst[i] = (float)(((double)src[i] - (double)me[c]) * inv + (double)bi[c]);
+    }
+    if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
+    return 0;
+}
+
 int ox_exec_nonzero(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     if (!nonzero_dtype_ok(a->dtype))

@@ -982,6 +982,7 @@ static const OxKindOp cpu_un_ops[] = {
 };
 static const OxKindOp cpu_reduce_ops[] = {
     { "ReduceMean", RD_MEAN }, { "ReduceSum", RD_SUM },
+    { "ReduceProd", RD_PROD },
     { "ReduceMin", RD_MIN }, { "ReduceMax", RD_MAX }, { "ReduceL2", RD_L2 },
 };
 static const OxKindOp cpu_softmax_ops[] = {
@@ -1019,6 +1020,7 @@ static const OxSimpleOp cpu_simple_ops[] = {
     { "Constant", ox_exec_constant },
     { "ConstantOfShape", ox_exec_constant_of_shape },
     { "LayerNormalization", ox_exec_layer_norm },
+    { "BatchNormalization", ox_exec_batch_norm },
     { "ScatterND", ox_exec_scatter_nd }, { "GatherND", ox_exec_gather_nd },
     { "GatherElements", ox_exec_gather_elements },
     { "CumSum", ox_exec_cumsum }, { "NonZero", ox_exec_nonzero },

@@ -2008,8 +2008,60 @@ int ox_exec_gemm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
 
 int ox_exec_avgpool(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
-    if (!a || a->ndim != 3 || a->dtype != ONNX_FLOAT)
-        return ox_fail(err, cap, "AveragePool: only 1-D f32 input is implemented");
+    if (!a || a->dtype != ONNX_FLOAT || (a->ndim != 3 && a->ndim != 4))
+        return ox_fail(err, cap, "AveragePool: only 1-D/2-D f32 input is implemented");
+    if (a->ndim == 4) {
+        int64_t kh = 1, kw = 1, sh = 1, sw = 1, dh = 1, dw = 1;
+        int64_t pt = 0, pl = 0, pb = 0, pr = 0, ceil_mode = 0, cip = 0;
+        const OnnxAttr *at = onnx_attr(n, "kernel_shape");
+        if (at && at->n_ints) { kh = at->ints[0]; kw = at->n_ints > 1 ? at->ints[1] : kh; }
+        at = onnx_attr(n, "strides");
+        if (at && at->n_ints) { sh = at->ints[0]; sw = at->n_ints > 1 ? at->ints[1] : sh; }
+        at = onnx_attr(n, "dilations");
+        if (at && at->n_ints) { dh = at->ints[0]; dw = at->n_ints > 1 ? at->ints[1] : dh; }
+        at = onnx_attr(n, "pads");
+        if (at && at->n_ints >= 4) { pt = at->ints[0]; pl = at->ints[1]; pb = at->ints[2]; pr = at->ints[3]; }
+        else if (at && at->n_ints == 2) { pt = at->ints[0]; pl = at->ints[1]; pb = pt; pr = pl; }
+        ox_attr_i(n, "ceil_mode", &ceil_mode);
+        ox_attr_i(n, "count_include_pad", &cip);
+        int64_t N = a->dim[0], C = a->dim[1], H = a->dim[2], W = a->dim[3];
+        int64_t spanh = H + pt + pb - dh * (kh - 1) - 1;
+        int64_t spanw = W + pl + pr - dw * (kw - 1) - 1;
+        if (spanh < 0 || spanw < 0) return ox_fail(err, cap, "AveragePool: empty output");
+        int64_t Hout = ceil_mode ? (spanh + sh - 1) / sh + 1 : spanh / sh + 1;
+        int64_t Wout = ceil_mode ? (spanw + sw - 1) / sw + 1 : spanw / sw + 1;
+        if (Hout <= 0 || Wout <= 0) return ox_fail(err, cap, "AveragePool: empty output");
+        int64_t od[4] = { N, C, Hout, Wout };
+        OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 4, od);
+        if (!o) return ox_fail(err, cap, "out of memory");
+        const float *A = (const float *)a->data;
+        float *O = (float *)o->data;
+        for (int64_t nn = 0; nn < N; nn++)
+            for (int64_t cc = 0; cc < C; cc++) {
+                const float *Ai = A + ((size_t)nn * (size_t)C + (size_t)cc) * (size_t)H * (size_t)W;
+                float *Oi = O + ((size_t)nn * (size_t)C + (size_t)cc) * (size_t)Hout * (size_t)Wout;
+                for (int64_t oh = 0; oh < Hout; oh++)
+                    for (int64_t ow = 0; ow < Wout; ow++) {
+                        double sum = 0;
+                        int64_t valid = 0;
+                        for (int64_t i = 0; i < kh; i++) {
+                            int64_t ih = oh * sh - pt + i * dh;
+                            if (ih < 0 || ih >= H) continue;
+                            for (int64_t j = 0; j < kw; j++) {
+                                int64_t iw = ow * sw - pl + j * dw;
+                                if (iw < 0 || iw >= W) continue;
+                                sum += Ai[(size_t)ih * (size_t)W + (size_t)iw];
+                                valid++;
+                            }
+                        }
+                        int64_t denom = cip ? kh * kw : valid;
+                        Oi[(size_t)oh * (size_t)Wout + (size_t)ow] =
+                            denom > 0 ? (float)(sum / (double)denom) : 0.0f;
+                    }
+            }
+        if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
+        return 0;
+    }
     int64_t k = 1, stride = 1, dil = 1, p0 = 0, p1 = 0, ceil_mode = 0, cip = 0;
     const OnnxAttr *at = onnx_attr(n, "kernel_shape");
     if (at && at->n_ints) k = at->ints[0];
@@ -2900,6 +2952,19 @@ int ox_exec_reduce(OnnxExec *x, const OnnxNode *n, int kind,
                 }
                 fw(tmp)[k] = (float)acc;
             }
+        } else if (kind == RD_PROD) {
+            double acc = 1.0;
+            int ridx[OX_MAX_DIM] = {0};
+            for (size_t c = 0; c < cnt; c++) {
+                size_t p = base;
+                for (int i = 0; i < a->ndim; i++)
+                    if (red[i]) p += (size_t)ridx[i] * os[i];
+                reduce_next(ridx, red, a->dim, a->ndim);
+                acc *= a->dtype == ONNX_INT64 ? (double)ox_i64_at(a, p)
+                                              : (double)fp(a)[p];
+            }
+            if (a->dtype == ONNX_INT64) ((int64_t *)tmp->data)[k] = (int64_t)acc;
+            else fw(tmp)[k] = (float)acc;
         } else if (kind == RD_L2) {
             double acc = 0;
             int ridx[OX_MAX_DIM] = {0};
@@ -6099,6 +6164,18 @@ done:
 // ---- conv -----------------------------------------------------------------
 
 // Shared Conv/ConvTranspose 1-D attributes with their ONNX defaults.
+static void ox_conv_auto_pad(const OnnxNode *n, int64_t in, int64_t k,
+                             int64_t dil, int64_t stride, int64_t *p0, int64_t *p1) {
+    const OnnxAttr *ap = onnx_attr(n, "auto_pad");
+    if (!ap || !ap->s || !strcmp(ap->s, "NOTSET")) return;
+    int64_t out = (in + stride - 1) / stride;
+    int64_t need = (out - 1) * stride + dil * (k - 1) + 1 - in;
+    if (need < 0) need = 0;
+    if (!strcmp(ap->s, "SAME_UPPER")) { *p0 = need / 2; *p1 = need - *p0; }
+    else if (!strcmp(ap->s, "SAME_LOWER")) { *p1 = need / 2; *p0 = need - *p1; }
+    else if (!strcmp(ap->s, "VALID")) { *p0 = 0; *p1 = 0; }
+}
+
 void ox_conv_attrs(const OnnxNode *n, int64_t *group, int64_t *stride,
                        int64_t *dil, int64_t *p0, int64_t *p1) {
     *group = 1; *stride = 1; *dil = 1; *p0 = 0; *p1 = 0;
@@ -6191,7 +6268,67 @@ int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *w = ox_map_find(x, n->inputs[1])->t;
     const OtTensor *bias = n->n_inputs > 2 && n->inputs[2][0]
                            ? ox_map_find(x, n->inputs[2])->t : NULL;
-    if (a->ndim != 3) return ox_fail(err, cap, "conv: only Conv1d (rank 3) is implemented");
+    if (a->ndim == 4) {
+        if (a->dtype != ONNX_FLOAT || w->dtype != ONNX_FLOAT ||
+            (bias && bias->dtype != ONNX_FLOAT))
+            return ox_fail(err, cap, "conv2d: requires float32");
+        if (w->ndim != 4) return ox_fail(err, cap, "conv2d: weight rank");
+        int64_t N = a->dim[0], C = a->dim[1], H = a->dim[2], Wd = a->dim[3];
+        int64_t M = w->dim[0], Cg = w->dim[1], KH = w->dim[2], KW = w->dim[3];
+        int64_t group = 1, sh = 1, sw = 1, dh = 1, dw = 1;
+        int64_t pt = 0, pl = 0, pb = 0, pr = 0;
+        ox_attr_i(n, "group", &group);
+        const OnnxAttr *at = onnx_attr(n, "strides");
+        if (at && at->n_ints) { sh = at->ints[0]; sw = at->n_ints > 1 ? at->ints[1] : sh; }
+        at = onnx_attr(n, "dilations");
+        if (at && at->n_ints) { dh = at->ints[0]; dw = at->n_ints > 1 ? at->ints[1] : dh; }
+        at = onnx_attr(n, "pads");
+        if (at && at->n_ints >= 4) { pt = at->ints[0]; pl = at->ints[1]; pb = at->ints[2]; pr = at->ints[3]; }
+        else if (at && at->n_ints == 2) { pt = at->ints[0]; pl = at->ints[1]; pb = pt; pr = pl; }
+        ox_conv_auto_pad(n, H, KH, dh, sh, &pt, &pb);
+        ox_conv_auto_pad(n, Wd, KW, dw, sw, &pl, &pr);
+        if (group <= 0 || M % group || C != Cg * group)
+            return ox_fail(err, cap, "conv2d: channel/group mismatch");
+        int64_t Hout = (H + pt + pb - dh * (KH - 1) - 1) / sh + 1;
+        int64_t Wout = (Wd + pl + pr - dw * (KW - 1) - 1) / sw + 1;
+        if (Hout <= 0 || Wout <= 0) return ox_fail(err, cap, "conv2d: empty output");
+        int64_t od[4] = { N, M, Hout, Wout };
+        OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 4, od);
+        if (!o) return ox_fail(err, cap, "out of memory");
+        const float *A = a->data, *W = w->data, *B = bias ? fp(bias) : NULL;
+        float *O = o->data;
+        int64_t mg = M / group;
+        for (int64_t nn = 0; nn < N; nn++)
+            for (int64_t m = 0; m < M; m++) {
+                int64_t g = m / mg;
+                const float *Wm = W + (size_t)m * (size_t)Cg * (size_t)KH * (size_t)KW;
+                float *Om = O + ((size_t)nn * (size_t)M + (size_t)m) * (size_t)Hout * (size_t)Wout;
+                float bv = B ? B[m] : 0.0f;
+                for (int64_t oh = 0; oh < Hout; oh++)
+                    for (int64_t ow = 0; ow < Wout; ow++) {
+                        float acc = bv;
+                        for (int64_t c = 0; c < Cg; c++) {
+                            const float *Ac = A + (((size_t)nn * (size_t)C +
+                                        (size_t)(g * Cg + c)) * (size_t)H) * (size_t)Wd;
+                            const float *Wc = Wm + (size_t)c * (size_t)KH * (size_t)KW;
+                            for (int64_t kh = 0; kh < KH; kh++) {
+                                int64_t ih = oh * sh - pt + kh * dh;
+                                if (ih < 0 || ih >= H) continue;
+                                for (int64_t kw = 0; kw < KW; kw++) {
+                                    int64_t iw = ow * sw - pl + kw * dw;
+                                    if (iw < 0 || iw >= Wd) continue;
+                                    acc += Ac[(size_t)ih * (size_t)Wd + (size_t)iw] *
+                                           Wc[(size_t)kh * (size_t)KW + (size_t)kw];
+                                }
+                            }
+                        }
+                        Om[(size_t)oh * (size_t)Wout + (size_t)ow] = acc;
+                    }
+            }
+        if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
+        return 0;
+    }
+    if (a->ndim != 3) return ox_fail(err, cap, "conv: only Conv1d/Conv2d (rank 3/4) are implemented");
     int64_t N = a->dim[0], C = a->dim[1], L = a->dim[2];
     int64_t M = w->dim[0], Cg = w->dim[1], K = w->dim[2];
     int64_t group, stride, dil, p0, p1;
