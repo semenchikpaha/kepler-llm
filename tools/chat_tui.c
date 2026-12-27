@@ -1224,6 +1224,9 @@ char *read_message_tty(Chat *c, const char *prompt) {
                         le_feed(&e, (unsigned char)(*p == '\n' ? ' ' : *p));
                     free(spoken);
                     dict_parts++;
+                    ChatVoiceSpeaker spk;
+                    chat_voice_last_speaker(&spk);
+                    chat_set_voice_speaker(c, &spk);
                 }
                 if (ui_on()) {
                     cui_set_hint(g_cui, NULL);

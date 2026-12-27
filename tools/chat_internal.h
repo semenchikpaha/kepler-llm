@@ -122,6 +122,17 @@ typedef struct {
     // machine, persisted budgets and the uncertain-call/request ledgers.
     AgentTask *task;
     char task_journal[PATH_MAX];
+
+    // CAM++ speaker identity of the voice phrase that started the current
+    // turn. Memory tools default to speaker_name when speaker_identified;
+    // chat_prompt.c injects the speaker note/card into the user message so
+    // the shared system prefix stays stable.
+    char speaker_name[64];
+    char speaker_role[16];
+    float speaker_score;
+    int speaker_voice;
+    int speaker_identified;
+    int speaker_owner_exists;
 } Chat;
 // Value to pass as `think` to chat_prompt_mode(): -1 when the loaded model has
 // no Qwen3 thinking block (qwen2, llama), else c->think.
@@ -131,6 +142,20 @@ int chat_think_arg(const Chat *c);
 // Voice input for --mic. `cfg` supplies asr_model / asr_cmd / asr_auto_pull;
 // environment variables override it. Models are managed explicitly with
 // chat_voice_asr_list() / chat_voice_asr_pull().
+typedef struct {
+    char name[64];       // enrolled person, empty when unknown/unidentified
+    char role[16];       // owner | member | guest
+    float score;         // best CAM++ cosine similarity
+    int valid;           // an accepted voice clip produced this identity
+    int identified;      // matched an enrolled profile above threshold+margin
+    int owner_exists;    // the voice book already has a primary owner
+} ChatVoiceSpeaker;
+
+// Speaker identity of the most recently accepted voice clip (thread-safe).
+void chat_voice_last_speaker(ChatVoiceSpeaker *out);
+// Copy a captured speaker identity into the chat turn context.
+void chat_set_voice_speaker(Chat *c, const ChatVoiceSpeaker *sp);
+
 char *chat_voice_record(int max_ms, const ChatConfig *cfg);
 // Interactive variant: `stop_poll(ctx)` returning non-zero ends capture
 // before the silence timeout (second Ctrl+G in the REPL).

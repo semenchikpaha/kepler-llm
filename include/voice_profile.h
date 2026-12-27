@@ -12,6 +12,11 @@
 #include <stddef.h>
 
 #define VP_NAME_MAX 61
+#define VP_ROLE_MAX 16
+
+// Speaker roles stored with the profile: "owner" is the single primary
+// person (the first enrolled speaker, kept until an explicit transfer),
+// "member" is another enrolled household/person, "guest" is temporary.
 
 typedef struct VoiceBook VoiceBook;
 
@@ -25,8 +30,30 @@ void voice_book_free(VoiceBook *b);
 
 // Append one normalised print for `name`. The vector is copied and
 // re-normalised. Returns 0, or -1 with err filled (bad name/vector, limits).
+// A new person gets role "owner" when no owner exists yet, else "member".
 int voice_book_add(VoiceBook *b, const char *name, const float *vec, int dim,
                    char *err, size_t cap);
+
+// Same with an explicit role ("owner" | "member" | "guest"; NULL/empty uses
+// the default above). Adding another print for an existing person keeps their
+// role; enrolling a different person as "owner" while an owner exists fails
+// until ownership is transferred explicitly.
+int voice_book_add_role(VoiceBook *b, const char *name, const char *role,
+                        const float *vec, int dim, char *err, size_t cap);
+
+// Role of an enrolled person, or NULL when unknown.
+const char *voice_book_role(const VoiceBook *b, const char *name);
+// Name of the current owner (primary speaker), or NULL.
+const char *voice_book_owner(const VoiceBook *b);
+
+// Change a person's role. Setting "owner" transfers ownership from the old
+// owner (explicit transfer); other roles are demoted as needed.
+int voice_book_set_role(VoiceBook *b, const char *name, const char *role,
+                        char *err, size_t cap);
+// Explicitly hand the owner role from `from` (must be the current owner) to
+// `to` (must already be enrolled).
+int voice_book_transfer_owner(VoiceBook *b, const char *from, const char *to,
+                              char *err, size_t cap);
 
 // Remove every print of `name`. Returns 1 when something was removed, 0 when
 // the name was unknown.
@@ -48,6 +75,45 @@ int voice_book_unique_prints(const VoiceBook *b, int u);
 // over the runner-up >= margin, else -1. A zero/empty vector never matches.
 int voice_book_identify(const VoiceBook *b, const float *vec, int dim,
                         float threshold, float margin);
+// Same, also returning the best cosine similarity (for adaptive updates).
+int voice_book_identify_ex(const VoiceBook *b, const float *vec, int dim,
+                           float threshold, float margin, float *score_out);
+
+// Smoothly move one stored print of `name` towards `vec` (normalised blend,
+// weight alpha in (0,1]), so the person's centroid follows gradual voice
+// changes without losing the enrolled anchor. Returns 0 or -1.
+int voice_book_adapt(VoiceBook *b, const char *name, const float *vec, int dim,
+                     float alpha);
+
+// ---- dialog-driven enrollment and voice memory context --------------------
+
+// Feed one captured phrase embedding into the process-wide recent-speaker
+// buffer (last VP_RECENT_MAX phrases). chat_voice.c calls this for every
+// recognised speech clip; noisy/failed embeddings are ignored.
+#define VP_RECENT_MAX 3
+void voice_profile_note_embedding(const float *vec, int dim);
+void voice_profile_reset_recent(void);
+
+// Enroll the recent unknown speaker: average the last up to VP_RECENT_MAX
+// embeddings that cluster with the newest sample (cosine >= 0.6), add them as
+// a print for `name` with `role` (NULL/empty = default owner/member rule),
+// save the book 0600 and clear the recent buffer. `role_out` receives the
+// effective role. Returns 0, or -1 with err filled.
+int voice_profile_enroll_recent(const char *name, const char *role,
+                                char *role_out, size_t role_cap,
+                                char *err, size_t cap);
+
+// Adaptive centroid update in a detached background thread (loads the book,
+// blends the embedding and saves under a file lock). Best-effort.
+void voice_profile_adapt_async(const char *name, const float *vec, int dim,
+                               float alpha);
+
+// 1 and the owner name when a profile book has an owner, else 0.
+int voice_profile_owner_name(char *out, size_t cap);
+
+// Load, transfer ownership from `from` to `to`, save. Returns 0 or -1.
+int voice_profile_transfer_owner(const char *from, const char *to,
+                                 char *err, size_t cap);
 
 // 1 when name is acceptable to store (1..60 bytes, printable, no ':', '"',
 // '\\', '[', ']', control characters).

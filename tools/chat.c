@@ -710,6 +710,9 @@ int main(int argc, char **argv) {
             text = mic_file ? chat_voice_transcribe(mic_file, &c.cfg)
                             : chat_voice_record(15000, &c.cfg);
             if (!text) return 1;
+            ChatVoiceSpeaker spk;
+            chat_voice_last_speaker(&spk);
+            chat_set_voice_speaker(&c, &spk);
         } else {
             text = prompt ? strdup(prompt) : read_all_stdin();
             if (!text) return 1;

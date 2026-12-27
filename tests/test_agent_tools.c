@@ -11,6 +11,7 @@ int main(void) {
 // test_agent_tools — argument parsing and the local tools, no model needed.
 #include "agent_tools.h"
 #include "../src/agent_tools_internal.h"
+#include "voice_profile.h"
 #include "calc.h"
 #include "kl_util.h"
 #include <arpa/inet.h>
@@ -965,7 +966,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 47 && plan.n == 22, "tools: agent has 47, plan has 22");
+    check(all.n == 49 && plan.n == 22, "tools: agent has 49, plan has 22");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
@@ -997,7 +998,8 @@ int main(void) {
                           "window", "clipboard_write", "type_text", "press_key",
                           "mouse", "memory_save", "memory_forget",
                           "schedule_add", "schedule_cancel",
-                          "queue_add", "queue_cancel", "browser_action" };
+                          "queue_add", "queue_cancel", "browser_action",
+                          "enroll_speaker", "transfer_owner" };
     int mut_ok = 1;
     for (size_t i = 0; i < sizeof mut / sizeof mut[0]; i++)
         for (int j = 0; j < plan.n; j++)
@@ -1025,6 +1027,8 @@ int main(void) {
           agent_tool_needs_approval("browser_action") &&
           agent_tool_needs_approval("memory_save") &&
           agent_tool_needs_approval("memory_forget") &&
+          agent_tool_needs_approval("enroll_speaker") &&
+          agent_tool_needs_approval("transfer_owner") &&
           agent_tool_needs_approval("schedule_add") &&
           agent_tool_needs_approval("schedule_cancel") &&
           agent_tool_needs_approval("queue_add") &&
@@ -4164,6 +4168,141 @@ int main(void) {
               "memory: forget-all policy resource is wildcard");
         free(mr);
 
+        // ---- speaker-scoped memory ----------------------------------------
+        {
+            agent_tools_set_active_speaker(NULL, NULL);
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"city\",\"content\":\"SharedCity\"}", &mres) == 0,
+                  "memory speaker: save shared global entry");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"city\",\"speaker\":\"Anna\",\"content\":\"AnnaCity\"}",
+                  &mres) == 0 && has(mres, "global/city@Anna"),
+                  "memory speaker: explicit speaker is recorded in result");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"city\",\"speaker\":\"Boris\",\"content\":\"BorisCity\"}",
+                  &mres) == 0, "memory speaker: second speaker entry saved");
+            free(mres); mres = NULL;
+
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"city\",\"speaker\":\"Anna\"}", &mres) == 0 &&
+                  has(mres, "AnnaCity") && has(mres, "SharedCity") &&
+                  !has(mres, "BorisCity") && has(mres, "speaker: Anna"),
+                  "memory speaker: recall returns speaker + shared entries only");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"city\",\"speaker\":\"Anna\",\"include_global\":false}",
+                  &mres) == 0 && has(mres, "AnnaCity") &&
+                  !has(mres, "SharedCity"),
+                  "memory speaker: include_global=false hides shared entries");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"city\",\"speaker\":\"Boris\"}", &mres) == 0 &&
+                  has(mres, "BorisCity") && has(mres, "SharedCity") &&
+                  !has(mres, "AnnaCity"),
+                  "memory speaker: Boris sees his own entry and shared");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_recall", "{\"query\":\"city\"}",
+                  &mres) == 0 && has(mres, "AnnaCity") &&
+                  has(mres, "BorisCity") && has(mres, "SharedCity"),
+                  "memory speaker: unscoped recall stays legacy/all");
+            free(mres); mres = NULL;
+
+            agent_tools_set_active_speaker("Anna", "owner");
+            check(!strcmp(agent_tools_active_speaker(), "Anna") &&
+                  !strcmp(agent_tools_active_speaker_role(), "owner"),
+                  "memory speaker: active speaker getters round-trip");
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"pref\",\"content\":\"AnnaTea\"}", &mres) == 0 &&
+                  has(mres, "global/pref@Anna"),
+                  "memory speaker: save defaults to the active voice speaker");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"AnnaTea\"}", &mres) == 0 &&
+                  has(mres, "AnnaTea") && has(mres, "speaker: Anna"),
+                  "memory speaker: recall defaults to active speaker");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"AnnaTea\",\"speaker\":\"\"}", &mres) == 0 &&
+                  has(mres, "(no matching memories)") && !has(mres, "speaker:"),
+                  "memory speaker: explicit empty speaker forces shared scope");
+            free(mres); mres = NULL;
+
+            char *sm = agent_tool_summary("memory_save",
+                "{\"scope\":\"global\",\"key\":\"city\",\"speaker\":\"Anna\",\"content\":\"x\"}");
+            check(sm && !strcmp(sm, "memory_save(global/city@Anna)"),
+                  "memory speaker: summary includes speaker");
+            free(sm);
+            sm = agent_tool_resource("memory_save",
+                "{\"scope\":\"global\",\"key\":\"city\",\"speaker\":\"Anna\",\"content\":\"x\"}");
+            check(sm && !strcmp(sm, "global/city@Anna"),
+                  "memory speaker: policy resource includes speaker");
+            free(sm);
+
+            check(agent_tool_run("memory_forget",
+                  "{\"all\":true,\"speaker\":\"Anna\"}", &mres) == 0 &&
+                  (has(mres, "speaker \"Anna\"") || has(mres, "Anna")),
+                  "memory speaker: forget all removes only that speaker");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"city\",\"speaker\":\"Boris\"}", &mres) == 0 &&
+                  has(mres, "BorisCity") && has(mres, "SharedCity") &&
+                  !has(mres, "AnnaCity") && !has(mres, "AnnaTea"),
+                  "memory speaker: other speakers and shared entries survive");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_forget",
+                  "{\"key\":\"city\",\"speaker\":\"Boris\"}", &mres) == 0,
+                  "memory speaker: forget one speaker's key");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"city\",\"speaker\":\"Boris\"}", &mres) == 0 &&
+                  !has(mres, "BorisCity") && has(mres, "SharedCity"),
+                  "memory speaker: speaker key forget leaves shared entry");
+            free(mres); mres = NULL;
+            agent_tools_set_active_speaker(NULL, NULL);
+            check(!*agent_tools_active_speaker() && !*agent_tools_active_speaker_role(),
+                  "memory speaker: clearing active speaker resets both fields");
+            check(agent_tool_run("memory_forget", "{\"all\":true}", &mres) == 0,
+                  "memory speaker: clean up shared entries");
+            free(mres); mres = NULL;
+
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"fav\",\"speaker\":\"Anna\",\"content\":\"green\"}",
+                  &mres) == 0 && agent_tool_run("memory_save",
+                  "{\"key\":\"fav\",\"speaker\":\"Boris\",\"content\":\"red\"}",
+                  &mres) == 0,
+                  "memory speaker: save two people with the same key");
+            free(mres); mres = NULL;
+            char *snap = NULL, *sexp_err = NULL;
+            check(agent_memory_export("", NULL, NULL, 0, &snap, &sexp_err) == 0 &&
+                  snap && has(snap, "\"speaker\":\"Anna\"") &&
+                  has(snap, "\"speaker\":\"Boris\""),
+                  "memory speaker: snapshot export carries speaker identity");
+            free(sexp_err);
+            check(agent_tool_run("memory_forget", "{\"all\":true}", &mres) == 0,
+                  "memory speaker: clear store before snapshot import");
+            free(mres); mres = NULL;
+            char *iout = NULL, *ierr = NULL;
+            check(snap && agent_memory_import(snap, strlen(snap), 1, NULL,
+                                              &iout, &ierr) == 0,
+                  "memory speaker: snapshot import restores entries");
+            free(iout); free(ierr); free(snap);
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"fav\",\"speaker\":\"Anna\"}", &mres) == 0 &&
+                  has(mres, "green") && !has(mres, "red"),
+                  "memory speaker: imported Anna entry keeps its owner");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_recall",
+                  "{\"query\":\"fav\",\"speaker\":\"Boris\"}", &mres) == 0 &&
+                  has(mres, "red") && !has(mres, "green"),
+                  "memory speaker: imported Boris entry keeps its owner");
+            free(mres); mres = NULL;
+            check(agent_tool_run("memory_forget", "{\"all\":true}", &mres) == 0,
+                  "memory speaker: clean up imported entries");
+            free(mres); mres = NULL;
+        }
+
         if (saved_copy) kl_env_set("KEPLER_MEMORY_DIR", saved_copy);
         else kl_env_set("KEPLER_MEMORY_DIR", NULL);
         free(saved_copy);
@@ -4171,6 +4310,78 @@ int main(void) {
         else kl_env_set("KEPLER_MEMORY_EMBED", NULL);
         free(saved_embed_copy);
         remove_tree(memdir);
+    }
+
+    // ---- dialog speaker enrollment and owner transfer tools ----------------
+    {
+        char vp_path[PATH_MAX];
+        snprintf(vp_path, sizeof vp_path, "%s/voices/reference.json", dir);
+        char *sv_vp = save_env("KEPLER_VOICE_PROFILE");
+        kl_env_set("KEPLER_VOICE_PROFILE", vp_path);
+        voice_profile_reset_recent();
+        agent_tools_set_active_speaker(NULL, NULL);
+        char *vres = NULL;
+        check(agent_tool_run("enroll_speaker", "{\"name\":\"Anna\"}",
+              &vres) == -1 && has(vres, "no recent voice sample"),
+              "enroll tool: rejects when no recent voice sample is buffered");
+        free(vres); vres = NULL;
+        float va[4] = { 1, 0, 0, 0 };
+        voice_profile_note_embedding(va, 4);
+        check(agent_tool_run("enroll_speaker",
+              "{\"name\":\"Anna\",\"role\":\"owner\"}", &vres) == 0 &&
+              has(vres, "Anna") && has(vres, "owner"),
+              "enroll tool: first speaker enrolls with a recent embedding");
+        free(vres); vres = NULL;
+        check(!strcmp(agent_tools_active_speaker(), "Anna") &&
+              !strcmp(agent_tools_active_speaker_role(), "owner"),
+              "enroll tool: first-run turn adopts the enrolled active speaker");
+        char owner[VP_NAME_MAX] = "";
+        check(voice_profile_owner_name(owner, sizeof owner) && !strcmp(owner, "Anna"),
+              "enroll tool: saved book records the primary owner");
+        agent_tools_set_active_speaker(NULL, NULL);
+        float vb[4] = { 0, 1, 0, 0 };
+        voice_profile_note_embedding(vb, 4);
+        check(agent_tool_run("enroll_speaker",
+              "{\"name\":\"Boris\",\"role\":\"member\"}", &vres) == 0 &&
+              has(vres, "owner remains \"Anna\""),
+              "enroll tool: later speaker joins as member without displacing owner");
+        free(vres); vres = NULL;
+        check(voice_profile_owner_name(owner, sizeof owner) && !strcmp(owner, "Anna"),
+              "enroll tool: owner stays primary after another member enrolls");
+        check(agent_tool_run("enroll_speaker",
+              "{\"name\":\"Carla\",\"role\":\"boss\"}", &vres) == -1 &&
+              has(vres, "role must be owner, member or guest"),
+              "enroll tool: invalid role is rejected");
+        free(vres); vres = NULL;
+        check(agent_tool_run("transfer_owner",
+              "{\"from\":\"Boris\",\"to\":\"Anna\"}", &vres) == -1,
+              "transfer tool: wrong current owner is rejected");
+        free(vres); vres = NULL;
+        check(agent_tool_run("transfer_owner",
+              "{\"from\":\"Anna\",\"to\":\"Boris\"}", &vres) == 0 &&
+              has(vres, "Anna") && has(vres, "Boris"),
+              "transfer tool: explicit owner transfer succeeds");
+        free(vres); vres = NULL;
+        check(voice_profile_owner_name(owner, sizeof owner) && !strcmp(owner, "Boris"),
+              "transfer tool: new owner is saved");
+        char *sm = agent_tool_summary("enroll_speaker",
+            "{\"name\":\"Anna\",\"role\":\"owner\"}");
+        check(sm && !strcmp(sm, "enroll_speaker(Anna, owner)"),
+              "enroll tool: summary names speaker and role");
+        free(sm);
+        sm = agent_tool_resource("enroll_speaker", "{\"name\":\"Anna\"}");
+        check(sm && !strcmp(sm, "voice:Anna"),
+              "enroll tool: policy resource is voice:<name>");
+        free(sm);
+        sm = agent_tool_resource("transfer_owner",
+            "{\"from\":\"Anna\",\"to\":\"Boris\"}");
+        check(sm && !strcmp(sm, "voice:owner"),
+              "transfer tool: policy resource is voice:owner");
+        free(sm);
+        agent_tools_set_active_speaker(NULL, NULL);
+        voice_profile_reset_recent();
+        restore_env("KEPLER_VOICE_PROFILE", sv_vp);
+        kl_file_remove(vp_path, NULL, 0);
     }
 
     // ---- memory hybrid search with optional embeddings --------------------

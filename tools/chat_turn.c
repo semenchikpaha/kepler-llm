@@ -1080,14 +1080,28 @@ char *chat_expand_attachments(const char *line, char **note) {
 // model, history and journal, so the attachment is part of the stored turn.
 static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
     if (!c || !line) return 1;
+    // Voice turn context: memory tools default to the identified speaker for
+    // the duration of this turn only (typed turns stay anonymous/global).
+    if (c->speaker_voice && c->speaker_identified && c->speaker_name[0])
+        agent_tools_set_active_speaker(c->speaker_name, c->speaker_role);
+    else
+        agent_tools_set_active_speaker(NULL, NULL);
     char *note = NULL;
     char *expanded = chat_expand_attachments(line, &note);
-    if (!expanded) return turn_impl_core(c, line, out);
-    if (note && *note && !out)
-        chat_log("[%s: %s]\n", trc("attached", "вложено"), note);
-    int rc = turn_impl_core(c, expanded, out);
-    free(expanded);
-    free(note);
+    int rc;
+    if (!expanded) {
+        rc = turn_impl_core(c, line, out);
+    } else {
+        if (note && *note && !out)
+            chat_log("[%s: %s]\n", trc("attached", "вложено"), note);
+        rc = turn_impl_core(c, expanded, out);
+        free(expanded);
+        free(note);
+    }
+    agent_tools_set_active_speaker(NULL, NULL);
+    // Keep the speaker context across a parked approval so the resumed turn
+    // still attributes memory tools to the same person; clear it otherwise.
+    if (!c->parked) chat_set_voice_speaker(c, NULL);
     return rc;
 }
 

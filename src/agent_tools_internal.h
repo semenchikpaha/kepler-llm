@@ -143,6 +143,20 @@ typedef struct {
 int agent_memory_save(const char *key, const char *content, const char *scope,
                       const char *tags, long long ttl, char **out,
                       char **err);
+// Speaker-scoped variants: `speaker` is an optional voice identity (NULL/empty
+// stores a shared entry). Recall with a speaker returns that person's entries
+// plus, when include_global is set, unscoped entries in the global scope.
+int agent_memory_save_speaker(const char *key, const char *content,
+                              const char *scope, const char *tags,
+                              const char *speaker, long long ttl,
+                              char **out, char **err);
+int agent_memory_recall_speaker(const char *query, const char *scope,
+                                const char *tag, const char *speaker,
+                                int include_global, int limit, int history,
+                                char **out, char **err);
+int agent_memory_forget_speaker(const char *key, const char *scope,
+                                const char *speaker, int all, char **out,
+                                char **err);
 int agent_memory_extract(const char *text, const char *scope,
                          const char *tags, AgentMemoryCandidate **cands,
                          int *ncands, char **err);

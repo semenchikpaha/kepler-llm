@@ -5,6 +5,7 @@
 #include "chat_internal.h"
 #include "kl_platform.h"
 #include "agent_tools.h"
+#include "../src/agent_tools_internal.h"
 #include "clocksub.h"
 #include "kl_util.h"
 #include "vision_find.h"
@@ -328,6 +329,62 @@ static void turn_time_note(const Chat *c, time_t when, char *out, size_t cap) {
              tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
 }
 
+// Speaker identity and per-person memory card for voice turns. Lives in the
+// user message (not the system block) so the shared prefix cache stays stable.
+static void turn_speaker_note(const Chat *c, char *out, size_t cap) {
+    out[0] = 0;
+    if (!cap || !c || !c->speaker_voice) return;
+    if (c->speaker_identified && c->speaker_name[0]) {
+        char card[1536] = "";
+        char *mem = NULL, *merr = NULL;
+        if (agent_memory_recall_speaker("", NULL, NULL, c->speaker_name, 0, 6,
+                                        0, &mem, &merr) == 0 && mem &&
+            strncmp(mem, "(no matching", 12) != 0 &&
+            strncmp(mem, "(memory is empty", 16) != 0) {
+            size_t n = strlen(mem);
+            if (n >= sizeof card) n = kl_utf8_floor(mem, sizeof card - 4);
+            memcpy(card, mem, n);
+            while (n > 0 && (card[n - 1] == '\n' || card[n - 1] == ' '))
+                n--;
+            card[n] = 0;
+            if (strlen(mem) > n) {
+                if (n + 4 < sizeof card) {
+                    memcpy(card + n, "...", 4);
+                    n += 3;
+                }
+            }
+            card[n] = 0;
+        }
+        free(mem);
+        free(merr);
+        snprintf(out, cap,
+                 "[Voice speaker: %s (role: %s, confidence %.2f). Address them "
+                 "by name. Memory tools default to speaker \"%s\"; recall "
+                 "includes shared global memories.]\n%s%s%s",
+                 c->speaker_name,
+                 c->speaker_role[0] ? c->speaker_role : "member",
+                 (double)c->speaker_score, c->speaker_name,
+                 card[0] ? "Personal memory card for this speaker:\n" : "",
+                 card[0] ? card : "",
+                 card[0] ? "\n" : "");
+    } else if (c->speaker_owner_exists) {
+        snprintf(out, cap,
+                 "[Voice input from an unrecognized speaker (not enrolled). "
+                 "Do not attribute facts to an enrolled person and do not use "
+                 "speaker-scoped memory unless they enroll. If they want to be "
+                 "recognized, ask their name, confirm it, then call "
+                 "enroll_speaker with that name and role owner/member/guest.]\n");
+    } else {
+        snprintf(out, cap,
+                 "[Voice input; no primary speaker is enrolled yet (first-run "
+                 "mode). If the speaker wants voice recognition, ask their "
+                 "name, confirm it, then call enroll_speaker(name, role=\"owner\") "
+                 "to enroll their voice as the primary owner; ownership stays "
+                 "with that person until an explicit transfer_owner. They may "
+                 "also decline and keep using unscoped global memory.]\n");
+    }
+}
+
 char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
     char *rules = mode_rules_alloc(c);
     size_t cap = strlen(user) + (c->sys ? strlen(c->sys) : 0) +
@@ -345,13 +402,16 @@ char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
         free(rules);
         return out;
     }
-    char tnote[512];
+    char tnote[512], snote[2304];
     turn_time_note(c, when, tnote, sizeof tnote);
-    size_t ulen = strlen(user), tlen = strlen(tnote);
-    char *aug = malloc(ulen + tlen + 1);
+    turn_speaker_note(c, snote, sizeof snote);
+    size_t ulen = strlen(user), tlen = strlen(tnote),
+           slen = strlen(snote);
+    char *aug = malloc(ulen + tlen + slen + 1);
     if (!aug) { free(rules); free(out); return NULL; }
     memcpy(aug, tnote, tlen);
-    memcpy(aug + tlen, user, ulen + 1);
+    memcpy(aug + tlen, snote, slen);
+    memcpy(aug + tlen + slen, user, ulen + 1);
     const char *u = aug;
     if (first) {
         ChatMsg msgs[2]; int nm = 0;

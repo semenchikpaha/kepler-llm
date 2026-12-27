@@ -9,6 +9,7 @@
 #include "kl_json.h"
 #include "kl_util.h"
 #include "session_search.h"
+#include "voice_profile.h"
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -54,6 +55,77 @@ static char *journal_path_dup(void) {
     char *copy = g_journal_path ? strdup(g_journal_path) : NULL;
     kl_mutex_unlock(journal_mtx());
     return copy;
+}
+
+// Active speaker identity for voice turns. Protected because the async TUI
+// worker may run a turn while capture state is updated on the main thread.
+static KlMutex *g_speaker_mtx;
+static int g_speaker_mtx_once;
+static void speaker_mtx_init(void) { g_speaker_mtx = kl_mutex_new(); }
+static KlMutex *speaker_mtx(void) {
+    kl_once(&g_speaker_mtx_once, speaker_mtx_init);
+    return g_speaker_mtx;
+}
+static char g_active_speaker[VP_NAME_MAX];
+static char g_active_role[VP_ROLE_MAX];
+
+void agent_tools_set_active_speaker(const char *name, const char *role) {
+    KlMutex *mu = speaker_mtx();
+    if (!mu) return;
+    kl_mutex_lock(mu);
+    if (name && *name) {
+        snprintf(g_active_speaker, sizeof g_active_speaker, "%.60s", name);
+        snprintf(g_active_role, sizeof g_active_role, "%.15s",
+                 role && *role ? role : "member");
+    } else {
+        g_active_speaker[0] = 0;
+        g_active_role[0] = 0;
+    }
+    kl_mutex_unlock(mu);
+}
+
+const char *agent_tools_active_speaker(void) {
+    static _Thread_local char copy[VP_NAME_MAX];
+    KlMutex *mu = speaker_mtx();
+    copy[0] = 0;
+    if (!mu) return copy;
+    kl_mutex_lock(mu);
+    memcpy(copy, g_active_speaker, sizeof copy);
+    kl_mutex_unlock(mu);
+    copy[sizeof copy - 1] = 0;
+    return copy;
+}
+
+const char *agent_tools_active_speaker_role(void) {
+    static _Thread_local char copy[VP_ROLE_MAX];
+    KlMutex *mu = speaker_mtx();
+    copy[0] = 0;
+    if (!mu) return copy;
+    kl_mutex_lock(mu);
+    memcpy(copy, g_active_role, sizeof copy);
+    kl_mutex_unlock(mu);
+    copy[sizeof copy - 1] = 0;
+    return copy;
+}
+
+// Effective speaker for a memory tool call: explicit non-empty argument wins,
+// otherwise the active voice speaker (if any). Returns a malloc'd string or
+// NULL (legacy shared/global call).
+static char *tool_mem_speaker(const char *args) {
+    char *s = agent_arg_dup(args, "speaker");
+    if (s) {
+        char *p = s;
+        while (*p && isspace((unsigned char)*p)) p++;
+        char *e = p + strlen(p);
+        while (e > p && isspace((unsigned char)e[-1])) e--;
+        *e = 0;
+        if (p != s) memmove(s, p, (size_t)(e - p) + 1);
+        // An explicit empty speaker means shared/global even when a voice
+        // identity is active; return it so callers can tell it from absent.
+        return s;
+    }
+    const char *active = agent_tools_active_speaker();
+    return active && *active ? strdup(active) : NULL;
 }
 
 // Expand tool paths: ~/... and the desktop aliases (Desktop/..., Рабочий
@@ -134,14 +206,20 @@ static const ChatTool g_agent[] = {
       "Control Chromium tab: navigate/reload/back/forward/click/fill (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"tab\":{\"type\":\"integer\"},\"action\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"action\"]}" },
     { "memory_save",
-      "Save durable memory; same scope+key keeps history (needs approval).",
-      "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\"},\"ttl\":{\"type\":\"integer\"}},\"required\":[\"key\",\"content\"]}" },
+      "Save durable memory; same scope+key keeps history. Optional speaker scopes the entry to that person (defaults to the active voice speaker) (needs approval).",
+      "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\"},\"speaker\":{\"type\":\"string\"},\"ttl\":{\"type\":\"integer\"}},\"required\":[\"key\",\"content\"]}" },
     { "memory_recall",
-      "Search/list durable memory; omit query to list.",
-      "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"history\":{\"type\":\"boolean\"}}}" },
+      "Search/list durable memory; omit query to list. With an active voice speaker returns their entries plus shared global ones.",
+      "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"tag\":{\"type\":\"string\"},\"speaker\":{\"type\":\"string\"},\"include_global\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"},\"history\":{\"type\":\"boolean\"}}}" },
     { "memory_forget",
-      "Delete memory by key/scope or all=true (needs approval).",
-      "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}}}" },
+      "Delete memory by key/scope or all=true (needs approval). Scoped to the active speaker unless speaker is given.",
+      "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"speaker\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}}}" },
+    { "enroll_speaker",
+      "Enroll the current voice speaker: average recent speech phrases into a CAM++ fingerprint with role owner/member/guest. Confirm name and role with the user first; the first speaker becomes the primary owner, later people join as member/guest and ownership changes only via transfer_owner (needs approval).",
+      "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}},\"required\":[\"name\"]}" },
+    { "transfer_owner",
+      "Explicitly transfer the primary owner voice role from the current owner to another enrolled speaker (needs approval).",
+      "{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"]}" },
     { "memory_extract",
       "Suggest memory candidates from text (does not save; show to user).",
       "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\"}},\"required\":[\"text\"]}" },
@@ -452,17 +530,24 @@ static int tool_arg_ll(const char *args, const char *key, long long *out) {
 static char *tool_mem_ident(const char *args) {
     char *key = tool_arg_trimmed_dup(args, "key");
     char *scope = tool_arg_trimmed_dup(args, "scope");
+    char *speaker = tool_mem_speaker(args);
     if (!scope || !*scope) {
         free(scope);
         scope = strdup("global");
     }
     char *r;
-    if (key && *key)
-        r = kl_asprintf("%s/%s", scope ? scope : "global", key);
-    else
+    if (key && *key) {
+        if (speaker && *speaker)
+            r = kl_asprintf("%s/%s@%s", scope ? scope : "global", key,
+                            speaker);
+        else
+            r = kl_asprintf("%s/%s", scope ? scope : "global", key);
+    } else {
         r = strdup("*");
+    }
     free(key);
     free(scope);
+    free(speaker);
     return r;
 }
 
@@ -555,6 +640,21 @@ char *agent_tool_summary(const char *name, const char *args) {
         char *ident = tool_mem_ident(args);
         char *r = kl_asprintf("memory_forget(%s)", ident ? ident : "*");
         free(ident);
+        return r;
+    } else if (!strcmp(name, "enroll_speaker")) {
+        char *who = tool_arg_trimmed_dup(args, "name");
+        char *role = tool_arg_trimmed_dup(args, "role");
+        char *r = kl_asprintf("enroll_speaker(%s%s%s)", who && *who ? who : "?",
+                              role && *role ? ", " : "",
+                              role && *role ? role : "");
+        free(who); free(role);
+        return r;
+    } else if (!strcmp(name, "transfer_owner")) {
+        char *from = tool_arg_trimmed_dup(args, "from");
+        char *to = tool_arg_trimmed_dup(args, "to");
+        char *r = kl_asprintf("transfer_owner(%s -> %s)",
+                              from && *from ? from : "?", to && *to ? to : "?");
+        free(from); free(to);
         return r;
     } else if (!strcmp(name, "memory_extract")) {
         char *text = tool_arg_trimmed_dup(args, "text");
@@ -969,6 +1069,13 @@ char *agent_tool_resource(const char *name, const char *args) {
         char *text = tool_arg_trimmed_dup(args, "text");
         return text ? text : strdup("");
     }
+    if (!strcmp(name, "enroll_speaker")) {
+        char *who = tool_arg_trimmed_dup(args, "name");
+        char *r = kl_asprintf("voice:%s", who && *who ? who : "*");
+        free(who);
+        return r;
+    }
+    if (!strcmp(name, "transfer_owner")) return strdup("voice:owner");
     if (!strcmp(name, "calculate")) {
         char *expr = tool_arg_trimmed_dup(args, "expression");
         return expr ? expr : strdup("");
@@ -2023,13 +2130,16 @@ static int tool_memory_save(const char *args, char **out) {
     char *content = agent_arg_dup(args, "content");
     char *scope = agent_arg_dup(args, "scope");
     char *tags = agent_arg_dup(args, "tags");
+    char *speaker = tool_mem_speaker(args);
     int ttl = agent_arg_int(args, "ttl", 0);
     char *err = NULL;
-    int rc = agent_memory_save(key, content, scope, tags, ttl, out, &err);
+    int rc = agent_memory_save_speaker(key, content, scope, tags, speaker, ttl,
+                                       out, &err);
     free(key);
     free(content);
     free(scope);
     free(tags);
+    free(speaker);
     if (rc != 0) {
         if (err) *out = err;
         else if (!*out) *out = strdup("ERROR: memory_save failed.");
@@ -2043,13 +2153,25 @@ static int tool_memory_recall(const char *args, char **out) {
     char *query = agent_arg_dup(args, "query");
     char *scope = agent_arg_dup(args, "scope");
     char *tag = agent_arg_dup(args, "tag");
+    char *speaker = tool_mem_speaker(args);
+    int include_global = 1;
+    if (strstr(args ? args : "", "\"include_global\"")) {
+        char *ig = agent_arg_dup(args, "include_global");
+        if (ig && (!strcmp(ig, "false") || !strcmp(ig, "0") ||
+                   !strcmp(ig, "no")))
+            include_global = 0;
+        free(ig);
+    }
     int limit = agent_arg_int(args, "limit", 10);
     int history = tool_arg_bool(args, "history", 0);
     char *err = NULL;
-    int rc = agent_memory_recall(query, scope, tag, limit, history, out, &err);
+    int rc = agent_memory_recall_speaker(query, scope, tag, speaker,
+                                         include_global, limit, history, out,
+                                         &err);
     free(query);
     free(scope);
     free(tag);
+    free(speaker);
     if (rc != 0) {
         if (err) *out = err;
         else if (!*out) *out = strdup("ERROR: memory_recall failed.");
@@ -2119,11 +2241,13 @@ static int tool_memory_extract(const char *args, char **out) {
 static int tool_memory_forget(const char *args, char **out) {
     char *key = agent_arg_dup(args, "key");
     char *scope = agent_arg_dup(args, "scope");
+    char *speaker = tool_mem_speaker(args);
     int all = tool_arg_bool(args, "all", 0);
     char *err = NULL;
-    int rc = agent_memory_forget(key, scope, all, out, &err);
+    int rc = agent_memory_forget_speaker(key, scope, speaker, all, out, &err);
     free(key);
     free(scope);
+    free(speaker);
     if (rc != 0) {
         if (err) *out = err;
         else if (!*out) *out = strdup("ERROR: memory_forget failed.");
@@ -2131,6 +2255,75 @@ static int tool_memory_forget(const char *args, char **out) {
     }
     free(err);
     return 0;
+}
+
+static int tool_enroll_speaker(const char *args, char **out) {
+    char *name = tool_arg_trimmed_dup(args, "name");
+    char *role = tool_arg_trimmed_dup(args, "role");
+    if (!name || !*name) {
+        free(name); free(role);
+        *out = strdup("ERROR: enroll_speaker needs a non-empty \"name\".");
+        return -1;
+    }
+    if (role && *role) {
+        if (strcmp(role, "owner") && strcmp(role, "member") &&
+            strcmp(role, "guest")) {
+            *out = kl_asprintf("ERROR: enroll_speaker role must be owner, "
+                               "member or guest (got \"%s\").", role);
+            free(name); free(role);
+            return -1;
+        }
+    }
+    char eff_role[VP_ROLE_MAX] = "", verr[256] = "";
+    int rc = voice_profile_enroll_recent(name, role && *role ? role : NULL,
+                                         eff_role, sizeof eff_role,
+                                         verr, sizeof verr);
+    if (rc != 0) {
+        *out = kl_asprintf("ERROR: %s", verr[0] ? verr
+                           : "enroll_speaker failed.");
+        free(name); free(role);
+        return -1;
+    }
+    // First-run/unrecognized voice turn: subsequent memory tools in the same
+    // turn should attribute facts to the person just enrolled.
+    if (!*agent_tools_active_speaker())
+        agent_tools_set_active_speaker(name, eff_role);
+    char owner[VP_NAME_MAX] = "";
+    int has_owner = voice_profile_owner_name(owner, sizeof owner);
+    if (!strcmp(eff_role, "owner"))
+        *out = kl_asprintf("enrolled speaker \"%s\" as owner (primary voice "
+                           "profile saved)", name);
+    else if (has_owner && owner[0])
+        *out = kl_asprintf("enrolled speaker \"%s\" as %s (owner remains \"%s\")",
+                           name, eff_role, owner);
+    else
+        *out = kl_asprintf("enrolled speaker \"%s\" as %s", name, eff_role);
+    free(name);
+    free(role);
+    return *out ? 0 : -1;
+}
+
+static int tool_transfer_owner(const char *args, char **out) {
+    char *from = tool_arg_trimmed_dup(args, "from");
+    char *to = tool_arg_trimmed_dup(args, "to");
+    if (!from || !*from || !to || !*to) {
+        *out = strdup("ERROR: transfer_owner needs both \"from\" (current "
+                      "owner) and \"to\".");
+        free(from); free(to);
+        return -1;
+    }
+    char verr[256] = "";
+    int rc = voice_profile_transfer_owner(from, to, verr, sizeof verr);
+    if (rc != 0) {
+        *out = kl_asprintf("ERROR: %s", verr[0] ? verr
+                           : "transfer_owner failed.");
+        free(from); free(to);
+        return -1;
+    }
+    *out = kl_asprintf("transferred owner role from \"%s\" to \"%s\"",
+                       from, to);
+    free(from); free(to);
+    return *out ? 0 : -1;
 }
 
 static void session_fmt_time(long long ts, char *out, size_t cap) {
@@ -3289,6 +3482,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "memory_recall")) return tool_memory_recall(args, out);
     if (!strcmp(name, "memory_extract")) return tool_memory_extract(args, out);
     if (!strcmp(name, "memory_forget")) return tool_memory_forget(args, out);
+    if (!strcmp(name, "enroll_speaker")) return tool_enroll_speaker(args, out);
+    if (!strcmp(name, "transfer_owner")) return tool_transfer_owner(args, out);
     if (!strcmp(name, "session_search")) return tool_session_search(args, out);
     if (!strcmp(name, "session_read")) return tool_session_read(args, out);
     if (!strcmp(name, "schedule_add")) return tool_schedule_add(args, out);
@@ -3326,6 +3521,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
                        "view_image, find_files, search_text, fetch_url, web_search, read_page, "
                        "memory_save, memory_recall, memory_extract, memory_forget, "
+                       "enroll_speaker, transfer_owner, "
                        "session_search, session_read, "
                        "schedule_add, schedule_list, schedule_cancel, "
                        "queue_add, queue_list, queue_cancel, "

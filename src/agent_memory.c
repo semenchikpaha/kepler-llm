@@ -28,6 +28,7 @@
 #define MEM_MAX_SCOPE    64
 #define MEM_MAX_CONTENT  4096
 #define MEM_MAX_TAGS     256
+#define MEM_MAX_SPEAKER  64
 #define MEM_MAX_ENTRIES  500
 #define MEM_MAX_FILE     (2 * 1024 * 1024)
 #define MEM_MAX_TTL      (10LL * 365 * 24 * 3600)
@@ -43,6 +44,7 @@
 typedef struct {
     char *key;
     char *scope;
+    char *speaker;
     char *content;
     char *tags;
     char *prev;
@@ -65,6 +67,7 @@ typedef struct {
 typedef struct {
     char *scope;
     char *key;
+    char *speaker;
     char sig[17];
     int dim;
     float *vec;
@@ -181,6 +184,7 @@ static void fmt_time(long long t, char *out, size_t cap) {
 static void entry_free(MemEntry *e) {
     free(e->key);
     free(e->scope);
+    free(e->speaker);
     free(e->content);
     free(e->tags);
     free(e->prev);
@@ -246,18 +250,26 @@ static int parse_line(const char *line, size_t len, long long now,
     *keep = 0;
     KlJsonCur obj = { line, line + len };
     KlJsonCur v;
-    char *f1 = NULL, *f2 = NULL, *f3 = NULL, *f4 = NULL, *f5 = NULL;
+    char *f1 = NULL, *f2 = NULL, *f3 = NULL, *f4 = NULL, *f5 = NULL,
+         *f6 = NULL;
     if (!kl_json_member(obj, "key", &v) || !(f1 = kl_json_str(&v)) ||
         !kl_json_member(obj, "scope", &v) || !(f2 = kl_json_str(&v)) ||
         !kl_json_member(obj, "content", &v) || !(f3 = kl_json_str(&v)))
         goto bad;
-    // tags and prev are optional strings
+    // tags, speaker and prev are optional strings
     if (kl_json_member(obj, "tags", &v)) {
         f4 = kl_json_str(&v);
         if (!f4) goto bad;
     } else {
         f4 = strdup("");
         if (!f4) goto bad;
+    }
+    if (kl_json_member(obj, "speaker", &v)) {
+        f6 = kl_json_str(&v);
+        if (!f6) goto bad;
+    } else {
+        f6 = strdup("");
+        if (!f6) goto bad;
     }
     if (kl_json_member(obj, "prev", &v)) {
         f5 = kl_json_str(&v);
@@ -269,7 +281,9 @@ static int parse_line(const char *line, size_t len, long long now,
     if (!*f1 || !*f2 || strlen(f1) > MEM_MAX_KEY ||
         strlen(f2) > MEM_MAX_SCOPE || strlen(f3) > MEM_MAX_CONTENT ||
         strlen(f4) > MEM_MAX_TAGS || strlen(f5) > MEM_MAX_CONTENT ||
-        has_control(f1) || has_control(f2) || has_control(f4))
+        strlen(f6) > MEM_MAX_SPEAKER ||
+        has_control(f1) || has_control(f2) || has_control(f4) ||
+        has_control(f6))
         goto bad;
     long long created = 0, updated = 0, expires = 0, prev_updated = 0,
               version = 1;
@@ -282,11 +296,12 @@ static int parse_line(const char *line, size_t len, long long now,
     if (version < 1) version = 1;
     if (version > 1000000000LL) version = 1000000000;
     if (expires > 0 && expires <= now) {
-        free(f1); free(f2); free(f3); free(f4); free(f5);
+        free(f1); free(f2); free(f3); free(f4); free(f5); free(f6);
         return 0;
     }
     out->key = f1;
     out->scope = f2;
+    out->speaker = f6;
     out->content = f3;
     out->tags = f4;
     out->prev = f5;
@@ -298,7 +313,7 @@ static int parse_line(const char *line, size_t len, long long now,
     *keep = 1;
     return 0;
 bad:
-    free(f1); free(f2); free(f3); free(f4); free(f5);
+    free(f1); free(f2); free(f3); free(f4); free(f5); free(f6);
     return -1;
 }
 
@@ -581,6 +596,8 @@ static int mem_load(MemList *list, char **err) {
 static int mem_entry_json(KlBuf *b, const MemEntry *e) {
     return (kl_buf_s(b, "{\"key\":") || kl_json_quote(b, e->key) ||
             kl_buf_s(b, ",\"scope\":") || kl_json_quote(b, e->scope) ||
+            kl_buf_s(b, ",\"speaker\":") ||
+            kl_json_quote(b, e->speaker ? e->speaker : "") ||
             kl_buf_s(b, ",\"content\":") || kl_json_quote(b, e->content) ||
             kl_buf_s(b, ",\"tags\":") || kl_json_quote(b, e->tags) ||
             kl_buf_addf(b, ",\"created\":%lld,\"updated\":%lld,"
@@ -659,12 +676,16 @@ static int mem_write(const MemList *list, char **err) {
     return mem_err(err, "ERROR: out of memory.");
 }
 
-static int mem_find(const MemList *l, const char *scope, const char *key) {
+static int mem_find(const MemList *l, const char *scope, const char *key,
+                    const char *speaker) {
+    const char *sp = speaker ? speaker : "";
     for (int i = 0; i < l->n; i++)
-        if (!strcmp(l->v[i].scope, scope) && !strcmp(l->v[i].key, key))
+        if (!strcmp(l->v[i].scope, scope) && !strcmp(l->v[i].key, key) &&
+            !strcmp(l->v[i].speaker ? l->v[i].speaker : "", sp))
             return i;
     return -1;
 }
+
 
 static int valid_ident(const char *s, size_t max, const char *kind,
                        char **err) {
@@ -852,6 +873,7 @@ static void vec_free(MemVec *v) {
     if (!v) return;
     free(v->scope);
     free(v->key);
+    free(v->speaker);
     free(v->vec);
     memset(v, 0, sizeof *v);
 }
@@ -864,17 +886,20 @@ static void veclist_free(MemVecList *l) {
 }
 
 static int veclist_find(const MemVecList *l, const char *scope,
-                        const char *key) {
+                        const char *key, const char *speaker) {
+    const char *sp = speaker ? speaker : "";
     for (int i = 0; i < l->n; i++)
-        if (!strcmp(l->v[i].scope, scope) && !strcmp(l->v[i].key, key))
+        if (!strcmp(l->v[i].scope, scope) && !strcmp(l->v[i].key, key) &&
+            !strcmp(l->v[i].speaker ? l->v[i].speaker : "", sp))
             return i;
     return -1;
 }
 
 // Stores ownership of `vec` on success; on failure the caller still owns it.
 static int veclist_set(MemVecList *l, const char *scope, const char *key,
-                       const char sig[17], float *vec, int dim) {
-    int idx = veclist_find(l, scope, key);
+                       const char *speaker, const char sig[17], float *vec,
+                       int dim) {
+    int idx = veclist_find(l, scope, key, speaker);
     if (idx >= 0) {
         MemVec *v = &l->v[idx];
         free(v->vec);
@@ -891,16 +916,19 @@ static int veclist_set(MemVecList *l, const char *scope, const char *key,
         l->v = nv;
         l->cap = nc;
     }
-    char *sc = strdup(scope), *ky = strdup(key);
-    if (!sc || !ky) {
+    char *sc = strdup(scope), *ky = strdup(key),
+         *sp = strdup(speaker ? speaker : "");
+    if (!sc || !ky || !sp) {
         free(sc);
         free(ky);
+        free(sp);
         return -1;
     }
     MemVec *v = &l->v[l->n];
     memset(v, 0, sizeof *v);
     v->scope = sc;
     v->key = ky;
+    v->speaker = sp;
     memcpy(v->sig, sig, 17);
     v->dim = dim;
     v->vec = vec;
@@ -1073,11 +1101,19 @@ static int vec_load(MemVecList *l, int *exists) {
         if (len == 0) continue;
         KlJsonCur obj = { buf + start, buf + start + len };
         KlJsonCur v;
-        char *scope = NULL, *key = NULL, *sig = NULL, *b64 = NULL;
+        char *scope = NULL, *key = NULL, *speaker = NULL, *sig = NULL,
+             *b64 = NULL;
         long long dim = 0;
         int ok = 0;
         if (kl_json_member(obj, "scope", &v)) scope = kl_json_str(&v);
         if (scope && kl_json_member(obj, "key", &v)) key = kl_json_str(&v);
+        if (key && kl_json_member(obj, "speaker", &v)) {
+            speaker = kl_json_str(&v);
+            if (!speaker) goto vec_bad;
+        } else if (key) {
+            speaker = strdup("");
+            if (!speaker) goto vec_bad;
+        }
         if (key && kl_json_member(obj, "sig", &v)) sig = kl_json_str(&v);
         if (sig && kl_json_member(obj, "dim", &v) &&
             json_nonneg_ll(v, &dim) == 0 && kl_json_member(obj, "v", &v))
@@ -1085,10 +1121,13 @@ static int vec_load(MemVecList *l, int *exists) {
         if (scope && *scope && key && *key && sig && strlen(sig) == 16 &&
             dim > 0 && dim <= MEM_VEC_MAX_DIM && b64 &&
             strlen(scope) <= MEM_MAX_SCOPE && strlen(key) <= MEM_MAX_KEY &&
-            !has_control(scope) && !has_control(key)) {
+            strlen(speaker ? speaker : "") <= MEM_MAX_SPEAKER &&
+            !has_control(scope) && !has_control(key) &&
+            !has_control(speaker ? speaker : "")) {
             float *vec = NULL;
             if (vec_floats_decode(b64, (int)dim, &vec) == 0) {
-                if (veclist_set(l, scope, key, sig, vec, (int)dim) != 0)
+                if (veclist_set(l, scope, key, speaker ? speaker : "", sig,
+                                vec, (int)dim) != 0)
                     free(vec);
                 else
                     ok = 1;
@@ -1097,6 +1136,14 @@ static int vec_load(MemVecList *l, int *exists) {
         (void)ok;
         free(scope);
         free(key);
+        free(speaker);
+        free(sig);
+        free(b64);
+        continue;
+    vec_bad:
+        free(scope);
+        free(key);
+        free(speaker);
         free(sig);
         free(b64);
     }
@@ -1120,6 +1167,8 @@ static int vec_write(const MemVecList *l) {
         if (!b64) goto oom;
         int bad = kl_buf_s(&b, "{\"scope\":") || kl_json_quote(&b, v->scope) ||
                   kl_buf_s(&b, ",\"key\":") || kl_json_quote(&b, v->key) ||
+                  kl_buf_s(&b, ",\"speaker\":") ||
+                  kl_json_quote(&b, v->speaker ? v->speaker : "") ||
                   kl_buf_s(&b, ",\"sig\":") || kl_json_quote(&b, v->sig) ||
                   kl_buf_addf(&b, ",\"dim\":%d,\"v\":", v->dim) ||
                   kl_json_quote(&b, b64) || kl_buf_s(&b, "}\n");
@@ -1153,7 +1202,7 @@ oom:
 // Remove cached vectors that no longer correspond to a live entry, or to the
 // explicitly changed scope+key, after memory storage was rewritten.
 static int vec_sync(const MemList *keep, const char *drop_scope,
-                    const char *drop_key) {
+                    const char *drop_key, const char *drop_speaker) {
     MemVecList cache;
     int exists = 0;
     if (vec_load(&cache, &exists) != 0) {
@@ -1165,10 +1214,14 @@ static int vec_sync(const MemList *keep, const char *drop_scope,
         int drop = 0;
         if (drop_key && drop_scope &&
             !strcmp(cache.v[i].scope, drop_scope) &&
-            !strcmp(cache.v[i].key, drop_key))
+            !strcmp(cache.v[i].key, drop_key) &&
+            (!drop_speaker ||
+             !strcmp(cache.v[i].speaker ? cache.v[i].speaker : "",
+                     drop_speaker)))
             drop = 1;
         if (!drop && keep &&
-            mem_find(keep, cache.v[i].scope, cache.v[i].key) < 0)
+            mem_find(keep, cache.v[i].scope, cache.v[i].key,
+                     cache.v[i].speaker) < 0)
             drop = 1;
         if (drop) {
             vec_free(&cache.v[i]);
@@ -1403,9 +1456,10 @@ static double vec_cosine(const float *a, const float *b, int dim) {
 
 // ---- public operations -----------------------------------------------------
 
-int agent_memory_save(const char *key_in, const char *content_in,
-                      const char *scope_in, const char *tags_in,
-                      long long ttl, char **out, char **err) {
+int agent_memory_save_speaker(const char *key_in, const char *content_in,
+                              const char *scope_in, const char *tags_in,
+                              const char *speaker_in, long long ttl,
+                              char **out, char **err) {
     if (out) *out = NULL;
     if (err) *err = NULL;
     if (ttl < 0 || ttl > MEM_MAX_TTL)
@@ -1431,41 +1485,49 @@ int agent_memory_save(const char *key_in, const char *content_in,
                             "(limit %d bytes).", MEM_MAX_SCOPE);
     }
     char *tags = dup_trimmed(tags_in ? tags_in : "");
-    if (!tags) {
-        free(key); free(scope);
+    char *speaker = dup_trimmed(speaker_in ? speaker_in : "");
+    if (!tags || !speaker) {
+        free(key); free(scope); free(tags); free(speaker);
         return mem_err(err, "ERROR: out of memory.");
     }
     if (strlen(tags) > MEM_MAX_TAGS || has_control(tags)) {
-        free(key); free(scope); free(tags);
+        free(key); free(scope); free(tags); free(speaker);
         return mem_err(err, "ERROR: memory tags are invalid or too long "
                             "(limit %d bytes).", MEM_MAX_TAGS);
     }
+    if (strlen(speaker) > MEM_MAX_SPEAKER || has_control(speaker)) {
+        free(key); free(scope); free(tags); free(speaker);
+        return mem_err(err, "ERROR: memory speaker is invalid or too long "
+                            "(limit %d bytes).", MEM_MAX_SPEAKER);
+    }
     if (!content_in || !has_nonspace(content_in)) {
-        free(key); free(scope); free(tags);
+        free(key); free(scope); free(tags); free(speaker);
         return mem_err(err, "ERROR: memory_save needs a non-empty \"content\".");
     }
     if (strlen(content_in) > MEM_MAX_CONTENT) {
-        free(key); free(scope); free(tags);
+        free(key); free(scope); free(tags); free(speaker);
         return mem_err(err, "ERROR: memory content is too long "
                             "(limit %d bytes).", MEM_MAX_CONTENT);
     }
     char *content = strdup(content_in);
     if (!content) {
-        free(key); free(scope); free(tags);
+        free(key); free(scope); free(tags); free(speaker);
         return mem_err(err, "ERROR: out of memory.");
     }
 
     MemList list;
     if (mem_load(&list, err) != 0) {
-        free(key); free(scope); free(tags); free(content);
+        free(key); free(scope); free(tags); free(speaker); free(content);
         return -1;
     }
     long long now = (long long)time(NULL);
-    int idx = mem_find(&list, scope, key);
+    int idx = mem_find(&list, scope, key, speaker);
     int version = 1;
-    char *saved_id = kl_asprintf("%s/%s", scope, key);
+    char *saved_id = speaker[0]
+        ? kl_asprintf("%s/%s@%s", scope, key, speaker)
+        : kl_asprintf("%s/%s", scope, key);
     if (!saved_id) {
-        free(key); free(scope); free(tags); free(content);
+        free(key); free(scope); free(tags); free(speaker); free(content);
         list_free(&list);
         return mem_err(err, "ERROR: out of memory.");
     }
@@ -1485,7 +1547,8 @@ int agent_memory_save(const char *key_in, const char *content_in,
         e->expires = ttl > 0 ? now + ttl : 0;
     } else {
         if (list.n >= MEM_MAX_ENTRIES) {
-            free(saved_id); free(key); free(scope); free(tags); free(content);
+            free(saved_id); free(key); free(scope); free(tags); free(speaker);
+            free(content);
             list_free(&list);
             return mem_err(err, "ERROR: memory store is full (limit %d "
                                 "entries); forget some memories first.",
@@ -1496,7 +1559,7 @@ int agent_memory_save(const char *key_in, const char *content_in,
             MemEntry *nv = realloc(list.v, sizeof *nv * (size_t)nc);
             if (!nv) {
                 free(saved_id); free(key); free(scope); free(tags);
-                free(content);
+                free(speaker); free(content);
                 list_free(&list);
                 return mem_err(err, "ERROR: out of memory.");
             }
@@ -1507,10 +1570,11 @@ int agent_memory_save(const char *key_in, const char *content_in,
         memset(e, 0, sizeof *e);
         e->key = key;
         e->scope = scope;
+        e->speaker = speaker;
         e->content = content;
         e->tags = tags;
         e->prev = strdup("");
-        key = scope = tags = content = NULL;
+        key = scope = tags = speaker = content = NULL;
         if (!e->prev) {
             entry_free(e);
             free(saved_id);
@@ -1523,7 +1587,7 @@ int agent_memory_save(const char *key_in, const char *content_in,
         list.n++;
         version = 1;
     }
-    free(key); free(scope); free(tags); free(content);
+    free(key); free(scope); free(tags); free(speaker); free(content);
     if (mem_write(&list, err) != 0) {
         free(saved_id);
         list_free(&list);
@@ -1531,7 +1595,8 @@ int agent_memory_save(const char *key_in, const char *content_in,
     }
     int chg_idx = idx >= 0 ? idx : list.n - 1;
     if (chg_idx >= 0 && chg_idx < list.n)
-        vec_sync(&list, list.v[chg_idx].scope, list.v[chg_idx].key);
+        vec_sync(&list, list.v[chg_idx].scope, list.v[chg_idx].key,
+                 list.v[chg_idx].speaker);
     list_free(&list);
     if (out) {
         if (version > 1)
@@ -1546,6 +1611,13 @@ int agent_memory_save(const char *key_in, const char *content_in,
     }
     free(saved_id);
     return 0;
+}
+
+int agent_memory_save(const char *key_in, const char *content_in,
+                      const char *scope_in, const char *tags_in,
+                      long long ttl, char **out, char **err) {
+    return agent_memory_save_speaker(key_in, content_in, scope_in, tags_in,
+                                     NULL, ttl, out, err);
 }
 
 static int tag_matches(const char *tags, const char *want_folded) {
@@ -1565,12 +1637,28 @@ static int tag_matches(const char *tags, const char *want_folded) {
     return ok;
 }
 
+// Speaker filter: a NULL speaker shows every entry (legacy/browse mode). An
+// empty non-NULL speaker asks for shared entries only. With a named speaker,
+// include that person's entries and, when include_global is set, unscoped
+// shared entries in the global scope.
+static int entry_speaker_ok(const MemEntry *e, const char *speaker,
+                            int include_global) {
+    if (!speaker) return 1;
+    const char *es = e->speaker ? e->speaker : "";
+    if (!speaker[0]) return !es[0];
+    if (!strcmp(es, speaker)) return 1;
+    if (include_global && !es[0] && !strcmp(e->scope, "global")) return 1;
+    return 0;
+}
+
 // Returns 1 on match, 0 on no match, -1 on allocation failure.
 static int entry_matches(const MemEntry *e, const char *fq,
                          char **terms, int nterms, const char *scope_filter,
-                         const char *tag_filter, long long *score) {
+                         const char *tag_filter, const char *speaker,
+                         int include_global, long long *score) {
     if (scope_filter && strcmp(e->scope, scope_filter) != 0) return 0;
     if (tag_filter && !tag_matches(e->tags, tag_filter)) return 0;
+    if (!entry_speaker_ok(e, speaker, include_global)) return 0;
     *score = 0;
     if (!fq || !*fq) return 1;
     char *fk = mem_fold_dup(e->key);
@@ -1634,21 +1722,24 @@ static int hit_cmp(const void *a, const void *b) {
 }
 
 static int entry_filter_ok(const MemEntry *e, const char *scope_filter,
-                           const char *tag_filter) {
+                           const char *tag_filter, const char *speaker,
+                           int include_global) {
     if (scope_filter && strcmp(e->scope, scope_filter) != 0) return 0;
     if (tag_filter && !tag_matches(e->tags, tag_filter)) return 0;
-    return 1;
+    return entry_speaker_ok(e, speaker, include_global);
 }
 
 static void mem_semantic_augment(const MemList *list, const char *query,
                                  const char *scope_filter,
-                                 const char *tag_filter, MemHit *hits,
+                                 const char *tag_filter, const char *speaker,
+                                 int include_global, MemHit *hits,
                                  int *nhits_io, int max_hits) {
     MemEmbedCfg cfg;
     if (embed_cfg_load(&cfg) != 0) return;
     int ne = 0;
     for (int i = 0; i < list->n; i++)
-        if (entry_filter_ok(&list->v[i], scope_filter, tag_filter)) ne++;
+        if (entry_filter_ok(&list->v[i], scope_filter, tag_filter, speaker,
+                            include_global)) ne++;
     if (ne <= 0) {
         embed_cfg_free(&cfg);
         return;
@@ -1672,12 +1763,13 @@ static void mem_semantic_augment(const MemList *list, const char *query,
     int k = 0, nmissing = 0;
     for (int i = 0; i < list->n; i++) {
         const MemEntry *e = &list->v[i];
-        if (!entry_filter_ok(e, scope_filter, tag_filter)) continue;
+        if (!entry_filter_ok(e, scope_filter, tag_filter, speaker,
+                             include_global)) continue;
         eidx[k] = i;
         etext[k] = embed_entry_text(&cfg, e);
         if (!etext[k]) goto cleanup;
         embed_sig(&cfg, etext[k], esig[k]);
-        int ci = veclist_find(&cache, e->scope, e->key);
+        int ci = veclist_find(&cache, e->scope, e->key, e->speaker);
         if (ci < 0 || strcmp(cache.v[ci].sig, esig[k]) != 0 ||
             cache.v[ci].dim <= 0)
             emissing[nmissing++] = k;
@@ -1745,8 +1837,8 @@ static void mem_semantic_augment(const MemList *list, const char *query,
             if (!vecs[vi] || dims[vi] <= 0) continue;
             int slot = slots[j];
             const MemEntry *e = &list->v[eidx[slot]];
-            if (veclist_set(&cache, e->scope, e->key, esig[slot], vecs[vi],
-                            dims[vi]) == 0) {
+            if (veclist_set(&cache, e->scope, e->key, e->speaker,
+                            esig[slot], vecs[vi], dims[vi]) == 0) {
                 vecs[vi] = NULL;
                 cache_changed = 1;
             }
@@ -1758,7 +1850,7 @@ static void mem_semantic_augment(const MemList *list, const char *query,
     if (qvec && qdim > 0) {
         for (int slot = 0; slot < ne; slot++) {
             const MemEntry *e = &list->v[eidx[slot]];
-            int ci = veclist_find(&cache, e->scope, e->key);
+            int ci = veclist_find(&cache, e->scope, e->key, e->speaker);
             if (ci < 0 || strcmp(cache.v[ci].sig, esig[slot]) != 0 ||
                 cache.v[ci].dim != qdim)
                 continue;
@@ -1812,7 +1904,8 @@ static int buf_content(KlBuf *b, const char *s) {
 // embeddings; out_sims, when requested, receives -1 for lexical-only hits and
 // the cosine similarity for semantic hits.
 static int mem_select(const MemList *list, const char *query_in,
-                      const char *scope_in, const char *tag_in, int hybrid,
+                      const char *scope_in, const char *tag_in,
+                      const char *speaker_in, int include_global, int hybrid,
                       MemEntry ***out_v, int *out_n, double **out_sims,
                       int *out_had_filter, char **err) {
     if (out_v) *out_v = NULL;
@@ -1820,6 +1913,8 @@ static int mem_select(const MemList *list, const char *query_in,
     if (out_sims) *out_sims = NULL;
     if (out_had_filter) *out_had_filter = 0;
     char *query = NULL, *scope = NULL, *tag = NULL, *tag_f = NULL, *fq = NULL;
+    char *speaker = NULL;
+    int speaker_given = 0;
     char *qwork = NULL;
     char **terms = NULL;
     MemHit *hits = NULL;
@@ -1830,11 +1925,16 @@ static int mem_select(const MemList *list, const char *query_in,
     query = dup_trimmed(query_in ? query_in : "");
     scope = dup_trimmed(scope_in && *scope_in ? scope_in : "");
     tag = dup_trimmed(tag_in && *tag_in ? tag_in : "");
-    if (!query || !scope || !tag) {
+    if (speaker_in) {
+        speaker = dup_trimmed(speaker_in);
+        speaker_given = 1;
+    }
+    if (!query || !scope || !tag || (speaker_given && !speaker)) {
         mem_err(err, "ERROR: out of memory.");
         goto done;
     }
-    if (out_had_filter) *out_had_filter = scope[0] != 0 || tag[0] != 0;
+    if (out_had_filter)
+        *out_had_filter = scope[0] != 0 || tag[0] != 0 || speaker_given;
     tag_f = tag[0] ? mem_fold_dup(tag) : NULL;
     if (tag[0] && !tag_f) {
         mem_err(err, "ERROR: out of memory.");
@@ -1870,7 +1970,8 @@ static int mem_select(const MemList *list, const char *query_in,
         long long score = 0;
         int m = entry_matches(&list->v[i], fq, terms, nterms,
                               scope[0] ? scope : NULL,
-                              tag_f ? tag_f : NULL, &score);
+                              tag_f ? tag_f : NULL,
+                              speaker, include_global, &score);
         if (m < 0) {
             mem_err(err, "ERROR: out of memory.");
             goto done;
@@ -1886,7 +1987,9 @@ static int mem_select(const MemList *list, const char *query_in,
     }
     if (hybrid && query[0] && list->n > 0)
         mem_semantic_augment(list, query, scope[0] ? scope : NULL,
-                             tag_f ? tag_f : NULL, hits, &nhits, list->n);
+                             tag_f ? tag_f : NULL,
+                             speaker, include_global,
+                             hits, &nhits, list->n);
     if (nhits > 1) qsort(hits, (size_t)nhits, sizeof *hits, hit_cmp);
     if (nhits > 0) {
         sel = malloc(sizeof *sel * (size_t)nhits);
@@ -1916,13 +2019,15 @@ static int mem_select(const MemList *list, const char *query_in,
     rc = 0;
 done:
     free(query); free(scope); free(tag); free(tag_f); free(fq);
+    free(speaker);
     free(qwork); free(terms); free(hits); free(sel); free(sims);
     return rc;
 }
 
-int agent_memory_recall(const char *query_in, const char *scope_in,
-                        const char *tag_in, int limit, int history,
-                        char **out, char **err) {
+int agent_memory_recall_speaker(const char *query_in, const char *scope_in,
+                                const char *tag_in, const char *speaker_in,
+                                int include_global, int limit, int history,
+                                char **out, char **err) {
     if (out) *out = NULL;
     if (err) *err = NULL;
     if (limit <= 0) limit = 10;
@@ -1938,8 +2043,9 @@ int agent_memory_recall(const char *query_in, const char *scope_in,
     MemEntry **sel = NULL;
     double *sims = NULL;
     int nhits = 0, had_filter = 0;
-    if (mem_select(&list, query_display, scope_in, tag_in, 1, &sel, &nhits,
-                   &sims, &had_filter, err) != 0) {
+    if (mem_select(&list, query_display, scope_in, tag_in, speaker_in,
+                   include_global, 1, &sel, &nhits, &sims, &had_filter,
+                   err) != 0) {
         free(query_display);
         list_free(&list);
         return -1;
@@ -1967,6 +2073,8 @@ int agent_memory_recall(const char *query_in, const char *scope_in,
         if (i > 0) bad |= kl_buf_c(&b, '\n');
         bad |= kl_buf_addf(&b, "[%s] %s (v%d, updated %s", e->scope, e->key,
                            e->version, tb);
+        if (e->speaker && e->speaker[0])
+            bad |= kl_buf_addf(&b, "; speaker: %s", e->speaker);
         if (e->tags && e->tags[0]) bad |= kl_buf_addf(&b, "; tags: %s", e->tags);
         if (e->expires > 0) {
             fmt_time(e->expires, eb, sizeof eb);
@@ -1998,15 +2106,30 @@ int agent_memory_recall(const char *query_in, const char *scope_in,
     return 0;
 }
 
-int agent_memory_forget(const char *key_in, const char *scope_in, int all,
+int agent_memory_recall(const char *query_in, const char *scope_in,
+                        const char *tag_in, int limit, int history,
                         char **out, char **err) {
+    return agent_memory_recall_speaker(query_in, scope_in, tag_in, NULL, 1,
+                                       limit, history, out, err);
+}
+
+int agent_memory_forget_speaker(const char *key_in, const char *scope_in,
+                                const char *speaker_in, int all,
+                                char **out, char **err) {
     if (out) *out = NULL;
     if (err) *err = NULL;
     char *key = dup_trimmed(key_in ? key_in : "");
     char *scope = dup_trimmed(scope_in && *scope_in ? scope_in : "");
-    if (!key || !scope) {
-        free(key); free(scope);
+    int speaker_given = speaker_in != NULL;
+    char *speaker = dup_trimmed(speaker_in ? speaker_in : "");
+    if (!key || !scope || !speaker) {
+        free(key); free(scope); free(speaker);
         return mem_err(err, "ERROR: out of memory.");
+    }
+    if (strlen(speaker) > MEM_MAX_SPEAKER || has_control(speaker)) {
+        free(key); free(scope); free(speaker);
+        return mem_err(err, "ERROR: memory speaker is invalid or too long "
+                            "(limit %d bytes).", MEM_MAX_SPEAKER);
     }
     if (!all) {
         if (!key[0]) {
@@ -2040,13 +2163,16 @@ int agent_memory_forget(const char *key_in, const char *scope_in, int all,
 
     MemList list;
     if (mem_load(&list, err) != 0) {
-        free(key); free(scope);
+        free(key); free(scope); free(speaker);
         return -1;
     }
     if (all) {
         int removed = 0, keep = 0;
         for (int i = 0; i < list.n; i++) {
             int match = !scope[0] || !strcmp(list.v[i].scope, scope);
+            if (match && speaker_given &&
+                strcmp(list.v[i].speaker ? list.v[i].speaker : "", speaker))
+                match = 0;
             if (match) {
                 entry_free(&list.v[i]);
                 removed++;
@@ -2058,43 +2184,73 @@ int agent_memory_forget(const char *key_in, const char *scope_in, int all,
         list.n = keep;
         if (removed > 0 && mem_write(&list, err) != 0) {
             list_free(&list);
-            free(key); free(scope);
+            free(key); free(scope); free(speaker);
             return -1;
         }
-        if (removed > 0) vec_sync(&list, NULL, NULL);
+        if (removed > 0) vec_sync(&list, NULL, NULL, NULL);
         if (out) {
-            if (scope[0])
+            if (scope[0] && speaker[0])
+                *out = kl_asprintf("forgot %d %s in scope \"%s\" for %s",
+                                   removed, removed == 1 ? "memory" : "memories",
+                                   scope, speaker);
+            else if (scope[0] && speaker_given)
+                *out = kl_asprintf("forgot %d shared %s in scope \"%s\"",
+                                   removed, removed == 1 ? "memory" : "memories",
+                                   scope);
+            else if (scope[0])
                 *out = kl_asprintf("forgot %d %s in scope \"%s\"",
                                    removed, removed == 1 ? "memory" : "memories",
                                    scope);
+            else if (speaker[0])
+                *out = kl_asprintf("forgot %d %s for %s", removed,
+                                   removed == 1 ? "memory" : "memories",
+                                   speaker);
+            else if (speaker_given)
+                *out = kl_asprintf("forgot %d shared %s", removed,
+                                   removed == 1 ? "memory" : "memories");
             else
                 *out = kl_asprintf("forgot %d %s", removed,
                                    removed == 1 ? "memory" : "memories");
             if (!*out) {
                 list_free(&list);
-                free(key); free(scope);
+                free(key); free(scope); free(speaker);
                 return mem_err(err, "ERROR: out of memory.");
             }
         }
         list_free(&list);
-        free(key); free(scope);
+        free(key); free(scope); free(speaker);
         return 0;
     }
-    int idx = mem_find(&list, scope, key);
+    if (!speaker[0]) {
+        free(scope);
+        scope = strdup("global");
+        if (!scope) {
+            free(key); free(speaker);
+            return mem_err(err, "ERROR: out of memory.");
+        }
+        if (strlen(scope) > MEM_MAX_SCOPE || has_control(scope)) {
+            free(key); free(scope); free(speaker);
+            return mem_err(err, "ERROR: memory scope is invalid or too long "
+                                "(limit %d bytes).", MEM_MAX_SCOPE);
+        }
+    }
+    int idx = mem_find(&list, scope, key, speaker);
     if (idx < 0) {
-        char *id = kl_asprintf("%s/%s", scope, key);
+        char *id = speaker_given ? kl_asprintf("%s/%s@%s", scope, key, speaker)
+                                 : kl_asprintf("%s/%s", scope, key);
         list_free(&list);
-        free(key); free(scope);
+        free(key); free(scope); free(speaker);
         if (!id) return mem_err(err, "ERROR: out of memory.");
         int rc = mem_err(err, "ERROR: memory \"%s\" not found.", id);
         free(id);
         return rc;
     }
     int version = list.v[idx].version;
-    char *id = kl_asprintf("%s/%s", scope, key);
+    char *id = speaker_given ? kl_asprintf("%s/%s@%s", scope, key, speaker)
+                             : kl_asprintf("%s/%s", scope, key);
     if (!id) {
         list_free(&list);
-        free(key); free(scope);
+        free(key); free(scope); free(speaker);
         return mem_err(err, "ERROR: out of memory.");
     }
     entry_free(&list.v[idx]);
@@ -2105,12 +2261,12 @@ int agent_memory_forget(const char *key_in, const char *scope_in, int all,
     if (mem_write(&list, err) != 0) {
         free(id);
         list_free(&list);
-        free(key); free(scope);
+        free(key); free(scope); free(speaker);
         return -1;
     }
-    vec_sync(&list, NULL, NULL);
+    vec_sync(&list, NULL, NULL, NULL);
     list_free(&list);
-    free(key); free(scope);
+    free(key); free(scope); free(speaker);
     if (out) {
         *out = kl_asprintf("forgot memory \"%s\" (v%d)", id, version);
         if (!*out) {
@@ -2120,6 +2276,11 @@ int agent_memory_forget(const char *key_in, const char *scope_in, int all,
     }
     free(id);
     return 0;
+}
+
+int agent_memory_forget(const char *key_in, const char *scope_in, int all,
+                        char **out, char **err) {
+    return agent_memory_forget_speaker(key_in, scope_in, NULL, all, out, err);
 }
 
 int agent_memory_path(char **out, char **err) {
@@ -2155,6 +2316,8 @@ static int mem_entry_scope_key_cmp(const void *a, const void *b) {
     const MemEntry *x = *(MemEntry *const *)a;
     const MemEntry *y = *(MemEntry *const *)b;
     int c = strcmp(x->scope, y->scope);
+    if (c) return c;
+    c = strcmp(x->speaker ? x->speaker : "", y->speaker ? y->speaker : "");
     if (c) return c;
     return strcmp(x->key, y->key);
 }
@@ -2204,8 +2367,8 @@ int agent_memory_export(const char *query_in, const char *scope_in,
     MemEntry **sel = NULL;
     int n = 0, bad = 0;
     if (query[0]) {
-        if (mem_select(&list, query, scope, tag, 0, &sel, &n, NULL, NULL,
-                       err) != 0)
+        if (mem_select(&list, query, scope, tag, NULL, 1, 0, &sel, &n, NULL,
+                       NULL, err) != 0)
             bad = 1;
     } else {
         char *tag_f = tag[0] ? mem_fold_dup(tag) : NULL;
@@ -2320,7 +2483,7 @@ static int snapshot_parse(const char *json, size_t len, MemList *out,
             expired++;
             continue;
         }
-        if (mem_find(out, e.scope, e.key) >= 0) {
+        if (mem_find(out, e.scope, e.key, e.speaker) >= 0) {
             char *id = kl_asprintf("%s/%s", e.scope, e.key);
             if (id) {
                 mem_err(err, "ERROR: memory snapshot has duplicate entry "
@@ -2386,7 +2549,7 @@ int agent_memory_import(const char *json, size_t len, int replace,
             list_free(&imported);
             return -1;
         }
-        vec_sync(&imported, NULL, NULL);
+        vec_sync(&imported, NULL, NULL, NULL);
         if (stats) {
             stats->entries = nimport;
             stats->added = nimport;
@@ -2414,7 +2577,8 @@ int agent_memory_import(const char *json, size_t len, int replace,
     }
     int newslots = 0;
     for (int i = 0; i < imported.n; i++)
-        if (mem_find(&store, imported.v[i].scope, imported.v[i].key) < 0)
+        if (mem_find(&store, imported.v[i].scope, imported.v[i].key,
+                       imported.v[i].speaker) < 0)
             newslots++;
     if (store.n + newslots > MEM_MAX_ENTRIES) {
         list_free(&store);
@@ -2438,7 +2602,7 @@ int agent_memory_import(const char *json, size_t len, int replace,
     int added = 0, updated = 0, unchanged = 0;
     for (int i = 0; i < imported.n; i++) {
         MemEntry *imp = &imported.v[i];
-        int idx = mem_find(&store, imp->scope, imp->key);
+        int idx = mem_find(&store, imp->scope, imp->key, imp->speaker);
         if (idx < 0) {
             store.v[store.n++] = *imp;
             memset(imp, 0, sizeof *imp);
@@ -2468,7 +2632,7 @@ int agent_memory_import(const char *json, size_t len, int replace,
     }
     int rc = mem_write(&store, err);
     if (rc == 0) {
-        vec_sync(&store, NULL, NULL);
+        vec_sync(&store, NULL, NULL, NULL);
         if (stats) {
             stats->entries = nimport;
             stats->added = added;

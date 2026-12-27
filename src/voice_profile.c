@@ -19,6 +19,7 @@
 
 typedef struct {
     char name[VP_NAME_MAX];
+    char role[VP_ROLE_MAX];
     float *vec;
     int dim;
 } VpEntry;
@@ -66,6 +67,21 @@ static void trim_name(const char *in, char out[VP_NAME_MAX]) {
     if (n >= VP_NAME_MAX) n = VP_NAME_MAX - 1;
     memcpy(out, s, n);
     out[n] = 0;
+}
+
+static int role_valid(const char *role) {
+    return role && (!strcmp(role, "owner") || !strcmp(role, "member") ||
+                    !strcmp(role, "guest"));
+}
+
+// Copy the trimmed role; empty/unknown becomes "member". Returns 0 when the
+// explicit role is malformed.
+static int role_norm(const char *in, char out[VP_ROLE_MAX]) {
+    out[0] = 0;
+    if (!in || !*in) return 0;
+    if (!role_valid(in)) return -1;
+    snprintf(out, VP_ROLE_MAX, "%s", in);
+    return 0;
 }
 
 VoiceBook *voice_book_load(char *err, size_t cap) {
@@ -137,6 +153,26 @@ VoiceBook *voice_book_load(char *err, size_t cap) {
                     }
                 }
             }
+            char role[VP_ROLE_MAX] = {0};
+            const char *rl = strstr(obj, "\"role\"");
+            if (rl && rl < end) {
+                rl = strchr(rl, ':');
+                if (rl && rl < end) {
+                    rl++;
+                    while (rl < end && isspace((unsigned char)*rl)) rl++;
+                    if (rl < end && *rl == '"') {
+                        rl++;
+                        size_t j = 0;
+                        while (rl < end && *rl != '"') {
+                            if (*rl == '\\' && rl + 1 < end) rl++;
+                            if (j + 1 < sizeof role) role[j++] = *rl;
+                            rl++;
+                        }
+                        role[j] = 0;
+                    }
+                }
+            }
+            if (role[0] && !role_valid(role)) role[0] = 0;
             const char *em = strstr(obj, "\"embedding\"");
             float *vec = NULL;
             int dim = 0, vcap = 0;
@@ -168,7 +204,8 @@ VoiceBook *voice_book_load(char *err, size_t cap) {
             int ok = 0;
             if (dim > 0 && name[0] && b->n < VP_MAX_PRINTS) {
                 char e2[128] = {0};
-                ok = voice_book_add(b, name, vec, dim, e2, sizeof e2) == 0;
+                ok = voice_book_add_role(b, name, role[0] ? role : NULL, vec,
+                                         dim, e2, sizeof e2) == 0;
             }
             free(vec);
             p = end + 1;
@@ -194,6 +231,26 @@ void voice_book_free(VoiceBook *b) {
 
 int voice_book_add(VoiceBook *b, const char *name, const float *vec, int dim,
                    char *err, size_t cap) {
+    return voice_book_add_role(b, name, NULL, vec, dim, err, cap);
+}
+
+static const char *book_owner_name(const VoiceBook *b) {
+    if (!b) return NULL;
+    for (int i = 0; i < b->n; i++)
+        if (b->e[i].role[0] && !strcmp(b->e[i].role, "owner"))
+            return b->e[i].name;
+    return NULL;
+}
+
+static int book_has_person(const VoiceBook *b, const char *clean) {
+    if (!b) return 0;
+    for (int i = 0; i < b->n; i++)
+        if (!strcmp(b->e[i].name, clean)) return 1;
+    return 0;
+}
+
+int voice_book_add_role(VoiceBook *b, const char *name, const char *role,
+                        const float *vec, int dim, char *err, size_t cap) {
     if (!b || !name || !vec) {
         if (err) snprintf(err, cap, "voice profile: missing input");
         return -1;
@@ -223,6 +280,39 @@ int voice_book_add(VoiceBook *b, const char *name, const float *vec, int dim,
         if (err) snprintf(err, cap, "voice profile: embedding is all zeros");
         return -1;
     }
+    char clean[VP_NAME_MAX];
+    trim_name(name, clean);
+    if (!voice_profile_valid_name(clean)) {
+        if (err) snprintf(err, cap, "voice profile: invalid name");
+        return -1;
+    }
+    char want_role[VP_ROLE_MAX] = {0};
+    if (role_norm(role, want_role) != 0) {
+        if (err) snprintf(err, cap,
+                          "voice profile: role must be owner, member or guest");
+        return -1;
+    }
+    const char *existing_role = voice_book_role(b, clean);
+    if (existing_role) {
+        if (want_role[0] && strcmp(want_role, existing_role) != 0) {
+            if (err) snprintf(err, cap,
+                              "voice profile: \"%s\" is already %s; use explicit "
+                              "role transfer", clean, existing_role);
+            return -1;
+        }
+        snprintf(want_role, sizeof want_role, "%s", existing_role);
+    } else {
+        if (!want_role[0])
+            snprintf(want_role, sizeof want_role, "%s",
+                     book_owner_name(b) ? "member" : "owner");
+        const char *owner = book_owner_name(b);
+        if (!strcmp(want_role, "owner") && owner && strcmp(owner, clean) != 0) {
+            if (err) snprintf(err, cap,
+                              "voice profile: owner \"%s\" already exists; "
+                              "transfer ownership explicitly first", owner);
+            return -1;
+        }
+    }
     if (b->n == b->cap) {
         int nc = b->cap ? b->cap * 2 : 8;
         VpEntry *ne = realloc(b->e, (size_t)nc * sizeof *ne);
@@ -233,15 +323,10 @@ int voice_book_add(VoiceBook *b, const char *name, const float *vec, int dim,
         b->e = ne;
         b->cap = nc;
     }
-    char clean[VP_NAME_MAX];
-    trim_name(name, clean);
-    if (!voice_profile_valid_name(clean)) {
-        if (err) snprintf(err, cap, "voice profile: invalid name");
-        return -1;
-    }
     VpEntry *e = &b->e[b->n];
     memset(e, 0, sizeof *e);
     snprintf(e->name, sizeof e->name, "%s", clean);
+    snprintf(e->role, sizeof e->role, "%s", want_role);
     e->vec = malloc((size_t)dim * sizeof *e->vec);
     if (!e->vec) {
         if (err) snprintf(err, cap, "voice profile: out of memory");
@@ -252,6 +337,70 @@ int voice_book_add(VoiceBook *b, const char *name, const float *vec, int dim,
     e->dim = dim;
     b->n++;
     return 0;
+}
+
+const char *voice_book_role(const VoiceBook *b, const char *name) {
+    if (!b || !name) return NULL;
+    char clean[VP_NAME_MAX];
+    trim_name(name, clean);
+    for (int i = 0; i < b->n; i++)
+        if (!strcmp(b->e[i].name, clean))
+            return b->e[i].role[0] ? b->e[i].role : "member";
+    return NULL;
+}
+
+const char *voice_book_owner(const VoiceBook *b) {
+    return book_owner_name(b);
+}
+
+int voice_book_set_role(VoiceBook *b, const char *name, const char *role,
+                        char *err, size_t cap) {
+    if (!b || !name || !role_valid(role)) {
+        if (err) snprintf(err, cap,
+                          "voice profile: role must be owner, member or guest");
+        return -1;
+    }
+    char clean[VP_NAME_MAX];
+    trim_name(name, clean);
+    if (!book_has_person(b, clean)) {
+        if (err) snprintf(err, cap, "voice profile: unknown person \"%s\"", clean);
+        return -1;
+    }
+    for (int i = 0; i < b->n; i++) {
+        if (!strcmp(b->e[i].name, clean))
+            snprintf(b->e[i].role, sizeof b->e[i].role, "%s", role);
+        else if (!strcmp(role, "owner") && !strcmp(b->e[i].role, "owner"))
+            snprintf(b->e[i].role, sizeof b->e[i].role, "%s", "member");
+    }
+    return 0;
+}
+
+int voice_book_transfer_owner(VoiceBook *b, const char *from, const char *to,
+                              char *err, size_t cap) {
+    if (!b || !from || !to) {
+        if (err) snprintf(err, cap, "voice profile: missing owner transfer names");
+        return -1;
+    }
+    const char *owner = book_owner_name(b);
+    if (!owner) {
+        if (err) snprintf(err, cap, "voice profile: no owner enrolled");
+        return -1;
+    }
+    if (strcmp(owner, from) != 0) {
+        if (err) snprintf(err, cap,
+                          "voice profile: only the current owner \"%s\" can "
+                          "transfer ownership", owner);
+        return -1;
+    }
+    char clean_to[VP_NAME_MAX];
+    trim_name(to, clean_to);
+    if (!book_has_person(b, clean_to)) {
+        if (err) snprintf(err, cap, "voice profile: unknown person \"%s\"",
+                          clean_to);
+        return -1;
+    }
+    if (!strcmp(owner, clean_to)) return 0;
+    return voice_book_set_role(b, clean_to, "owner", err, cap);
 }
 
 int voice_book_forget(VoiceBook *b, const char *name) {
@@ -355,8 +504,9 @@ static int person_mean(const VoiceBook *b, int u, float *out, int *dim_out) {
     return 0;
 }
 
-int voice_book_identify(const VoiceBook *b, const float *vec, int dim,
-                        float threshold, float margin) {
+int voice_book_identify_ex(const VoiceBook *b, const float *vec, int dim,
+                           float threshold, float margin, float *score_out) {
+    if (score_out) *score_out = -2.0f;
     if (!b || !vec || dim <= 0 || b->n == 0) return -1;
     double ss = 0.0;
     for (int d = 0; d < dim; d++) ss += (double)vec[d] * vec[d];
@@ -384,9 +534,322 @@ int voice_book_identify(const VoiceBook *b, const float *vec, int dim,
     }
     free(query);
     free(mean);
+    if (score_out) *score_out = best_s;
     if (best < 0 || best_s < threshold) return -1;
     if (nu > 1 && best_s - second_s < margin) return -1;
     return best;
+}
+
+int voice_book_identify(const VoiceBook *b, const float *vec, int dim,
+                        float threshold, float margin) {
+    return voice_book_identify_ex(b, vec, dim, threshold, margin, NULL);
+}
+
+int voice_book_adapt(VoiceBook *b, const char *name, const float *vec, int dim,
+                     float alpha) {
+    if (!b || !name || !vec || dim <= 0 || dim > VP_MAX_DIM) return -1;
+    if (!(alpha > 0.0f)) return -1;
+    if (alpha > 1.0f) alpha = 1.0f;
+    double ss = 0.0;
+    for (int d = 0; d < dim; d++) {
+        if (!isfinite(vec[d])) return -1;
+        ss += (double)vec[d] * vec[d];
+    }
+    if (ss <= 1e-24) return -1;
+    char clean[VP_NAME_MAX];
+    trim_name(name, clean);
+    int target = -1;
+    for (int i = 0; i < b->n; i++) {
+        if (!strcmp(b->e[i].name, clean) && b->e[i].dim == dim) {
+            target = i;
+            break;
+        }
+    }
+    if (target < 0) return -1;
+    VpEntry *e = &b->e[target];
+    float *blend = malloc((size_t)dim * sizeof *blend);
+    if (!blend) return -1;
+    double inv = 1.0 / sqrt(ss);
+    double bs = 0.0;
+    for (int d = 0; d < dim; d++) {
+        double x = (1.0 - alpha) * e->vec[d] + alpha * vec[d] * inv;
+        blend[d] = (float)x;
+        bs += x * x;
+    }
+    if (bs <= 1e-24) { free(blend); return -1; }
+    double binv = 1.0 / sqrt(bs);
+    for (int d = 0; d < dim; d++) blend[d] = (float)(blend[d] * binv);
+    memcpy(e->vec, blend, (size_t)dim * sizeof *blend);
+    free(blend);
+    return 0;
+}
+
+// ---- recent embedding buffer, dialog enrollment, adaptive updates -------
+
+static KlMutex *g_vp_recent_mu, *g_vp_book_mu;
+static int g_vp_mu_once;
+static void vp_mu_init(void) {
+    g_vp_recent_mu = kl_mutex_new();
+    g_vp_book_mu = kl_mutex_new();
+}
+static KlMutex *vp_recent_mu(void) {
+    kl_once(&g_vp_mu_once, vp_mu_init);
+    return g_vp_recent_mu;
+}
+static KlMutex *vp_book_mu(void) {
+    kl_once(&g_vp_mu_once, vp_mu_init);
+    return g_vp_book_mu;
+}
+
+// Whole-file advisory lock shared by enrollment, owner transfer, adaptive
+// updates and CLI saves, so two processes (e.g. the chat adaptive worker and
+// `kepler voice enroll`) never overwrite each other's book.
+static void *vp_take_file_lock(char *err, size_t cap) {
+    const char *path = voice_profile_path();
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash) {
+        *slash = 0;
+        if (dir[0]) kl_mkdir_p(dir);
+    }
+    char *lp = kl_asprintf("%s.lock", path);
+    if (!lp) {
+        if (err && cap) snprintf(err, cap, "voice profiles: out of memory");
+        return NULL;
+    }
+    char lerr[256] = {0};
+    void *lk = kl_file_lock(lp, 1, 0, lerr, sizeof lerr);
+    free(lp);
+    if (!lk && err && cap)
+        snprintf(err, cap, "voice profile: cannot lock book: %s",
+                 lerr[0] ? lerr : "lock failed");
+    return lk;
+}
+static int book_save_unlocked(const VoiceBook *b, char *err, size_t cap);
+
+typedef struct {
+    float *vec;
+    int dim;
+} VpRecent;
+
+static VpRecent g_vp_recent[VP_RECENT_MAX];
+static int g_vp_recent_n, g_vp_recent_next;
+
+void voice_profile_reset_recent(void) {
+    KlMutex *mu = vp_recent_mu();
+    if (!mu) return;
+    kl_mutex_lock(mu);
+    for (int i = 0; i < VP_RECENT_MAX; i++) {
+        free(g_vp_recent[i].vec);
+        memset(&g_vp_recent[i], 0, sizeof g_vp_recent[i]);
+    }
+    g_vp_recent_n = g_vp_recent_next = 0;
+    kl_mutex_unlock(mu);
+}
+
+void voice_profile_note_embedding(const float *vec, int dim) {
+    if (!vec || dim <= 0 || dim > VP_MAX_DIM) return;
+    double ss = 0.0;
+    for (int i = 0; i < dim; i++) {
+        if (!isfinite(vec[i])) return;
+        ss += (double)vec[i] * vec[i];
+    }
+    if (ss <= 1e-24) return;
+    float *copy = malloc((size_t)dim * sizeof *copy);
+    if (!copy) return;
+    double inv = 1.0 / sqrt(ss);
+    for (int i = 0; i < dim; i++) copy[i] = (float)(vec[i] * inv);
+    KlMutex *mu = vp_recent_mu();
+    if (!mu || !vp_book_mu()) { free(copy); return; }
+    kl_mutex_lock(mu);
+    int slot = g_vp_recent_next;
+    free(g_vp_recent[slot].vec);
+    g_vp_recent[slot].vec = copy;
+    g_vp_recent[slot].dim = dim;
+    g_vp_recent_next = (slot + 1) % VP_RECENT_MAX;
+    if (g_vp_recent_n < VP_RECENT_MAX) g_vp_recent_n++;
+    kl_mutex_unlock(mu);
+}
+
+int voice_profile_enroll_recent(const char *name, const char *role,
+                                char *role_out, size_t role_cap,
+                                char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (role_out && role_cap) role_out[0] = 0;
+    if (!name || !voice_profile_valid_name(name)) {
+        if (err) snprintf(err, cap,
+                          "voice profile: name must be 1..60 printable chars without : \" \\ [ ]");
+        return -1;
+    }
+    char requested[VP_ROLE_MAX] = {0};
+    if (role_norm(role, requested) != 0) {
+        if (err) snprintf(err, cap,
+                          "voice profile: role must be owner, member or guest");
+        return -1;
+    }
+    KlMutex *mu = vp_recent_mu();
+    if (!mu) {
+        if (err) snprintf(err, cap, "voice profile: out of memory");
+        return -1;
+    }
+    kl_mutex_lock(mu);
+    float *cluster = NULL;
+    int dim = 0, used = 0;
+    if (g_vp_recent_n > 0) {
+        int newest = (g_vp_recent_next + VP_RECENT_MAX - 1) % VP_RECENT_MAX;
+        const VpRecent *anchor = &g_vp_recent[newest];
+        if (anchor->vec && anchor->dim > 0) {
+            dim = anchor->dim;
+            double *acc = calloc((size_t)dim, sizeof *acc);
+            if (acc) {
+                for (int k = 0; k < g_vp_recent_n; k++) {
+                    int idx = (newest + VP_RECENT_MAX - k) % VP_RECENT_MAX;
+                    const VpRecent *r = &g_vp_recent[idx];
+                    if (!r->vec || r->dim != dim) continue;
+                    float sim = speaker_cosine(anchor->vec, r->vec, dim);
+                    if (k > 0 && sim < 0.6f) continue;
+                    for (int d = 0; d < dim; d++) acc[d] += r->vec[d];
+                    used++;
+                }
+                if (used > 0) {
+                    double ss = 0.0;
+                    for (int d = 0; d < dim; d++) ss += acc[d] * acc[d];
+                    if (ss > 1e-24) {
+                        cluster = malloc((size_t)dim * sizeof *cluster);
+                        if (cluster) {
+                            double inv = 1.0 / sqrt(ss);
+                            for (int d = 0; d < dim; d++)
+                                cluster[d] = (float)(acc[d] * inv);
+                        }
+                    }
+                }
+                free(acc);
+            }
+        }
+    }
+    kl_mutex_unlock(mu);
+    if (!cluster) {
+        if (err) snprintf(err, cap,
+                          "voice profile: no recent voice sample to enroll "
+                          "(speak first in voice mode)");
+        return -1;
+    }
+    KlMutex *bmu = vp_book_mu();
+    if (!bmu) { free(cluster); if (err) snprintf(err, cap, "voice profile: out of memory"); return -1; }
+    kl_mutex_lock(bmu);
+    void *flk = vp_take_file_lock(err, cap);
+    if (!flk) { kl_mutex_unlock(bmu); free(cluster); return -1; }
+    VoiceBook *b = voice_book_load(err, cap);
+    if (!b) { kl_file_unlock(flk); kl_mutex_unlock(bmu); free(cluster); return -1; }
+    int rc = voice_book_add_role(b, name, requested[0] ? requested : NULL,
+                                 cluster, dim, err, cap);
+    if (rc == 0) rc = book_save_unlocked(b, err, cap);
+    if (rc == 0) {
+        const char *eff = voice_book_role(b, name);
+        if (eff && role_out && role_cap)
+            snprintf(role_out, role_cap, "%s", eff);
+    }
+    voice_book_free(b);
+    kl_file_unlock(flk);
+    kl_mutex_unlock(bmu);
+    free(cluster);
+    if (rc == 0) voice_profile_reset_recent();
+    return rc;
+}
+
+typedef struct {
+    char name[VP_NAME_MAX];
+    float *vec;
+    int dim;
+    float alpha;
+} VpAdaptJob;
+
+static void *vp_adapt_thread(void *arg) {
+    VpAdaptJob *job = arg;
+    if (!job) return NULL;
+    KlMutex *bmu = vp_book_mu();
+    if (bmu) {
+        kl_mutex_lock(bmu);
+        char err[128] = {0};
+        void *flk = vp_take_file_lock(err, sizeof err);
+        VoiceBook *b = flk ? voice_book_load(err, sizeof err) : NULL;
+        if (b) {
+            if (voice_book_adapt(b, job->name, job->vec, job->dim,
+                                 job->alpha) == 0)
+                (void)book_save_unlocked(b, err, sizeof err);
+            voice_book_free(b);
+        }
+        if (flk) kl_file_unlock(flk);
+        kl_mutex_unlock(bmu);
+    }
+    free(job->vec);
+    free(job);
+    return NULL;
+}
+
+void voice_profile_adapt_async(const char *name, const float *vec, int dim,
+                               float alpha) {
+    if (!name || !*name || !vec || dim <= 0 || dim > VP_MAX_DIM) return;
+    VpAdaptJob *job = calloc(1, sizeof *job);
+    if (!job) return;
+    snprintf(job->name, sizeof job->name, "%s", name);
+    job->vec = malloc((size_t)dim * sizeof *job->vec);
+    if (!job->vec) { free(job); return; }
+    memcpy(job->vec, vec, (size_t)dim * sizeof *job->vec);
+    job->dim = dim;
+    job->alpha = alpha;
+    KlThread *th = kl_thread_start((KlThreadFn)vp_adapt_thread, job, NULL, 0);
+    if (th) {
+        kl_thread_detach(th);
+        return;
+    }
+    vp_adapt_thread(job);
+}
+
+int voice_profile_owner_name(char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    char err[128] = {0};
+    KlMutex *bmu = vp_book_mu();
+    if (!bmu) return 0;
+    kl_mutex_lock(bmu);
+    VoiceBook *b = voice_book_load(err, sizeof err);
+    int ok = 0;
+    if (b) {
+        const char *owner = voice_book_owner(b);
+        if (owner && *owner) {
+            if (out && cap) snprintf(out, cap, "%s", owner);
+            ok = 1;
+        }
+        voice_book_free(b);
+    }
+    kl_mutex_unlock(bmu);
+    return ok;
+}
+
+int voice_profile_transfer_owner(const char *from, const char *to,
+                                 char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!from || !*from || !to || !*to) {
+        if (err) snprintf(err, cap, "voice profile: transfer needs from and to");
+        return -1;
+    }
+    KlMutex *bmu = vp_book_mu();
+    if (!bmu) {
+        if (err) snprintf(err, cap, "voice profile: out of memory");
+        return -1;
+    }
+    kl_mutex_lock(bmu);
+    void *flk = vp_take_file_lock(err, cap);
+    if (!flk) { kl_mutex_unlock(bmu); return -1; }
+    VoiceBook *b = voice_book_load(err, cap);
+    if (!b) { kl_file_unlock(flk); kl_mutex_unlock(bmu); return -1; }
+    int rc = voice_book_transfer_owner(b, from, to, err, cap);
+    if (rc == 0) rc = book_save_unlocked(b, err, cap);
+    voice_book_free(b);
+    kl_file_unlock(flk);
+    kl_mutex_unlock(bmu);
+    return rc;
 }
 
 typedef struct {
@@ -398,7 +861,9 @@ static int write_book_json(FILE *f, void *ctx) {
     if (fputs("{\n  \"version\": 1,\n  \"voices\": [\n", f) == EOF) return -1;
     for (int i = 0; i < b->n; i++) {
         const VpEntry *e = &b->e[i];
-        if (fprintf(f, "    {\"name\": \"%s\", \"embedding\": [", e->name) < 0)
+        if (fprintf(f, "    {\"name\": \"%s\", \"role\": \"%s\", "
+                       "\"embedding\": [", e->name,
+                    e->role[0] ? e->role : "member") < 0)
             return -1;
         for (int d = 0; d < e->dim; d++) {
             if (fprintf(f, "%s%.7g", d ? ", " : "", e->vec[d]) < 0) return -1;
@@ -410,6 +875,22 @@ static int write_book_json(FILE *f, void *ctx) {
 }
 
 int voice_book_save(const VoiceBook *b, char *err, size_t cap) {
+    if (!b) {
+        if (err) snprintf(err, cap, "voice profiles: no book");
+        return -1;
+    }
+    char lerr[256] = {0};
+    void *flk = vp_take_file_lock(lerr, sizeof lerr);
+    if (!flk) {
+        if (err) snprintf(err, cap, "%s", lerr);
+        return -1;
+    }
+    int rc = book_save_unlocked(b, err, cap);
+    kl_file_unlock(flk);
+    return rc;
+}
+
+static int book_save_unlocked(const VoiceBook *b, char *err, size_t cap) {
     if (!b) {
         if (err) snprintf(err, cap, "voice profiles: no book");
         return -1;

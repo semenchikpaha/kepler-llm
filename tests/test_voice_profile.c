@@ -148,6 +148,160 @@ int main(void) {
           "env path is created on save");
     voice_book_free(b);
     kl_env_set("KEPLER_VOICE_PROFILE", NULL);
+
+    // ---- speaker roles, owner permanence, adaptive centroid -----------------
+    {
+        char roles_path[1280];
+        snprintf(roles_path, sizeof roles_path, "%s/roles.json", saved_home);
+        kl_env_set("KEPLER_VOICE_PROFILE", roles_path);
+        b = voice_book_load(err, sizeof err);
+        check(b && voice_book_count(b) == 0 && voice_book_owner(b) == NULL,
+              "roles: new book has no owner");
+        float anna[4] = { 1, 0, 0, 0 };
+        float boris[4] = { 0, 1, 0, 0 };
+        float carla[4] = { 0, 0, 1, 0 };
+        check(b && voice_book_add(b, "Анна", anna, 4, err, sizeof err) == 0 &&
+              voice_book_role(b, "Анна") &&
+              !strcmp(voice_book_role(b, "Анна"), "owner") &&
+              !strcmp(voice_book_owner(b), "Анна"),
+              "roles: first enrolled person becomes owner");
+        check(b && voice_book_add(b, "Boris", boris, 4, err, sizeof err) == 0 &&
+              !strcmp(voice_book_role(b, "Boris"), "member"),
+              "roles: later people default to member");
+        check(voice_book_add_role(b, "Carla", "owner", carla, 4, err,
+                                  sizeof err) != 0 &&
+              strstr(err, "already exists") &&
+              voice_book_role(b, "Carla") == NULL,
+              "roles: second owner is rejected until explicit transfer");
+        check(voice_book_set_role(b, "Boris", "guest", err, sizeof err) == 0 &&
+              !strcmp(voice_book_role(b, "Boris"), "guest"),
+              "roles: explicit set_role changes a member");
+        check(voice_book_transfer_owner(b, "Boris", "Анна", err,
+                                        sizeof err) != 0 &&
+              strstr(err, "current owner"),
+              "roles: transfer must name the current owner as from");
+        check(voice_book_transfer_owner(b, "Анна", "Boris", err,
+                                        sizeof err) == 0 &&
+              !strcmp(voice_book_owner(b), "Boris") &&
+              !strcmp(voice_book_role(b, "Анна"), "member") &&
+              !strcmp(voice_book_role(b, "Boris"), "owner"),
+              "roles: explicit transfer moves ownership and demotes old owner");
+        check(voice_book_save(b, err, sizeof err) == 0, "roles: save succeeds");
+        voice_book_free(b);
+        b = voice_book_load(err, sizeof err);
+        check(b && !strcmp(voice_book_owner(b), "Boris") &&
+              !strcmp(voice_book_role(b, "Анна"), "member"),
+              "roles: roles persist across reload");
+
+        // identify_ex reports the best cosine score for adaptive updates.
+        float qa[4] = { 1, 0.1f, 0, 0 };
+        float score = -2.0f;
+        int who = b ? voice_book_identify_ex(b, qa, 4, 0.6f, 0.05f, &score) : -1;
+        check(who >= 0 && score > 0.9f && score < 1.001f,
+              "roles: identify_ex returns the matching score");
+
+        // Adaptive centroid: blending a new sample keeps unit length and moves
+        // the print towards it.
+        float blend[4] = { 0.3f, 1.0f, 0, 0 };
+        int bd = 0;
+        const float *before_v = b ? voice_book_vec(b, 1, &bd) : NULL;
+        float before[4] = {0};
+        if (before_v && bd == 4) memcpy(before, before_v, sizeof before);
+        check(b && voice_book_adapt(b, "Boris", blend, 4, 0.25f) == 0 &&
+              voice_book_adapt(b, "Nobody", blend, 4, 0.25f) != 0 &&
+              voice_book_adapt(b, "Boris", blend, 4, 0.0f) != 0,
+              "centroid: adapt blends an enrolled print and rejects bad input");
+        const float *after_v = b ? voice_book_vec(b, 1, &bd) : NULL;
+        float len = 0;
+        if (after_v)
+            for (int i = 0; i < bd; i++) len += after_v[i] * after_v[i];
+        check(after_v && bd == 4 && near(sqrtf(len), 1.0f) &&
+              after_v[0] > before[0] + 0.05f,
+              "centroid: adapted print stays unit length and moves");
+        voice_book_free(b);
+    }
+
+    // ---- legacy profile without role: first person becomes owner -----------
+    {
+        char legacy_path[1280];
+        snprintf(legacy_path, sizeof legacy_path, "%s/legacy.json", saved_home);
+        kl_env_set("KEPLER_VOICE_PROFILE", legacy_path);
+        FILE *lf = fopen(legacy_path, "wb");
+        if (lf) {
+            const char *legacy =
+                "{\"voices\":[{\"name\":\"Legacy\",\"embedding\":[1,0,0,0]},"
+                "{\"name\":\"Other\",\"embedding\":[0,1,0,0]}]}";
+            fwrite(legacy, 1, strlen(legacy), lf);
+            fclose(lf);
+        }
+        b = voice_book_load(err, sizeof err);
+        check(b && voice_book_count(b) == 2 &&
+              !strcmp(voice_book_owner(b), "Legacy") &&
+              !strcmp(voice_book_role(b, "Other"), "member"),
+              "legacy: file without roles assigns first person owner");
+        voice_book_free(b);
+    }
+
+    // ---- recent-phrase buffer and dialog enrollment -------------------------
+    {
+        char enroll_path[1280];
+        snprintf(enroll_path, sizeof enroll_path, "%s/enroll.json", saved_home);
+        kl_env_set("KEPLER_VOICE_PROFILE", enroll_path);
+        voice_profile_reset_recent();
+        float e1[4] = { 0, 1, 0, 0 };
+        float e2[4] = { 0.05f, 0.99f, 0, 0 };
+        float other[4] = { 1, 0, 0, 0 };
+        voice_profile_note_embedding(e1, 4);
+        voice_profile_note_embedding(other, 4);
+        voice_profile_note_embedding(e2, 4);
+        char role[16] = "", eerr[256] = "";
+        check(voice_profile_enroll_recent("Dana", NULL, role, sizeof role,
+                                           eerr, sizeof eerr) == 0 &&
+              !strcmp(role, "owner"),
+              "enroll: recent similar phrases enroll as first owner");
+        char owner[64] = "";
+        check(voice_profile_owner_name(owner, sizeof owner) == 1 &&
+              !strcmp(owner, "Dana"),
+              "enroll: owner_name reads the saved primary owner");
+        b = voice_book_load(eerr, sizeof eerr);
+        check(b && voice_book_count(b) == 1 &&
+              !strcmp(voice_book_name(b, 0), "Dana"),
+              "enroll: dissimilar recent phrase is not mixed into the cluster");
+        voice_book_free(b);
+        check(voice_profile_enroll_recent("Eve", NULL, role, sizeof role,
+                                           eerr, sizeof eerr) != 0 &&
+              strstr(eerr, "no recent voice sample"),
+              "enroll: empty buffer is rejected with a clear error");
+        voice_profile_note_embedding(e2, 4);
+        check(voice_profile_enroll_recent("Eve", "member", role, sizeof role,
+                                           eerr, sizeof eerr) == 0 &&
+              !strcmp(role, "member"),
+              "enroll: second speaker joins as member");
+        check(voice_profile_transfer_owner("Dana", "Eve", eerr,
+                                           sizeof eerr) == 0 &&
+              voice_profile_transfer_owner("Dana", "Eve", eerr,
+                                           sizeof eerr) != 0,
+              "enroll: owner transfer succeeds once and rejects stale owner");
+        b = voice_book_load(eerr, sizeof eerr);
+        int ad = 0;
+        const float *v0 = b ? voice_book_vec(b, 1, &ad) : NULL;
+        float before_z = v0 && ad == 4 ? v0[2] : -1.0f;
+        voice_book_free(b);
+        float blend[4] = { 0.2f, 0.9f, 0.3f, 0.0f };
+        voice_profile_adapt_async("Eve", blend, 4, 0.5f);
+        int adapted = 0;
+        for (int i = 0; i < 100 && !adapted; i++) {
+            kl_sleep_ms(20);
+            b = voice_book_load(eerr, sizeof eerr);
+            const float *v1 = b ? voice_book_vec(b, 1, &ad) : NULL;
+            if (v1 && ad == 4 && v1[2] > before_z + 0.05f) adapted = 1;
+            voice_book_free(b);
+        }
+        check(adapted, "enroll: async adaptive update saves the new centroid");
+        voice_profile_reset_recent();
+    }
+
+    kl_env_set("KEPLER_VOICE_PROFILE", NULL);
     free(saved_home);
     free(home);
 

@@ -429,14 +429,14 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `change_log`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Промпт режимов `agent`/`plan` короткий и на английском: инструменты
   перечисляются компактными строками `name(param,opt?:type): описание`
   вместо повторения JSON-схем в каждом запросе (полные схемы остаются в
   `ChatTool` для Gemma и OpenAI-совместимого API/облачного шлюза); блок
-  всех 47 инструментов агента занимает ~1.2k токенов и помещается в ctx
+  всех 49 инструментов агента занимает ~1.2k токенов и помещается в ctx
   4k вместе с историей и ответом. В начало каждого не-raw пользовательского
   хода подставляется `[Local time: HH:MM, Weekday, YYYY-MM-DD. ...]`, чтобы
   модель отвечала на вопросы о времени/дате без вызова инструментов.
@@ -500,6 +500,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   историю из журнала.
 - `write_file`/`write_doc`/`write_report`/`edit_file`/`undo_edit`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
   а также `read_page`, `browser_action`, `memory_save`/`memory_forget`,
+  `enroll_speaker`/`transfer_owner`,
   `schedule_add`/`schedule_cancel`, `queue_add`/`queue_cancel` (`open`,
   `volume`, `player`, `brightness`, `notify`, `kill_process`, `window`,
   `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
@@ -520,9 +521,10 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `fetch_url` — URL, для
   `web_search` — канонизированный запрос, для `read_page` — `tab:<N>`,
   для `browser_action` — `tab:<N>:<action>`, для
-  `memory_save`/`memory_forget` — `<scope>/<key>` (для `all=true` —
-  `scope:<scope>` или `*`), для `memory_recall` — запрос, иначе
-  `scope:<scope>`/`*`; для `schedule_add` — заголовок напоминания
+  `memory_save`/`memory_forget` — `<scope>/<key>[@<speaker>]` (для
+  `all=true` — `scope:<scope>` или `*`), для `memory_recall` — запрос,
+  иначе `scope:<scope>`/`*`; для `enroll_speaker` — `voice:<name>`, для
+  `transfer_owner` — `voice:owner`; для `schedule_add` — заголовок напоминания
   (по умолчанию `Reminder`), для `schedule_list` — `schedule`, для
   `schedule_cancel` — `id:<N>`, для `queue_list`/`queue_add` — `queue`,
   для `queue_cancel` — `id:<N>`, для `check_command` — командная строка,
@@ -816,14 +818,31 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `~/.local/share/kepler/memory/memory.jsonl`): каталог `0700`, файл `0600`,
   атомарная запись temp+rename, до 500 записей и 2 МиБ. Поля записи:
   `scope` (пространство имён, по умолчанию `global`), `key` (уникален в
-  рамках scope), `content` (до 4096 байт, переводы строк и кавычки
-  экранируются JSON), `tags` (необязательные теги через запятую),
+  рамках scope+speaker), `speaker` (необязательный идентификатор человека
+  из CAM++-профиля; пустая строка — общая/глобальная запись, старые JSONL
+  без поля читаются как общие), `content` (до 4096 байт, переводы строк и
+  кавычки экранируются JSON), `tags` (необязательные теги через запятую),
   `created`/`updated`, `version`, `expires` (TTL в секундах: `ttl` при
   сохранении, 0 — бессрочно) и `prev`/`prev_updated` (предыдущее значение).
-  Повторный `memory_save` с тем же `scope`+`key` обновляет запись, поднимает
-  версию и сохраняет прежний текст как `old` (вытесняя ещё более старый);
-  вывод — `saved memory "<scope>/<key>" (v1)` или `updated memory
-  "<scope>/<key>" (vN; previous value kept as old)`. `memory_recall` базово
+  `memory_save`/`memory_recall`/`memory_forget` принимают необязательный
+  аргумент `speaker`: если он опущен в голосовом ходе с уверенно
+  распознанным говорящим, используется активный спикер (`Anna`,
+  `Boris`, …); явный `"speaker":""` принудительно адресует общие записи.
+  В голосовом ходе идентичность и персональная карточка `speaker/<name>`
+  добавляются в пользовательское сообщение (не в системный блок, чтобы
+  кеш префикса оставался стабильным), модель обращается к человеку по
+  имени; нераспознанный/шумовой голос не приписывается человеку.
+  Повторный `memory_save` с тем же `scope`+`key`+`speaker` обновляет запись,
+  поднимает версию и сохраняет прежний текст как `old` (вытесняя ещё более
+  старый); вывод — `saved memory "<scope>/<key>" (v1)` или
+  `saved memory "<scope>/<key>@<speaker>" (v1)` / `updated memory
+  "<scope>/<key>[@<speaker>]" (vN; previous value kept as old)`.
+  `memory_recall` с именованным `speaker` возвращает записи этого человека и
+  (при `include_global=true`, по умолчанию) общие записи области `global`;
+  `include_global=false` оставляет только его записи; строки с говорящим
+  помечаются `; speaker: <name>`. Без `speaker` (обычный набор с клавиатуры)
+  recall остаётся общим по всем записям; явный пустой `speaker` возвращает
+  только общие. Базовый лексический поиск:
   ищет лексически без учёта регистра (ASCII и кириллица): запрос режется на
   слова, все слова обязаны встречаться в key/tags/scope/content, совпадения
   key (и точный key) и tags ранжируются выше content; фильтры `scope` и
@@ -835,11 +854,16 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `(memory is empty)`, отсутствие совпадений — `(no matching memories)`.
   Просроченные по TTL записи не выдаются и вычищаются при следующей записи.
   `memory_forget` (с подтверждением) удаляет запись по `key`+`scope`
-  (`forgot memory "<scope>/<key>" (vN)`), область при `all=true`+`scope` или
-  всю память при `all=true` (`forgot N memory/memories ...`); отсутствующая
-  запись — конкретная ошибка. Лимиты валидируются (key/scope ≤64 байт,
-  content ≤4096, tags ≤256, ttl 0..10 лет; управляющие символы в
-  key/scope/tags запрещены). Память можно редактировать из CLI
+  (`forgot memory "<scope>/<key>[@<speaker>]" (vN)`), область при
+  `all=true`+`scope` или всю память при `all=true`
+  (`forgot N memory/memories ...`); при активном/заданном `speaker`
+  `all=true` очищает только записи этого человека, а явный пустой `speaker`
+  — только общие; отсутствующая запись — конкретная ошибка. Лимиты
+  валидируются (key/scope/speaker ≤64 байт, content ≤4096, tags ≤256,
+  ttl 0..10 лет; управляющие символы в key/scope/speaker/tags запрещены).
+  Канонический JSON-снимок `kepler-memory` v1 сохраняет `speaker` и
+  считает дубликатами только совпадение `scope`+`key`+`speaker`. Память
+  можно редактировать из CLI
   (`kepler memory`, см. ниже) и переносить каноническим JSON-снимком
   `kepler-memory` v1 (`export`/`import`). Гибридный поиск опционален:
   при `KEPLER_MEMORY_EMBED` не `0` и доступном OpenAI-совместимом
@@ -939,8 +963,9 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   применяется к URL, для `web_search` — к канонизированному запросу,
   для `read_page` — к `tab:<N>`, для `browser_action` — к
   `tab:<N>:<action>`, для `memory_save`/`memory_forget` — к
-  `<scope>/<key>` (или `scope:<scope>`/`*` при `all=true`), для
+  `<scope>/<key>[@<speaker>]` (или `scope:<scope>`/`*` при `all=true`), для
   `memory_recall` — к запросу, иначе `scope:<scope>`/`*`, для
+  `enroll_speaker`/`transfer_owner` — к `voice:<name>`/`voice:owner`, для
   `memory_extract` — к нормализованному тексту,
   для `write_file`/`write_doc`/`write_report`/`edit_file`/`read_file`/`change_log` —
   к пути, для `undo_edit` — к пути или `*` (последняя правка), для
@@ -1808,7 +1833,27 @@ seed        1234
   второго кандидата ≥ 0.05). Чужая речь, шум или отсутствие модели
   говорящего отклоняются без передачи в ASR и модели; `off`/`any` снимает
   ограничение. Профили перечисляет `kepler voice speakers`, удаляет
-  `kepler voice forget NAME`. Слово вызова сравнивается
+  `kepler voice forget NAME`; `speakers --json` и таблица `speakers` также
+  показывают роль (`owner`/`member`/`guest`).
+  CAM++-идентификация выполняется для каждой принятой голосовой фразы и в
+  обычном голосовом режиме (не только с `--voice`): уверенное совпадение
+  (cosine ≥ 0.65) плавно подмешивает новый вектор в сохранённый отпечаток
+  в фоне (`voice_book_adapt`, вес 0.1, атомарная запись 0600), улучшая
+  распознавание со временем, и передаёт имя/роль говорящего в ход (память
+  и обращение по имени). Неизвестный голос не приписывается человеку:
+  последние до 3 принятых фраз (после фильтра шума/эха) складываются в
+  буфер для диалогового заучивания. Если в профиле ещё нет владельца или
+  говорящий не распознан, ассистент по подтверждению вызывает инструмент
+  `enroll_speaker(name, role)`: он усредняет похожие (cosine ≥ 0.6) свежие
+  фразы в CAM++-отпечаток и сохраняет его; первый заученный человек
+  становится `owner`, последующие — `member`/`guest`, а владелец остаётся
+  главным до явной передачи `transfer_owner(from, to)` (повторный
+  `enroll_speaker` с ролью `owner` при существующем владельце отклоняется).
+  Консольный `kepler voice enroll NAME FILE.wav` остаётся альтернативой.
+  В ограниченном режиме `--voice NAME` при наличии владельца чужая речь
+  по-прежнему отклоняется; если владелец ещё не заучен (первый запуск),
+  фраза пропускается в диалог, чтобы её можно было заучить.
+  Слово вызова сравнивается
   без учёта регистра и с латиницей/кириллицей (`Kepler` совпадает с
   `кеплер`, `Jarvis` — с `джарвис`); для фразы с ним пауза-фолбэк длиннее
   (`dict_silence` не меньше 3000 мс), а пауза после одного только слова

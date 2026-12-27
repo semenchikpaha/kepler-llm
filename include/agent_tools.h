@@ -47,6 +47,14 @@ int agent_tool_run(const char *name, const char *args, char **out);
 // scope=all or an explicit session id/path still works without one.
 void agent_tools_set_journal(const char *path);
 
+// Active voice speaker for the current turn (CAM++ identity). Memory tools
+// default to this speaker when their `speaker` argument is omitted, and
+// enroll/transfer tools update the voice profile book. Pass NULL/empty to
+// clear after the turn. Thread-safe; getters return a thread-local copy.
+void agent_tools_set_active_speaker(const char *name, const char *role);
+const char *agent_tools_active_speaker(void);
+const char *agent_tools_active_speaker_role(void);
+
 // Permission-policy resource for a call: expanded path for file tools, the
 // command for run_command, URL/path for screenshot. Caller frees.
 char *agent_tool_resource(const char *name, const char *args);

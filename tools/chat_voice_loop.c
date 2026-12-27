@@ -610,6 +610,9 @@ int chat_hands_free_loop(Chat *c) {
             if (g_intr) break;
             continue;
         }
+        ChatVoiceSpeaker spk;
+        chat_voice_last_speaker(&spk);
+        chat_set_voice_speaker(c, &spk);
         run_turn(c, request);
         free(request);
         if (g_intr) break;
@@ -642,7 +645,11 @@ static void hfbg_sync(void) { kl_once(&g_hfbg_sync_once, hfbg_sync_init); }
 static int g_hfbg_on, g_hfbg_stop, g_hfbg_failed;
 static int g_hfbg_allow_idle, g_hfbg_allow_barge, g_hfbg_skip_barge;
 static ChatConfig g_hfbg_cfg;
-static char *g_hfbg_q[HF_BG_QUEUE];
+typedef struct {
+    char *text;
+    ChatVoiceSpeaker spk;
+} HfbgItem;
+static HfbgItem g_hfbg_q[HF_BG_QUEUE];
 static int g_hfbg_qn;
 
 static int hfbg_ru(const ChatConfig *cfg) {
@@ -672,23 +679,30 @@ static void hfbg_push(const char *text) {
     if (!text || !*text) return;
     char *copy = strdup(text);
     if (!copy) return;
+    ChatVoiceSpeaker spk;
+    chat_voice_last_speaker(&spk);
     hfbg_sync(); kl_mutex_lock(g_hfbg_m);
-    if (g_hfbg_qn < HF_BG_QUEUE) g_hfbg_q[g_hfbg_qn++] = copy;
-    else free(copy);
+    if (g_hfbg_qn < HF_BG_QUEUE) {
+        g_hfbg_q[g_hfbg_qn].text = copy;
+        g_hfbg_q[g_hfbg_qn].spk = spk;
+        g_hfbg_qn++;
+    } else free(copy);
     kl_cond_broadcast(g_hfbg_cv);
     kl_mutex_unlock(g_hfbg_m);
 }
 
-static char *hfbg_pop(void) {
-    char *s = NULL;
+static int hfbg_pop(HfbgItem *out) {
+    int got = 0;
+    memset(out, 0, sizeof *out);
     hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     if (g_hfbg_qn > 0) {
-        s = g_hfbg_q[0];
+        *out = g_hfbg_q[0];
         memmove(g_hfbg_q, g_hfbg_q + 1, sizeof *g_hfbg_q * (size_t)(g_hfbg_qn - 1));
         g_hfbg_qn--;
+        got = 1;
     }
     kl_mutex_unlock(g_hfbg_m);
-    return s;
+    return got;
 }
 
 static int hfbg_hard_stopped(void) {
@@ -806,7 +820,7 @@ static void *hfbg_thread_fn(void *arg) {
     return NULL;
 }
 
-static void hfbg_dispatch(Chat *c, char *request) {
+static void hfbg_dispatch(Chat *c, char *request, const ChatVoiceSpeaker *spk) {
     const int ru = hf_ru(c);
     int cmd = speech_voice_command(request);
     if (cmd == 1) {
@@ -855,6 +869,7 @@ static void hfbg_dispatch(Chat *c, char *request) {
         }
         return;
     }
+    chat_set_voice_speaker(c, spk);
     chat_async_submit(c, request);
 }
 
@@ -875,7 +890,7 @@ void chat_hands_free_stop(Chat *c) {
     g_hfbg_on = 0;
     g_hfbg_stop = 0;
     g_hfbg_failed = 0;
-    for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i]);
+    for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i].text);
     g_hfbg_qn = 0;
     kl_mutex_unlock(g_hfbg_m);
     ui_voice_hint(NULL);
@@ -900,7 +915,7 @@ void chat_hands_free_sync(Chat *c) {
         g_hfbg_failed = 0;
         g_hfbg_allow_idle = g_hfbg_allow_barge = 0;
         g_hfbg_skip_barge = 0;
-        for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i]);
+        for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i].text);
         g_hfbg_qn = 0;
         g_hfbg_cfg = snap;
         g_hfbg_thread = kl_thread_start(hfbg_thread_fn, NULL, NULL, 0);
@@ -950,10 +965,10 @@ void chat_hands_free_sync(Chat *c) {
     int busy = chat_async_busy(c);
     int speaking = chat_speak_busy();
     if (!busy) {
-        char *request = hfbg_pop();
-        if (request) {
-            hfbg_dispatch(c, request);
-            free(request);
+        HfbgItem item;
+        if (hfbg_pop(&item)) {
+            hfbg_dispatch(c, item.text, &item.spk);
+            free(item.text);
             busy = chat_async_busy(c);
             speaking = chat_speak_busy();
         }

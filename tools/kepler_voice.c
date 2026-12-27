@@ -2233,18 +2233,25 @@ static int speakers_cmd(int argc, char **argv, int json) {
         fputs("{\"speakers\":[", stdout);
         for (int u = 0; u < nu; u++) {
             if (u) fputc(',', stdout);
+            const char *nm = voice_book_unique_name(b, u);
+            const char *rl = voice_book_role(b, nm);
             fputs("{\"name\":", stdout);
-            json_print_str(stdout, voice_book_unique_name(b, u));
+            json_print_str(stdout, nm);
+            fputs(",\"role\":", stdout);
+            json_print_str(stdout, rl ? rl : "member");
             fprintf(stdout, ",\"prints\":%d}", voice_book_unique_prints(b, u));
         }
         fputs("]}\n", stdout);
     } else if (!nu) {
         printf("no enrolled voices (kepler voice enroll NAME FILE.wav)\n");
     } else {
-        for (int u = 0; u < nu; u++)
-            printf("  %-24s %d print%s\n", voice_book_unique_name(b, u),
+        for (int u = 0; u < nu; u++) {
+            const char *nm = voice_book_unique_name(b, u);
+            const char *rl = voice_book_role(b, nm);
+            printf("  %-24s %-7s %d print%s\n", nm, rl ? rl : "member",
                    voice_book_unique_prints(b, u),
                    voice_book_unique_prints(b, u) == 1 ? "" : "s");
+        }
     }
     voice_book_free(b);
     return 0;

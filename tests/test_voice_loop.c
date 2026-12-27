@@ -349,7 +349,7 @@ int main(void) {
     g_hfbg_allow_barge = 0;
     g_hfbg_skip_barge = 0;
     g_hfbg_cfg = bgcfg;
-    for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i]);
+    for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i].text);
     g_hfbg_qn = 0;
     kl_mutex_unlock(g_hfbg_m);
     ui_voice_hint(NULL);
@@ -381,7 +381,7 @@ int main(void) {
     hfbg_sync(); kl_mutex_lock(g_hfbg_m);
     check(!g_hfbg_failed,
           "async hands-free: aborting listen does not disable hands-free");
-    for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i]);
+    for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i].text);
     g_hfbg_qn = 0;
     g_hfbg_stop = 0;
     g_hfbg_failed = 0;

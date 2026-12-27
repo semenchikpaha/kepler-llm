@@ -234,50 +234,124 @@ static int native_vad_trim(AudioClip *clip, const ChatConfig *cfg) {
     return windows;
 }
 
-// Speaker access gate (--voice / voice_only): accept a captured clip only
-// when its CAM++ embedding identifies the enrolled profile above threshold
-// with a clear margin over the runner-up. Restricted mode fails closed when
-// the book or the speaker model is unavailable.
+// Speaker identity (CAM++) for every captured clip, plus the optional voice
+// access gate (--voice / voice_only): restricted mode accepts a clip only when
+// the embedding identifies the requested enrolled profile above threshold
+// with a clear margin. Identification also feeds speaker-scoped memory,
+// adaptive centroid updates and the dialog enrollment buffer.
 static SpeakerEngine *g_voice_spk;
 static int g_voice_spk_tried;
 static KlMutex *g_voice_spk_mu;
+static KlMutex *g_speaker_state_mu;
+static int g_speaker_state_once;
+static void speaker_state_init(void) {
+    g_speaker_state_mu = kl_mutex_new();
+}
+static KlMutex *speaker_state_mu(void) {
+    kl_once(&g_speaker_state_once, speaker_state_init);
+    return g_speaker_state_mu;
+}
+static ChatVoiceSpeaker g_last_speaker;
 
-static int voice_access_allow(const AudioClip *clip, const ChatConfig *cfg,
-                              int ru) {
-    if (!cfg || !cfg->voice_only[0]) return 1;
-    const char *want = cfg->voice_only;
+void chat_voice_last_speaker(ChatVoiceSpeaker *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    KlMutex *mu = speaker_state_mu();
+    if (!mu) return;
+    kl_mutex_lock(mu);
+    *out = g_last_speaker;
+    kl_mutex_unlock(mu);
+}
+
+void chat_set_voice_speaker(Chat *c, const ChatVoiceSpeaker *sp) {
+    if (!c) return;
+    if (!sp) {
+        memset(c->speaker_name, 0, sizeof c->speaker_name);
+        memset(c->speaker_role, 0, sizeof c->speaker_role);
+        c->speaker_score = 0;
+        c->speaker_voice = c->speaker_identified = 0;
+        c->speaker_owner_exists = 0;
+        return;
+    }
+    snprintf(c->speaker_name, sizeof c->speaker_name, "%s", sp->name);
+    snprintf(c->speaker_role, sizeof c->speaker_role, "%s", sp->role);
+    c->speaker_score = sp->score;
+    c->speaker_voice = sp->valid;
+    c->speaker_identified = sp->identified;
+    c->speaker_owner_exists = sp->owner_exists;
+}
+
+typedef struct {
+    ChatVoiceSpeaker spk;
+    float *emb;
+    int dim;
+} VoiceClipId;
+
+static void voice_clip_id_free(VoiceClipId *id) {
+    if (!id) return;
+    free(id->emb);
+    id->emb = NULL;
+    id->dim = 0;
+}
+
+// Identify the clip's speaker. Sets *deny=1 when the restricted gate rejects
+// it. Keeps the embedding in `id` so commit can adapt the centroid or buffer
+// an unknown voice only after the transcript survives noise/echo filtering.
+static void voice_identity_eval(const AudioClip *clip, const ChatConfig *cfg,
+                                int ru, VoiceClipId *id, int *deny) {
+    memset(id, 0, sizeof *id);
+    if (deny) *deny = 0;
+    const int restricted = cfg && cfg->voice_only[0];
+    const char *want = restricted ? cfg->voice_only : "";
     if (!clip || !clip->pcm || clip->n <= 0) {
-        chat_log(ru ? "[voice: нужен голос «%s», речь не записана]\n"
-                    : "[voice: voice '%s' required, no speech captured]\n",
-                 want);
-        return 0;
+        if (restricted) {
+            chat_log(ru ? "[voice: нужен голос «%s», речь не записана]\n"
+                        : "[voice: voice '%s' required, no speech captured]\n",
+                     want);
+            if (deny) *deny = 1;
+        }
+        return;
     }
     char err[512] = {0};
     VoiceBook *book = voice_book_load(err, sizeof err);
     if (!book) {
-        chat_log(ru ? "[voice: профили голосов: %s]\n"
-                    : "[voice: voice profiles: %s]\n", err);
-        return 0;
+        if (restricted) {
+            chat_log(ru ? "[voice: профили голосов: %s]\n"
+                        : "[voice: voice profiles: %s]\n", err);
+            if (deny) *deny = 1;
+        }
+        return;
     }
+    const char *owner = voice_book_owner(book);
+    id->spk.owner_exists = owner && *owner;
     if (!g_voice_spk_mu) g_voice_spk_mu = kl_mutex_new();
     if (!g_voice_spk_mu) {
-        chat_log(ru ? "[voice: нет памяти для доступа по голосу]\n"
-                    : "[voice: out of memory for voice access]\n");
+        if (restricted) {
+            chat_log(ru ? "[voice: нет памяти для доступа по голосу]\n"
+                        : "[voice: out of memory for voice access]\n");
+            if (deny) *deny = 1;
+        }
         voice_book_free(book);
-        return 0;
+        return;
     }
     kl_mutex_lock(g_voice_spk_mu);
     if (!g_voice_spk_tried) {
         g_voice_spk_tried = 1;
-        g_voice_spk = speaker_open(NULL, err, sizeof err);
+        char oerr[256] = {0};
+        g_voice_spk = speaker_open(NULL, oerr, sizeof oerr);
+        if (!g_voice_spk && restricted) err[0] = 0, snprintf(err, sizeof err,
+                                                            "%s", oerr);
     }
     if (!g_voice_spk) {
         kl_mutex_unlock(g_voice_spk_mu);
-        chat_log(ru ? "[voice: модель говорящего недоступна: %s]\n"
-                    : "[voice: speaker model unavailable: %s]\n",
-                 err[0] ? err : "not installed");
+        if (restricted) {
+            chat_log(ru ? "[voice: модель говорящего недоступна: %s]\n"
+                        : "[voice: speaker model unavailable: %s]\n",
+                     err[0] ? err : "not installed");
+            if (deny) *deny = 1;
+        }
         voice_book_free(book);
-        return 0;
+        return;
     }
     int dim = speaker_dim(g_voice_spk);
     float *emb = dim > 0 ? calloc((size_t)dim, sizeof *emb) : NULL;
@@ -286,24 +360,82 @@ static int voice_access_allow(const AudioClip *clip, const ChatConfig *cfg,
     kl_mutex_unlock(g_voice_spk_mu);
     if (rc || !emb) {
         free(emb);
-        chat_log(ru ? "[voice: не удалось проверить голос: %s]\n"
-                    : "[voice: cannot verify voice: %s]\n",
-                 err[0] ? err : "embedding failed");
+        if (restricted) {
+            chat_log(ru ? "[voice: не удалось проверить голос: %s]\n"
+                        : "[voice: cannot verify voice: %s]\n",
+                     err[0] ? err : "embedding failed");
+            if (deny) *deny = 1;
+        }
         voice_book_free(book);
-        return 0;
+        return;
     }
     // threshold 0.6, runner-up margin 0.05 (bormotograf)
-    int who = voice_book_identify(book, emb, dim, 0.6f, 0.05f);
-    int ok = who >= 0 && !strcmp(voice_book_unique_name(book, who), want);
-    free(emb);
-    voice_book_free(book);
-    if (!ok) {
-        chat_log(ru ? "[voice: голос не совпадает с профилем «%s»]\n"
-                    : "[voice: speaker does not match profile '%s']\n",
-                 want);
-        return 0;
+    float score = -2.0f;
+    int who = voice_book_identify_ex(book, emb, dim, 0.6f, 0.05f, &score);
+    id->spk.score = score;
+    if (who >= 0) {
+        const char *name = voice_book_unique_name(book, who);
+        const char *role = name ? voice_book_role(book, name) : NULL;
+        if (name && *name) {
+            snprintf(id->spk.name, sizeof id->spk.name, "%s", name);
+            snprintf(id->spk.role, sizeof id->spk.role, "%s",
+                     role && *role ? role : "member");
+            id->spk.identified = 1;
+        }
     }
-    return 1;
+    id->emb = emb;
+    id->dim = dim;
+    if (restricted) {
+        if (!id->spk.owner_exists) {
+            // First run: no owner profile yet. Let the speaker through so the
+            // dialog can enroll them instead of failing closed with no path
+            // to enrollment.
+            static int first_run_logged;
+            if (!first_run_logged) {
+                first_run_logged = 1;
+                chat_log(ru ? "[voice: профиль главного говорящего ещё не "
+                              "записан; попросите ассистента запомнить ваш голос]\n"
+                            : "[voice: no owner voice profile yet; ask the "
+                              "assistant to enroll your voice]\n");
+            }
+        } else if (!id->spk.identified ||
+                   strcmp(id->spk.name, want) != 0) {
+            chat_log(ru ? "[voice: голос не совпадает с профилем «%s»]\n"
+                        : "[voice: speaker does not match profile '%s']\n",
+                     want);
+            if (deny) *deny = 1;
+        }
+    }
+    voice_book_free(book);
+}
+
+// Commit an accepted clip: publish the identity for the upcoming turn, adapt
+// the matched centroid asynchronously for confident matches, or buffer an
+// unknown voice for dialog enrollment. Rejected clips are discarded.
+static void voice_identity_commit(VoiceClipId *id, int accepted) {
+    ChatVoiceSpeaker spk;
+    memset(&spk, 0, sizeof spk);
+    if (accepted && id) {
+        spk = id->spk;
+        spk.valid = 1;
+    }
+    KlMutex *mu = speaker_state_mu();
+    if (mu) {
+        kl_mutex_lock(mu);
+        g_last_speaker = spk;
+        kl_mutex_unlock(mu);
+    }
+    if (accepted && id && id->emb && id->dim > 0) {
+        if (id->spk.identified && id->spk.name[0]) {
+            // Only confident, unambiguous matches move the centroid; low
+            // confidence stays an anchor so enrollment does not drift.
+            if (id->spk.score >= 0.65f)
+                voice_profile_adapt_async(id->spk.name, id->emb, id->dim, 0.1f);
+        } else {
+            voice_profile_note_embedding(id->emb, id->dim);
+        }
+    }
+    voice_clip_id_free(id);
 }
 
 // Native ASR availability and one shared engine for the process. Opening it
@@ -971,11 +1103,16 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
             free(stream_text);
             return NULL;
         }
-        if (!voice_access_allow(&clip, cfg, ru)) {
+        VoiceClipId vsi;
+        int deny = 0;
+        voice_identity_eval(&clip, cfg, ru, &vsi, &deny);
+        if (deny) {
+            voice_clip_id_free(&vsi);
             audio_clip_free(&clip);
             free(stream_text);
             return NULL;
         }
+        voice_identity_commit(&vsi, 1);
         audio_clip_free(&clip);
         chat_log("[voice: %s]\n", stream_text);
         return stream_text;
@@ -1004,7 +1141,11 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                         : "[voice: quiet microphone, gain +%.0f dB]\n",
                      gain_db);
     }
-    if (!voice_access_allow(&clip, cfg, ru)) {
+    VoiceClipId vsi;
+    int deny = 0;
+    voice_identity_eval(&clip, cfg, ru, &vsi, &deny);
+    if (deny) {
+        voice_clip_id_free(&vsi);
         audio_clip_free(&clip);
         return NULL;
     }
@@ -1020,6 +1161,7 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
     if (audio_write_wav(wav, clip.pcm, clip.n, 16000)) {
         chat_log(ru ? "[voice: не удалось сохранить запись: %s]\n"
                     : "[voice: cannot save recording: %s]\n", audio_error());
+        voice_identity_commit(&vsi, 0);
         audio_clip_free(&clip);
         if (failed) *failed = 1;
         return NULL;
@@ -1027,14 +1169,19 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
     audio_clip_free(&clip);
     char *text = chat_voice_transcribe(wav, cfg);
     kl_file_remove(wav, NULL, 0);
-    if (text && *text &&
-        phrase_filter(text, speech_windows, g_last_asr_lp,
+    if (!text || !*text) {
+        voice_identity_commit(&vsi, 0);
+        return text;
+    }
+    if (phrase_filter(text, speech_windows, g_last_asr_lp,
                       chat_voice_said_text())) {
         chat_log(ru ? "[voice: шум или эхо отфильтрованы]\n"
                     : "[voice: filtered noise/echo]\n");
+        voice_identity_commit(&vsi, 0);
         free(text);
         return NULL;
     }
+    voice_identity_commit(&vsi, 1);
     return text;
 }
 
