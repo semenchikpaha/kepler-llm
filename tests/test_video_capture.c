@@ -1,0 +1,140 @@
+// test_video_capture — synthetic video source, latest-frame ring semantics,
+// timeouts, buffer validation and source selection without any camera.
+#include "video_capture.h"
+#include "kl_platform.h"
+#include "kl_util.h"
+#include "test_util.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails;
+
+static void check(int ok, const char *what) {
+    if (!ok) { printf("FAIL %s\n", what); fails++; }
+    else      printf("ok   %s\n", what);
+}
+
+static int marker_matches(const unsigned char *rgb, unsigned long long seq) {
+    return rgb[0] == (unsigned char)(seq & 0xff) &&
+           rgb[1] == (unsigned char)((seq >> 8) & 0xff) &&
+           rgb[2] == 0x5a;
+}
+
+int main(void) {
+    kl_env_set("KEPLER_VIDEO_SRC", NULL);
+    video_capture_close(NULL);
+    check(1, "close(NULL) is safe");
+
+    check(video_capture_open("synthetic", 0, 48, 10) == NULL &&
+          strstr(video_error(), "invalid geometry"),
+          "zero width is rejected with a clear error");
+    check(video_capture_open("synthetic", 64, 48, 0) == NULL &&
+          strstr(video_error(), "invalid geometry"),
+          "zero fps is rejected");
+    check(video_capture_open("synthetic", 64, 48, 241) == NULL &&
+          strstr(video_error(), "invalid geometry"),
+          "unreasonably high fps is rejected");
+    check(video_capture_open("synthetic", 70000, 4, 1) == NULL &&
+          strstr(video_error(), "too large"),
+          "oversized frame is rejected");
+    check(video_capture_open("bogus:cam", 64, 48, 1) == NULL &&
+          strstr(video_error(), "unknown video source"),
+          "unknown source scheme is rejected");
+
+    kl_env_set("KEPLER_VIDEO_SRC", "nope");
+    check(video_capture_open(NULL, 64, 48, 1) == NULL &&
+          strstr(video_error(), "unknown video source"),
+          "KEPLER_VIDEO_SRC is consulted when source is NULL");
+    kl_env_set("KEPLER_VIDEO_SRC", NULL);
+
+    // ---- synthetic frames and metadata ----
+    const int w = 64, h = 48;
+    const size_t bytes = (size_t)w * h * 3;
+    unsigned char *a = malloc(bytes), *b = malloc(bytes);
+    check(a && b, "allocate frame buffers");
+    VideoCapture *cap = video_capture_open(NULL, w, h, 30);
+    check(cap != NULL, "default source opens as synthetic");
+    int gw = 0, gh = 0, gfps = 0;
+    check(video_capture_size(cap, &gw, &gh, &gfps) && gw == w && gh == h &&
+          gfps == 30, "size reports geometry and fps");
+    check(video_capture_size(NULL, &gw, &gh, &gfps) == 0,
+          "size(NULL) reports failure");
+
+    VideoFrame m1 = {0}, m2 = {0};
+    int rc = video_capture_wait(cap, 0, a, bytes, &m1, 1000);
+    check(rc == 1, "first frame arrives");
+    check(m1.width == w && m1.height == h && m1.channels == 3 &&
+          m1.len == bytes, "frame metadata matches the geometry");
+    check(m1.seq >= 1 && marker_matches(a, m1.seq),
+          "first frame carries the sequence marker");
+    check(video_capture_seq(cap) >= m1.seq, "seq reports the newest frame");
+
+    rc = video_capture_wait(cap, m1.seq, b, bytes, &m2, 1000);
+    check(rc == 1 && m2.seq > m1.seq && marker_matches(b, m2.seq),
+          "wait after_seq returns a strictly newer frame");
+    check(memcmp(a, b, bytes) != 0, "successive synthetic frames differ");
+
+    VideoFrame ml = {0};
+    rc = video_capture_latest(cap, a, bytes, &ml);
+    check(rc == 1 && ml.seq >= m2.seq && marker_matches(a, ml.seq),
+          "latest returns the newest available frame without blocking");
+
+    // Buffer validation: a too-small buffer is reported without consuming.
+    check(video_capture_wait(cap, 0, a, bytes - 1, &ml, 0) == -1 &&
+          strstr(video_error(), "too small"),
+          "undersized buffer is rejected");
+    check(video_capture_wait(cap, 0, NULL, bytes, &ml, 0) == -1 &&
+          strstr(video_error(), "too small"),
+          "NULL buffer is rejected");
+    video_capture_close(cap);
+    free(a);
+    free(b);
+
+    // ---- timeout with no newer frame ----
+    cap = video_capture_open("test", 32, 32, 2);
+    check(cap != NULL, "explicit test source opens");
+    unsigned char small[32 * 32 * 3];
+    VideoFrame mt = {0};
+    rc = video_capture_wait(cap, 0, small, sizeof small, &mt, 1000);
+    check(rc == 1 && mt.seq == 1 && marker_matches(small, 1),
+          "slow source still delivers frame 1 immediately");
+    long long t0 = kl_mono_ms();
+    rc = video_capture_wait(cap, mt.seq, small, sizeof small, &mt, 60);
+    long long elapsed = kl_mono_ms() - t0;
+    check(rc == 0 && elapsed >= 40 && elapsed < 1000,
+          "wait times out when no newer frame arrives");
+    video_capture_close(cap);
+
+    // ---- fast producer drops intermediate frames ----
+    cap = video_capture_open("synthetic", 64, 48, 200);
+    check(cap != NULL, "fast synthetic source opens");
+    unsigned char *fast = malloc(bytes);
+    VideoFrame f1 = {0}, f2 = {0};
+    rc = video_capture_wait(cap, 0, fast, bytes, &f1, 1000);
+    kl_sleep_ms(120);
+    rc = video_capture_wait(cap, f1.seq, fast, bytes, &f2, 1000);
+    check(rc == 1 && f2.seq > f1.seq && marker_matches(fast, f2.seq),
+          "fast source yields a newer frame after sleeping");
+    check(f2.seq - f1.seq >= 4,
+          "latest-frame ring drops intermediate frames instead of queuing");
+    rc = video_capture_wait(cap, f2.seq, fast, bytes, &f2, 0);
+    check(rc == 0, "non-blocking wait reports no newer frame");
+    video_capture_close(cap);
+    free(fast);
+
+    // ---- tiny frames are legal ----
+    cap = video_capture_open("synthetic", 1, 1, 50);
+    check(cap != NULL, "1x1 capture opens");
+    unsigned char px[3];
+    VideoFrame mp = {0};
+    rc = video_capture_wait(cap, 0, px, sizeof px, &mp, 1000);
+    check(rc == 1 && mp.len == 3 && marker_matches(px, mp.seq),
+          "1x1 frame has three bytes and a valid marker");
+    video_capture_close(cap);
+
+    printf(fails ? "test_video_capture: %d failure(s)\n"
+                 : "test_video_capture: all checks passed\n", fails);
+    return fails ? 1 : 0;
+}

@@ -175,6 +175,9 @@
       "bin": "tests/test_face_profile"
     },
     {
+      "bin": "tests/test_video_capture"
+    },
+    {
       "bin": "tests/test_front"
     },
     {
