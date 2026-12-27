@@ -72,6 +72,12 @@ def main() -> int:
 
     def save(name, arr):
         safe = name.replace("/", "_")
+        # Some exported graphs embed the whole upstream node path in a tensor
+        # name; keep the manifest name intact but cap the filename length.
+        if len(safe) > 100:
+            import hashlib
+            h = hashlib.sha1(safe.encode()).hexdigest()[:12]
+            safe = safe[:80] + "_" + h
         fn = os.path.join(args.outdir, safe + ".bin")
         a = np.ascontiguousarray(arr)
         a.tofile(fn)

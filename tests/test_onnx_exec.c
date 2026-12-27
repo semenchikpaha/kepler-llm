@@ -852,6 +852,222 @@ static void check_conv_fast(void) {
     free(path);
 }
 
+static void add_str_attr(Buf *n, const char *name, const char *val) {
+    Buf a = {0};
+    fld_str(&a, 1, name);
+    fld_bytes(&a, 4, val, strlen(val));
+    fld_varint(&a, 20, 3);
+    fld_msg(n, 5, &a);
+    free(a.p);
+}
+
+static void add_int_attr(Buf *n, const char *name, int64_t val) {
+    Buf a = {0};
+    fld_str(&a, 1, name);
+    fld_varint(&a, 3, (uint64_t)val);
+    fld_varint(&a, 20, 2);
+    fld_msg(n, 5, &a);
+    free(a.p);
+}
+
+static Buf node_ints_attrs(const char *op, const char *in0, const char *in1,
+                           const char *in2, const char *in3, const char *out) {
+    Buf n = {0};
+    const char *ins[4] = { in0, in1, in2, in3 };
+    // Keep empty optional inputs as "" placeholders so later indices match.
+    for (int i = 0; i < 4; i++) fld_str(&n, 1, ins[i] ? ins[i] : "");
+    fld_str(&n, 2, out);
+    fld_str(&n, 3, "n");
+    fld_str(&n, 4, op);
+    return n;
+}
+
+// Perception heads (YuNet face detector, SFace embedding, MediaPipe person)
+// need MaxPool, PRelu, Resize, DepthToSpace, Dropout and scalar/empty
+// initializers, plus the 2-D fast Conv paths. Each output is a tiny
+// hand-computed fixture so a wrong formula is caught without fixtures.
+static void check_perception_ops(void) {
+    Shape s_mp_x = {{1, 1, 3, 3}, 4}, s_mp_y = {{1, 1, 2, 2}, 4};
+    Shape s_pr_x = {{1, 2, 1, 2}, 4}, s_pr_s = {{2, 1, 1}, 3};
+    Shape s_rn_x = {{1, 1, 2, 2}, 4}, s_rn_y = {{1, 1, 4, 4}, 4};
+    Shape s_rl_y = {{1, 1, 3, 3}, 4}, s_scales = {{4}, 1};
+    Shape s_sizes = {{4}, 1}, s_empty = {{0}, 1};
+    Shape s_scalar = {{0}, 0}, s_one = {{1}, 1};
+    Shape s_ds_x = {{1, 4, 1, 1}, 4}, s_ds_y = {{1, 1, 2, 2}, 4};
+    Shape s_dr_x = {{1, 1, 2, 2}, 4}, s_dr_m = {{1, 1, 2, 2}, 4};
+    Shape s_dr_scalar = {{0}, 0};
+    Shape s_c1_w = {{1, 1, 1, 1}, 4};
+    Shape s_cx = {{1, 1, 3, 3}, 4};
+    Shape s_c3_w = {{1, 1, 3, 3}, 4};
+    Shape s_dw_x = {{1, 2, 3, 3}, 4}, s_dw_w = {{2, 1, 3, 3}, 4};
+    Shape s_dw_b = {{2}, 1};
+
+    static const float mp_x[9] = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    static const float pr_x[4] = { -1, 2, -3, 4 };
+    static const float pr_s[2] = { 0.5f, -2.0f };
+    static const float rn_x[4] = { 1, 2, 3, 4 };
+    static const float rn_scales[4] = { 1, 1, 2, 2 };
+    static const int64_t rl_sizes[4] = { 1, 1, 3, 3 };
+    static const float ds_x[4] = { 1, 2, 3, 4 };
+    static const float dr_ratio[1] = { 0.5f };
+    static const uint8_t dr_false[1] = { 0 };
+    static const uint8_t empty_raw[1] = { 0 };
+    static const float c1_w[1] = { 2 };
+    static const float c1_b[1] = { 1 };
+    static const float c3_w[9] = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    static const float cx[9] = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    static const float c3_b[1] = { 0 };
+    static const float dw_x[18] = { 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                                    10, 11, 12, 13, 14, 15, 16, 17, 18 };
+    static const float dw_w[18] = { 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                                    1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    static const float dw_b[2] = { 0, 0 };
+
+    Buf t_mp_x = tensor_proto("mp_x", ONNX_FLOAT, &s_mp_x, mp_x, sizeof mp_x);
+    Buf t_pr_x = tensor_proto("pr_x", ONNX_FLOAT, &s_pr_x, pr_x, sizeof pr_x);
+    Buf t_pr_s = tensor_proto("pr_s", ONNX_FLOAT, &s_pr_s, pr_s, sizeof pr_s);
+    Buf t_rn_x = tensor_proto("rn_x", ONNX_FLOAT, &s_rn_x, rn_x, sizeof rn_x);
+    Buf t_scales = tensor_proto("rn_scales", ONNX_FLOAT, &s_scales, rn_scales, sizeof rn_scales);
+    Buf t_sizes = tensor_proto("rl_sizes", ONNX_INT64, &s_sizes, rl_sizes, sizeof rl_sizes);
+    Buf t_empty = tensor_proto("empty_roi", ONNX_FLOAT, &s_empty, empty_raw, 0);
+    Buf t_zero = tensor_proto("zero", ONNX_FLOAT, &s_scalar, empty_raw, 0);
+    Buf t_ds_x = tensor_proto("ds_x", ONNX_FLOAT, &s_ds_x, ds_x, sizeof ds_x);
+    Buf t_dr_ratio = tensor_proto("dr_ratio", ONNX_FLOAT, &s_dr_scalar, dr_ratio, sizeof dr_ratio);
+    Buf t_dr_false = tensor_proto("dr_false", ONNX_BOOL, &s_dr_scalar, dr_false, sizeof dr_false);
+    Buf t_c1_w = tensor_proto("c1_w", ONNX_FLOAT, &s_c1_w, c1_w, sizeof c1_w);
+    Buf t_c1_b = tensor_proto("c1_b", ONNX_FLOAT, &s_one, c1_b, sizeof c1_b);
+    Buf t_cx = tensor_proto("cx", ONNX_FLOAT, &s_cx, cx, sizeof cx);
+    Buf t_c3_w = tensor_proto("c3_w", ONNX_FLOAT, &s_c3_w, c3_w, sizeof c3_w);
+    Buf t_c3_b = tensor_proto("c3_b", ONNX_FLOAT, &s_one, c3_b, sizeof c3_b);
+    Buf t_dw_x = tensor_proto("dw_x", ONNX_FLOAT, &s_dw_x, dw_x, sizeof dw_x);
+    Buf t_dw_w = tensor_proto("dw_w", ONNX_FLOAT, &s_dw_w, dw_w, sizeof dw_w);
+    Buf t_dw_b = tensor_proto("dw_b", ONNX_FLOAT, &s_dw_b, dw_b, sizeof dw_b);
+
+    Buf o_mp = value_info("mp_y", ONNX_FLOAT, &s_mp_y);
+    Buf o_pr = value_info("pr_y", ONNX_FLOAT, &s_pr_x);
+    Buf o_rn = value_info("rn_y", ONNX_FLOAT, &s_rn_y);
+    Buf o_rl = value_info("rl_y", ONNX_FLOAT, &s_rl_y);
+    Buf o_zero = value_info("zero_y", ONNX_FLOAT, &s_rn_x);
+    Buf o_ds = value_info("ds_y", ONNX_FLOAT, &s_ds_y);
+    Buf o_dr = value_info("dr_y", ONNX_FLOAT, &s_dr_x);
+    Buf o_drm = value_info("dr_mask", ONNX_BOOL, &s_dr_m);
+    Buf o_c1 = value_info("c1_y", ONNX_FLOAT, &s_rn_x);
+    Buf o_c3 = value_info("c3_y", ONNX_FLOAT, &s_cx);
+    Buf o_dw = value_info("dw_y", ONNX_FLOAT, &s_dw_x);
+
+    Buf n_mp = node_ins("MaxPool", (const char *[]){ "mp_x" }, 1, "mp_y");
+    const int64_t mp_k[2] = { 2, 2 }, mp_s[2] = { 1, 1 };
+    add_ints_attr(&n_mp, "kernel_shape", mp_k, 2);
+    add_ints_attr(&n_mp, "strides", mp_s, 2);
+    Buf n_pr = node_ins("PRelu", (const char *[]){ "pr_x", "pr_s" }, 2, "pr_y");
+    Buf n_rn = node_ints_attrs("Resize", "rn_x", "empty_roi", "rn_scales", "", "rn_y");
+    add_str_attr(&n_rn, "mode", "nearest");
+    add_str_attr(&n_rn, "coordinate_transformation_mode", "asymmetric");
+    Buf n_rl = node_ints_attrs("Resize", "rn_x", "empty_roi", "", "rl_sizes", "rl_y");
+    add_str_attr(&n_rl, "mode", "linear");
+    Buf n_zero = node_ins("Add", (const char *[]){ "rn_x", "zero" }, 2, "zero_y");
+    Buf n_ds = node_ins("DepthToSpace", (const char *[]){ "ds_x" }, 1, "ds_y");
+    add_int_attr(&n_ds, "blocksize", 2);
+    Buf n_dr = node_ins("Dropout", (const char *[]){ "rn_x", "dr_ratio", "dr_false" }, 3, "dr_y");
+    fld_str(&n_dr, 2, "dr_mask");
+    Buf n_c1 = node_ins("Conv", (const char *[]){ "rn_x", "c1_w", "c1_b" }, 3, "c1_y");
+    Buf n_c3 = node_ins("Conv", (const char *[]){ "cx", "c3_w", "c3_b" }, 3, "c3_y");
+    const int64_t pad1[4] = { 1, 1, 1, 1 };
+    add_ints_attr(&n_c3, "pads", pad1, 4);
+    Buf n_dw = node_ins("Conv", (const char *[]){ "dw_x", "dw_w", "dw_b" }, 3, "dw_y");
+    add_ints_attr(&n_dw, "pads", pad1, 4);
+    add_int_attr(&n_dw, "group", 2);
+
+    Buf graph = {0}, model = {0}, opset = {0};
+    Buf nodes[10] = { n_mp, n_pr, n_rn, n_rl, n_zero, n_ds, n_dr, n_c1, n_c3, n_dw };
+    for (int i = 0; i < 10; i++) fld_msg(&graph, 1, &nodes[i]);
+    Buf inits[13] = { t_mp_x, t_pr_x, t_pr_s, t_rn_x, t_scales, t_sizes, t_empty,
+                      t_zero, t_ds_x, t_dr_ratio, t_dr_false, t_c1_w, t_c1_b };
+    for (int i = 0; i < 13; i++) fld_msg(&graph, 5, &inits[i]);
+    /* Remaining initializers are appended below to keep the array readable. */
+    fld_msg(&graph, 5, &t_cx);
+    fld_msg(&graph, 5, &t_c3_w);
+    fld_msg(&graph, 5, &t_c3_b);
+    fld_msg(&graph, 5, &t_dw_x);
+    fld_msg(&graph, 5, &t_dw_w);
+    fld_msg(&graph, 5, &t_dw_b);
+    Buf outs[10] = { o_mp, o_pr, o_rn, o_rl, o_zero, o_ds, o_dr, o_drm, o_c1, o_c3 };
+    for (int i = 0; i < 10; i++) fld_msg(&graph, 12, &outs[i]);
+    fld_msg(&graph, 12, &o_dw);
+    fld_varint(&model, 1, 13);
+    fld_msg(&model, 7, &graph);
+    fld_varint(&opset, 2, 13);
+    fld_msg(&model, 8, &opset);
+
+    char *path = write_tmp(model.p, model.n);
+    check(path != NULL, "perception ops: temp file");
+    free(t_mp_x.p); free(t_pr_x.p); free(t_pr_s.p); free(t_rn_x.p);
+    free(t_scales.p); free(t_sizes.p); free(t_empty.p); free(t_zero.p);
+    free(t_ds_x.p); free(t_dr_ratio.p); free(t_dr_false.p); free(t_c1_w.p);
+    free(t_c1_b.p); free(t_cx.p); free(t_c3_w.p); free(t_c3_b.p); free(t_dw_x.p);
+    free(t_dw_w.p); free(t_dw_b.p);
+    free(o_mp.p); free(o_pr.p); free(o_rn.p); free(o_rl.p); free(o_zero.p);
+    free(o_ds.p); free(o_dr.p); free(o_drm.p); free(o_c1.p); free(o_c3.p);
+    free(o_dw.p);
+    free(n_mp.p); free(n_pr.p); free(n_rn.p); free(n_rl.p); free(n_zero.p);
+    free(n_ds.p); free(n_dr.p); free(n_c1.p); free(n_c3.p); free(n_dw.p);
+    free(graph.p); free(model.p); free(opset.p);
+    if (!path) return;
+
+    char err[256];
+    OnnxModel *g = onnx_load(path, err, sizeof err);
+    check(g != NULL, "perception ops: model loads");
+    OnnxExec *x = g ? ox_create(g, err, sizeof err) : NULL;
+    check(x != NULL, "perception ops: exec create");
+    if (!x) { if (g) onnx_free(g); kl_file_remove(path, NULL, 0); free(path); return; }
+    check(ox_run(x, err, sizeof err) == 0, "perception ops: run");
+
+    const OtTensor *t = ox_get(x, "mp_y");
+    const float want_mp[4] = { 5, 6, 8, 9 };
+    check(t && t->nelem == 4 && close_enough(t->data, want_mp, 4),
+          "perception ops: MaxPool 2-D");
+    t = ox_get(x, "pr_y");
+    const float want_pr[4] = { -0.5f, 2, 6, 4 };
+    check(t && t->nelem == 4 && close_enough(t->data, want_pr, 4),
+          "perception ops: PRelu channel slope");
+    t = ox_get(x, "rn_y");
+    const float want_rn[16] = { 1, 1, 2, 2, 1, 1, 2, 2,
+                                3, 3, 4, 4, 3, 3, 4, 4 };
+    check(t && t->nelem == 16 && close_enough(t->data, want_rn, 16),
+          "perception ops: Resize nearest scales");
+    t = ox_get(x, "rl_y");
+    const float want_rl[9] = { 1, 1.5f, 2, 2, 2.5f, 3, 3, 3.5f, 4 };
+    check(t && t->nelem == 9 && close_enough(t->data, want_rl, 9),
+          "perception ops: Resize linear sizes");
+    t = ox_get(x, "zero_y");
+    check(t && t->nelem == 4 && close_enough(t->data, rn_x, 4),
+          "perception ops: scalar zero initializer");
+    t = ox_get(x, "ds_y");
+    check(t && t->nelem == 4 && close_enough(t->data, ds_x, 4),
+          "perception ops: DepthToSpace DCR");
+    t = ox_get(x, "dr_y");
+    check(t && t->nelem == 4 && close_enough(t->data, rn_x, 4),
+          "perception ops: Dropout inference identity");
+    t = ox_get(x, "c1_y");
+    const float want_c1[4] = { 3, 5, 7, 9 };
+    check(t && t->nelem == 4 && close_enough(t->data, want_c1, 4),
+          "perception ops: 1x1 Conv fast path");
+    t = ox_get(x, "c3_y");
+    const float want_c3[9] = { 12, 21, 16, 27, 45, 33, 24, 39, 28 };
+    check(t && t->nelem == 9 && close_enough(t->data, want_c3, 9),
+          "perception ops: 3x3 Conv im2col path");
+    t = ox_get(x, "dw_y");
+    const float want_dw[18] = { 12, 21, 16, 27, 45, 33, 24, 39, 28,
+                                48, 75, 52, 81, 126, 87, 60, 93, 64 };
+    check(t && t->nelem == 18 && close_enough(t->data, want_dw, 18),
+          "perception ops: depthwise Conv fast path");
+
+    ox_free(x);
+    onnx_free(g);
+    kl_file_remove(path, NULL, 0);
+    free(path);
+}
+
 // Arithmetic edge cases found by the broader ORT operator suite: Range must
 // use exact int64 math for large starts, Mod handles all integer dtypes with
 // signed floor semantics, and MatMul accepts 1-D operands.
@@ -2389,6 +2605,7 @@ int main(void) {
     check_campplus_ops();
     check_regressions();
     check_conv_fast();
+    check_perception_ops();
     check_math_regressions();
     check_dqlstm();
     check_lstm();

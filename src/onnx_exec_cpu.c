@@ -503,6 +503,30 @@ static inline __m128 un_sincos_ps(__m128 x, int want_cos) {
     return _mm_xor_ps(v, sign);
 }
 
+#ifdef KLLM_HAVE_AVX_KERNELS
+OX_AVX_FN
+static void un_range_simple_avx(int kind, const float *va, float *vo,
+                                size_t lo, size_t hi, float p) {
+    __m256 zero = _mm256_setzero_ps();
+    __m256 vp = _mm256_set1_ps(p);
+    __m256 sign = _mm256_set1_ps(-0.0f);
+    size_t i = lo;
+    for (; i + 8 <= hi; i += 8) {
+        __m256 v = _mm256_loadu_ps(va + i);
+        __m256 r;
+        if (kind == UN_RELU) r = _mm256_max_ps(v, zero);
+        else if (kind == UN_LEAKY) {
+            __m256 m = _mm256_cmp_ps(v, zero, _CMP_GT_OQ);
+            r = _mm256_blendv_ps(_mm256_mul_ps(v, vp), v, m);
+        } else if (kind == UN_ABS)
+            r = _mm256_andnot_ps(sign, v);
+        else r = _mm256_xor_ps(v, sign);
+        _mm256_storeu_ps(vo + i, r);
+    }
+    for (; i < hi; i++) vo[i] = un_apply(kind, va[i], p);
+}
+#endif
+
 // Apply a unary op over [lo, hi), with SSE2 fast paths for the transcendental
 // kinds that dominate the vocoder/acoustic graphs.
 static void un_range(int kind, const float *va, float *vo,
@@ -513,6 +537,35 @@ static void un_range(int kind, const float *va, float *vo,
         (kind == UN_EXP || kind == UN_SIGMOID || kind == UN_TANH ||
          kind == UN_SIN || kind == UN_COS)) {
         un_range_tr_avx(kind, va, vo, lo, hi);
+        return;
+    }
+    if (qf_isa_at_least(QF_ISA_AVX) &&
+        (kind == UN_RELU || kind == UN_LEAKY || kind == UN_ABS ||
+         kind == UN_NEG)) {
+        un_range_simple_avx(kind, va, vo, lo, hi, p);
+        return;
+    }
+#endif
+#ifdef EW_SSE2
+    if (kind == UN_RELU || kind == UN_LEAKY || kind == UN_ABS ||
+        kind == UN_NEG) {
+        __m128 zero = _mm_setzero_ps();
+        __m128 vp = _mm_set1_ps(p);
+        __m128 sign = _mm_set1_ps(-0.0f);
+        for (; i + 4 <= hi; i += 4) {
+            __m128 v = _mm_loadu_ps(va + i);
+            __m128 r;
+            if (kind == UN_RELU) r = _mm_max_ps(v, zero);
+            else if (kind == UN_LEAKY) {
+                __m128 m = _mm_cmpgt_ps(v, zero);
+                __m128 neg = _mm_mul_ps(v, vp);
+                r = _mm_or_ps(_mm_and_ps(m, v), _mm_andnot_ps(m, neg));
+            } else if (kind == UN_ABS)
+                r = _mm_andnot_ps(sign, v);
+            else r = _mm_xor_ps(v, sign);
+            _mm_storeu_ps(vo + i, r);
+        }
+        for (; i < hi; i++) vo[i] = un_apply(kind, va[i], p);
         return;
     }
 #endif
@@ -1935,6 +1988,24 @@ int ox_exec_gemm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         return ox_fail(err, cap, "Gemm: shape exceeds int32");
     const float *A = (const float *)a->data;
     const float *B = (const float *)b->data;
+    // transB=1 with row-major B [N,K] is exactly the projection layout the
+    // shared nt GEMM takes: Y[batch][n] = A[batch][k] * B[n][k] + bias[n].
+    // Calling it directly avoids transposing unmistakably large weight
+    // matrices (a 50176x128 SFace head) just to run the same product.
+    if (!ta && tb && alpha == 1.0 && beta == 1.0 &&
+        (!c || (c->dtype == ONNX_FLOAT && c->ndim == 1 &&
+                c->nelem == (size_t)N))) {
+        int64_t od[2] = { M, N };
+        OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 2, od);
+        if (!o) return ox_fail(err, cap, "out of memory");
+        gemm_f32_nt(B, (int)N, (int)K, A, (int)M, (float *)o->data,
+                    c ? fp(c) : NULL);
+        if (ox_map_put(x, n->outputs[0], o)) {
+            ox_ot_release(o);
+            return ox_fail(err, cap, "out of memory");
+        }
+        return 0;
+    }
     float *As = NULL, *Bs = NULL;
     if (ta) {
         As = malloc((size_t)M * (size_t)K * sizeof *As);
@@ -2107,6 +2178,226 @@ int ox_exec_avgpool(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         ox_ot_release(o);
         return ox_fail(err, cap, "out of memory");
     }
+    return 0;
+}
+
+// ---- MaxPool (1-D/2-D f32) -------------------------------------------------
+
+static int64_t maxpool_out_dim(int64_t in, int64_t k, int64_t s, int64_t d,
+                               int64_t p0, int64_t p1, int64_t ceil_mode) {
+    int64_t span = in + p0 + p1 - d * (k - 1) - 1;
+    if (span < 0 || k <= 0 || s <= 0 || d <= 0) return 0;
+    int64_t o = ceil_mode ? (span + s - 1) / s + 1 : span / s + 1;
+    // ONNX ignores windows whose start lies in the right padded region.
+    if (ceil_mode && o > 0 && (o - 1) * s >= in + p0) o--;
+    return o;
+}
+
+int ox_exec_maxpool(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
+    if (!a || a->dtype != ONNX_FLOAT || (a->ndim != 3 && a->ndim != 4))
+        return ox_fail(err, cap, "MaxPool: only 1-D/2-D f32 input is implemented");
+    if (n->n_outputs > 1 && n->outputs[1] && n->outputs[1][0])
+        return ox_fail(err, cap, "MaxPool: Indices output is not implemented");
+    if (a->ndim == 4) {
+        int64_t kh = 1, kw = 1, sh = 1, sw = 1, dh = 1, dw = 1;
+        int64_t pt = 0, pl = 0, pb = 0, pr = 0, ceil_mode = 0;
+        const OnnxAttr *at = onnx_attr(n, "kernel_shape");
+        if (at && at->n_ints) { kh = at->ints[0]; kw = at->n_ints > 1 ? at->ints[1] : kh; }
+        at = onnx_attr(n, "strides");
+        if (at && at->n_ints) { sh = at->ints[0]; sw = at->n_ints > 1 ? at->ints[1] : sh; }
+        at = onnx_attr(n, "dilations");
+        if (at && at->n_ints) { dh = at->ints[0]; dw = at->n_ints > 1 ? at->ints[1] : dh; }
+        at = onnx_attr(n, "pads");
+        if (at && at->n_ints >= 4) { pt = at->ints[0]; pl = at->ints[1]; pb = at->ints[2]; pr = at->ints[3]; }
+        else if (at && at->n_ints == 2) { pt = at->ints[0]; pl = at->ints[1]; pb = pt; pr = pl; }
+        ox_attr_i(n, "ceil_mode", &ceil_mode);
+        int64_t N = a->dim[0], C = a->dim[1], H = a->dim[2], W = a->dim[3];
+        int64_t Hout = maxpool_out_dim(H, kh, sh, dh, pt, pb, ceil_mode);
+        int64_t Wout = maxpool_out_dim(W, kw, sw, dw, pl, pr, ceil_mode);
+        if (Hout <= 0 || Wout <= 0)
+            return ox_fail(err, cap, "MaxPool: empty output");
+        int64_t od[4] = { N, C, Hout, Wout };
+        OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 4, od);
+        if (!o) return ox_fail(err, cap, "out of memory");
+        const float *A = fp(a);
+        float *O = fw(o);
+        for (int64_t nn = 0; nn < N; nn++)
+            for (int64_t cc = 0; cc < C; cc++) {
+                const float *Ai = A + ((size_t)nn * (size_t)C + (size_t)cc) * (size_t)H * (size_t)W;
+                float *Oi = O + ((size_t)nn * (size_t)C + (size_t)cc) * (size_t)Hout * (size_t)Wout;
+                for (int64_t oh = 0; oh < Hout; oh++)
+                    for (int64_t ow = 0; ow < Wout; ow++) {
+                        float best = -INFINITY;
+                        int valid = 0;
+                        for (int64_t i = 0; i < kh; i++) {
+                            int64_t ih = oh * sh - pt + i * dh;
+                            if (ih < 0 || ih >= H) continue;
+                            for (int64_t j = 0; j < kw; j++) {
+                                int64_t iw = ow * sw - pl + j * dw;
+                                if (iw < 0 || iw >= W) continue;
+                                float v = Ai[(size_t)ih * (size_t)W + (size_t)iw];
+                                if (!valid || v > best) best = v;
+                                valid = 1;
+                            }
+                        }
+                        Oi[(size_t)oh * (size_t)Wout + (size_t)ow] = valid ? best : 0.0f;
+                    }
+            }
+        if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
+        return 0;
+    }
+    int64_t k = 1, stride = 1, dil = 1, p0 = 0, p1 = 0, ceil_mode = 0;
+    const OnnxAttr *at = onnx_attr(n, "kernel_shape");
+    if (at && at->n_ints) k = at->ints[0];
+    at = onnx_attr(n, "strides");
+    if (at && at->n_ints) stride = at->ints[0];
+    at = onnx_attr(n, "dilations");
+    if (at && at->n_ints) dil = at->ints[0];
+    at = onnx_attr(n, "pads");
+    if (at && at->n_ints) {
+        p0 = at->ints[0];
+        p1 = at->n_ints > 1 ? at->ints[1] : p0;
+    }
+    ox_attr_i(n, "ceil_mode", &ceil_mode);
+    int64_t N = a->dim[0], C = a->dim[1], L = a->dim[2];
+    int64_t Lout = maxpool_out_dim(L, k, stride, dil, p0, p1, ceil_mode);
+    if (Lout <= 0) return ox_fail(err, cap, "MaxPool: empty output");
+    int64_t od[3] = { N, C, Lout };
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, 3, od);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    const float *A = fp(a);
+    float *O = fw(o);
+    for (int64_t nn = 0; nn < N; nn++)
+        for (int64_t cc = 0; cc < C; cc++) {
+            const float *Ai = A + ((size_t)nn * (size_t)C + (size_t)cc) * (size_t)L;
+            float *Oi = O + ((size_t)nn * (size_t)C + (size_t)cc) * (size_t)Lout;
+            for (int64_t l = 0; l < Lout; l++) {
+                int64_t start = l * stride - p0;
+                float best = -INFINITY;
+                int valid = 0;
+                for (int64_t j = 0; j < k; j++) {
+                    int64_t pos = start + j * dil;
+                    if (pos < 0 || pos >= L) continue;
+                    float v = Ai[pos];
+                    if (!valid || v > best) best = v;
+                    valid = 1;
+                }
+                Oi[l] = valid ? best : 0.0f;
+            }
+        }
+    if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+// ---- PRelu (slope broadcasts onto the input) ------------------------------
+
+static void prelu_axis_scalar(const float *A, float *O, const float *S,
+                              size_t outer, size_t C, size_t block) {
+    for (size_t r = 0; r < outer; r++)
+        for (size_t c = 0; c < C; c++) {
+            const float *a = A + (r * C + c) * block;
+            float *o = O + (r * C + c) * block;
+            float s = S[c];
+            for (size_t i = 0; i < block; i++) {
+                float v = a[i];
+                o[i] = v < 0.0f ? v * s : v;
+            }
+        }
+}
+
+#ifdef KLLM_HAVE_AVX_KERNELS
+OX_AVX_FN
+static void prelu_axis_avx(const float *A, float *O, const float *S,
+                           size_t outer, size_t C, size_t block) {
+    const __m256 zero = _mm256_setzero_ps();
+    for (size_t r = 0; r < outer; r++)
+        for (size_t c = 0; c < C; c++) {
+            const float *a = A + (r * C + c) * block;
+            float *o = O + (r * C + c) * block;
+            float s = S[c];
+            __m256 vs = _mm256_set1_ps(s);
+            size_t i = 0;
+            for (; i + 8 <= block; i += 8) {
+                __m256 v = _mm256_loadu_ps(a + i);
+                __m256 neg = _mm256_mul_ps(v, vs);
+                __m256 m = _mm256_cmp_ps(v, zero, _CMP_LT_OQ);
+                _mm256_storeu_ps(o + i, _mm256_blendv_ps(v, neg, m));
+            }
+            for (; i < block; i++) {
+                float v = a[i];
+                o[i] = v < 0.0f ? v * s : v;
+            }
+        }
+}
+#endif
+
+int ox_exec_prelu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    if (n->n_inputs < 2) return ox_fail(err, cap, "PRelu needs input and slope");
+    const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
+    const OtTensor *b = ox_map_find(x, n->inputs[1])->t;
+    if (!a || !b) return ox_fail(err, cap, "PRelu: missing input");
+    if (a->dtype != ONNX_FLOAT || b->dtype != ONNX_FLOAT)
+        return ox_fail(err, cap, "PRelu: requires float32");
+    int nd;
+    int64_t od[OX_MAX_DIM];
+    if (ox_bcast_dims(a, b, od, &nd))
+        return ox_fail(err, cap, "PRelu: shape mismatch");
+    OtTensor *o = ox_ot_new_raw(ONNX_FLOAT, nd, od);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    size_t outn = 1;
+    for (int i = 0; i < nd; i++) outn *= (size_t)od[i];
+    if (outn) {
+        size_t sa[OX_MAX_DIM], sb[OX_MAX_DIM];
+        ox_bcast_strides(a, od, nd, sa);
+        ox_bcast_strides(b, od, nd, sb);
+        const float *A = fp(a), *B = fp(b);
+        float *O = fw(o);
+        int ax = -1, nz = 0, axis_ok = 1;
+        for (int d = 0; d < nd; d++) {
+            if (sb[d]) {
+                nz++;
+                if (sb[d] == 1) ax = d;
+                else axis_ok = 0;
+            }
+        }
+        if (b->nelem == 1) {
+            float s = B[0];
+            for (size_t k = 0; k < outn; k++) {
+                float v = A[k];
+                O[k] = v < 0.0f ? v * s : v;
+            }
+        } else if (axis_ok && nz == 1 && ax >= 0 &&
+                   b->nelem == (size_t)od[ax] && od[ax] > 0) {
+            size_t block = 1, outer = 1;
+            for (int d = ax + 1; d < nd; d++) block *= (size_t)od[d];
+            for (int d = 0; d < ax; d++) outer *= (size_t)od[d];
+            int done = 0;
+#ifdef KLLM_HAVE_AVX_KERNELS
+            if (qf_isa_at_least(QF_ISA_AVX)) {
+                prelu_axis_avx(A, O, B, outer, (size_t)od[ax], block);
+                done = 1;
+            }
+#endif
+            (void)done;
+            if (!done)
+                prelu_axis_scalar(A, O, B, outer, (size_t)od[ax], block);
+        } else {
+            size_t ia = 0, ib = 0;
+            int idx[OX_MAX_DIM] = {0};
+            for (size_t k = 0; k < outn; k++) {
+                float v = A[ia];
+                O[k] = v < 0.0f ? v * B[ib] : v;
+                for (int d = nd - 1; d >= 0; d--) {
+                    if (++idx[d] < od[d]) { ia += sa[d]; ib += sb[d]; break; }
+                    idx[d] = 0;
+                    ia -= sa[d] * (size_t)(od[d] - 1);
+                    ib -= sb[d] * (size_t)(od[d] - 1);
+                }
+            }
+        }
+    }
+    if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
     return 0;
 }
 
@@ -6263,6 +6554,259 @@ static void conv_avx_worker(void *arg, int task) {
 }
 #endif
 
+// ---- fast Conv2d paths ----------------------------------------------------
+// The five perception heads are almost entirely 1x1 dense convs, 3x3 dense
+// convs and depthwise 3x3/5x5/7x7 convs. Those map to a direct GEMM, an
+// im2col + GEMM, and a vectorised per-channel depthwise kernel; anything
+// else falls back to the generic loop below.
+
+static int conv2d_1x1_gemm(const float *A, const float *W, const float *B,
+                           float *O, int64_t N, int64_t C, int64_t M,
+                           int64_t HW) {
+    if (C > 0x7fffffff || M > 0x7fffffff || HW > 0x7fffffff) return 0;
+    for (int64_t nn = 0; nn < N; nn++) {
+        const float *Ann = A + (size_t)nn * (size_t)C * (size_t)HW;
+        float *Onn = O + (size_t)nn * (size_t)M * (size_t)HW;
+        gemm_f32_nn_fast(W, (int)M, (int)C, Ann, (int)HW, Onn);
+        if (B) {
+            for (int64_t m = 0; m < M; m++) {
+                float bv = B[m];
+                float *orow = Onn + (size_t)m * (size_t)HW;
+                for (int64_t i = 0; i < HW; i++) orow[i] += bv;
+            }
+        }
+    }
+    return 1;
+}
+
+static int conv2d_im2col_gemm(const float *A, const float *W, const float *B,
+                              float *O, int64_t N, int64_t C, int64_t M,
+                              int64_t H, int64_t Wd,
+                              int64_t KH, int64_t KW,
+                              int64_t Hout, int64_t Wout,
+                              int64_t sh, int64_t sw,
+                              int64_t dh, int64_t dw,
+                              int64_t pt, int64_t pl) {
+    int64_t CK = C * KH * KW;
+    int64_t L = Hout * Wout;
+    int64_t Lpad = (L + 15) & ~(int64_t)15;
+    if (CK <= 0 || L <= 0 || CK > 0x7fffffff || M > 0x7fffffff ||
+        Lpad > 0x7fffffff) return 0;
+    if ((size_t)CK > SIZE_MAX / (size_t)Lpad / sizeof(float)) return 0;
+    float *Bmat = malloc((size_t)CK * (size_t)Lpad * sizeof(float));
+    float *Tout = Lpad != L ? malloc((size_t)M * (size_t)Lpad * sizeof(float)) : NULL;
+    if (!Bmat || (Lpad != L && !Tout)) { free(Bmat); free(Tout); return 0; }
+    int direct_s1 = sh == 1 && sw == 1 && dh == 1 && dw == 1;
+    for (int64_t nn = 0; nn < N; nn++) {
+        memset(Bmat, 0, (size_t)CK * (size_t)Lpad * sizeof(float));
+        for (int64_t c = 0; c < C; c++) {
+            const float *Ac = A + ((size_t)nn * (size_t)C + (size_t)c) *
+                                  (size_t)H * (size_t)Wd;
+            for (int64_t kh = 0; kh < KH; kh++) {
+                for (int64_t kw = 0; kw < KW; kw++) {
+                    float *row = Bmat + ((size_t)c * (size_t)KH * (size_t)KW +
+                                         (size_t)kh * (size_t)KW + (size_t)kw) *
+                                        (size_t)Lpad;
+                    if (direct_s1) {
+                        for (int64_t oh = 0; oh < Hout; oh++) {
+                            int64_t ih = oh - pt + kh;
+                            if (ih < 0 || ih >= H) continue;
+                            int64_t ow0 = pl - kw;
+                            if (ow0 < 0) ow0 = 0;
+                            int64_t ow1 = Wd + pl - kw;
+                            if (ow1 > Wout) ow1 = Wout;
+                            if (ow1 > ow0)
+                                memcpy(row + (size_t)oh * (size_t)Wout + (size_t)ow0,
+                                       Ac + (size_t)ih * (size_t)Wd +
+                                            (size_t)(ow0 - pl + kw),
+                                       (size_t)(ow1 - ow0) * sizeof(float));
+                        }
+                    } else {
+                        for (int64_t oh = 0; oh < Hout; oh++) {
+                            int64_t ih = oh * sh - pt + kh * dh;
+                            if (ih < 0 || ih >= H) continue;
+                            const float *srcrow = Ac + (size_t)ih * (size_t)Wd;
+                            float *dstrow = row + (size_t)oh * (size_t)Wout;
+                            for (int64_t ow = 0; ow < Wout; ow++) {
+                                int64_t iw = ow * sw - pl + kw * dw;
+                                if (iw >= 0 && iw < Wd) dstrow[ow] = srcrow[iw];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        float *Dst = Lpad != L ? Tout
+                               : O + (size_t)nn * (size_t)M * (size_t)L;
+        gemm_f32_nn_fast(W, (int)M, (int)CK, Bmat, (int)Lpad, Dst);
+        for (int64_t m = 0; m < M; m++) {
+            float *orow = O + ((size_t)nn * (size_t)M + (size_t)m) * (size_t)L;
+            const float *drow = Dst + (size_t)m * (size_t)Lpad;
+            if (Lpad != L) memcpy(orow, drow, (size_t)L * sizeof(float));
+            if (B) {
+                float bv = B[m];
+                for (int64_t j = 0; j < L; j++) orow[j] += bv;
+            }
+        }
+    }
+    free(Bmat);
+    free(Tout);
+    return 1;
+}
+
+typedef struct {
+    const float *Ap;
+    const float *W;
+    const float *bias;
+    float *O;
+    int64_t N, C, Hp, Wstride, Hout, Wout, KH, KW, sh, sw;
+} DwJob;
+
+static void dw_channel_scalar(const DwJob *j, int64_t nn, int64_t m) {
+    const float *Wm = j->W + (size_t)m * (size_t)j->KH * (size_t)j->KW;
+    float bv = j->bias ? j->bias[m] : 0.0f;
+    const float *Ac = j->Ap + ((size_t)nn * (size_t)j->C + (size_t)m) *
+                                  (size_t)j->Hp * (size_t)j->Wstride;
+    float *Om = j->O + ((size_t)nn * (size_t)j->C + (size_t)m) *
+                           (size_t)j->Hout * (size_t)j->Wout;
+    for (int64_t oh = 0; oh < j->Hout; oh++) {
+        const float *rowin = Ac + (size_t)(oh * j->sh) * (size_t)j->Wstride;
+        float *orow = Om + (size_t)oh * (size_t)j->Wout;
+        for (int64_t ow = 0; ow < j->Wout; ow++) {
+            float acc = bv;
+            for (int64_t kh = 0; kh < j->KH; kh++) {
+                const float *ar = rowin + (size_t)kh * (size_t)j->Wstride +
+                                  (size_t)(ow * j->sw);
+                for (int64_t kw = 0; kw < j->KW; kw++)
+                    acc += ar[kw] * Wm[(size_t)kh * (size_t)j->KW + (size_t)kw];
+            }
+            orow[ow] = acc;
+        }
+    }
+}
+
+static void dw_worker_scalar(void *arg, int task) {
+    const DwJob *j = arg;
+    int64_t m = task % j->C;
+    int64_t nn = task / j->C;
+    dw_channel_scalar(j, nn, m);
+}
+
+#ifdef KLLM_HAVE_AVX_KERNELS
+OX_AVX_FN
+static void dw_channel_avx(const DwJob *j, int64_t nn, int64_t m) {
+    const float *Wm = j->W + (size_t)m * (size_t)j->KH * (size_t)j->KW;
+    float bv = j->bias ? j->bias[m] : 0.0f;
+    const float *Ac = j->Ap + ((size_t)nn * (size_t)j->C + (size_t)m) *
+                                  (size_t)j->Hp * (size_t)j->Wstride;
+    float *Om = j->O + ((size_t)nn * (size_t)j->C + (size_t)m) *
+                           (size_t)j->Hout * (size_t)j->Wout;
+    for (int64_t oh = 0; oh < j->Hout; oh++) {
+        const float *rowin = Ac + (size_t)(oh * j->sh) * (size_t)j->Wstride;
+        float *orow = Om + (size_t)oh * (size_t)j->Wout;
+        int64_t ow = 0;
+        if (j->sw == 1) {
+            for (; ow + 7 < j->Wout; ow += 8) {
+                __m256 acc = _mm256_set1_ps(bv);
+                for (int64_t kh = 0; kh < j->KH; kh++) {
+                    const float *ar = rowin +
+                        (size_t)kh * (size_t)j->Wstride + (size_t)ow;
+                    for (int64_t kw = 0; kw < j->KW; kw++) {
+                        float w = Wm[(size_t)kh * (size_t)j->KW + (size_t)kw];
+                        __m256 av = _mm256_loadu_ps(ar + kw);
+                        acc = _mm256_add_ps(acc, _mm256_mul_ps(av,
+                                                             _mm256_set1_ps(w)));
+                    }
+                }
+                _mm256_storeu_ps(orow + ow, acc);
+            }
+        } else if (j->sw == 2) {
+            for (; ow + 3 < j->Wout; ow += 4) {
+                __m128 acc = _mm_set1_ps(bv);
+                for (int64_t kh = 0; kh < j->KH; kh++) {
+                    const float *ar = rowin +
+                        (size_t)kh * (size_t)j->Wstride + (size_t)(ow * 2);
+                    for (int64_t kw = 0; kw < j->KW; kw++) {
+                        float w = Wm[(size_t)kh * (size_t)j->KW + (size_t)kw];
+                        __m128 lo = _mm_loadu_ps(ar + kw);
+                        __m128 hi = _mm_loadu_ps(ar + kw + 4);
+                        __m128 av = _mm_shuffle_ps(lo, hi,
+                                                   _MM_SHUFFLE(2, 0, 2, 0));
+                        acc = _mm_add_ps(acc, _mm_mul_ps(av, _mm_set1_ps(w)));
+                    }
+                }
+                _mm_storeu_ps(orow + ow, acc);
+            }
+        }
+        for (; ow < j->Wout; ow++) {
+            float acc = bv;
+            for (int64_t kh = 0; kh < j->KH; kh++) {
+                const float *ar = rowin + (size_t)kh * (size_t)j->Wstride +
+                                  (size_t)(ow * j->sw);
+                for (int64_t kw = 0; kw < j->KW; kw++)
+                    acc += ar[kw] * Wm[(size_t)kh * (size_t)j->KW + (size_t)kw];
+            }
+            orow[ow] = acc;
+        }
+    }
+}
+
+static void dw_worker_avx(void *arg, int task) {
+    const DwJob *j = arg;
+    int64_t m = task % j->C;
+    int64_t nn = task / j->C;
+    dw_channel_avx(j, nn, m);
+}
+#endif
+
+static int conv2d_depthwise(const float *A, const float *W, const float *B,
+                            float *O, int64_t N, int64_t C,
+                            int64_t H, int64_t Wd,
+                            int64_t KH, int64_t KW,
+                            int64_t Hout, int64_t Wout,
+                            int64_t sh, int64_t sw,
+                            int64_t pt, int64_t pl, int64_t pb, int64_t pr) {
+    int64_t Hp = H + pt + pb;
+    int64_t Wp = Wd + pl + pr;
+    if (Hp < KH || Wp < KW || Hp <= 0 || Wp <= 0) return 0;
+    int64_t Wstride = ((Wp + 7) & ~(int64_t)7) + 8;
+    size_t plane = (size_t)N * (size_t)C * (size_t)Hp * (size_t)Wstride;
+    if ((size_t)Hp > SIZE_MAX / (size_t)Wstride ||
+        (size_t)N * (size_t)C > SIZE_MAX / ((size_t)Hp * (size_t)Wstride))
+        return 0;
+    float *Ap = calloc(plane ? plane : 1, sizeof(float));
+    if (!Ap) return 0;
+    for (int64_t nn = 0; nn < N; nn++)
+        for (int64_t c = 0; c < C; c++) {
+            const float *src = A + ((size_t)nn * (size_t)C + (size_t)c) *
+                                   (size_t)H * (size_t)Wd;
+            float *dst = Ap + (((size_t)nn * (size_t)C + (size_t)c) *
+                               (size_t)Hp + (size_t)pt) * (size_t)Wstride +
+                               (size_t)pl;
+            for (int64_t ih = 0; ih < H; ih++)
+                memcpy(dst + (size_t)ih * (size_t)Wstride,
+                       src + (size_t)ih * (size_t)Wd,
+                       (size_t)Wd * sizeof(float));
+        }
+    DwJob j = { Ap, W, B, O, N, C, Hp, Wstride, Hout, Wout, KH, KW, sh, sw };
+    int tasks = (int)(N * C);
+    double work = (double)N * (double)C * (double)KH * (double)KW *
+                  (double)Hout * (double)Wout;
+#ifdef KLLM_HAVE_AVX_KERNELS
+    int avx = qf_isa_at_least(QF_ISA_AVX);
+#else
+    int avx = 0;
+#endif
+    void (*fn)(void *, int) = dw_worker_scalar;
+#ifdef KLLM_HAVE_AVX_KERNELS
+    if (avx) fn = dw_worker_avx;
+#endif
+    if (work >= 200000.0 && tasks > 1) par_run(tasks, fn, &j);
+    else for (int t = 0; t < tasks; t++) fn(&j, t);
+    free(Ap);
+    return 1;
+}
+
 int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
     const OtTensor *w = ox_map_find(x, n->inputs[1])->t;
@@ -6298,6 +6842,27 @@ int ox_exec_conv(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         const float *A = a->data, *W = w->data, *B = bias ? fp(bias) : NULL;
         float *O = o->data;
         int64_t mg = M / group;
+        int fast_done = 0;
+        if (N > 0 && C > 0 && M > 0) {
+            if (group > 1 && Cg == 1 && M == group &&
+                dh == 1 && dw == 1 &&
+                pt >= 0 && pb >= 0 && pl >= 0 && pr >= 0) {
+                fast_done = conv2d_depthwise(A, W, B, O, N, C, H, Wd,
+                                             KH, KW, Hout, Wout, sh, sw,
+                                             pt, pl, pb, pr);
+            } else if (group == 1) {
+                if (KH == 1 && KW == 1 && sh == 1 && sw == 1 &&
+                    dh == 1 && dw == 1 && pt == 0 && pb == 0 &&
+                    pl == 0 && pr == 0) {
+                    fast_done = conv2d_1x1_gemm(A, W, B, O, N, C, M, H * Wd);
+                } else if (pt >= 0 && pb >= 0 && pl >= 0 && pr >= 0) {
+                    fast_done = conv2d_im2col_gemm(A, W, B, O, N, C, M,
+                                                   H, Wd, KH, KW, Hout, Wout,
+                                                   sh, sw, dh, dw, pt, pl);
+                }
+            }
+        }
+        if (!fast_done)
         for (int64_t nn = 0; nn < N; nn++)
             for (int64_t m = 0; m < M; m++) {
                 int64_t g = m / mg;

@@ -1429,15 +1429,20 @@ int ox_exec_split(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     for (int i = (int)axis + 1; i < a->ndim; i++) inner *= (size_t)a->dim[i];
     int64_t off = 0;
     int64_t def = 0;
-    if (!sizes) {
+    const OnnxAttr *split_a = onnx_attr(n, "split");
+    int has_split_attr = split_a && split_a->n_ints > 0;
+    if (!sizes && !has_split_attr) {
         int64_t nout_attr = nout;
         ox_attr_i(n, "num_outputs", &nout_attr);
-        if (!(a->dim[axis] % nout_attr)) def = a->dim[axis] / nout_attr;
+        if (nout_attr > 0 && !(a->dim[axis] % nout_attr)) def = a->dim[axis] / nout_attr;
     }
     for (int j = 0; j < nout; j++) {
-        int64_t part = sizes ? ox_i64_at(sizes, j) : def ? def
-                        : (j == nout - 1 ? a->dim[axis] - off : 0);
-        if (part < 0) part = a->dim[axis] - off;
+        int64_t part;
+        if (sizes) part = ox_i64_at(sizes, j);
+        else if (has_split_attr && (size_t)j < split_a->n_ints) part = split_a->ints[j];
+        else part = def ? def : (j == nout - 1 ? a->dim[axis] - off : 0);
+        if (part < 0 || off + part > a->dim[axis])
+            return ox_fail(err, cap, "split: part %d out of range", j);
         int64_t od[OX_MAX_DIM];
         for (int i = 0; i < a->ndim; i++) od[i] = base[i];
         od[axis] = part;
@@ -2458,6 +2463,40 @@ static int nonzero_at(const OtTensor *a, size_t i) {
 
 // BatchNormalization inference (opset 9-15): y = (x - mean) /
 // sqrt(var + eps) * scale + B, with the channel axis defaulting to 1.
+static void bn_apply_scalar(const float *src, float *dst, size_t outer,
+                            size_t C, size_t stride, const float *mul,
+                            const float *add) {
+    for (size_t r = 0; r < outer; r++) {
+        for (size_t c = 0; c < C; c++) {
+            const float *s = src + (r * C + c) * stride;
+            float *d = dst + (r * C + c) * stride;
+            float m = mul[c], b = add[c];
+            for (size_t i = 0; i < stride; i++) d[i] = s[i] * m + b;
+        }
+    }
+}
+
+#ifdef TR_HAVE_AVX
+TR_AVX_FN
+static void bn_apply_avx(const float *src, float *dst, size_t outer,
+                         size_t C, size_t stride, const float *mul,
+                         const float *add) {
+    for (size_t r = 0; r < outer; r++) {
+        for (size_t c = 0; c < C; c++) {
+            const float *s = src + (r * C + c) * stride;
+            float *d = dst + (r * C + c) * stride;
+            float m = mul[c], b = add[c];
+            __m256 vm = _mm256_set1_ps(m), vb = _mm256_set1_ps(b);
+            size_t i = 0;
+            for (; i + 8 <= stride; i += 8)
+                _mm256_storeu_ps(d + i,
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(s + i), vm), vb));
+            for (; i < stride; i++) d[i] = s[i] * m + b;
+        }
+    }
+}
+#endif
+
 int ox_exec_batch_norm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     if (n->n_inputs < 5) return ox_fail(err, cap, "BatchNormalization inputs");
     const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
@@ -2492,11 +2531,357 @@ int ox_exec_batch_norm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const float *src = fp(a);
     const float *sc = fp(scale), *bi = fp(bias), *me = fp(mean), *va = fp(var);
     float *dst = fw(o);
-    for (size_t i = 0; i < a->nelem; i++) {
-        size_t c = C ? (i / stride) % (size_t)C : 0;
-        double inv = (double)sc[c] / sqrt((double)va[c] + eps);
-        dst[i] = (float)(((double)src[i] - (double)me[c]) * inv + (double)bi[c]);
+    size_t outer = 1;
+    for (int d = 0; d < (int)axis; d++) outer *= (size_t)a->dim[d];
+    float *mul = malloc((size_t)(C ? C : 1) * sizeof(float));
+    float *add = malloc((size_t)(C ? C : 1) * sizeof(float));
+    if (!mul || !add) {
+        free(mul); free(add);
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
     }
+    for (int64_t c = 0; c < C; c++) {
+        double inv = (double)sc[c] / sqrt((double)va[c] + eps);
+        mul[c] = (float)inv;
+        add[c] = (float)((double)bi[c] - (double)me[c] * inv);
+    }
+    int used_avx = 0;
+#ifdef TR_HAVE_AVX
+    if (qf_isa_at_least(QF_ISA_AVX)) {
+        bn_apply_avx(src, dst, outer, (size_t)C, stride, mul, add);
+        used_avx = 1;
+    }
+#endif
+    (void)used_avx;
+    if (!used_avx)
+        bn_apply_scalar(src, dst, outer, (size_t)C, stride, mul, add);
+    free(mul);
+    free(add);
+    if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+// ---- Resize (nearest and linear, opset 11+ coordinate transforms) ----------
+
+enum { RZ_ASYM = 0, RZ_HALF, RZ_PYTORCH_HALF, RZ_ALIGN, RZ_TF_HALF_NN,
+       RZ_TF_CROP };
+
+static double resize_coord(int mode, int64_t o, int64_t m, int64_t n,
+                           double scale, double rs, double re) {
+    switch (mode) {
+    case RZ_ASYM: return (double)o / scale;
+    case RZ_HALF: return ((double)o + 0.5) / scale - 0.5;
+    case RZ_PYTORCH_HALF:
+        return m > 1 ? ((double)o + 0.5) / scale - 0.5 : 0.0;
+    case RZ_ALIGN:
+        return m == 1 ? 0.0 : (double)o * (double)(n - 1) / (double)(m - 1);
+    case RZ_TF_HALF_NN: return ((double)o + 0.5) / scale;
+    case RZ_TF_CROP: {
+        if (o == 0) return rs * (double)n;
+        if (o == m - 1) return re * (double)n;
+        double xr = m > 1 ? (double)o / (double)(m - 1) : 0.0;
+        return (rs + xr * (re - rs)) * (double)n;
+    }
+    default: return (double)o / scale;
+    }
+}
+
+static int64_t resize_nearest_idx(double x, int64_t n, int nmode) {
+    int64_t i;
+    if (nmode == 0) {                 // round_prefer_floor (default)
+        double f = floor(x);
+        double frac = x - f;
+        if (frac > 0.5) i = (int64_t)f + 1;
+        else if (frac < 0.5) i = (int64_t)f;
+        else i = (int64_t)f;
+    } else if (nmode == 1) {          // round_prefer_ceil
+        i = (int64_t)floor(x + 0.5);
+    } else if (nmode == 2) {          // floor
+        i = (int64_t)floor(x);
+    } else {                          // ceil
+        i = (int64_t)ceil(x);
+    }
+    if (i < 0) i = 0;
+    if (i > n - 1) i = n - 1;
+    return i;
+}
+
+int ox_exec_resize(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    if (n->n_inputs < 2) return ox_fail(err, cap, "Resize needs input and scales/sizes");
+    const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
+    if (!a) return ox_fail(err, cap, "Resize: missing input");
+    int nd = a->ndim;
+    if (nd < 1 || nd > OX_MAX_DIM) return ox_fail(err, cap, "Resize: bad rank");
+
+    const OnnxAttr *mode_a = onnx_attr(n, "mode");
+    const char *ms = mode_a && mode_a->s && *mode_a->s ? mode_a->s : "nearest";
+    int linear = !strcmp(ms, "linear");
+    if (!linear && strcmp(ms, "nearest") != 0)
+        return ox_fail(err, cap, "Resize: mode '%s' not implemented", ms);
+    if (linear && a->dtype != ONNX_FLOAT)
+        return ox_fail(err, cap, "Resize: linear requires float32");
+
+    const OnnxAttr *ct_a = onnx_attr(n, "coordinate_transformation_mode");
+    const char *cs = ct_a && ct_a->s && *ct_a->s ? ct_a->s : "half_pixel";
+    int ctm;
+    if (!strcmp(cs, "asymmetric")) ctm = RZ_ASYM;
+    else if (!strcmp(cs, "half_pixel")) ctm = RZ_HALF;
+    else if (!strcmp(cs, "pytorch_half_pixel")) ctm = RZ_PYTORCH_HALF;
+    else if (!strcmp(cs, "align_corners")) ctm = RZ_ALIGN;
+    else if (!strcmp(cs, "tf_half_pixel_for_nn")) ctm = RZ_TF_HALF_NN;
+    else if (!strcmp(cs, "tf_crop_and_resize")) ctm = RZ_TF_CROP;
+    else return ox_fail(err, cap, "Resize: coordinate mode '%s' not implemented", cs);
+
+    const OnnxAttr *nm_a = onnx_attr(n, "nearest_mode");
+    const char *nms = nm_a && nm_a->s && *nm_a->s ? nm_a->s : "round_prefer_floor";
+    int nmode;
+    if (!strcmp(nms, "round_prefer_floor")) nmode = 0;
+    else if (!strcmp(nms, "round_prefer_ceil")) nmode = 1;
+    else if (!strcmp(nms, "floor")) nmode = 2;
+    else if (!strcmp(nms, "ceil")) nmode = 3;
+    else return ox_fail(err, cap, "Resize: nearest_mode '%s' not implemented", nms);
+
+    // ROI (input 1) only matters for tf_crop_and_resize; empty tensors and
+    // absent inputs are both valid.
+    const OtTensor *roi = NULL;
+    if (n->n_inputs > 1 && n->inputs[1] && n->inputs[1][0]) {
+        Entry *e = ox_map_find(x, n->inputs[1]);
+        if (e) roi = e->t;
+    }
+    int has_roi = roi && roi->nelem == (size_t)(2 * nd);
+    if (ctm == RZ_TF_CROP && !has_roi)
+        return ox_fail(err, cap, "Resize: tf_crop_and_resize requires roi");
+    double rstart[OX_MAX_DIM], rend[OX_MAX_DIM];
+    for (int i = 0; i < nd; i++) {
+        rstart[i] = 0.0; rend[i] = 1.0;
+        if (has_roi) {
+            double s = roi->dtype == ONNX_FLOAT ? fp(roi)[i]
+                     : roi->dtype == ONNX_DOUBLE ? ((const double *)roi->data)[i] : 0.0;
+            double e = roi->dtype == ONNX_FLOAT ? fp(roi)[nd + i]
+                     : roi->dtype == ONNX_DOUBLE ? ((const double *)roi->data)[nd + i] : 1.0;
+            rstart[i] = s; rend[i] = e;
+        }
+    }
+
+    // Output shape and per-axis scale. sizes wins when non-empty; otherwise
+    // scales. ONNX floors the scaled extent.
+    const OtTensor *sizes = NULL, *scales = NULL;
+    if (n->n_inputs > 3 && n->inputs[3] && n->inputs[3][0]) {
+        Entry *e = ox_map_find(x, n->inputs[3]);
+        if (e && e->t->nelem == (size_t)nd) sizes = e->t;
+        else if (e && e->t->nelem != 0) return ox_fail(err, cap, "Resize: sizes rank mismatch");
+    }
+    if (!sizes && n->n_inputs > 2 && n->inputs[2] && n->inputs[2][0]) {
+        Entry *e = ox_map_find(x, n->inputs[2]);
+        if (e && e->t->nelem == (size_t)nd) scales = e->t;
+        else if (e && e->t->nelem != 0) return ox_fail(err, cap, "Resize: scales rank mismatch");
+    }
+    if (!sizes && !scales)
+        return ox_fail(err, cap, "Resize: neither sizes nor scales provided");
+    int64_t od[OX_MAX_DIM];
+    double sc[OX_MAX_DIM];
+    for (int i = 0; i < nd; i++) {
+        if (sizes) {
+            od[i] = ox_i64_at(sizes, (size_t)i);
+            if (od[i] < 0) return ox_fail(err, cap, "Resize: negative size");
+            sc[i] = a->dim[i] > 0 ? (double)od[i] / (double)a->dim[i] : 1.0;
+        } else {
+            double s = scales->dtype == ONNX_FLOAT ? fp(scales)[i]
+                     : scales->dtype == ONNX_DOUBLE ? ((const double *)scales->data)[i] : 0.0;
+            if (!(s > 0.0)) return ox_fail(err, cap, "Resize: non-positive scale");
+            sc[i] = s;
+            od[i] = (int64_t)floor((double)a->dim[i] * s);
+        }
+    }
+    OtTensor *o = ox_ot_new_raw(a->dtype, nd, od);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    size_t outn = 1;
+    for (int i = 0; i < nd; i++) outn *= (size_t)od[i];
+    if (outn == 0) {
+        if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
+        return 0;
+    }
+    for (int i = 0; i < nd; i++)
+        if (a->dim[i] <= 0) { ox_ot_release(o); return ox_fail(err, cap, "Resize: empty input"); }
+
+    if (!linear) {
+        size_t es = ox_dtype_size(a->dtype);
+        size_t as[OX_MAX_DIM];
+        ox_strides_of(a->dim, nd, as);
+        int64_t *map[OX_MAX_DIM] = {0};
+        for (int d = 0; d < nd; d++) {
+            map[d] = malloc((size_t)od[d] * sizeof *map[d]);
+            if (!map[d]) {
+                for (int j = 0; j < d; j++) free(map[j]);
+                ox_ot_release(o);
+                return ox_fail(err, cap, "out of memory");
+            }
+            for (int64_t j = 0; j < od[d]; j++) {
+                double v = resize_coord(ctm, j, od[d], a->dim[d], sc[d],
+                                        rstart[d], rend[d]);
+                map[d][j] = resize_nearest_idx(v, a->dim[d], nmode);
+            }
+        }
+        size_t ia = 0;
+        for (int d = 0; d < nd; d++) ia += (size_t)map[d][0] * as[d];
+        int idx[OX_MAX_DIM] = {0};
+        for (size_t k = 0; k < outn; k++) {
+            memcpy((char *)o->data + k * es, (const char *)a->data + ia * es, es);
+            for (int d = nd - 1; d >= 0; d--) {
+                int64_t next = idx[d] + 1;
+                if (next < od[d]) {
+                    ia += (size_t)(map[d][next] - map[d][idx[d]]) * as[d];
+                    idx[d]++;
+                    break;
+                }
+                ia -= (size_t)(map[d][od[d] - 1] - map[d][0]) * as[d];
+                idx[d] = 0;
+            }
+        }
+        for (int d = 0; d < nd; d++) free(map[d]);
+        if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
+        return 0;
+    }
+
+    // Linear: separable 1-D interpolation per axis, float32 only.
+    int64_t cur_dims[OX_MAX_DIM];
+    for (int d = 0; d < nd; d++) cur_dims[d] = a->dim[d];
+    float *cur = (float *)a->data;
+    float *owned = NULL;
+    size_t cur_total = a->nelem;
+    int rc = 0;
+    for (int d = 0; d < nd && !rc; d++) {
+        int64_t n_in = cur_dims[d], m = od[d];
+        size_t inner = 1, outer = 1;
+        for (int j = d + 1; j < nd; j++) inner *= (size_t)cur_dims[j];
+        for (int j = 0; j < d; j++) outer *= (size_t)cur_dims[j];
+        size_t new_total = outer * (size_t)m * inner;
+        float *nxt = malloc((new_total ? new_total : 1) * sizeof(float));
+        if (!nxt) { rc = -1; break; }
+        int64_t *x0 = malloc((size_t)m * sizeof *x0);
+        int64_t *x1 = malloc((size_t)m * sizeof *x1);
+        float *w = malloc((size_t)m * sizeof *w);
+        if (!x0 || !x1 || !w) { free(x0); free(x1); free(w); free(nxt); rc = -1; break; }
+        for (int64_t j = 0; j < m; j++) {
+            double xv = resize_coord(ctm, j, m, n_in, sc[d], rstart[d], rend[d]);
+            if (xv <= 0.0) { x0[j] = x1[j] = 0; w[j] = 0.0f; }
+            else if (xv >= (double)(n_in - 1)) { x0[j] = x1[j] = n_in - 1; w[j] = 0.0f; }
+            else {
+                int64_t lo = (int64_t)floor(xv);
+                if (lo < 0) lo = 0;
+                if (lo >= n_in - 1) { x0[j] = x1[j] = n_in - 1; w[j] = 0.0f; }
+                else { x0[j] = lo; x1[j] = lo + 1; w[j] = (float)(xv - (double)lo); }
+            }
+        }
+        for (size_t oo = 0; oo < outer; oo++) {
+            const float *base = cur + oo * (size_t)n_in * inner;
+            float *dstbase = nxt + oo * (size_t)m * inner;
+            for (int64_t j = 0; j < m; j++) {
+                const float *s0 = base + (size_t)x0[j] * inner;
+                const float *s1 = base + (size_t)x1[j] * inner;
+                float *dst = dstbase + (size_t)j * inner;
+                float ww = w[j];
+                if (ww == 0.0f || x0[j] == x1[j]) {
+                    memcpy(dst, s0, inner * sizeof(float));
+                } else {
+                    float iw = 1.0f - ww;
+                    for (size_t t = 0; t < inner; t++)
+                        dst[t] = s0[t] * iw + s1[t] * ww;
+                }
+            }
+        }
+        free(x0); free(x1); free(w);
+        if (owned) free(owned);
+        owned = nxt;
+        cur = nxt;
+        cur_dims[d] = m;
+        cur_total = new_total;
+    }
+    (void)cur_total;
+    if (rc) {
+        free(owned);
+        ox_ot_release(o);
+        return ox_fail(err, cap, "out of memory");
+    }
+    memcpy(o->data, cur, outn * sizeof(float));
+    free(owned);
+    if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+// ---- DepthToSpace ---------------------------------------------------------
+
+int ox_exec_depth_to_space(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
+    if (!a || a->ndim != 4) return ox_fail(err, cap, "DepthToSpace: requires 4-D input");
+    int64_t bs = 0;
+    if (!ox_attr_i(n, "blocksize", &bs) || bs <= 0)
+        return ox_fail(err, cap, "DepthToSpace: bad blocksize");
+    const OnnxAttr *ma = onnx_attr(n, "mode");
+    const char *ms = ma && ma->s && *ma->s ? ma->s : "DCR";
+    int crd;
+    if (!strcmp(ms, "DCR")) crd = 0;
+    else if (!strcmp(ms, "CRD")) crd = 1;
+    else return ox_fail(err, cap, "DepthToSpace: mode '%s' unknown", ms);
+    int64_t N = a->dim[0], C = a->dim[1], H = a->dim[2], W = a->dim[3];
+    int64_t area = bs * bs;
+    if (C % area) return ox_fail(err, cap, "DepthToSpace: channels not divisible by blocksize^2");
+    int64_t Cout = C / area;
+    int64_t od[4] = { N, Cout, H * bs, W * bs };
+    OtTensor *o = ox_ot_new_raw(a->dtype, 4, od);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    size_t es = ox_dtype_size(a->dtype);
+    const char *src = a->data;
+    char *dst = o->data;
+    size_t in_hw = (size_t)H * (size_t)W;
+    for (int64_t nn = 0; nn < N; nn++)
+        for (int64_t c = 0; c < Cout; c++) {
+            char *out_nc = dst + ((size_t)nn * (size_t)Cout + (size_t)c) *
+                                 (size_t)(H * bs) * (size_t)(W * bs) * es;
+            for (int64_t oh = 0; oh < H * bs; oh++) {
+                int64_t h = oh / bs, bi = oh % bs;
+                for (int64_t ow = 0; ow < W * bs; ow++) {
+                    int64_t w = ow / bs, bj = ow % bs;
+                    int64_t ci = crd ? (c * area + bi * bs + bj)
+                                     : ((bi * bs + bj) * Cout + c);
+                    const char *sp = src + (((size_t)nn * (size_t)C + (size_t)ci) *
+                                            in_hw + (size_t)h * (size_t)W +
+                                            (size_t)w) * es;
+                    memcpy(out_nc + ((size_t)oh * (size_t)(W * bs) + (size_t)ow) * es,
+                           sp, es);
+                }
+            }
+        }
+    if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
+    return 0;
+}
+
+// ---- Dropout (inference is the identity) ----------------------------------
+
+int ox_exec_dropout(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
+    const OtTensor *a = ox_map_find(x, n->inputs[0])->t;
+    if (!a) return ox_fail(err, cap, "Dropout: missing input");
+    if (n->n_outputs > 1 && n->outputs[1] && n->outputs[1][0]) {
+        OtTensor *mask = ox_ot_new_raw(ONNX_BOOL, a->ndim, a->dim);
+        if (!mask) return ox_fail(err, cap, "out of memory");
+        if (mask->nelem) memset(mask->data, 1, mask->nelem);
+        if (ox_map_put(x, n->outputs[1], mask)) {
+            ox_ot_release(mask);
+            return ox_fail(err, cap, "out of memory");
+        }
+    }
+    OtTensor *alias = ox_ot_alias_view(a->dtype, a->ndim, a->dim, a);
+    if (alias) {
+        if (ox_map_put(x, n->outputs[0], alias)) {
+            ox_ot_release(alias);
+            return ox_fail(err, cap, "out of memory");
+        }
+        return 0;
+    }
+    size_t es = ox_dtype_size(a->dtype);
+    OtTensor *o = ox_ot_new_raw(a->dtype, a->ndim, a->dim);
+    if (!o) return ox_fail(err, cap, "out of memory");
+    if (a->nelem) memcpy(o->data, a->data, a->nelem * es);
     if (ox_map_put(x, n->outputs[0], o)) { ox_ot_release(o); return ox_fail(err, cap, "out of memory"); }
     return 0;
 }

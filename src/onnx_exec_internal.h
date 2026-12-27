@@ -113,6 +113,8 @@ int ox_exec_elementwise(OnnxExec *x, const OnnxNode *n, int kind, char *err, siz
 int ox_exec_minmax(OnnxExec *x, const OnnxNode *n, int is_max, char *err, size_t cap);
 int ox_exec_gemm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_avgpool(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_maxpool(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_prelu(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_unary(OnnxExec *x, const OnnxNode *n, int kind, float param, char *err, size_t cap);
 int ox_exec_cast(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_shape(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
@@ -147,6 +149,9 @@ int ox_exec_gather(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_slice(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_split(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_pad(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_resize(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_depth_to_space(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
+int ox_exec_dropout(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_batch_norm(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_expand(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);
 int ox_exec_range(OnnxExec *x, const OnnxNode *n, char *err, size_t cap);

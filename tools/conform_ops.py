@@ -36,6 +36,7 @@ def have_ort():
 
 def build_cases(h, np, rng):
     """Return {name: (nodes, initializers, outputs)} for the op suite."""
+    import onnx
     F = h.TensorProto.FLOAT
     I64 = h.TensorProto.INT64
     I32 = h.TensorProto.INT32
@@ -431,6 +432,72 @@ def build_cases(h, np, rng):
          "rs", "rz"], ["Y", "Yh", "Yc"], domain="com.microsoft",
         direction="forward", hidden_size=H,
         input_forget=0)], dl_inits, ["Y", "Yh", "Yc"])
+    # Perception-head operators (YuNet / SFace / person detectors).
+    mp_in = rng.standard_normal((1, 1, 5, 5)).astype(np.float32)
+    add("maxpool_2d_pads_ceil", [h.make_node(
+        "MaxPool", ["x"], ["y"], kernel_shape=[3, 3], strides=[2, 2],
+        pads=[1, 1, 1, 1], ceil_mode=1)], {"x": mp_in}, ["y"])
+    add("maxpool_2d_dilations", [h.make_node(
+        "MaxPool", ["x"], ["y"], kernel_shape=[3, 3], strides=[1, 1],
+        dilations=[2, 2])], {"x": mp_in}, ["y"])
+    pr_x = rng.standard_normal((2, 3, 4, 5)).astype(np.float32)
+    add("prelu_channel_broadcast", [h.make_node("PRelu", ["x", "s"], ["y"])],
+        {"x": pr_x, "s": np.array([0.1, 0.25, -0.2], dtype=np.float32).reshape(3, 1, 1)}, ["y"])
+    add("prelu_scalar", [h.make_node("PRelu", ["x", "s"], ["y"])],
+        {"x": pr_x, "s": np.array(0.2, dtype=np.float32)}, ["y"])
+
+    r_in = (rng.standard_normal((1, 2, 3, 4)) * 4).astype(np.float32)
+    empty_roi = np.array([], dtype=np.float32)
+    add("resize_nearest_asym_scales", [h.make_node(
+        "Resize", ["x", "roi", "scales"], ["y"], mode="nearest",
+        coordinate_transformation_mode="asymmetric", nearest_mode="floor")],
+        {"x": r_in, "roi": empty_roi,
+         "scales": np.array([1, 1, 2, 2], dtype=np.float32)}, ["y"])
+    add("resize_nearest_half_scale", [h.make_node(
+        "Resize", ["x", "roi", "scales"], ["y"], mode="nearest",
+        coordinate_transformation_mode="half_pixel",
+        nearest_mode="round_prefer_ceil")],
+        {"x": r_in, "roi": empty_roi,
+         "scales": np.array([1, 1, 1.5, 0.75], dtype=np.float32)}, ["y"])
+    add("resize_linear_half_pixel_sizes", [h.make_node(
+        "Resize", ["x", "roi", "scales", "sizes"], ["y"], mode="linear",
+        coordinate_transformation_mode="half_pixel")],
+        {"x": r_in, "roi": empty_roi,
+         "scales": np.array([], dtype=np.float32),
+         "sizes": np.array([1, 2, 7, 5], dtype=np.int64)}, ["y"])
+    add("resize_linear_pytorch_half", [h.make_node(
+        "Resize", ["x", "roi", "scales", "sizes"], ["y"], mode="linear",
+        coordinate_transformation_mode="pytorch_half_pixel")],
+        {"x": r_in, "roi": empty_roi,
+         "scales": np.array([], dtype=np.float32),
+         "sizes": np.array([1, 2, 1, 2], dtype=np.int64)}, ["y"])
+    add("resize_linear_align_corners", [h.make_node(
+        "Resize", ["x", "roi", "scales"], ["y"], mode="linear",
+        coordinate_transformation_mode="align_corners")],
+        {"x": r_in, "roi": empty_roi,
+         "scales": np.array([1, 1, 2, 2], dtype=np.float32)}, ["y"])
+
+    d2s_in = np.arange(1 * 8 * 2 * 3, dtype=np.float32).reshape(1, 8, 2, 3)
+    add("depth_to_space_dcr", [h.make_node(
+        "DepthToSpace", ["x"], ["y"], blocksize=2, mode="DCR")],
+        {"x": d2s_in}, ["y"])
+    add("depth_to_space_crd", [h.make_node(
+        "DepthToSpace", ["x"], ["y"], blocksize=2, mode="CRD")],
+        {"x": d2s_in}, ["y"])
+
+    add("dropout_identity", [h.make_node(
+        "Dropout", ["x", "ratio", "training"], ["y", "mask"])],
+        {"x": r_in, "ratio": np.array(0.5, dtype=np.float32),
+         "training": np.array(False, dtype=bool)}, ["y", "mask"])
+
+    add("scalar_zero_add", [h.make_node("Add", ["x", "zero"], ["y"])],
+        {"x": r_in, "zero": np.array(0.0, dtype=np.float32)}, ["y"])
+    # An empty 1-D tensor with a missing payload: TF -> ONNX exports emit
+    # these for empty scalars/ROIs and older loaders borrowed a bogus pointer.
+    empty_bare = onnx.TensorProto(name="empty0", data_type=F, dims=[0])
+    add("empty_payload_init", [h.make_node("Add", ["x", "zero"], ["y"])],
+        {"x": r_in, "zero": np.array(0.0, dtype=np.float32)}, ["y"])
+    cases["empty_payload_init"][1].append(empty_bare)
     return cases
 
 

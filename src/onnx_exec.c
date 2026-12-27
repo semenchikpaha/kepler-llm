@@ -296,13 +296,21 @@ static size_t ot_count(const OnnxTensor *t) {
 // executor copies them into its own buffer.
 OtTensor *ox_ot_from_onnx(const OnnxTensor *t) {
     if (!t) return NULL;
+    size_t es = ox_dtype_size(t->dtype);
+    if (!es) return NULL;
     size_t n = ot_count(t);
     int ndim = t->n_dims;
     int64_t dims[OX_MAX_DIM];
     if (ndim > OX_MAX_DIM) return NULL;
-    for (int i = 0; i < ndim; i++) dims[i] = t->dims[i];
+    for (int i = 0; i < ndim; i++) {
+        if (t->dims[i] < 0) return NULL;
+        dims[i] = t->dims[i];
+    }
 
-    if (t->raw) {
+    // raw_data is borrowed from the mapped blob. An empty raw_data field is
+    // still a NULL-free pointer in the parser, so check the byte count: scalar
+    // zero initializers in some exports carry raw_data="" or no payload at all.
+    if (t->raw && (n == 0 || t->raw_bytes >= n * es)) {
         OtTensor *o = calloc(1, sizeof *o);
         if (!o) return NULL;
         o->dtype = t->dtype;
@@ -334,10 +342,14 @@ OtTensor *ox_ot_from_onnx(const OnnxTensor *t) {
     } else if (t->dtype == ONNX_BOOL && t->i32) {
         size_t k = t->n_i32 < n ? t->n_i32 : n;
         for (size_t i = 0; i < k; i++) ((uint8_t *)o->data)[i] = t->i32[i] != 0;
-    } else {
+    } else if (t->n_f32 || t->n_i32 || t->n_i64) {
+        // Payload present in a form this tensor dtype does not consume.
         ox_ot_release(o);
         return NULL;
     }
+    // No payload at all: ONNX's default value is zero, and ox_ot_new already
+    // allocated a zeroed buffer. This covers scalar float initializers such
+    // as Resize's empty roi tensor.
     return o;
 }
 
@@ -1000,6 +1012,9 @@ static int ox_max_node(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
 static const OxSimpleOp cpu_simple_ops[] = {
     { "Min", ox_min_node }, { "Max", ox_max_node },
     { "Gemm", ox_exec_gemm }, { "AveragePool", ox_exec_avgpool },
+    { "MaxPool", ox_exec_maxpool }, { "PRelu", ox_exec_prelu },
+    { "Resize", ox_exec_resize }, { "DepthToSpace", ox_exec_depth_to_space },
+    { "Dropout", ox_exec_dropout },
     { "ScatterElements", ox_exec_scatter_elements },
     { "Col2Im", ox_exec_col2im },
     { "Cast", ox_exec_cast }, { "Shape", ox_exec_shape },

@@ -39,7 +39,7 @@ static int dtype_code(const char *s) {
 // ---- tiny manifest reader -------------------------------------------------
 
 typedef struct {
-    char name[256];
+    char name[2048];
     char file[256];
     char dtype[32];
     int64_t dims[8];
@@ -270,6 +270,10 @@ int main(int argc, char **argv) {
         // Zero inputs of the right shape so the graph can run standalone.
         for (int i = 0; i < m->n_inputs; i++) {
             const OnnxValue *v = &m->inputs[i];
+            // Older exports list every initializer in graph.input as well.
+            // Those are constants, not feeds; zeroing them would destroy the
+            // model weights just before the timed run.
+            if (onnx_initializer(m, v->name)) continue;
             int64_t dims[8];
             int nd = v->n_dims;
             for (int d = 0; d < nd; d++) dims[d] = v->dims[d] < 0 ? 200 : v->dims[d];
