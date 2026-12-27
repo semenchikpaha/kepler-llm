@@ -10,6 +10,7 @@
 #include "asr.h"
 #include "gpu.h"
 #include "vad.h"
+#include "phrase.h"
 
 #include <limits.h>
 #include <math.h>
@@ -21,6 +22,47 @@
 // chat's chrome. Commands and environment variables stay English.
 static int voice_ru(const ChatConfig *cfg) {
     return cfg && (!strcmp(cfg->lang, "ru") || !strcmp(cfg->lang, "russian"));
+}
+
+// Last full-pass ASR confidence and the text the agent recently spoke (for
+// echo rejection: a phrase that mostly repeats the playback is not a command).
+static float g_last_asr_lp;
+static char g_said[8192];
+static KlMutex *g_said_mu;
+
+void chat_voice_note_said(const char *text) {
+    if (!text || !*text) return;
+    if (!g_said_mu) g_said_mu = kl_mutex_new();
+    if (!g_said_mu) return;
+    kl_mutex_lock(g_said_mu);
+    size_t add = strlen(text);
+    if (add >= sizeof g_said - 1) {
+        memcpy(g_said, text + add - (sizeof g_said - 1), sizeof g_said - 1);
+        g_said[sizeof g_said - 1] = 0;
+    } else {
+        size_t cur = strlen(g_said);
+        if (cur + add + 2 > sizeof g_said) {
+            size_t keep = sizeof g_said - add - 2;
+            memmove(g_said, g_said + cur - keep, keep);
+            g_said[keep] = 0;
+            char *sp = strchr(g_said, ' ');
+            if (sp) memmove(g_said, sp + 1, strlen(sp + 1) + 1);
+            cur = strlen(g_said);
+        }
+        if (cur && g_said[cur - 1] != ' ') g_said[cur++] = ' ';
+        memcpy(g_said + cur, text, add);
+        g_said[cur + add] = 0;
+    }
+    kl_mutex_unlock(g_said_mu);
+}
+
+const char *chat_voice_said_text(void) {
+    static _Thread_local char copy[sizeof g_said];
+    if (!g_said_mu) return "";
+    kl_mutex_lock(g_said_mu);
+    memcpy(copy, g_said, sizeof copy);
+    kl_mutex_unlock(g_said_mu);
+    return copy;
 }
 
 // Is `name` an executable on PATH? Used to pick up `kepler-asr` without
@@ -156,16 +198,24 @@ static int voice_early_vad_block(void *ctx, const short *pcm, int n,
     return r > 0 && vad_stream_endpoint(e->stream);
 }
 
-static void native_vad_trim(AudioClip *clip, const ChatConfig *cfg) {
-    if (!clip || clip->n <= 0 || clip->rate != 16000) return;
+// Trim leading/trailing silence using the native VAD and return the number of
+// speech windows in 32 ms units (the unit of the phrase noise filter).
+static int native_vad_trim(AudioClip *clip, const ChatConfig *cfg) {
+    if (!clip || clip->n <= 0 || clip->rate != 16000) return 0;
     VadEngine *v = native_vad_get(voice_ru(cfg), 1);
-    if (!v) return;
+    if (!v) return 0;
     VadResult r;
     char err[512] = {0};
     if (vad_detect_pcm(v, clip->pcm, clip->n, NULL, &r, err, sizeof err)) {
         chat_log(voice_ru(cfg) ? "[voice: ошибка нативного VAD: %s]\n"
                                : "[voice: native VAD error: %s]\n", err);
-        return;
+        return 0;
+    }
+    int windows = 0;
+    int step = vad_engine_step_samples(v);
+    if (r.nprobs > 0 && step > 0) {
+        int sp = phrase_speech_windows(r.probs, r.nprobs, 0.5f);
+        windows = (sp * step + 511) / 512;
     }
     if (r.nspans > 0) {
         int start = r.spans[0].start;
@@ -179,6 +229,7 @@ static void native_vad_trim(AudioClip *clip, const ChatConfig *cfg) {
         }
     }
     vad_result_free(&r);
+    return windows;
 }
 
 // Native ASR availability and one shared engine for the process. Opening it
@@ -225,6 +276,7 @@ char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
             char err[512] = {0};
             char *text = asr_transcribe_wav(native, wav, err, sizeof err);
             if (text) {
+                g_last_asr_lp = asr_last_log_prob(native);
                 if (*text) chat_log("[voice: %s]\n", text);
                 else {
                     chat_log(ru ? "[voice: (пустая расшифровка)]\n"
@@ -256,6 +308,7 @@ char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg) {
 #endif
     char *text = asr_run(cmd, quoted);
     if (!text) return NULL;
+    g_last_asr_lp = 0.0f;
     chat_log("[voice: %s]\n", text);
     return text;
 }
@@ -816,6 +869,7 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
             chat_log("[voice: debug heard=\"%s\" wake=%d]\n",
                      stream_text ? stream_text : "(null)", wake_heard);
         }
+        int speech_windows = native_vad_trim(&clip, cfg);
         audio_clip_free(&clip);
         if (rc) {
             free(stream_text);
@@ -830,6 +884,13 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
         if (!stream_text || !*stream_text) {
             chat_log(ru ? "[voice: (пустая расшифровка)]\n"
                         : "[voice: (empty transcript)]\n");
+            free(stream_text);
+            return NULL;
+        }
+        if (phrase_filter(stream_text, speech_windows, 0.0f,
+                          chat_voice_said_text())) {
+            chat_log(ru ? "[voice: шум или эхо отфильтрованы]\n"
+                        : "[voice: filtered noise/echo]\n");
             free(stream_text);
             return NULL;
         }
@@ -851,7 +912,8 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                  stream_err);
         free(stream_text);
     }
-    if (!rc && clip.n > 0) native_vad_trim(&clip, cfg);
+    int speech_windows = 0;
+    if (!rc && clip.n > 0) speech_windows = native_vad_trim(&clip, cfg);
     const char *dir = getenv("XDG_RUNTIME_DIR");
     char tdir[PATH_MAX];
     if (!dir || !*dir) {
@@ -871,6 +933,14 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
     audio_clip_free(&clip);
     char *text = chat_voice_transcribe(wav, cfg);
     kl_file_remove(wav, NULL, 0);
+    if (text && *text &&
+        phrase_filter(text, speech_windows, g_last_asr_lp,
+                      chat_voice_said_text())) {
+        chat_log(ru ? "[voice: шум или эхо отфильтрованы]\n"
+                    : "[voice: filtered noise/echo]\n");
+        free(text);
+        return NULL;
+    }
     return text;
 }
 

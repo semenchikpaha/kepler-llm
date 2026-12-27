@@ -196,6 +196,8 @@ void *chat_voice_preview_begin(LineEdit *e, ChatUI *ui);
 void  chat_voice_preview_show(void *vp, const char *text);
 void  chat_voice_preview_end(void *vp);
 char *chat_voice_transcribe(const char *wav, const ChatConfig *cfg);
+void chat_voice_note_said(const char *text);
+const char *chat_voice_said_text(void);
 int chat_voice_asr_list(const ChatConfig *cfg);
 int chat_voice_asr_pull(const ChatConfig *cfg, const char *model);
 

@@ -73,6 +73,11 @@ int  asr_stream_push(AsrStream *s, const short *pcm, int n);   // 16 kHz mono
 int  asr_stream_ready(const AsrStream *s, int final);
 char *asr_stream_update(AsrStream *s, int final, char *err, size_t cap);
 
+// Mean log-probability of the tokens emitted by the last full-pass
+// transcribe (roughly -0.1..-1.0; 0 when the path does not measure it, e.g.
+// streaming). Used by the phrase noise filter.
+float asr_last_log_prob(const AsrEngine *a);
+
 // Default locations for diagnostics; each returns a static buffer or NULL.
 const char *asr_default_model(void);
 const char *asr_default_vocab(void);

@@ -234,6 +234,11 @@ void vad_close(VadEngine *v) {
     free(v);
 }
 
+int vad_engine_step_samples(const VadEngine *v) {
+    if (!vad_ready(v)) return 0;
+    return v->is_silero ? VAD_SILERO_STEP : VAD_FRAME_STEP;
+}
+
 int vad_ready(const VadEngine *v) {
     if (!v || !v->pipe.exec) return 0;
     if (v->is_silero)

@@ -60,6 +60,7 @@ struct AsrEngine {
     char slot_id[SLOT_ID_MAX];
     char vocab_path[512];    // resolved vocabulary, for diagnostics
     char mel_path[512];      // resolved matrix path, or "built-in"
+    float last_log_prob;     // mean token log-prob of the last full pass
     long long ram_mb;        // weights, as reported to the slot registry
     long long vram_peak_mb;  // measured high-water for slot accounting
 };
@@ -966,11 +967,12 @@ static void asr_note_peak(AsrEngine *a) {
 
 // ---- CTC decode -----------------------------------------------------------
 
-static char *ctc_decode(const AsrEngine *a, const float *lp, int T, int V) {
+static char *ctc_decode(AsrEngine *a, const float *lp, int T, int V) {
     size_t cap = (size_t)T * 8 + 16, n = 0;
     char *s = malloc(cap);
     if (!s) return NULL;
-    int prev = -1;
+    int prev = -1, emitted = 0;
+    double sum_lp = 0.0;
     for (int t = 0; t < T; t++) {
         const float *row = lp + (size_t)t * V;
         int best = 0;
@@ -988,9 +990,12 @@ static char *ctc_decode(const AsrEngine *a, const float *lp, int T, int V) {
             }
             memcpy(s + n, tok, add);
             n += add;
+            sum_lp += (double)bv;
+            emitted++;
         }
         prev = best;
     }
+    a->last_log_prob = emitted ? (float)(sum_lp / (double)emitted) : -100.0f;
     s[n] = 0;
     // Trim leading spaces.
     char *p = s;
@@ -1028,6 +1033,7 @@ static char *rnnt_decode(AsrEngine *a, const float *enc, int H, int Te,
     out[0] = 0;
     int last_token = a->blank;
     int need_dec = 1, t = 0, emitted = 0, ntok = 0;
+    double sum_lp = 0.0;
     while (t < L) {
         if (need_dec) {
             int64_t xval = last_token;
@@ -1091,6 +1097,14 @@ static char *rnnt_decode(AsrEngine *a, const float *enc, int H, int Te,
         for (int k = 1; k < V; k++)
             if (logits[k] > bv) { bv = logits[k]; best = k; }
         if (best != a->blank) {
+            float mx = logits[0];
+            for (int k = 1; k < V; k++)
+                if (logits[k] > mx) mx = logits[k];
+            double se = 0.0;
+            for (int k = 0; k < V; k++)
+                se += exp((double)(logits[k] - mx));
+            double lse = (double)mx + (se > 0.0 ? log(se) : 0.0);
+            sum_lp += (double)logits[best] - lse;
             const char *tok = (best >= 0 && best < a->ntok && a->tok[best])
                               ? a->tok[best] : "";
             size_t add = strlen(tok);
@@ -1123,6 +1137,7 @@ static char *rnnt_decode(AsrEngine *a, const float *enc, int H, int Te,
         while (*p == ' ') p++;
         if (p != out) memmove(out, p, strlen(p) + 1);
     }
+    a->last_log_prob = ntok ? (float)(sum_lp / (double)ntok) : -100.0f;
     free(h); free(c); free(dec_out); free(enc_frame);
     if (ntok_out) *ntok_out = ntok;
     return out;
@@ -1140,6 +1155,7 @@ static char *stream_transcribe_pcm(AsrEngine *a, const float *pcm, long n,
 static char *transcribe_pcm(AsrEngine *a, const float *pcm, long n,
                             char *err, size_t cap) {
     if (!asr_ready(a)) { snprintf(err, cap, "asr: engine not ready"); return NULL; }
+    a->last_log_prob = 0.0f;
     int timing = getenv("ASR_TIMING") != NULL;
     if (a->streaming) {
         double t0 = kllm_now_ms();
@@ -1238,6 +1254,10 @@ static char *transcribe_pcm(AsrEngine *a, const float *pcm, long n,
                     T, rnnt_te, rnnt_l, rnnt_ntok);
     }
     return txt;
+}
+
+float asr_last_log_prob(const AsrEngine *a) {
+    return a ? a->last_log_prob : 0.0f;
 }
 
 char *asr_transcribe_wav(AsrEngine *a, const char *wav, char *err, size_t cap) {

@@ -448,6 +448,7 @@ static void *speak_worker(void *arg) {
         kl_mutex_unlock(speak_mtx());
 
         SpeakStat stat = {0};
+        chat_voice_note_said(j->text);
         int rc = synthesize_and_play(&tts, cur, sizeof cur, j->model, j->lang,
                                      j->text, j->max_chars, &ao, &ao_rate,
                                      follow, streamed, &stat);

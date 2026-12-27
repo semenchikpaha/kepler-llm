@@ -55,6 +55,10 @@ const char *vad_default_model(void);
 
 void vad_options_default(VadOptions *o);
 
+// Probability grid step in samples: 640 (40 ms) for GigaAM VAD, 512 (32 ms)
+// for Silero VAD; 0 when the engine is not ready.
+int vad_engine_step_samples(const VadEngine *v);
+
 // Run VAD on 16 kHz mono samples in [-1, 1]. Returns 0 and fills *out
 // (caller releases with vad_result_free), or -1 with err filled. `opts` may
 // be NULL for defaults.
