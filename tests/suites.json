@@ -169,6 +169,9 @@
       "bin": "tests/test_speaker"
     },
     {
+      "bin": "tests/test_voice_profile"
+    },
+    {
       "bin": "tests/test_front"
     },
     {

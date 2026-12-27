@@ -149,6 +149,7 @@ int main(void) {
     kl_env_set("KEPLER_SPEAKER_ONNX", NULL);
     kl_env_set("KEPLER_SPEAKER_MANIFEST", NULL);
     kl_env_set("KEPLER_VOICE_MIRROR", NULL);
+    kl_env_set("KEPLER_VOICE_PROFILE", NULL);
 
     // ---- empty HOME: honest not-installed status, check fails, dry-run ----
     kl_env_set("HOME", empty_home);
@@ -327,9 +328,29 @@ int main(void) {
     out = run("%s voice --nope", bin);
     ok(out && out_rc(out) == 1, "empty: unknown voice option is rejected");
     free(out);
+    out = run("%s voice speakers", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "no enrolled voices"),
+       "empty: speakers reports an empty enrolment book");
+    free(out);
+    out = run("%s voice speakers --json", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"speakers\":[]"),
+       "empty: speakers --json is an empty array");
+    free(out);
+    out = run("%s voice enroll Nobody /no/such/file.wav", bin);
+    ok(out && out_rc(out) == 1 &&
+       strstr(out_body(out), "cannot open"),
+       "empty: enroll reports a missing WAV");
+    free(out);
+    out = run("%s voice forget Nobody", bin);
+    ok(out && out_rc(out) == 1 &&
+       strstr(out_body(out), "no such voice"),
+       "empty: forget reports an unknown voice");
+    free(out);
     out = run("%s voice help", bin);
     ok(out && out_rc(out) == 0 &&
-       strstr(out_body(out), "kepler voice [status|list|check|pull]"),
+       strstr(out_body(out), "kepler voice [status|list|check|pull|speakers|enroll|forget]"),
        "help text lists the subcommands");
     free(out);
 

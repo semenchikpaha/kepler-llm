@@ -1,0 +1,142 @@
+// test_voice_profile — private voice enrolment book: add/save/reload,
+// identification with margin, forget and 0600 permissions.
+#include "voice_profile.h"
+#include "kl_platform.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+static int fails;
+static void check(int cond, const char *what) {
+    printf("%-60s %s\n", what, cond ? "OK" : "FAIL");
+    if (!cond) fails++;
+}
+
+static int near(float a, float b) { return fabsf(a - b) < 1e-5f; }
+
+int main(void) {
+    char home[] = "/tmp/kllm-vp-XXXXXX";
+    if (!mkdtemp(home)) { printf("mkdtemp failed\n"); return 1; }
+    kl_env_set("HOME", home);
+    kl_env_set("KEPLER_VOICE_PROFILE", NULL);
+    char path[512];
+    snprintf(path, sizeof path, "%s/.local/share/kepler/voices/reference.json", home);
+    check(strstr(voice_profile_path(), "voices/reference.json") != NULL,
+          "default path lives under the app data dir");
+
+    int valid = voice_profile_valid_name("Анна") && voice_profile_valid_name("Bob 2") &&
+                !voice_profile_valid_name("") && !voice_profile_valid_name("a:b") &&
+                !voice_profile_valid_name("a[b]") && !voice_profile_valid_name("a\nb") &&
+                !voice_profile_valid_name("0123456789012345678901234567890123456789012345678901234567890123");
+    check(valid, "name validation accepts people and rejects separators");
+
+    char err[256] = {0};
+    VoiceBook *b = voice_book_load(err, sizeof err);
+    check(b && voice_book_count(b) == 0, "missing file yields an empty book");
+    voice_book_free(b);
+
+    char *saved_home = strdup(home);
+    b = voice_book_load(err, sizeof err);
+    float a1[4] = { 1, 0, 0, 0 };
+    float a2[4] = { 0.98f, 0.2f, 0, 0 };
+    float b1[4] = { 0, 1, 0, 0 };
+    check(b && voice_book_add(b, "Анна", a1, 4, err, sizeof err) == 0 &&
+          voice_book_add(b, "Анна", a2, 4, err, sizeof err) == 0 &&
+          voice_book_add(b, "Boris", b1, 4, err, sizeof err) == 0,
+          "add stores multiple prints and a second person");
+    check(voice_book_count(b) == 3 && voice_book_unique_count(b) == 2 &&
+          voice_book_unique_prints(b, 0) == 2 &&
+          !strcmp(voice_book_unique_name(b, 1), "Boris"),
+          "book groups prints per person deterministically");
+    float zero[4] = { 0, 0, 0, 0 };
+    float bad[4] = { NAN, 0, 0, 0 };
+    check(voice_book_add(b, "Zero", zero, 4, err, sizeof err) != 0 &&
+          voice_book_add(b, "Bad", bad, 4, err, sizeof err) != 0 &&
+          voice_book_add(b, "x:y", a1, 4, err, sizeof err) != 0,
+          "zero/non-finite vectors and invalid names are rejected");
+
+    check(voice_book_save(b, err, sizeof err) == 0, "save writes the reference file");
+    struct stat st;
+    check(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600,
+          "reference file is private (0600)");
+    char *before = NULL;
+    {
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END); long n = ftell(f); rewind(f);
+            before = malloc((size_t)n + 1);
+            size_t got = fread(before, 1, (size_t)n, f);
+            before[got] = 0;
+            fclose(f);
+        }
+    }
+    check(before && strstr(before, "\"Анна\"") && strstr(before, "\"embedding\""),
+          "saved JSON carries names and embeddings");
+    free(before);
+    voice_book_free(b);
+
+    b = voice_book_load(err, sizeof err);
+    check(b && voice_book_count(b) == 3 && voice_book_unique_count(b) == 2,
+          "reload restores every print");
+    int dim = 0;
+    const float *v = b ? voice_book_vec(b, 1, &dim) : NULL;
+    float len = 0;
+    if (v) for (int i = 0; i < dim; i++) len += v[i] * v[i];
+    check(v && dim == 4 && near(sqrtf(len), 1.0f),
+          "stored vectors stay unit length");
+
+    float qa[4] = { 1, 0.1f, 0, 0 };
+    check(b && voice_book_identify(b, qa, 4, 0.6f, 0.05f) == 0,
+          "identify matches the enrolled person");
+    float mid[4] = { 0.671f, 0.741f, 0, 0 };
+    check(b && voice_book_identify(b, mid, 4, 0.6f, 0.05f) == -1,
+          "ambiguous voice is rejected by the runner-up margin");
+    float stranger[4] = { 0, 0, 1, 0 };
+    check(b && voice_book_identify(b, stranger, 4, 0.6f, 0.05f) == -1,
+          "unknown voice is rejected by the threshold");
+    check(b && voice_book_identify(b, zero, 4, -1.0f, 0.0f) == -1,
+          "zero query never matches");
+
+    check(b && voice_book_forget(b, "Анна") == 1 && voice_book_forget(b, "Анна") == 0 &&
+          voice_book_count(b) == 1 && voice_book_unique_count(b) == 1,
+          "forget removes all prints of one person");
+    check(b && voice_book_identify(b, qa, 4, 0.6f, 0.05f) == -1,
+          "forgotten voice no longer matches");
+    check(voice_book_save(b, err, sizeof err) == 0, "save after forget succeeds");
+    voice_book_free(b);
+
+    // Corrupt file: an entry with no valid embedding is reported, not guessed.
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        const char *junk = "{\"voices\":[{\"name\":\"ghost\",\"embedding\":[]}]}";
+        fwrite(junk, 1, strlen(junk), f);
+        fclose(f);
+    }
+    err[0] = 0;
+    b = voice_book_load(err, sizeof err);
+    check(!b && strstr(err, "invalid entry"),
+          "malformed reference file fails loudly");
+    voice_book_free(b);
+
+    // KEPLER_VOICE_PROFILE overrides the default path.
+    char custom[600];
+    snprintf(custom, sizeof custom, "%s/custom/ref.json", saved_home);
+    kl_env_set("KEPLER_VOICE_PROFILE", custom);
+    check(!strcmp(voice_profile_path(), custom), "env overrides the profile path");
+    b = voice_book_load(err, sizeof err);
+    check(b && voice_book_count(b) == 0 &&
+          voice_book_add(b, "Bob", a1, 4, err, sizeof err) == 0 &&
+          voice_book_save(b, err, sizeof err) == 0 &&
+          strstr(voice_profile_path(), "custom/ref.json"),
+          "env path is created on save");
+    voice_book_free(b);
+    kl_env_set("KEPLER_VOICE_PROFILE", NULL);
+    free(saved_home);
+
+    printf(fails ? "test_voice_profile: %d failure(s)\n"
+                 : "test_voice_profile: all checks passed\n", fails);
+    return fails ? 1 : 0;
+}

@@ -16,6 +16,7 @@
 #include "model_dir.h"
 #include "tts.h"
 #include "vad.h"
+#include "voice_profile.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -2153,13 +2154,196 @@ static int pull_cmd(int argc, char **argv, int json) {
     return rc;
 }
 
+// ---- voice profiles --------------------------------------------------------
+
+// Read a 16 kHz mono PCM16 WAV into a newly allocated sample array.
+static short *load_wav16(const char *path, int *n_out, char *err, size_t cap) {
+    *n_out = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        snprintf(err, cap, "cannot open %s: %s", path, strerror(errno));
+        return NULL;
+    }
+    unsigned char hdr[12];
+    if (fread(hdr, 1, 12, f) != 12 || memcmp(hdr, "RIFF", 4) ||
+        memcmp(hdr + 8, "WAVE", 4)) {
+        fclose(f);
+        snprintf(err, cap, "%s: not a RIFF/WAVE file", path);
+        return NULL;
+    }
+    int rate = 0, ch = 0, bits = 0;
+    short *pcm = NULL;
+    size_t n = 0, capn = 0;
+    for (;;) {
+        unsigned char chdr[8];
+        if (fread(chdr, 1, 8, f) != 8) break;
+        uint32_t sz = (uint32_t)chdr[4] | ((uint32_t)chdr[5] << 8) |
+                      ((uint32_t)chdr[6] << 16) | ((uint32_t)chdr[7] << 24);
+        if (!memcmp(chdr, "fmt ", 4)) {
+            unsigned char fmt[16];
+            if (sz < 16 || fread(fmt, 1, 16, f) != 16) break;
+            ch = fmt[2] | (fmt[3] << 8);
+            rate = (int)((uint32_t)fmt[4] | ((uint32_t)fmt[5] << 8) |
+                         ((uint32_t)fmt[6] << 16) | ((uint32_t)fmt[7] << 24));
+            bits = fmt[14] | (fmt[15] << 8);
+            if (sz > 16 && fseek(f, (long)(sz - 16), SEEK_CUR) != 0) break;
+        } else if (!memcmp(chdr, "data", 4)) {
+            if (rate != 16000 || ch != 1 || bits != 16) {
+                snprintf(err, cap,
+                         "%s: need 16 kHz mono PCM16 WAV (got %d Hz, %d ch, %d bit)",
+                         path, rate, ch, bits);
+                free(pcm);
+                fclose(f);
+                return NULL;
+            }
+            size_t samples = sz / 2;
+            pcm = malloc((samples ? samples : 1) * sizeof *pcm);
+            if (!pcm) {
+                snprintf(err, cap, "out of memory");
+                fclose(f);
+                return NULL;
+            }
+            n = fread(pcm, sizeof *pcm, samples, f);
+            capn = samples;
+            break;
+        } else {
+            if (fseek(f, (long)sz, SEEK_CUR) != 0) break;
+        }
+    }
+    fclose(f);
+    (void)capn;
+    if (!pcm) {
+        snprintf(err, cap, "%s: no data chunk", path);
+        return NULL;
+    }
+    *n_out = (int)n;
+    return pcm;
+}
+
+static int speakers_cmd(int argc, char **argv, int json) {
+    (void)argc; (void)argv;
+    char err[512] = {0};
+    VoiceBook *b = voice_book_load(err, sizeof err);
+    if (!b) {
+        fprintf(stderr, "kepler voice: %s\n", err);
+        return 1;
+    }
+    int nu = voice_book_unique_count(b);
+    if (json) {
+        fputs("{\"speakers\":[", stdout);
+        for (int u = 0; u < nu; u++) {
+            if (u) fputc(',', stdout);
+            fputs("{\"name\":", stdout);
+            json_print_str(stdout, voice_book_unique_name(b, u));
+            fprintf(stdout, ",\"prints\":%d}", voice_book_unique_prints(b, u));
+        }
+        fputs("]}\n", stdout);
+    } else if (!nu) {
+        printf("no enrolled voices (kepler voice enroll NAME FILE.wav)\n");
+    } else {
+        for (int u = 0; u < nu; u++)
+            printf("  %-24s %d print%s\n", voice_book_unique_name(b, u),
+                   voice_book_unique_prints(b, u),
+                   voice_book_unique_prints(b, u) == 1 ? "" : "s");
+    }
+    voice_book_free(b);
+    return 0;
+}
+
+static int enroll_cmd(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: kepler voice enroll NAME FILE.wav\n");
+        return 1;
+    }
+    const char *name = argv[0];
+    char err[512] = {0};
+    if (!voice_profile_valid_name(name)) {
+        fprintf(stderr, "kepler voice: name must be 1..60 printable chars without : \" \\ [ ]\n");
+        return 1;
+    }
+    int n = 0;
+    short *pcm = load_wav16(argv[1], &n, err, sizeof err);
+    if (!pcm) {
+        fprintf(stderr, "kepler voice enroll: %s\n", err);
+        return 1;
+    }
+    double secs = n / 16000.0;
+    if (secs < 1.0) {
+        fprintf(stderr, "kepler voice enroll: only %.2f s of audio, need at least 1 s\n", secs);
+        free(pcm);
+        return 1;
+    }
+    SpeakerEngine *sp = speaker_open(NULL, err, sizeof err);
+    if (!sp) {
+        fprintf(stderr, "kepler voice enroll: %s\n", err);
+        free(pcm);
+        return 1;
+    }
+    int dim = speaker_dim(sp);
+    float *emb = calloc((size_t)dim, sizeof *emb);
+    int rc = emb ? speaker_embed(sp, pcm, n, emb, err, sizeof err) : -1;
+    speaker_close(sp);
+    free(pcm);
+    if (rc) {
+        fprintf(stderr, "kepler voice enroll: %s\n", err[0] ? err : "embedding failed");
+        free(emb);
+        return 1;
+    }
+    VoiceBook *b = voice_book_load(err, sizeof err);
+    if (!b || voice_book_add(b, name, emb, dim, err, sizeof err) ||
+        voice_book_save(b, err, sizeof err)) {
+        fprintf(stderr, "kepler voice enroll: %s\n", err);
+        voice_book_free(b);
+        free(emb);
+        return 1;
+    }
+    free(emb);
+    int prints = 0;
+    for (int i = 0; i < voice_book_unique_count(b); i++)
+        if (!strcmp(voice_book_unique_name(b, i), name))
+            prints = voice_book_unique_prints(b, i);
+    printf("enrolled '%s': %.1f s audio, %d print%s, %zu-d fingerprint\n",
+           name, secs, prints, prints == 1 ? "" : "s", (size_t)dim);
+    voice_book_free(b);
+    return 0;
+}
+
+static int forget_cmd(int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "usage: kepler voice forget NAME\n");
+        return 1;
+    }
+    char err[512] = {0};
+    VoiceBook *b = voice_book_load(err, sizeof err);
+    if (!b) {
+        fprintf(stderr, "kepler voice forget: %s\n", err);
+        return 1;
+    }
+    if (!voice_book_forget(b, argv[0])) {
+        fprintf(stderr, "kepler voice forget: no such voice '%s'\n", argv[0]);
+        voice_book_free(b);
+        return 1;
+    }
+    if (voice_book_save(b, err, sizeof err)) {
+        fprintf(stderr, "kepler voice forget: %s\n", err);
+        voice_book_free(b);
+        return 1;
+    }
+    printf("forgot '%s'\n", argv[0]);
+    voice_book_free(b);
+    return 0;
+}
+
 static void voice_help(FILE *f) {
     fprintf(f,
-"usage: kepler voice [status|list|check|pull]\n"
+"usage: kepler voice [status|list|check|pull|speakers|enroll|forget]\n"
 "\n"
 "  status                 discovered ASR/TTS/VAD models and readiness (default)\n"
 "  list                   installable packages and installed model dirs\n"
 "  check [asr|tts|vad|speaker]  verify one engine (or all) is ready\n"
+"  speakers               list enrolled voice profiles (biometric, private)\n"
+"  enroll NAME FILE.wav   remember a 16 kHz mono WAV voice fingerprint (0600)\n"
+"  forget NAME            delete an enrolled voice\n"
 "  pull [--dry-run] [--force] [--mirror URL] <pkg|all>...\n"
 "                         fetch pinned packages into ~/.local/share/kepler\n"
 "                         packages: gigaam-v4-ctc, gigaam-v4-rnnt,\n"
@@ -2186,6 +2370,12 @@ int voice_cmd(int argc, char **argv, int json) {
             return check_cmd(argc, argv, json);
         if (!strcmp(sub, "pull") || !strcmp(sub, "install"))
             return pull_cmd(argc, argv, json);
+        if (!strcmp(sub, "speakers") || !strcmp(sub, "voices"))
+            return speakers_cmd(argc, argv, json);
+        if (!strcmp(sub, "enroll") || !strcmp(sub, "add-voice"))
+            return enroll_cmd(argc - 1, argv + 1);
+        if (!strcmp(sub, "forget"))
+            return forget_cmd(argc - 1, argv + 1);
         if (sub[0] == '-') {
             fprintf(stderr, "kepler voice: unknown option '%s'\n\n", sub);
             voice_help(stderr);
