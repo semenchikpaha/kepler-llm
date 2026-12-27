@@ -39,15 +39,29 @@ int main(void) {
     check(video_capture_open("synthetic", 70000, 4, 1) == NULL &&
           strstr(video_error(), "too large"),
           "oversized frame is rejected");
+    // Scheme validation must not depend on whether ffmpeg happens to be
+    // installed: reject unknown sources first, then report a missing ffmpeg
+    // for a known source.
+    char *saved_path = getenv("PATH") ? strdup(getenv("PATH")) : NULL;
+    kl_env_set("PATH", "/nonexistent-kepler-path");
     check(video_capture_open("bogus:cam", 64, 48, 1) == NULL &&
           strstr(video_error(), "unknown video source"),
           "unknown source scheme is rejected");
+    check(video_capture_open("v4l2", 64, 48, 1) == NULL &&
+          strstr(video_error(), "ffmpeg not found"),
+          "known ffmpeg source reports a missing ffmpeg");
 
     kl_env_set("KEPLER_VIDEO_SRC", "nope");
     check(video_capture_open(NULL, 64, 48, 1) == NULL &&
           strstr(video_error(), "unknown video source"),
           "KEPLER_VIDEO_SRC is consulted when source is NULL");
     kl_env_set("KEPLER_VIDEO_SRC", NULL);
+    if (saved_path) {
+        kl_env_set("PATH", saved_path);
+        free(saved_path);
+    } else {
+        kl_env_set("PATH", NULL);
+    }
 
     // ---- synthetic frames and metadata ----
     const int w = 64, h = 48;

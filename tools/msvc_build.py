@@ -99,7 +99,8 @@ def build_specs(words):
 
     specs = {
         "kepler": dedupe(["tools/kepler.c", "tools/kepler_runs.c",
-                          "tools/kepler_pull.c", "tools/kepler_voice.c"] +
+                          "tools/kepler_pull.c", "tools/kepler_voice.c",
+                          "tools/kepler_vision.c", "tools/kepler_face.c"] +
                          kepler_extra + core),
         "chat": dedupe(words("MINGW_CHAT_SRCS") + model + core + chat_extra),
         "serve": dedupe(words("MINGW_SERVE_SRCS") + model + core +

@@ -839,11 +839,13 @@ $(MINGW_DIR)/tools/%.o: tools/%.c
 	$(MINGW_CC) $(MINGW_CFLAGS) -c -o $@ $<
 
 $(MINGW_DIR)/kepler.exe: tools/kepler.c tools/kepler_runs.c tools/kepler_pull.c \
-                         tools/kepler_voice.c tools/kepler_vision.c $(MINGW_DIR)/tools/win_main.o \
+                         tools/kepler_voice.c tools/kepler_vision.c \
+                         tools/kepler_face.c $(MINGW_DIR)/tools/win_main.o \
                          $(MINGW_KEPLER_OBJS) $(MINGW_CORE_OBJS)
 	@mkdir -p $(dir $@)
 	$(MINGW_CC) $(MINGW_CFLAGS) -o $@ tools/kepler.c tools/kepler_runs.c \
-	    tools/kepler_pull.c tools/kepler_voice.c tools/kepler_vision.c $(MINGW_DIR)/tools/win_main.o \
+	    tools/kepler_pull.c tools/kepler_voice.c tools/kepler_vision.c \
+	    tools/kepler_face.c $(MINGW_DIR)/tools/win_main.o \
 	    $(MINGW_KEPLER_OBJS) $(MINGW_CORE_OBJS) $(MINGW_LDLIBS)
 
 $(MINGW_DIR)/chat.exe: $(MINGW_CHAT_SRCS) $(MINGW_DIR)/tools/win_main.o \

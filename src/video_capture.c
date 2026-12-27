@@ -171,10 +171,6 @@ static void *ffmpeg_main(void *arg) {
 }
 
 static int start_ffmpeg(VideoCapture *cap, const char *src) {
-    if (kl_path_find_exe("ffmpeg", NULL, 0) != 0) {
-        set_err("ffmpeg not found in PATH (needed for source '%s')", src);
-        return -1;
-    }
     char vf[96];
     snprintf(vf, sizeof vf, "scale=%d:%d,fps=%d", cap->width, cap->height,
              cap->fps);
@@ -205,6 +201,10 @@ static int start_ffmpeg(VideoCapture *cap, const char *src) {
     } else {
         set_err("unknown video source '%s' (use synthetic, v4l2[:DEV], "
                 "dshow:NAME or ffmpeg:INPUT)", src);
+        return -1;
+    }
+    if (kl_path_find_exe("ffmpeg", NULL, 0) != 0) {
+        set_err("ffmpeg not found in PATH (needed for source '%s')", src);
         return -1;
     }
     const char *av[24];
