@@ -176,12 +176,17 @@ void rt_slot_register(RtModel *r, double t0) {
     snprintf(s.modality, sizeof s.modality, "llm");
     snprintf(s.file, sizeof s.file, "%s", r->path ? r->path : "");
     snprintf(s.caps, sizeof s.caps, "chat,embed");
-    if (!r->g) snprintf(s.backend, sizeof s.backend, "cpu");
+    if (r->arch == RT_ARCH_GEMMA4 && r->gg) {
+        if (gm4_gpu_partial(r->gg)) snprintf(s.backend, sizeof s.backend, "hybrid");
+        else snprintf(s.backend, sizeof s.backend, "gpu");
+    } else if (!r->g) snprintf(s.backend, sizeof s.backend, "cpu");
     else if (r->il0 > 0 || r->gpu_partial) snprintf(s.backend, sizeof s.backend, "hybrid");
     else snprintf(s.backend, sizeof s.backend, "gpu");
     s.weights_mb = slot_file_mb(r->path);
     s.ram_mb = s.weights_mb;
-    s.vram_mb = (long long)((rt_gpu_weight_bytes(r) + ((1ull << 20) - 1)) >> 20);
+    s.vram_mb = r->arch == RT_ARCH_GEMMA4 && r->gg
+              ? (long long)((gm4_gpu_bytes(r->gg) + ((1ull << 20) - 1)) >> 20)
+              : (long long)((rt_gpu_weight_bytes(r) + ((1ull << 20) - 1)) >> 20);
     s.load_ms = (long long)(kllm_dt_ms(t0) + 0.5);
     r->slot_ram_mb = s.ram_mb;
     r->slot_vram_mb = s.vram_mb;

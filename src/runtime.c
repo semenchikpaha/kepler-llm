@@ -130,6 +130,9 @@ RtModel *rt_model_load(const char *path, int n_ctx) {
             tok_free(r->tok); free(r); return NULL;
         }
         rt_clamp_ctx(r, r->gm4.hp.ctx_train);
+        const char *cpu = getenv("KLLM_CPU");
+        if (!(cpu && *cpu && strcmp(cpu, "0")))
+            r->gg = gm4_gpu_new(&r->gm4);
         return rt_load_done(r, path, 0, t_load0);
     }
 
@@ -332,8 +335,11 @@ void rt_model_free(RtModel *r) {
     } else {
         qw_gpu_free(r->g);
     }
-    if (r->arch == RT_ARCH_GEMMA4) gemma4_free(&r->gm4);
-    else qw_free(&r->m);
+    if (r->arch == RT_ARCH_GEMMA4) {
+        gm4_gpu_free(r->gg);
+        r->gg = NULL;
+        gemma4_free(&r->gm4);
+    } else qw_free(&r->m);
     tok_free(r->tok);
     free(r->path);
     free(r);
@@ -615,7 +621,7 @@ int rt_is_gemma4(const Runtime *rt) { return rt_is_g4(rt); }
 int rt_model_n_layer(RtModel *m) { return m ? rt_m_layer(m) : 0; }
 int rt_model_n_ctx(RtModel *m)   { return m ? m->n_ctx : 0; }
 int rt_model_n_vocab(RtModel *m) { return m ? rt_m_vocab(m) : 0; }
-int rt_model_gpu_active(RtModel *m) { return m && m->g; }
+int rt_model_gpu_active(RtModel *m) { return m && (m->g || m->gg); }
 int rt_model_stream_from(const RtModel *m) {
     return m && m->streamed ? m->stream_from : -1;
 }
@@ -675,7 +681,9 @@ size_t rt_kv_bytes_per_token(Runtime *rt) {
                      kv_scale_bytes(kk, hd) + kv_scale_bytes(vv, hd);
     return per_row * (size_t)h->n_head_kv * (size_t)full;
 }
-int rt_gpu_active(Runtime *rt){ return rt && rt->gs; }
+int rt_gpu_active(Runtime *rt){
+    return rt && (rt->gs || (rt->mdl && rt->mdl->gg));
+}
 int rt_kv_formats(const Runtime *rt, int *kk, int *vv) {
     if (!rt || !rt->mdl || rt->mdl->arch == RT_ARCH_GEMMA4) return 0;
     const QwGpu *w = rt->mdl->sg[0] ? rt->mdl->sg[0] : rt->mdl->g;
@@ -934,13 +942,19 @@ const char *kl_backend_name(const KlBackend *b) {
 }
 
 const char *rt_backend_name(const Runtime *rt) {
+    if (rt && rt->mdl && rt->mdl->arch == RT_ARCH_GEMMA4) {
+        if (!rt->mdl->gg) return kl_backend_name(&g_be_cpu);
+        return kl_backend_name(gm4_gpu_partial(rt->mdl->gg)
+                               ? &g_be_hybrid : &g_be_cuda);
+    }
     return rt ? kl_backend_name(rt->be) : "none";
 }
 
 // Feed one image embedding at `pos`: same graph as rt_feed, but the token row
 // is supplied and the rope positions are (t, h, w) instead of the text index.
 // Every Qwen backend (CPU, GPU, hybrid, split) routes this through the
-// session's feed_embd hook; Gemma 4 embeddings remain CPU-only.
+// session's feed_embd hook; Gemma 4 routes embeddings through its own forward
+// (with the GPU GEMV path when the model has resident weights).
 static int rt_feed_embd_impl(Runtime *rt, int token, const float *embd,
                              const int mpos[3], int with_head) {
     if (!rt || !embd) return -1;
@@ -948,12 +962,13 @@ static int rt_feed_embd_impl(Runtime *rt, int token, const float *embd,
     if (token < 0 || token >= rt_m_vocab(rt->mdl)) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
     if (rt_is_g4(rt)) {
-        if (rt->gs || rt->be->feed_embd != cpu_feed_embd) {
-            rt_set_error("Gemma 4 multimodal input needs the CPU backend");
-            return -1;
-        }
-        if (gemma4_forward_embd(&rt->mdl->gm4, rt->st4, embd, rt->pos,
-                                with_head ? rt->logits : NULL)) {
+        int rc = rt->mdl->gg
+               ? gemma4_forward_embd_gpu(&rt->mdl->gm4, rt->mdl->gg, rt->st4,
+                                         embd, rt->pos,
+                                         with_head ? rt->logits : NULL)
+               : gemma4_forward_embd(&rt->mdl->gm4, rt->st4, embd, rt->pos,
+                                     with_head ? rt->logits : NULL);
+        if (rc) {
             rt_set_error("Gemma 4 embedding forward failed at position %d", rt->pos);
             return -1;
         }
@@ -1017,7 +1032,11 @@ int rt_feed(Runtime *rt, int token) {
     }
     if (rt->pos >= rt->n_ctx) return -1;
     if (rt_is_g4(rt)) {
-        if (gemma4_forward(&rt->mdl->gm4, rt->st4, token, rt->pos, rt->logits)) {
+        int rc = rt->mdl->gg
+               ? gemma4_forward_gpu(&rt->mdl->gm4, rt->mdl->gg, rt->st4,
+                                    token, rt->pos, rt->logits)
+               : gemma4_forward(&rt->mdl->gm4, rt->st4, token, rt->pos, rt->logits);
+        if (rc) {
             rt_set_error("Gemma 4 forward failed at position %d", rt->pos);
             return -1;
         }
@@ -1035,7 +1054,11 @@ int rt_feed_prefill(Runtime *rt, int token) {
     if (rt_spec_settle(rt)) return -1;
     if (rt->pos >= rt->n_ctx) return -1;
     if (rt_is_g4(rt)) {
-        if (gemma4_forward(&rt->mdl->gm4, rt->st4, token, rt->pos, NULL)) {
+        int rc = rt->mdl->gg
+               ? gemma4_forward_gpu(&rt->mdl->gm4, rt->mdl->gg, rt->st4,
+                                    token, rt->pos, NULL)
+               : gemma4_forward(&rt->mdl->gm4, rt->st4, token, rt->pos, NULL);
+        if (rc) {
             rt_set_error("Gemma 4 forward failed at position %d", rt->pos);
             return -1;
         }

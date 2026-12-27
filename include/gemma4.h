@@ -94,4 +94,14 @@ int gemma4_forward(const Gm4Model *m, Gm4State *s, int token, int pos, float *lo
 int gemma4_forward_embd(const Gm4Model *m, Gm4State *s, const float *embd,
                         int pos, float *logits);
 
+// GPU-assisted variants: identical math, but every quantised GEMV of a layer
+// (and the tied LM head) resident in `gpu` runs on the card. `gpu` may be NULL
+// for the pure CPU path. See gpu_gemma4.h.
+struct Gm4Gpu;
+int gemma4_forward_gpu(const Gm4Model *m, struct Gm4Gpu *gpu,
+                       Gm4State *s, int token, int pos, float *logits);
+int gemma4_forward_embd_gpu(const Gm4Model *m, struct Gm4Gpu *gpu,
+                            Gm4State *s, const float *embd,
+                            int pos, float *logits);
+
 #endif

@@ -8,6 +8,7 @@
 #include "gemma4.h"
 #include "forward.h"
 #include "gpu_model.h"
+#include "gpu_gemma4.h"
 #include "gpu_split.h"
 #include "ngram.h"
 #include "tokenizer.h"
@@ -27,6 +28,7 @@ struct RtModel {
     Gm4Model   gm4;    // only for RT_ARCH_GEMMA4; `m` is empty then
     int        arch;
     QwGpu     *g;       // stage 0 weights (single-device handle)
+    Gm4Gpu    *gg;      // Gemma 4 weights: resident quantised layer matrices
     QwGpu     *sg[GPU_MAX_SLOTS];  // layer-split stages; sg[0] == g
     int        n_stages;           // 1 = single device / hybrid / CPU
     int        stage_il0[GPU_MAX_SLOTS], stage_il1[GPU_MAX_SLOTS];

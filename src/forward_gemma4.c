@@ -5,8 +5,11 @@
 // or full causal attention, GELU-tanh FFN and the per-layer embedding (PLE)
 // branch. K/V of trailing shared layers is not written; those layers read the
 // cache of their source layer. This path is the correctness reference and
-// backs Runtime's CPU Gemma 4 path; GPU Gemma 4 is not implemented yet.
+// backs Runtime's CPU Gemma 4 path; gemma4_forward_gpu() keeps the same host
+// orchestration and dispatches the quantised GEMVs of resident layers to the
+// card via gpu_gemma4.c.
 #include "gemma4.h"
+#include "gpu_gemma4.h"
 #include "kl_math.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -130,7 +133,14 @@ static void project_ple(const Gm4Model *m, Gm4State *s, const float *inp) {
 
 // Shared layer loop, starting from the embedding already in s->x and the
 // per-layer projection already folded into s->ple_proj.
-static int gemma4_run_layers(const Gm4Model *m, Gm4State *s, int pos, float *logits) {
+static void gm4_mv(Gm4Gpu *gpu, int il, Gm4GpuWeight which,
+                   const QTensor *t, const float *x, float *y) {
+    if (gpu) gm4_gpu_matvec(gpu, il, which, t, x, y);
+    else qf_gemv_cpu(t, x, y);
+}
+
+static int gemma4_run_layers(const Gm4Model *m, Gm4State *s, int pos,
+                             float *logits, Gm4Gpu *gpu) {
     if (!m || !s || pos < 0 || pos >= s->max_t) return -1;
     const Gm4Hparams *h = &m->hp;
 
@@ -142,10 +152,10 @@ static int gemma4_run_layers(const Gm4Model *m, Gm4State *s, int pos, float *log
 
         kl_rmsnorm_row(s->x, L->attn_norm, h->n_embd, h->eps, s->xn);
 
-        qf_gemv_cpu(&L->wq, s->xn, s->q);
+        gm4_mv(gpu, il, GM4_GPU_WQ, &L->wq, s->xn, s->q);
         if (L->has_kv) {
-            qf_gemv_cpu(&L->wk, s->xn, s->k);
-            qf_gemv_cpu(&L->wv, s->xn, s->v);
+            gm4_mv(gpu, il, GM4_GPU_WK, &L->wk, s->xn, s->k);
+            gm4_mv(gpu, il, GM4_GPU_WV, &L->wv, s->xn, s->v);
         }
 
         // Per-head normalisation and RoPE for Q; same for K/V of owner layers.
@@ -210,16 +220,16 @@ static int gemma4_run_layers(const Gm4Model *m, Gm4State *s, int pos, float *log
             }
         }
 
-        qf_gemv_cpu(&L->wo, s->attn, s->ao);
+        gm4_mv(gpu, il, GM4_GPU_WO, &L->wo, s->attn, s->ao);
         kl_rmsnorm_row(s->ao, L->attn_post_norm, h->n_embd, h->eps, s->ao);
         for (int i = 0; i < h->n_embd; i++) s->x[i] += s->ao[i];
 
         // Gated GELU-tanh FFN.
         kl_rmsnorm_row(s->x, L->ffn_norm, h->n_embd, h->eps, s->xn);
-        qf_gemv_cpu(&L->ffn_gate, s->xn, s->ff);
-        qf_gemv_cpu(&L->ffn_up, s->xn, s->ff2);
+        gm4_mv(gpu, il, GM4_GPU_FFN_GATE, &L->ffn_gate, s->xn, s->ff);
+        gm4_mv(gpu, il, GM4_GPU_FFN_UP, &L->ffn_up, s->xn, s->ff2);
         for (int i = 0; i < L->n_ff; i++) s->ff[i] = kl_gelu_tanh(s->ff[i]) * s->ff2[i];
-        qf_gemv_cpu(&L->ffn_down, s->ff, s->sd);
+        gm4_mv(gpu, il, GM4_GPU_FFN_DOWN, &L->ffn_down, s->ff, s->sd);
         kl_rmsnorm_row(s->sd, L->ffn_post_norm, h->n_embd, h->eps, s->sd);
         for (int i = 0; i < h->n_embd; i++) s->x[i] += s->sd[i];
 
@@ -240,7 +250,8 @@ static int gemma4_run_layers(const Gm4Model *m, Gm4State *s, int pos, float *log
 
     if (!logits) return 0;
     kl_rmsnorm_row(s->x, m->output_norm, h->n_embd, h->eps, s->xn);
-    qf_gemv_cpu(&m->tok_embd, s->xn, s->logits);
+    if (gpu) gm4_gpu_head_matvec(gpu, &m->tok_embd, s->xn, s->logits);
+    else qf_gemv_cpu(&m->tok_embd, s->xn, s->logits);
     float cap = h->final_logit_softcapping;
     if (cap > 1.0f) {
         for (int i = 0; i < h->n_vocab; i++)
@@ -251,7 +262,8 @@ static int gemma4_run_layers(const Gm4Model *m, Gm4State *s, int pos, float *log
     return 0;
 }
 
-int gemma4_forward(const Gm4Model *m, Gm4State *s, int token, int pos, float *logits) {
+static int gemma4_forward_impl(const Gm4Model *m, Gm4Gpu *gpu,
+                               Gm4State *s, int token, int pos, float *logits) {
     if (!m || !s || token < 0 || token >= m->hp.n_vocab) return -1;
     if (pos < 0 || pos >= s->max_t) return -1;
     const Gm4Hparams *h = &m->hp;
@@ -264,15 +276,25 @@ int gemma4_forward(const Gm4Model *m, Gm4State *s, int token, int pos, float *lo
         gemma4_ple_row(m, token, s->ple_tok);
         project_ple(m, s, s->x);
     }
-    return gemma4_run_layers(m, s, pos, logits);
+    return gemma4_run_layers(m, s, pos, logits, gpu);
+}
+
+int gemma4_forward(const Gm4Model *m, Gm4State *s, int token, int pos, float *logits) {
+    return gemma4_forward_impl(m, NULL, s, token, pos, logits);
+}
+
+int gemma4_forward_gpu(const Gm4Model *m, struct Gm4Gpu *gpu,
+                       Gm4State *s, int token, int pos, float *logits) {
+    return gemma4_forward_impl(m, gpu, s, token, pos, logits);
 }
 
 // Forward supplied raw embeddings (one vector of n_embd floats) at `pos`.
 // Unlike token rows, raw inputs are not scaled by sqrt(n_embd). In the
 // multimodal graph (llama.cpp src/models/gemma4.cpp) per-layer embeddings for
 // such rows come from the token-0 table row.
-int gemma4_forward_embd(const Gm4Model *m, Gm4State *s, const float *embd,
-                        int pos, float *logits) {
+static int gemma4_forward_embd_impl(const Gm4Model *m, Gm4Gpu *gpu,
+                                    Gm4State *s, const float *embd,
+                                    int pos, float *logits) {
     if (!m || !s || !embd) return -1;
     if (pos < 0 || pos >= s->max_t) return -1;
     const Gm4Hparams *h = &m->hp;
@@ -281,5 +303,16 @@ int gemma4_forward_embd(const Gm4Model *m, Gm4State *s, const float *embd,
         gemma4_ple_row(m, 0, s->ple_tok);
         project_ple(m, s, s->x);
     }
-    return gemma4_run_layers(m, s, pos, logits);
+    return gemma4_run_layers(m, s, pos, logits, gpu);
+}
+
+int gemma4_forward_embd(const Gm4Model *m, Gm4State *s, const float *embd,
+                        int pos, float *logits) {
+    return gemma4_forward_embd_impl(m, NULL, s, embd, pos, logits);
+}
+
+int gemma4_forward_embd_gpu(const Gm4Model *m, struct Gm4Gpu *gpu,
+                            Gm4State *s, const float *embd,
+                            int pos, float *logits) {
+    return gemma4_forward_embd_impl(m, gpu, s, embd, pos, logits);
 }
