@@ -315,6 +315,12 @@
       ]
     },
     {
+      "bin": "tests/test_soa",
+      "args": [
+        "{model}"
+      ]
+    },
+    {
       "bin": "tests/test_gemv_cpu_b",
       "args": [
         "{model}"

@@ -126,6 +126,7 @@ int qw_gpu_stream_pack_layer(QwGpu *g, int il, GpuTensor **mats,
         d->Mlog = t->M;
         d->K = t->K;
         d->s = d->mn = d->q = 0;
+        d->soa = 0;   // streamed slots copy the row-major host layout verbatim
         d->ready = 0;
     }
     if (off > g->stream_slot_bytes) g->stream_slot_bytes = off;

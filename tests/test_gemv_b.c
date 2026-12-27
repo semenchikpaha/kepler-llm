@@ -66,7 +66,6 @@ int main(int argc, char **argv) {
         }
         qf_gemv_cpu_ref(&q, x, ref);                     // token 0 only
 
-        if (B == 64 && !gpu_tile_available(q.fmt, 0)) { skipped++; qf_free(&q); gguf_close(&g); free(x); free(y); free(yr); free(ref); continue; }
         for (int wi = 0; wi < (B == 64 ? 1 : 3 * 2); wi++) {
             int R = Rs[wi / 2], W = Ws[wi % 2];
             char ptx[512];
@@ -78,6 +77,9 @@ int main(int argc, char **argv) {
             if (gpu_upload(&gt, &q)) {
                 printf("  FAIL %-5s B=%d R=%d W=%d upload: %s\n", qf_name(q.fmt), B, R, W, gpu_last_error());
                 bad++; total++; continue;
+            }
+            if (B == 64 && !gpu_tile_available(gt.fmt, gt.soa)) {
+                skipped++; gpu_free_tensor(&gt); continue;
             }
             // reference: the single-token kernel, B independent launches
             for (int b = 0; b < B; b++)

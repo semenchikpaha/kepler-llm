@@ -61,13 +61,13 @@ typedef struct {
     CUfunction fnt[QF_NFMT];
     int fnt_ok[QF_NFMT];
     int fnt_bad[QF_NFMT];
-    CUfunction fn_q4_soa;
-    int fn_q4_soa_ok;
-    CUfunction fnb_q4_soa[7];         // B=2..8 indexed by B-2
-    int fnb_q4_soa_ok[7];
-    CUfunction fnt_q4_soa;
-    int fnt_q4_soa_ok;
-    int fnt_q4_soa_bad;
+    CUfunction fn_soa[QF_NFMT];
+    int fn_soa_ok[QF_NFMT];
+    CUfunction fnb_soa[QF_NFMT][7];   // B=2..8 indexed by B-2
+    int fnb_soa_ok[QF_NFMT][7];
+    CUfunction fnt_soa[QF_NFMT];
+    int fnt_soa_ok[QF_NFMT];
+    int fnt_soa_bad[QF_NFMT];
     // Per-slot tuning state. Slots on different devices (or even separate
     // contexts of the same device) must not share launch geometry, shape
     // rules or the resolved PTX pack.
@@ -96,6 +96,10 @@ static void forget_format(qfmt_t f) {
     memset(GS->fnb_ok[f], 0, sizeof GS->fnb_ok[f]);
     GS->fnt_ok[f] = 0;
     GS->fnt_bad[f] = 0;
+    GS->fn_soa_ok[f] = 0;
+    memset(GS->fnb_soa_ok[f], 0, sizeof GS->fnb_soa_ok[f]);
+    GS->fnt_soa_ok[f] = 0;
+    GS->fnt_soa_bad[f] = 0;
 }
 
 int gpu_use_stream(void) {
@@ -1002,20 +1006,25 @@ static CUfunction get_fnb(qfmt_t f, int B) {
     return GS->fnb[f][bi];
 }
 
-// --- Q4_0 SoA-8 row-interleaved layout --------------------------------------
-// gpu_upload() packs QF_Q4 tensors with K % 256 == 0 and Mp % 8 == 0 into
+// --- SoA-8 row-interleaved layout (Q4_0 / Q4_K / Q6_K) ----------------------
+// gpu_upload() packs these formats with K % 256 == 0 and Mp % 8 == 0 into
 // 8-row groups: per (row group, 256-column chunk, row pair) the 32 lanes hold
-// two rows' nibbles v4.u32-interleaved, scales fp16 pair-interleaved. The
-// kernels then stream one contiguous 1024B weight run per warp and skip the
-// per-block dequant round-trips of the row-major layout. KLLM_NO_Q4_SOA=1
-// disables the path entirely (row-major upload as before).
-static int want_q4_soa8(qfmt_t fmt, int Mp, int K) {
-    static int env_no = -1;
-    if (env_no < 0) {
-        const char *e = getenv("KLLM_NO_Q4_SOA");
-        env_no = (e && atoi(e) != 0) ? 1 : 0;
-    }
-    return !env_no && fmt == QF_Q4 && K > 0 && (K % 256) == 0 && Mp > 0 && (Mp % 8) == 0;
+// two rows' weights pair-interleaved, and the per-block scale records are
+// grouped by lane. The kernels then stream one contiguous weight run per warp
+// and skip the per-block dequant round-trips of the row-major layout. The
+// total bytes match the row-major upload for every format.
+//
+// Rollback switches: KLLM_NO_SOA=1 disables every SoA-8 format;
+// KLLM_NO_Q4_SOA / KLLM_NO_Q4K_SOA / KLLM_NO_Q6K_SOA disable one format.
+static int want_soa8(qfmt_t fmt, int Mp, int K) {
+    if (fmt != QF_Q4 && fmt != QF_Q4K && fmt != QF_Q6K) return 0;
+    if (K <= 0 || (K % 256) != 0 || Mp <= 0 || (Mp % 8) != 0) return 0;
+    const char *e = getenv("KLLM_NO_SOA");
+    if (e && atoi(e) != 0) return 0;
+    const char *fe = fmt == QF_Q4 ? getenv("KLLM_NO_Q4_SOA") :
+                     fmt == QF_Q4K ? getenv("KLLM_NO_Q4K_SOA") :
+                                     getenv("KLLM_NO_Q6K_SOA");
+    return !(fe && atoi(fe) != 0);
 }
 
 static int q4_pack_soa8(const uint16_t *sc_src, const uint8_t *q_src,
@@ -1057,64 +1066,171 @@ static int q4_pack_soa8(const uint16_t *sc_src, const uint8_t *q_src,
     return 0;
 }
 
-static CUfunction get_fn_q4_soa(void) {
-    if (GS->fn_q4_soa_ok) return GS->fn_q4_soa;
+static int q4k_pack_soa8(const uint16_t *sc_src, const uint16_t *mn_src,
+                         const uint8_t *q_src, int M, int Mp, int K,
+                         uint32_t **s_out, uint32_t **q_out) {
+    int nb = K / 32, nc = K / 256, nrg = Mp / 8;
+    size_t ns = (size_t)nrg * nc * 4 * 8 * 2;   // u32: pair*br*rr
+    size_t nq = (size_t)nrg * nc * 4 * 32 * 2;  // u32: pair*lane*rr
+    uint32_t *so = calloc(ns, 4), *qo = calloc(nq, 4);
+    if (!so || !qo) { free(so); free(qo); return -1; }
+    const uint32_t *q32 = (const uint32_t *)q_src;
+    int row_u32 = nb * 4;
+    for (int rg = 0; rg < nrg; rg++) {
+        int r0 = rg * 8;
+        for (int c = 0; c < nc; c++) {
+            for (int pair = 0; pair < 4; pair++) {
+                size_t base_u32 = ((size_t)rg * nc + c) * 4 + pair;
+                size_t qbase = base_u32 * 64, sbase = base_u32 * 16;
+                for (int lane = 0; lane < 32; lane++) {
+                    int br = lane >> 2, g = lane & 3;
+                    for (int rr = 0; rr < 2; rr++) {
+                        int r = r0 + pair * 2 + rr;
+                        if (r < M) {
+                            qo[qbase + lane * 2 + rr] =
+                                q32[(size_t)r * row_u32 + (c * 8 + br) * 4 + g];
+                            so[sbase + br * 2 + rr] =
+                                (uint32_t)sc_src[(size_t)r * nb + c * 8 + br] |
+                                ((uint32_t)mn_src[(size_t)r * nb + c * 8 + br] << 16);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    *s_out = so; *q_out = qo;
+    return 0;
+}
+
+static int q6k_pack_soa8(const uint16_t *sc_src, const uint8_t *q_src,
+                         int M, int Mp, int K,
+                         uint16_t **s_out, uint32_t **q_out) {
+    int nb = K / 16, nc = K / 256, nrg = Mp / 8;
+    size_t ns = (size_t)nrg * nc * 4 * 16 * 2;  // u16: pair*grp*rr
+    size_t nq = (size_t)nrg * nc * 4 * 32 * 2 * 2; // u32: pair*lane*rr*2
+    uint16_t *so = calloc(ns, 2);
+    uint32_t *qo = calloc(nq, 4);
+    if (!so || !qo) { free(so); free(qo); return -1; }
+    for (int rg = 0; rg < nrg; rg++) {
+        int r0 = rg * 8;
+        for (int c = 0; c < nc; c++) {
+            for (int pair = 0; pair < 4; pair++) {
+                size_t base = ((size_t)rg * nc + c) * 4 + pair;
+                size_t qbase = base * 128, sbase = base * 32;
+                for (int lane = 0; lane < 32; lane++) {
+                    for (int rr = 0; rr < 2; rr++) {
+                        int r = r0 + pair * 2 + rr;
+                        if (r < M)
+                            memcpy(&qo[qbase + lane * 4 + rr * 2],
+                                   q_src + (size_t)r * K + c * 256 + lane * 8, 8);
+                        for (int grp = 0; grp < 16; grp++)
+                            so[sbase + grp * 2 + rr] =
+                                r < M ? sc_src[(size_t)r * nb + c * 16 + grp] : 0;
+                    }
+                }
+            }
+        }
+    }
+    *s_out = so; *q_out = qo;
+    return 0;
+}
+
+static int pack_soa8(qfmt_t fmt, const TensorSrc *src, int M, int Mp, int K,
+                     uint8_t **s_out, uint32_t **q_out) {
+    if (fmt == QF_Q4) {
+        uint16_t *so = NULL;
+        if (q4_pack_soa8(src->sc, src->q, M, Mp, K, &so, q_out)) return -1;
+        *s_out = (uint8_t *)so;
+        return 0;
+    }
+    if (fmt == QF_Q4K) {
+        if (!src->mn) return -1;
+        uint32_t *so = NULL;
+        if (q4k_pack_soa8(src->sc, src->mn, src->q, M, Mp, K, &so, q_out)) return -1;
+        *s_out = (uint8_t *)so;
+        return 0;
+    }
+    if (fmt == QF_Q6K) {
+        uint16_t *so = NULL;
+        if (q6k_pack_soa8(src->sc, src->q, M, Mp, K, &so, q_out)) return -1;
+        *s_out = (uint8_t *)so;
+        return 0;
+    }
+    return -1;
+}
+
+static CUfunction get_fn_soa(qfmt_t fmt) {
+    if (fmt < 0 || fmt >= QF_NFMT) return NULL;
+    if (GS->fn_soa_ok[fmt]) return GS->fn_soa[fmt];
+    const char *base = fmt_file(fmt);
+    if (!base) return NULL;
     char path[512];
-    snprintf(path, sizeof path, "%s/gemv_q4_soa8_R8W4.ptx", kllm_kernels_dir());
+    snprintf(path, sizeof path, "%s/gemv_%s_soa8_R8W4.ptx", kllm_kernels_dir(), base + 5);
     CUfunction f = NULL;
     if (gpu_load_module(path, "gemv", (void **)&f)) return NULL;
-    GS->fn_q4_soa = f;
-    GS->fn_q4_soa_ok = 1;
+    GS->fn_soa[fmt] = f;
+    GS->fn_soa_ok[fmt] = 1;
     if (g_drv.cuFuncGetAttribute && GS->dev_index == 0) {
         int nregs = 0, smem = 0, lmem = 0;
         GD->fn_attr(&g_drv, f, 1, &smem); GD->fn_attr(&g_drv, f, 4, &nregs);
         GD->fn_attr(&g_drv, f, 3, &lmem);
-        fprintf(stderr, "[gpu] Q4_SoA regs=%d smem=%d lmem=%d (R=8 W=4)\n", nregs, smem, lmem);
+        fprintf(stderr, "[gpu] %s SoA regs=%d smem=%d lmem=%d (R=8 W=4)\n",
+                qf_name(fmt), nregs, smem, lmem);
     }
     return f;
 }
 
-static CUfunction get_fnb_q4_soa(int B, int *rb_out, int *wb_out) {
-    if (B < 2 || B > 8) return NULL;
+static CUfunction get_fnb_soa(qfmt_t fmt, int B, int *rb_out, int *wb_out) {
+    if (fmt < 0 || fmt >= QF_NFMT || B < 2 || B > 8) return NULL;
     int bi = B - 2;
-    // B=2 uses the R=8 W=4 prmt kernel and B=3 the R=4 W=16 smem+prmt kernel;
-    // both beat the generic R=2 W=32 smem kernel on Kepler (see gpu_gemv_b_dev).
-    int rr = (B == 2) ? 8 : ((B == 3) ? 4 : 2);
-    int ww = (B == 2) ? 4 : ((B == 3) ? 16 : 32);
+    int rr = 2, ww = 32;
+    if (fmt == QF_Q4) {
+        // Q4_0 keeps its tuned B=2/B=3 register+smem shapes; K-quants use
+        // the generic R=2 W=32 shared-memory kernel for every B=2..8.
+        rr = (B == 2) ? 8 : ((B == 3) ? 4 : 2);
+        ww = (B == 2) ? 4 : ((B == 3) ? 16 : 32);
+    }
     if (rb_out) *rb_out = rr;
     if (wb_out) *wb_out = ww;
-    if (GS->fnb_q4_soa_ok[bi]) return GS->fnb_q4_soa[bi];
+    if (GS->fnb_soa_ok[fmt][bi]) return GS->fnb_soa[fmt][bi];
+    const char *base = fmt_file(fmt);
+    if (!base) return NULL;
     char path[512];
-    snprintf(path, sizeof path, "%s/gemv_b%d_q4_soa8_R%dW%d.ptx", kllm_kernels_dir(), B, rr, ww);
+    snprintf(path, sizeof path, "%s/gemv_b%d_%s_soa8_R%dW%d.ptx",
+             kllm_kernels_dir(), B, base + 5, rr, ww);
     CUfunction f = NULL;
     if (gpu_load_module(path, "gemv", (void **)&f)) return NULL;
-    GS->fnb_q4_soa[bi] = f;
-    GS->fnb_q4_soa_ok[bi] = 1;
+    GS->fnb_soa[fmt][bi] = f;
+    GS->fnb_soa_ok[fmt][bi] = 1;
     if (g_drv.cuFuncGetAttribute) {
         int nregs = 0, smem = 0, lmem = 0;
         GD->fn_attr(&g_drv, f, 1, &smem); GD->fn_attr(&g_drv, f, 4, &nregs);
         GD->fn_attr(&g_drv, f, 3, &lmem);
-        fprintf(stderr, "[gpu] Q4_SoA B=%d regs=%d smem=%d lmem=%d (R=%d W=%d)\n", B, nregs, smem, lmem, rr, ww);
+        fprintf(stderr, "[gpu] %s SoA B=%d regs=%d smem=%d lmem=%d (R=%d W=%d)\n",
+                qf_name(fmt), B, nregs, smem, lmem, rr, ww);
     }
     return f;
 }
 
-static CUfunction get_tile_q4_soa(void) {
-    if (GS->fnt_q4_soa_ok) return GS->fnt_q4_soa;
-    if (GS->fnt_q4_soa_bad) return NULL;
+static CUfunction get_tile_soa(qfmt_t fmt) {
+    if (fmt < 0 || fmt >= QF_NFMT) return NULL;
+    if (GS->fnt_soa_ok[fmt]) return GS->fnt_soa[fmt];
+    if (GS->fnt_soa_bad[fmt]) return NULL;
+    const char *base = fmt_file(fmt);
+    if (!base) { GS->fnt_soa_bad[fmt] = 1; return NULL; }
     char path[512];
-    snprintf(path, sizeof path, "%s/gemm_tile_q4_soa8.ptx", kllm_kernels_dir());
+    snprintf(path, sizeof path, "%s/gemm_tile_%s_soa8.ptx", kllm_kernels_dir(), base + 5);
     CUfunction f = NULL;
-    if (gpu_load_module(path, "gemv", (void **)&f)) { GS->fnt_q4_soa_bad = 1; return NULL; }
-    GS->fnt_q4_soa = f;
-    GS->fnt_q4_soa_ok = 1;
+    if (gpu_load_module(path, "gemv", (void **)&f)) { GS->fnt_soa_bad[fmt] = 1; return NULL; }
+    GS->fnt_soa[fmt] = f;
+    GS->fnt_soa_ok[fmt] = 1;
     return f;
 }
 
 static int launch_b(GpuTensor *g, unsigned long long xdev, unsigned long long ydev, int B) {
-    if (g->fmt == QF_Q4 && g->soa == 8) {
+    if (g->soa == 8) {
         int rb = 0, wb = 0;
-        CUfunction f = get_fnb_q4_soa(B, &rb, &wb);
+        CUfunction f = get_fnb_soa(g->fmt, B, &rb, &wb);
         if (!f) return -1;
         void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
         unsigned span = (unsigned)(wb * rb);
@@ -1159,15 +1275,15 @@ static CUfunction get_tile(qfmt_t f) {
 }
 
 // Tile availability for a format. `soa` is the layout of the tensor that would
-// use it (0 = row-major, 8 = Q4_0 SoA-8): a SoA-8 tensor has its own tile PTX,
-// and the row-major gemm_tile_q4.ptx must never answer for it.
+// use it (0 = row-major, 8 = SoA-8): a SoA-8 tensor has its own tile PTX, and
+// the row-major gemm_tile_<fmt>.ptx must never answer for it.
 int gpu_tile_available(qfmt_t f, int soa) {
-    if (f == QF_Q4 && soa == 8) return get_tile_q4_soa() != NULL;
+    if (soa == 8) return get_tile_soa(f) != NULL;
     return get_tile(f) != NULL;
 }
 
 static int launch_tile_gy(GpuTensor *g, unsigned long long xdev, unsigned long long ydev, unsigned gy) {
-    CUfunction f = (g->fmt == QF_Q4 && g->soa == 8) ? get_tile_q4_soa() : get_tile(g->fmt);
+    CUfunction f = (g->soa == 8) ? get_tile_soa(g->fmt) : get_tile(g->fmt);
     if (!f) return -1;
     void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
     unsigned grid = (unsigned)((g->M + 63) / 64);
@@ -1188,13 +1304,13 @@ int gpu_gemv_tile_dev(GpuTensor *g, unsigned long long xdev, unsigned long long 
 int gpu_gemv_b_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev, int B) {
     errbuf[0] = 0;
     if (B >= 64 && (B % 64) == 0) {
-        if ((g->fmt == QF_Q4 && g->soa == 8) ? get_tile_q4_soa() != NULL : get_tile(g->fmt) != NULL)
+        if ((g->soa == 8) ? get_tile_soa(g->fmt) != NULL : get_tile(g->fmt) != NULL)
             return launch_tile_gy(g, xdev, ydev, (unsigned)(B / 64));
         return -1;   // caller chose the tile width; no silent narrow fallback
     }
     if (B == 1) return gpu_gemv_dev(g, xdev, ydev);
     if (B < 2 || B > 16) { snprintf(errbuf, sizeof errbuf, "unsupported batch %d", B); return -1; }
-    if (g->fmt == QF_Q4 && g->soa == 8) {
+    if (g->soa == 8) {
         // B=2 (R=8 W=4 prmt, smem=0, lmem=0) and B=3 (R=4 W=16 smem+prmt, lmem=0)
         // outperform B=4..6 R=2 W=32 smem by 15-35% on Kepler sm_30 because they
         // avoid bar.sync stalls and keep contiguous 1024B weight streams.
@@ -1203,24 +1319,25 @@ int gpu_gemv_b_dev(GpuTensor *g, unsigned long long xdev, unsigned long long yde
         // so gate it on sm == 30 (KLLM_NO_Q4_SOA=1 still disables SoA-8 entirely).
         static int sm30 = -1;
         if (sm30 < 0) { int sm = 0; gpu_device_caps(&sm, NULL); sm30 = (sm == 30); }
-        if (sm30 && B == 4 && get_fnb_q4_soa(2, NULL, NULL)) {
+        if (g->fmt == QF_Q4 && sm30 && B == 4 && get_fnb_soa(QF_Q4, 2, NULL, NULL)) {
             if (launch_b(g, xdev, ydev, 2)) return -1;
             return launch_b(g, xdev + (unsigned long long)2 * g->K * 4,
                             ydev + (unsigned long long)2 * g->M * 4, 2);
         }
-        if (sm30 && B == 5 && get_fnb_q4_soa(3, NULL, NULL) && get_fnb_q4_soa(2, NULL, NULL)) {
+        if (g->fmt == QF_Q4 && sm30 && B == 5 && get_fnb_soa(QF_Q4, 3, NULL, NULL) &&
+            get_fnb_soa(QF_Q4, 2, NULL, NULL)) {
             if (launch_b(g, xdev, ydev, 3)) return -1;
             return launch_b(g, xdev + (unsigned long long)3 * g->K * 4,
                             ydev + (unsigned long long)3 * g->M * 4, 2);
         }
-        if (sm30 && B == 6 && get_fnb_q4_soa(2, NULL, NULL)) {
+        if (g->fmt == QF_Q4 && sm30 && B == 6 && get_fnb_soa(QF_Q4, 2, NULL, NULL)) {
             for (int off = 0; off < 6; off += 2) {
                 if (launch_b(g, xdev + (unsigned long long)off * g->K * 4,
                              ydev + (unsigned long long)off * g->M * 4, 2)) return -1;
             }
             return 0;
         }
-        if (B <= 8 && get_fnb_q4_soa(B, NULL, NULL))
+        if (B <= 8 && get_fnb_soa(g->fmt, B, NULL, NULL))
             return launch_b(g, xdev, ydev, B);
         for (int b = 0; b < B; b++) {
             if (gpu_gemv_dev(g, xdev + (unsigned long long)b * g->K * 4,
@@ -1327,6 +1444,28 @@ int gpu_upload(GpuTensor *g, const QTensor *t) {
     TensorSrc src;
     tensor_src(t, &src);
     CUresult r;
+    if (want_soa8(t->fmt, t->Mp, t->K) && get_fn_soa(t->fmt)) {
+        // SoA-8 row-interleaved layout (gen_q4_soa.py / gen_k_soa.py). Same
+        // total bytes as row-major, but each warp streams one contiguous
+        // weight chunk. Must run before the Q4_K/Q5_K (scale,min) branch.
+        uint8_t *so = NULL; uint32_t *qo = NULL;
+        if (pack_soa8(t->fmt, &src, t->M, t->Mp, t->K, &so, &qo)) {
+            snprintf(errbuf, sizeof errbuf, "oom packing %s soa8", qf_name(t->fmt)); return -1;
+        }
+        size_t sb = gpu_tensor_sbytes(t), qb = gpu_tensor_qbytes(t);
+        if ((r = GD->mem_alloc(&g_drv, sb, &g->s)) || (r = GD->h2d(&g_drv, g->s, so, sb))) {
+            free(so); free(qo); snprintf(errbuf, sizeof errbuf, "upload %s soa8 scales (%d)", qf_name(t->fmt), (int)r); return -1;
+        }
+        if ((r = GD->mem_alloc(&g_drv, qb, &g->q)) || (r = GD->h2d(&g_drv, g->q, qo, qb))) {
+            free(so); free(qo); GD->mem_free(&g_drv, g->s); g->s = 0;
+            snprintf(errbuf, sizeof errbuf, "upload %s soa8 quants (%d)", qf_name(t->fmt), (int)r); return -1;
+        }
+        free(so); free(qo);
+        g->mn = g->s;
+        g->soa = 8;
+        g->ready = 1;
+        return 0;
+    }
     if (t->mn) {
         // Q4_K/Q5_K: pack (scale, min) into one u32 per 32-weight block. The
         // kernel then issues one coalesced 4-byte load per chunk instead of two
@@ -1341,29 +1480,6 @@ int gpu_upload(GpuTensor *g, const QTensor *t) {
         if ((r = GD->h2d(&g_drv, g->s, sm, n * 4))) { free(sm); snprintf(errbuf, sizeof errbuf, "H2D sm (%d)", r); return -1; }
         free(sm);
         g->mn = g->s;
-    } else if (want_q4_soa8(t->fmt, t->Mp, t->K) && get_fn_q4_soa()) {
-        // Q4_0 with K % 256 == 0 and Mp % 8 == 0: repack into the SoA-8
-        // row-interleaved layout (gen_q4_soa.py kernels). Same total bytes as
-        // the row-major upload, but each warp streams one contiguous 1024 B
-        // weight chunk instead of K/32 scattered blocks.
-        uint16_t *so = NULL; uint32_t *qo = NULL;
-        if (q4_pack_soa8(src.sc, src.q, t->M, t->Mp, t->K, &so, &qo)) {
-            snprintf(errbuf, sizeof errbuf, "oom packing q4 soa8"); return -1;
-        }
-        size_t sb = (size_t)t->Mp * src.nb * 2;
-        size_t qb = (size_t)t->Mp * src.nb * 16;
-        if ((r = GD->mem_alloc(&g_drv, sb, &g->s)) || (r = GD->h2d(&g_drv, g->s, so, sb))) {
-            free(so); free(qo); snprintf(errbuf, sizeof errbuf, "upload q4 soa8 scales (%d)", r); return -1;
-        }
-        if ((r = GD->mem_alloc(&g_drv, qb, &g->q)) || (r = GD->h2d(&g_drv, g->q, qo, qb))) {
-            free(so); free(qo); GD->mem_free(&g_drv, g->s); g->s = 0;
-            snprintf(errbuf, sizeof errbuf, "upload q4 soa8 quants (%d)", r); return -1;
-        }
-        free(so); free(qo);
-        g->mn = g->s;
-        g->soa = 8;
-        g->ready = 1;
-        return 0;
     } else {
         size_t sb = gpu_tensor_sbytes(t);
         if ((r = GD->mem_alloc(&g_drv, sb, &g->s))) { snprintf(errbuf, sizeof errbuf, "cuMemAlloc scales (%d)", r); return -1; }
@@ -1386,8 +1502,8 @@ void gpu_free_tensor(GpuTensor *g) {
 }
 
 static int launch_nosync(GpuTensor *g) {
-    if (g->fmt == QF_Q4 && g->soa == 8) {
-        CUfunction f = get_fn_q4_soa();
+    if (g->soa == 8) {
+        CUfunction f = get_fn_soa(g->fmt);
         if (!f) return -1;
         void *args[] = { &g->s, &g->mn, &g->q, &GS->g_x, &GS->g_y, &g->M, &g->K };
         unsigned grid = (unsigned)((g->M + 31) / 32);
@@ -1457,8 +1573,8 @@ static int launch_cfg(qfmt_t f, int R, int W, GpuTensor *g,
 
 int gpu_gemv_dev(GpuTensor *g, unsigned long long xdev, unsigned long long ydev) {
     errbuf[0] = 0;
-    if (g->fmt == QF_Q4 && g->soa == 8) {
-        CUfunction f = get_fn_q4_soa();
+    if (g->soa == 8) {
+        CUfunction f = get_fn_soa(g->fmt);
         if (!f) return -1;
         void *args[] = { &g->s, &g->mn, &g->q, &xdev, &ydev, &g->M, &g->K };
         unsigned grid = (unsigned)((g->M + 31) / 32);
@@ -1502,9 +1618,9 @@ int gpu_gemv_cfg(GpuTensor *g, int R, int W,
                  unsigned long long xdev, unsigned long long ydev) {
     errbuf[0] = 0;
     // The R/W config path launches the row-major kernels, which must never be
-    // pointed at a Q4_0 SoA-8 tensor (the layout is interleaved per row-pair;
+    // pointed at an SoA-8 tensor (the layout is interleaved per row-pair;
     // reading it as row-major returns garbage while the kernel "succeeds").
-    if (g->fmt == QF_Q4 && g->soa == 8) {
+    if (g->soa == 8) {
         snprintf(errbuf, sizeof errbuf, "gpu_gemv_cfg unsupported on SoA-8 tensor");
         return -1;
     }
