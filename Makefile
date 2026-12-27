@@ -290,7 +290,7 @@ tools/queue_cli.o: tools/queue_cli.c tools/queue_cli.h src/agent_tools_internal.
 tools/chatd_cli.o: tools/chatd_cli.c tools/chatd_cli.h tools/chatd_proto.h src/kl_json.h include/kl_util.h include/config.h tools/kepler_internal.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/kepler_voice.c tools/kepler_voice.h tools/kepler_vision.c tools/kepler_vision.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h tools/chatd_cli.h tools/chatd_proto.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) $(CHATD_CLI_OBJ) tools/schedule_speak.o src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_web.o src/agent_interrupt.o $(CHATCFG_OBJ) $(TOOLPOLICY_OBJ) src/agent_desktop_dir.o tools/chat_engine.o $(OBJ_CORE) src/audio_output.o $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
+tools/kepler: tools/kepler.c tools/kepler_runs.c tools/kepler_internal.h tools/kepler_pull.c tools/kepler_pull.h tools/kepler_voice.c tools/kepler_voice.h tools/kepler_vision.c tools/kepler_vision.h tools/kepler_face.c tools/kepler_face.h tools/debug_cli.h tools/net_util.h tools/memory_cli.h tools/schedule_cli.h tools/queue_cli.h tools/chatd_cli.h tools/chatd_proto.h $(DEBUG_OBJ) $(SESSIONS_OBJ) $(MEMORY_CLI_OBJ) $(SCHEDULE_CLI_OBJ) $(PLANNER_SERVE_OBJ) $(QUEUE_CLI_OBJ) $(CHATD_CLI_OBJ) tools/schedule_speak.o src/agent_memory.o src/agent_schedule.o src/agent_queue.o src/agent_planner.o src/agent_web.o src/agent_interrupt.o $(CHATCFG_OBJ) $(TOOLPOLICY_OBJ) src/agent_desktop_dir.o tools/chat_engine.o $(OBJ_CORE) src/audio_output.o $(SESSIONLOG_OBJ) $(VISIONFIND_OBJ) src/vision.o src/vision_image.o src/vision_gpu.o src/vision_gemma4.o src/vision_gemma4_gpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 tools/engine: tools/engine.c tools/net_util.h $(OBJ_CORE)
@@ -564,7 +564,7 @@ $(TEST_LIB): $(TEST_LIB_OBJ) Makefile
 	rm -f $@
 	$(AR) rcs $@ $(TEST_LIB_OBJ)
 
-tests/test_debug_cli tests/test_voice_cli: tools/kepler
+tests/test_debug_cli tests/test_voice_cli tests/test_face_cli: tools/kepler
 tests/test_engine_cli: tools/kepler tools/engine build/tests/fake_serve
 tests/test_engine_proc tests/test_engine_server: tools/engine_worker
 

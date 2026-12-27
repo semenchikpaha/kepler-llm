@@ -33,6 +33,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler pull --list          # встроенный список
 ./tools/kepler voice status|list|check|pull   # ASR/TTS/VAD пакеты и готовность
 ./tools/kepler vision status|list|check|pull  # лёгкие perception-модели (ONNX)
+./tools/kepler face list|enroll|identify|forget  # локальная книга лиц (SFace, 0600)
 ./tools/kepler run [model]          # меню/сервер (занятый порт -> следующий)
 ./tools/kepler chat [model]         # интерактивный чат
 ./tools/kepler ps                   # запущенные инстансы и слоты
@@ -207,6 +208,41 @@ kepler vision pull all [--dry-run] [--force] [--mirror URL]
 `KEPLER_NANODET_MODEL`; готовность также видна в `kepler vision status --json`.
 Ошибки (битый манифест, чужой `kind`/`family`, отсутствующий граф)
 показываются в поле `problem`, а не скрываются.
+
+## Лица: `kepler face`
+
+Явная локальная книга лиц для presence-подсказок. Хранится в
+`~/.local/share/kepler/faces/reference.json` с правами `0600`
+(`KEPLER_FACE_PROFILE` переопределяет путь), содержит только имена, роли и
+L2-нормированные 128-d эмбеддинги SFace; сами эмбеддинги CLI никогда не
+печатает. Для `enroll`/`identify` нужны установленные YuNet и SFace
+(`kepler vision pull yunet sface`) либо явные `KEPLER_YUNET_MODEL` и
+`KEPLER_SFACE_MODEL`; `list`/`forget`/`role`/`transfer` модели не открывают и
+работают без сети.
+
+```sh
+kepler face list [--json]            # люди, роли, число отпечатков (без эмбеддингов)
+kepler face enroll NAME IMAGE [--role owner|member|guest]
+                                     # добавить отпечаток лица из PNG/JPEG/BMP (0600)
+kepler face identify IMAGE [--threshold F] [--margin F]
+                                     # сравнить самое крупное лицо с книгой
+kepler face forget NAME              # удалить все отпечатки человека
+kepler face role NAME ROLE           # owner|member|guest (owner явно передаётся)
+kepler face transfer FROM TO         # передать роль owner от текущего владельца
+```
+
+Первый записанный человек получает роль `owner`, следующие — `member`;
+`guest` задаётся явно. Второй `owner` требует явной передачи
+(`face role NAME owner` или `face transfer FROM TO`), а повторный `enroll`
+существующего имени добавляет ещё один отпечаток, сохраняя роль. При
+нескольких лицах в кадре `enroll`/`identify` берут самое крупное. Порог
+косинуса по умолчанию `0.363`, зазор до второго кандидата `0.05`
+(`--threshold`, `--margin`). Если книга пуста, `identify` печатает
+`unknown`; совпадение — только presence-подсказка, не авторизация (для
+owner-only действий нужен голос говорящего или явное действие). В `--json`
+`list` отдаёт `{faces:[{name,role,prints}],count}`, `identify` —
+`{match,name,role,score,threshold,margin,faces}`, остальные команды —
+`{ok:true,...}`.
 
 ## Диагностика: `kepler debug`
 

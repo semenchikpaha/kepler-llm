@@ -36,6 +36,7 @@
 #include "kepler_pull.h"
 #include "kepler_voice.h"
 #include "kepler_vision.h"
+#include "kepler_face.h"
 #include "kepler_internal.h"
 #include "vision_find.h"
 #include "model_dir.h"
@@ -70,6 +71,7 @@ static void help(FILE *f) {
 "  pull   [name|url]        download a GGUF model (resume + GGUF check)\n"
 "  voice  [status|list|check|pull]  native ASR/TTS package and readiness\n"
 "  vision [status|list|check|pull]  perception model packages (YuNet/SFace/person/NanoDet)\n"
+"  face   [list|enroll|identify|forget|role|transfer]  face book (SFace, 0600)\n"
 "  info   [model]           memory plan (weights / kv / state / scratch)\n"
 "  benchmark [model]        prefill/decode table at 128/512/2048/4096 tokens\n"
 "  doctor [model]           host/device diagnostics: CPU threads, VRAM, ctx fit, backend\n"
@@ -656,6 +658,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "pull")) return kepler_cmd_pull(&c, argc - 2, argv + 2, kepler_home(), g_json);
     if (!strcmp(cmd, "voice")) return voice_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "vision")) return vision_cmd(argc - 2, argv + 2, g_json);
+    if (!strcmp(cmd, "face")) return face_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "sessions") || !strcmp(cmd, "session"))
         return sessions_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "memory") || !strcmp(cmd, "mem"))

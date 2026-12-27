@@ -277,6 +277,9 @@
       "bin": "tests/test_vision_cli"
     },
     {
+      "bin": "tests/test_face_cli"
+    },
+    {
       "bin": "tests/test_kepler_cpp",
       "skip_windows": true
     },
