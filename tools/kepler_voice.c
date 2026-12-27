@@ -136,6 +136,13 @@ static const char k_vad_manifest[] =
     "  \"graph\": \"vad.onnx\"\n"
     "}\n";
 
+static const char k_silero_vad_manifest[] =
+    "{\n"
+    "  \"kind\": \"vad\",\n"
+    "  \"family\": \"silero-vad\",\n"
+    "  \"graph\": \"silero_vad.onnx\"\n"
+    "}\n";
+
 static const VoicePackage g_packages[] = {
     {
         "gigaam-v4-ctc", "asr", "gigaam-v4-ctc",
@@ -202,6 +209,18 @@ static const VoicePackage g_packages[] = {
               "f153b09d1dda517b5481eec6236489559941a7ca734673d39c57267e2d43131f", 0 },
         },
         NULL, 0, NULL, 0,
+    },
+    {
+        "silero-vad", "vad", "silero-vad",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+        "",
+        "Silero VAD v5 stateful ONNX, 512-sample steps, 16 kHz (MIT)",
+        k_silero_vad_manifest, 1,
+        {
+            { "silero_vad.onnx", "silero_vad.onnx", 643854ULL,
+              "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6", 0 },
+        },
+        NULL, 0, NULL, 1,
     },
     {
         "silero-v5-6-ru", "tts", "silero_v5_6_ru",
@@ -603,7 +622,7 @@ static void resolve_vad_at(const char *forced_model, VadStatus *s) {
                                                   : vad_default_model();
     if (!m || !*m) {
         snprintf(s->problem, sizeof s->problem,
-                 "no model (run: kepler voice pull gigaam-vad)");
+                 "no model (run: kepler voice pull gigaam-vad|silero-vad)");
         return;
     }
     s->found = 1;
@@ -973,7 +992,7 @@ static void print_vad_human(const VadStatus *v) {
            v->ready ? "ready" : (v->found ? "incomplete" : "not installed"));
     if (!v->found) {
         printf("  %s\n", v->problem);
-        printf("  hint:   kepler voice pull gigaam-vad\n");
+        printf("  hint:   kepler voice pull gigaam-vad|silero-vad\n");
         return;
     }
     if (v->dir[0]) printf("  dir:    %s/\n", v->dir);
@@ -1839,6 +1858,8 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
                     failed = 1;
                     break;
                 }
+            } else if (p->repo && !strncmp(p->repo, "http", 4)) {
+                snprintf(url, sizeof url, "%s", p->repo);
             } else {
                 snprintf(url, sizeof url, "%s/%s/resolve/%s/%s", mirror,
                          p->repo, p->rev, vf->path);
@@ -1955,7 +1976,7 @@ static int pull_cmd(int argc, char **argv, int json) {
             printf("usage: kepler voice pull [--dry-run] [--force] "
                    "[--mirror URL] <package|all>...\n"
                    "packages: gigaam-v4-ctc, gigaam-v4-rnnt, "
-                   "gigaam-v4-rnnt-stream (asr), gigaam-vad (vad), "
+                   "gigaam-v4-rnnt-stream (asr), gigaam-vad, silero-vad (vad), "
                    "silero-v5-6-ru, ru-vits (tts), all\n"
                    "mirror defaults to $KEPLER_VOICE_MIRROR or "
                    "https://huggingface.co\n");
@@ -1970,7 +1991,7 @@ static int pull_cmd(int argc, char **argv, int json) {
         if (!p) {
             fprintf(stderr, "kepler voice pull: unknown package '%s' "
                             "(try: gigaam-v4-ctc, gigaam-v4-rnnt, "
-                            "gigaam-v4-rnnt-stream, gigaam-vad, "
+                            "gigaam-v4-rnnt-stream, gigaam-vad, silero-vad, "
                             "silero-v5-6-ru, ru-vits, all)\n",
                     argv[i]);
             return 1;
@@ -2013,8 +2034,9 @@ static void voice_help(FILE *f) {
 "  pull [--dry-run] [--force] [--mirror URL] <pkg|all>...\n"
 "                         fetch pinned packages into ~/.local/share/kepler\n"
 "                         packages: gigaam-v4-ctc, gigaam-v4-rnnt,\n"
-"                                   gigaam-v4-rnnt-stream (asr), gigaam-vad\n"
-"                                   (vad), silero-v5-6-ru, ru-vits (tts)\n"
+"                                   gigaam-v4-rnnt-stream (asr), gigaam-vad,\n"
+"                                   silero-vad (vad), silero-v5-6-ru,\n"
+"                                   ru-vits (tts)\n"
 "\n"
 "Global --json is honoured by status, list and check.\n");
 }

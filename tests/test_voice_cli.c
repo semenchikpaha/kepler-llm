@@ -209,6 +209,7 @@ int main(void) {
        strstr(out_body(out), "gigaam-v4-ctc") &&
        strstr(out_body(out), "gigaam-v4-rnnt-stream") &&
        strstr(out_body(out), "gigaam-vad") &&
+       strstr(out_body(out), "silero-vad") &&
        strstr(out_body(out), "silero-v5-6-ru") &&
        strstr(out_body(out), "ru-vits") &&
        strstr(out_body(out), "missing") &&
@@ -254,6 +255,8 @@ int main(void) {
        strstr(out_body(out), "istupakov/gigaam-vad-onnx/resolve/"
                              "17f30d12288ec3d3ab8daa698b8d79d6b5eabfbb/vad.onnx") &&
        strstr(out_body(out), "vad.yaml") &&
+       strstr(out_body(out), "https://github.com/k2-fsa/sherpa-onnx/"
+                             "releases/download/asr-models/silero_vad.onnx") &&
        strstr(out_body(out), "https://huggingface.co/"
                              "aiparkmsg/silero-tts-v5_6_ru/resolve/"
                              "e292af96a257b3015689647dd31f1b80c092c62f/"
@@ -270,6 +273,13 @@ int main(void) {
        strstr(out_body(out), "gigaam-v4-ctc") &&
        !strstr(out_body(out), "ru-vits"),
        "empty: pull dry-run accepts one package");
+    free(out);
+    out = run("%s voice pull silero-vad --dry-run", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "silero-vad") &&
+       strstr(out_body(out), "silero_vad.onnx") &&
+       !strstr(out_body(out), "gigaam-vad"),
+       "empty: silero-vad dry-run names the pinned graph");
     free(out);
     out = run("%s voice pull tts --dry-run", bin);
     ok(out && out_rc(out) == 0 &&

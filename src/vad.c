@@ -33,6 +33,9 @@
 #define VAD_WINDOW_SIZE   ((VAD_WINDOW_FRAMES - 1) * GIGAAM_HOP + GIGAAM_NFFT)
 #define VAD_STEP          (VAD_WINDOW_FRAMES * GIGAAM_HOP)   // 160000
 #define VAD_FRAME_STEP    640                                 // 40 ms
+#define VAD_SILERO_STEP   512                                 // 32 ms at 16 kHz
+#define VAD_SILERO_HIDDEN 64
+#define VAD_SILERO_STATE  (2 * VAD_SILERO_HIDDEN)
 
 struct VadEngine {
     OnnxPipeline pipe;
@@ -44,6 +47,9 @@ struct VadEngine {
     char slot_id[SLOT_ID_MAX];
     long long ram_mb;
     long long load_ms;
+    int is_silero;                       // Silero VAD v5 stateful graph
+    char in_x[64], in_h[64], in_c[64];
+    char out_prob[64], out_h[64], out_c[64];
 };
 
 static const char *hf_snapshot(const char *file, char *buf, size_t cap) {
@@ -87,6 +93,35 @@ static const OnnxValue *find_value(const OnnxValue *v, int n,
     return NULL;
 }
 
+static int validate_silero(VadEngine *v, char *err, size_t cap) {
+    const OnnxModel *m = v->pipe.model;
+    const OnnxValue *x = find_value(m->inputs, m->n_inputs, v->in_x);
+    const OnnxValue *h = find_value(m->inputs, m->n_inputs, v->in_h);
+    const OnnxValue *c = find_value(m->inputs, m->n_inputs, v->in_c);
+    const OnnxValue *p = find_value(m->outputs, m->n_outputs, v->out_prob);
+    const OnnxValue *nh = find_value(m->outputs, m->n_outputs, v->out_h);
+    const OnnxValue *nc = find_value(m->outputs, m->n_outputs, v->out_c);
+    if (!x || !h || !c) {
+        snprintf(err, cap, "vad: silero graph has no '%s'/'%s'/'%s' inputs",
+                 v->in_x, v->in_h, v->in_c);
+        return -1;
+    }
+    if (!p || !nh || !nc) {
+        snprintf(err, cap, "vad: silero graph has no '%s'/'%s'/'%s' outputs",
+                 v->out_prob, v->out_h, v->out_c);
+        return -1;
+    }
+    if (x->dtype != ONNX_FLOAT || h->dtype != ONNX_FLOAT || c->dtype != ONNX_FLOAT) {
+        snprintf(err, cap, "vad: silero inputs must be float32");
+        return -1;
+    }
+    if (p->dtype != ONNX_FLOAT) {
+        snprintf(err, cap, "vad: silero output '%s' must be float32", v->out_prob);
+        return -1;
+    }
+    return 0;
+}
+
 static int validate_vad(VadEngine *v, char *err, size_t cap) {
     const OnnxModel *m = v->pipe.model;
     const OnnxValue *feat = find_value(m->inputs, m->n_inputs, v->in_feat);
@@ -127,24 +162,46 @@ VadEngine *vad_open(const char *model, char *err, size_t cap) {
     const char *m = model && *model ? model : vad_default_model();
     if (!m || !*m) {
         snprintf(err, cap, "vad: no model (set KEPLER_VAD_ONNX or run "
-                          "kepler voice pull gigaam-vad)");
+                          "kepler voice pull gigaam-vad|silero-vad)");
         goto bad;
     }
     if (pipeline_resolve_kind(&v->pipe, "vad", m, err, cap)) goto bad;
     snprintf(v->model_path, sizeof v->model_path, "%s", v->pipe.graph);
 
-    const char *s = manifest_get(&v->pipe.mf, "audio_input");
-    snprintf(v->in_feat, sizeof v->in_feat, "%s",
-             s && *s ? s : "features");
-    s = manifest_get(&v->pipe.mf, "length_input");
-    snprintf(v->in_len, sizeof v->in_len, "%s",
-             s && *s ? s : "lengths");
-    s = manifest_get(&v->pipe.mf, "logits_output");
-    snprintf(v->out_logits, sizeof v->out_logits, "%s",
-             s && *s ? s : "logits");
-    if (pipeline_open_kind(&v->pipe, "vad", err, cap)) goto bad;
-    if (validate_vad(v, err, cap)) goto bad;
-    if (gigam_mel_load_builtin(&v->melbank, err, cap)) goto bad;
+    const char *fam = manifest_get(&v->pipe.mf, "family");
+    const char *base = strrchr(v->pipe.graph, '/');
+    base = base ? base + 1 : v->pipe.graph;
+    v->is_silero = (fam && !strcmp(fam, "silero-vad")) ||
+                   strstr(base, "silero_vad") != NULL;
+    if (v->is_silero) {
+        const char *s = manifest_get(&v->pipe.mf, "input");
+        snprintf(v->in_x, sizeof v->in_x, "%s", s && *s ? s : "x");
+        s = manifest_get(&v->pipe.mf, "h_input");
+        snprintf(v->in_h, sizeof v->in_h, "%s", s && *s ? s : "h");
+        s = manifest_get(&v->pipe.mf, "c_input");
+        snprintf(v->in_c, sizeof v->in_c, "%s", s && *s ? s : "c");
+        s = manifest_get(&v->pipe.mf, "prob_output");
+        snprintf(v->out_prob, sizeof v->out_prob, "%s", s && *s ? s : "prob");
+        s = manifest_get(&v->pipe.mf, "h_output");
+        snprintf(v->out_h, sizeof v->out_h, "%s", s && *s ? s : "new_h");
+        s = manifest_get(&v->pipe.mf, "c_output");
+        snprintf(v->out_c, sizeof v->out_c, "%s", s && *s ? s : "new_c");
+        if (pipeline_open_cpu(&v->pipe, err, cap)) goto bad;
+        if (validate_silero(v, err, cap)) goto bad;
+    } else {
+        const char *s = manifest_get(&v->pipe.mf, "audio_input");
+        snprintf(v->in_feat, sizeof v->in_feat, "%s",
+                 s && *s ? s : "features");
+        s = manifest_get(&v->pipe.mf, "length_input");
+        snprintf(v->in_len, sizeof v->in_len, "%s",
+                 s && *s ? s : "lengths");
+        s = manifest_get(&v->pipe.mf, "logits_output");
+        snprintf(v->out_logits, sizeof v->out_logits, "%s",
+                 s && *s ? s : "logits");
+        if (pipeline_open_kind(&v->pipe, "vad", err, cap)) goto bad;
+        if (validate_vad(v, err, cap)) goto bad;
+        if (gigam_mel_load_builtin(&v->melbank, err, cap)) goto bad;
+    }
 
     {
         Slot sl;
@@ -178,7 +235,11 @@ void vad_close(VadEngine *v) {
 }
 
 int vad_ready(const VadEngine *v) {
-    return v && v->pipe.exec && v->melbank.matrix &&
+    if (!v || !v->pipe.exec) return 0;
+    if (v->is_silero)
+        return v->in_x[0] && v->in_h[0] && v->in_c[0] &&
+               v->out_prob[0] && v->out_h[0] && v->out_c[0];
+    return v->melbank.matrix &&
            v->in_feat[0] && v->in_len[0] && v->out_logits[0];
 }
 
@@ -509,6 +570,73 @@ static int run_window(VadEngine *v, const float *pcm, int n, int start,
     return 0;
 }
 
+// One 32 ms Silero step: x [1,512] plus carried LSTM state h/c [2,1,64].
+static int silero_step(VadEngine *v, float *h, float *c, const float *x,
+                       float *prob, char *err, size_t cap) {
+    OnnxExec *ex = v->pipe.exec;
+    int64_t xd[2] = { 1, VAD_SILERO_STEP };
+    int64_t sd[3] = { 2, 1, VAD_SILERO_HIDDEN };
+    int rc = ox_set_input(ex, v->in_x, ONNX_FLOAT, xd, 2, x);
+    if (!rc) rc = ox_set_input(ex, v->in_h, ONNX_FLOAT, sd, 3, h);
+    if (!rc) rc = ox_set_input(ex, v->in_c, ONNX_FLOAT, sd, 3, c);
+    if (!rc) rc = ox_run(ex, err, cap);
+    if (rc) {
+        if (err && cap && !err[0]) snprintf(err, cap, "vad: silero run failed");
+        return -1;
+    }
+    const OtTensor *po = ox_get(ex, v->out_prob);
+    const OtTensor *ho = ox_get(ex, v->out_h);
+    const OtTensor *co = ox_get(ex, v->out_c);
+    if (!po || po->dtype != ONNX_FLOAT || !po->data || po->nelem == 0 ||
+        !ho || ho->dtype != ONNX_FLOAT || ho->nelem != VAD_SILERO_STATE ||
+        !co || co->dtype != ONNX_FLOAT || co->nelem != VAD_SILERO_STATE) {
+        if (err && cap) snprintf(err, cap, "vad: silero graph output shape mismatch");
+        return -1;
+    }
+    *prob = ((const float *)po->data)[0];
+    memcpy(h, ho->data, VAD_SILERO_STATE * sizeof *h);
+    memcpy(c, co->data, VAD_SILERO_STATE * sizeof *c);
+    return 0;
+}
+
+static int vad_detect_silero(VadEngine *v, const float *pcm, int n,
+                             const VadOptions *opts, VadResult *out,
+                             char *err, size_t cap) {
+    int nchunks = (n + VAD_SILERO_STEP - 1) / VAD_SILERO_STEP;
+    if (nchunks <= 0) return 0;
+    float *probs = malloc((size_t)nchunks * sizeof *probs);
+    float *chunk = malloc(VAD_SILERO_STEP * sizeof *chunk);
+    float h[VAD_SILERO_STATE], c[VAD_SILERO_STATE];
+    if (!probs || !chunk) {
+        free(probs); free(chunk);
+        if (err && cap) snprintf(err, cap, "vad: oom");
+        return -1;
+    }
+    memset(h, 0, sizeof h);
+    memset(c, 0, sizeof c);
+    for (int k = 0; k < nchunks; k++) {
+        int off = k * VAD_SILERO_STEP;
+        int take = n - off;
+        if (take > VAD_SILERO_STEP) take = VAD_SILERO_STEP;
+        memcpy(chunk, pcm + off, (size_t)take * sizeof *chunk);
+        if (take < VAD_SILERO_STEP)
+            memset(chunk + take, 0, (size_t)(VAD_SILERO_STEP - take) * sizeof *chunk);
+        if (silero_step(v, h, c, chunk, &probs[k], err, cap)) {
+            free(probs); free(chunk);
+            return -1;
+        }
+    }
+    free(chunk);
+    if (vad_segment_probs(probs, nchunks, VAD_SILERO_STEP, n, opts,
+                          &out->spans, &out->nspans, err, cap)) {
+        free(probs);
+        return -1;
+    }
+    out->probs = probs;
+    out->nprobs = nchunks;
+    return 0;
+}
+
 int vad_detect(VadEngine *v, const float *pcm, int n, const VadOptions *opts,
                VadResult *out, char *err, size_t cap) {
     if (!out) {
@@ -525,6 +653,8 @@ int vad_detect(VadEngine *v, const float *pcm, int n, const VadOptions *opts,
         return -1;
     }
     if (n == 0) return 0;
+    if (v->is_silero)
+        return vad_detect_silero(v, pcm, n, opts, out, err, cap);
 
     float *probs = NULL;
     int nprobs = 0, pcap = 0;
@@ -613,6 +743,10 @@ struct VadStream {
     int nprobs, pcap;
     float last_prob;
     int endpoint;
+    // Silero streaming keeps a linear pending buffer and its own LSTM state.
+    float *pend;
+    int npend, pendcap;
+    float sh[VAD_SILERO_STATE], sc[VAD_SILERO_STATE];
 };
 
 VadStream *vad_stream_open(VadEngine *v, const VadStreamOptions *opts,
@@ -657,6 +791,7 @@ void vad_stream_close(VadStream *s) {
     if (!s) return;
     free(s->ring);
     free(s->win);
+    free(s->pend);
     free(s->probs);
     free(s);
 }
@@ -675,12 +810,65 @@ static int stream_push(VadStream *s, const short *spcm, const float *fpcm,
         if (err && cap) snprintf(err, cap, "vad: invalid samples");
         return -1;
     }
+    if (s->v && s->v->is_silero) {
+        if (s->npend + n > s->pendcap) {
+            int nc = s->pendcap ? s->pendcap : VAD_SILERO_STEP * 4;
+            while (nc < s->npend + n) nc *= 2;
+            float *np = realloc(s->pend, (size_t)nc * sizeof *np);
+            if (!np) {
+                if (err && cap) snprintf(err, cap, "vad: oom");
+                return -1;
+            }
+            s->pend = np;
+            s->pendcap = nc;
+        }
+        for (int i = 0; i < n; i++)
+            s->pend[s->npend + i] = fpcm ? fpcm[i] : (float)spcm[i] / 32768.0f;
+        s->npend += n;
+        s->total += n;
+        return 0;
+    }
     for (int i = 0; i < n; i++) {
         int64_t idx = (s->total + i) % s->cap;
         s->ring[idx] = fpcm ? fpcm[i] : (float)spcm[i] / 32768.0f;
     }
     s->total += n;
     return 0;
+}
+
+static int stream_step_silero(VadStream *s, char *err, size_t cap) {
+    int done = 0;
+    while (s->npend >= VAD_SILERO_STEP) {
+        float p = 0.0f;
+        if (silero_step(s->v, s->sh, s->sc, s->pend, &p, err, cap)) {
+            s->failed = 1;
+            return -1;
+        }
+        if (s->nprobs + 1 > s->pcap) {
+            int nc = s->pcap ? s->pcap * 2 : 256;
+            float *np = realloc(s->probs, (size_t)nc * sizeof *np);
+            if (!np) {
+                s->failed = 1;
+                if (err && cap) snprintf(err, cap, "vad: oom");
+                return -1;
+            }
+            s->probs = np;
+            s->pcap = nc;
+        }
+        s->probs[s->nprobs++] = p;
+        s->last_prob = p;
+        s->npend -= VAD_SILERO_STEP;
+        if (s->npend > 0)
+            memmove(s->pend, s->pend + VAD_SILERO_STEP,
+                    (size_t)s->npend * sizeof *s->pend);
+        s->next_step++;
+        done = 1;
+    }
+    if (!done) return 0;
+    s->has_run = 1;
+    s->endpoint = vad_endpoint_probs(s->probs, s->nprobs, VAD_SILERO_STEP,
+                                     &s->o.vad, s->o.endpoint_ms);
+    return 1;
 }
 
 int vad_stream_push(VadStream *s, const float *pcm, int n,
@@ -702,6 +890,8 @@ int vad_stream_step(VadStream *s, char *err, size_t cap) {
         if (err && cap) snprintf(err, cap, "vad: stream failed");
         return -1;
     }
+    if (s->v && s->v->is_silero)
+        return stream_step_silero(s, err, cap);
     const int min_steps = VAD_STREAM_MIN_MS / 40;
     int64_t avail = s->total / s->step;
     if (avail < min_steps) return 0;

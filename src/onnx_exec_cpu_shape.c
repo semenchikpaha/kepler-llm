@@ -1461,8 +1461,12 @@ int ox_exec_pad(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
     const OtTensor *val = n->n_inputs > 2 && n->inputs[2][0]
                           ? ox_map_find(x, n->inputs[2])->t : NULL;
     const OnnxAttr *mode = onnx_attr(n, "mode");
-    if (mode && mode->s && strcmp(mode->s, "constant"))
-        return ox_fail(err, cap, "pad mode '%s' not implemented", mode->s);
+    const char *ms = mode && mode->s && *mode->s ? mode->s : "constant";
+    int pad_mode = !strcmp(ms, "constant") ? 0
+                 : !strcmp(ms, "reflect") ? 1
+                 : !strcmp(ms, "edge") ? 2 : -1;
+    if (pad_mode < 0)
+        return ox_fail(err, cap, "pad mode '%s' not implemented", ms);
     int nd = a->ndim;
     if (pads->nelem != (size_t)(2 * nd)) return ox_fail(err, cap, "pad count mismatch");
     int64_t od[OX_MAX_DIM];
@@ -1491,7 +1495,21 @@ int ox_exec_pad(OnnxExec *x, const OnnxNode *n, char *err, size_t cap) {
         size_t src = 0;
         for (int i = 0; i < nd; i++) {
             int64_t p = (int64_t)idx[i] - ox_i64_at(pads, i);
-            if (p < 0 || p >= a->dim[i]) { inside = 0; break; }
+            int64_t dim = a->dim[i];
+            if (p < 0 || p >= dim) {
+                if (pad_mode == 0) { inside = 0; break; }
+                if (dim <= 0) { inside = 0; break; }
+                if (pad_mode == 2) {
+                    p = p < 0 ? 0 : dim - 1;
+                } else if (dim == 1) {
+                    p = 0;
+                } else {
+                    int64_t period = 2 * (dim - 1);
+                    p %= period;
+                    if (p < 0) p += period;
+                    if (p >= dim) p = period - p;
+                }
+            }
             src += (size_t)p * as[i];
         }
         if (inside) memcpy((char *)o->data + k * es, (const char *)a->data + src * es, es);

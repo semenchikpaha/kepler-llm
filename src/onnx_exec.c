@@ -978,7 +978,7 @@ static const OxKindOp cpu_un_ops[] = {
     { "Ceil", UN_CEIL }, { "Floor", UN_FLOOR }, { "Erf", UN_ERF }, { "Relu", UN_RELU },
     { "LeakyRelu", UN_LEAKY }, { "Softplus", UN_SOFTPLUS },
     { "Abs", UN_ABS }, { "Sin", UN_SIN }, { "Cos", UN_COS },
-    { "Round", UN_ROUND },
+    { "Round", UN_ROUND }, { "Log", UN_LOG },
 };
 static const OxKindOp cpu_reduce_ops[] = {
     { "ReduceMean", RD_MEAN }, { "ReduceSum", RD_SUM },

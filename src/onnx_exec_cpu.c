@@ -628,6 +628,7 @@ static inline float un_apply(int kind, float v, float p) {
     case UN_SIN: return sinf(v);
     case UN_COS: return cosf(v);
     case UN_ROUND: return nearbyintf(v);
+    case UN_LOG: return logf(v);
     default: return 0;
     }
 }
