@@ -172,6 +172,9 @@
       "bin": "tests/test_voice_profile"
     },
     {
+      "bin": "tests/test_face_profile"
+    },
+    {
       "bin": "tests/test_front"
     },
     {
