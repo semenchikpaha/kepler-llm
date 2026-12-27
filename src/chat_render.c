@@ -243,7 +243,7 @@ static int render_qwen(SB *b, const ChatMsg *msgs, int n, const ChatTool *tools,
         if (!content) return -1;
         if (kl_buf_s(b, "<|im_start|>") || kl_buf_s(b, role) || kl_buf_c(b, '\n')) { free(content); return -1; }
         if (!strcmp(role, "assistant")) {
-            if (i > last_query)
+            if (think >= 0 && i > last_query)
                 if (kl_buf_s(b, THINK_OPEN "\n\n" THINK_CLOSE "\n\n")) { free(content); return -1; }
             if (kl_buf_s(b, content)) { free(content); return -1; }
         } else if (kl_buf_s(b, content)) { free(content); return -1; }
@@ -251,6 +251,8 @@ static int render_qwen(SB *b, const ChatMsg *msgs, int n, const ChatTool *tools,
         if (kl_buf_s(b, "<|im_end|>\n")) return -1;
     }
     if (kl_buf_s(b, "<|im_start|>assistant\n")) return -1;
+    // think < 0: the model has no Qwen3 thinking block (qwen2, llama).
+    if (think < 0) return 0;
     if (kl_buf_s(b, think ? THINK_OPEN "\n" : THINK_OPEN "\n\n" THINK_CLOSE "\n\n")) return -1;
     return 0;
 }

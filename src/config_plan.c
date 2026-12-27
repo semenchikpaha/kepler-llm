@@ -273,7 +273,7 @@ static int plan_core(const char *path, const KeplerConfig *c, KcPlan *pl, int pr
 
     int n_layer = p.block_count - p.nextn;
     if (n_layer < 1) n_layer = p.block_count;
-    int qwen3 = !strcmp(p.arch, "qwen3") || !strcmp(p.arch, "llama");
+    int qwen3 = !strcmp(p.arch, "qwen3") || !strcmp(p.arch, "qwen2") || !strcmp(p.arch, "llama");
     int interval = p.interval > 0 ? p.interval : 1;
     int n_full = 0, n_recr = 0;
     if (qwen3) {
@@ -482,7 +482,7 @@ void kc_plan_print(FILE *f, const KcPlan *p, const KeplerConfig *c) {
     fmt_bytes(bud, sizeof bud, p->budget_bytes);
     fmt_bytes(fr, sizeof fr, p->free_bytes);
     fprintf(f, "model:   %s\n", p->path);
-    fprintf(f, "arch:    %s%s\n", p->arch, p->supported ? "" : "  (not supported by this engine — expects qwen35, qwen3, llama or gemma4)");
+    fprintf(f, "arch:    %s%s\n", p->arch, p->supported ? "" : "  (not supported by this engine — expects qwen35, qwen3, qwen2, llama or gemma4)");
     if (!strcmp(p->arch, "gemma4"))
         fprintf(f, "layout:  %d layers (%d full + %d sliding), hidden %d, ffn %d, vocab %d\n",
                 p->n_layer, p->n_layer_full, p->n_layer_recr, p->n_embd, p->n_ff, p->n_vocab);

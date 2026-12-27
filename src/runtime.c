@@ -71,7 +71,7 @@ static int rt_path_is_arch(const char *path, const char *expected) {
 }
 
 static int rt_path_is_dense(const char *path) {
-    return rt_path_is_arch(path, "qwen3") || rt_path_is_arch(path, "llama");
+    return rt_path_is_arch(path, "qwen3") || rt_path_is_arch(path, "qwen2") || rt_path_is_arch(path, "llama");
 }
 
 static void rt_clamp_ctx(RtModel *r, int ctx_train) {
@@ -688,6 +688,12 @@ int rt_paged_active(const Runtime *rt) {
     return rt && rt->gs && rt->gs->paged;
 }
 int rt_eos(Runtime *rt)       { return rt ? tok_eos(rt->mdl->tok) : -1; }
+int rt_think_tags(const Runtime *rt) {
+    if (!rt || !rt->mdl) return 1;
+    if (rt->mdl->arch == RT_ARCH_GEMMA4 || rt->mdl->arch == RT_ARCH_LLAMA) return 0;
+    return rt->mdl->m.hp.has_think;
+}
+
 int rt_is_eog(Runtime *rt, int id) { return rt ? tok_is_eog(rt->mdl->tok, id) : 0; }
 
 int rt_encode(Runtime *rt, const char *text, int *ids, int max_ids) {
@@ -1218,9 +1224,9 @@ static int gemma4_chat_prompt(const ChatMsg *msgs, int n,
 // own Qwen ChatML dialect. The CLI keeps the no-tools form.
 int rt_chat_prompt(Runtime *rt, const ChatMsg *msgs, int n,
                    char *out, size_t cap, int think) {
-    (void)think;
     if (rt_is_g4(rt))
         return gemma4_chat_prompt(msgs, n, out, cap);
+    if (!rt_think_tags(rt)) think = -1;
     return chat_prompt_mode(msgs, n, NULL, 0, CHAT_MODE_QWEN, think, out, cap);
 }
 

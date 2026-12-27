@@ -21,6 +21,7 @@ typedef struct {
     int imrope;           // interleaved mrope: sections split n_rot/2 into t/h/w
     int output_gate_type; // QW_GATE_SIGMOID, QW_GATE_SWISH or QW_GATE_NONE
     int has_gdn;          // 1 = qwen35 hybrid (conv + gated delta net), 0 = qwen3
+    int has_think;        // 1 = ChatML template with the <think> block (qwen3/qwen35)
     float freq_base, eps;
     int n_vocab;
     int ctx_train;        // model's context_length (0 = unknown)
@@ -55,6 +56,7 @@ typedef struct {
     // full attention
     QTensor wq, wk, wv, wo;      // [n_embd,4096] q rows then gate rows,
                                  //   [n_embd,512]x2, [2048,n_embd]
+    QTensor wq_bias, wk_bias, wv_bias; // qwen2 projection biases (1-row)
     float *q_norm, *k_norm;      // [256]
 
     // ffn
@@ -70,6 +72,7 @@ enum {
     QW_OWN_Q = 0, QW_OWN_K, QW_OWN_V, QW_OWN_O,        // full attention
     QW_OWN_QKV, QW_OWN_GATE, QW_OWN_BA, QW_OWN_SSM_OUT, // gated delta net
     QW_OWN_FFN_GATE, QW_OWN_FFN_UP, QW_OWN_FFN_DOWN,
+    QW_OWN_QB, QW_OWN_KB, QW_OWN_VB,                  // qwen2 biases
     QW_OWN_SLOTS
 };
 
@@ -106,5 +109,10 @@ void qw_embed_row(const QwModel *m, int token, float *out);
 
 // Matrix used for the LM head: output.weight when untied, else token_embd.
 const QTensor *qw_head_matrix(const QwModel *m);
+
+// Projection bias rows (qwen2): the GGUF bias tensor decoded to F32 rows once
+// and cached until qw_bias_cache_clear(), which qw_free() calls.
+float *qw_bias_row(const QTensor *t, int rows);
+void   qw_bias_cache_clear(void);
 
 #endif

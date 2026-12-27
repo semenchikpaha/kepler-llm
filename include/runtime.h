@@ -65,6 +65,9 @@ int      rt_paged_active(const Runtime *rt);
 const char *rt_backend_name(const Runtime *rt);
 int      rt_eos(Runtime *rt);
 int      rt_is_eog(Runtime *rt, int id);
+// 1 when the model's chat template carries the Qwen3 thinking block; 0 for
+// models without it (qwen2, llama, gemma4).
+int      rt_think_tags(const Runtime *rt);
 
 // A prompt may carry inline images: wrap an image file path as
 // RT_IMG_OPEN path RT_IMG_CLOSE and pass the whole prompt to rt_feed_vision.

@@ -202,6 +202,9 @@ static void prefill_batch_rows(QwModel *m, QwGpu *G, QwGpuState *S, int il_start
             gpu_prefill_gemv(&GL->wq, B->xn, B->q, nb);
             gpu_prefill_gemv(&GL->wk, B->xn, B->k, nb);
             gpu_prefill_gemv(&GL->wv, B->xn, B->v, nb);
+            if (GL->d_qbias && gpu_ops_add_bcast(B->q, GL->d_qbias, nb, (int)B->dqq)) return;
+            if (GL->d_kbias && gpu_ops_add_bcast(B->k, GL->d_kbias, nb, (int)B->dkk)) return;
+            if (GL->d_vbias && gpu_ops_add_bcast(B->v, GL->d_vbias, nb, (int)B->dvv)) return;
             PMARK(P_GGEMV);
             gpu_attn_prefill_rows(m, G, S, il, nb, pos0, mpos);
             gpu_prefill_gemv(&GL->wo, B->out, B->attn, nb);

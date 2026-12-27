@@ -77,6 +77,14 @@ void gpu_emit_token(QwModel *m, QwGpu *G, QwGpuState *S, int with_head) {
             gpu_gemv_dev(&GL->wq, S->d_xn, S->d_qkv);
             gpu_gemv_dev(&GL->wk, S->d_xn, S->d_k);
             gpu_gemv_dev(&GL->wv, S->d_xn, S->d_v);
+            if (GL->d_qbias | GL->d_kbias | GL->d_vbias) {
+                const int qwidth = h->n_head * h->head_dim *
+                                   (h->output_gate_type == QW_GATE_NONE ? 1 : 2);
+                const int kvwidth = h->n_head_kv * h->head_dim;
+                if (GL->d_qbias && gpu_ops_add_bcast(S->d_qkv, GL->d_qbias, 1, qwidth)) return;
+                if (GL->d_kbias && gpu_ops_add_bcast(S->d_k, GL->d_kbias, 1, kvwidth)) return;
+                if (GL->d_vbias && gpu_ops_add_bcast(S->d_v, GL->d_vbias, 1, kvwidth)) return;
+            }
             gpu_attn_decode_row(m, G, S, il);
             gpu_gemv_dev(&GL->wo, S->d_out, S->d_attn);
             PMARK(P_GGEMV);

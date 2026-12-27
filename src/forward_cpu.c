@@ -609,6 +609,48 @@ static void gemv(QwModel *m, QwGpu *g, const QTensor *w, GpuTensor *gw,
     else qf_gemv_cpu(w, x, y);
 }
 
+// ---- projection biases (qwen2) --------------------------------------------
+// qwen2 adds a bias vector to q/k/v (and optionally the output projection).
+// The loader keeps the GGUF bias tensors as they are; their F32 rows are read
+// once into a small cache shared by the CPU and GPU walks (both sides see the
+// same bias when a layer is split between host and device).
+typedef struct {
+    const QTensor *key;
+    float *v;
+} BiasEnt;
+static BiasEnt s_bias_cache[QW_MAX_LAYER * 4];
+static int s_bias_n;
+
+// A bias tensor is one row of `n` columns (t->K == n); decode that row once.
+float *qw_bias_row(const QTensor *t, int n) {
+    if (!t || !t->raw || n <= 0 || t->K != n) return NULL;
+    for (int i = 0; i < s_bias_n; i++)
+        if (s_bias_cache[i].key == t) return s_bias_cache[i].v;
+    float *v = malloc((size_t)n * 4);
+    if (!v) return NULL;
+    qf_row_f32(t, 0, v);
+    if (s_bias_n < (int)(sizeof s_bias_cache / sizeof s_bias_cache[0])) {
+        s_bias_cache[s_bias_n].key = t;
+        s_bias_cache[s_bias_n].v = v;
+        s_bias_n++;
+    } else {
+        free(v);
+        return NULL;
+    }
+    return v;
+}
+
+void qw_bias_cache_clear(void) {
+    for (int i = 0; i < s_bias_n; i++) free(s_bias_cache[i].v);
+    s_bias_n = 0;
+}
+
+// out[off + i] += b[i] for i < n
+static void add_bias(float *out, const float *b, int n) {
+    if (!b) return;
+    for (int i = 0; i < n; i++) out[i] += b[i];
+}
+
 typedef struct {
     const QwHparams *h;
     QwLayer *L;
@@ -1129,6 +1171,15 @@ static void forward_impl(QwModel *m, QwState *st, QwGpu *g, int token,
             GEMV(m, g, &L->wq, G ? &G->wq : NULL, xn, qg);
             GEMV(m, g, &L->wk, G ? &G->wk : NULL, xn, kk);
             GEMV(m, g, &L->wv, G ? &G->wv : NULL, xn, vv);
+            if (L->wq_bias.raw || L->wk_bias.raw || L->wv_bias.raw) {
+                int qrows = H * D * (h->output_gate_type == QW_GATE_NONE ? 1 : 2);
+                const float *bq = qw_bias_row(&L->wq_bias, qrows);
+                const float *bk = qw_bias_row(&L->wk_bias, KVH * D);
+                const float *bv = qw_bias_row(&L->wv_bias, KVH * D);
+                add_bias(qg, bq, qrows);
+                add_bias(kk, bk, KVH * D);
+                add_bias(vv, bv, KVH * D);
+            }
             qw_attn_decode(m, st, il, pos, qg, kk, vv, out);
             GEMV(m, g, &L->wo, G ? &G->wo : NULL, out, attn);
             prof_attn += (kllm_dt_ms(_ta)) - (prof_gemv - _ga);
@@ -1434,6 +1485,17 @@ static void forward_cpu_batch_chunk(QwModel *m, QwState *st, const int *tokens,
             PROF_B_GEMV(gemv_b(&L->wq, xn, B, qg));
             PROF_B_GEMV(gemv_b(&L->wk, xn, B, kk));
             PROF_B_GEMV(gemv_b(&L->wv, xn, B, vv));
+            if (L->wq_bias.raw || L->wk_bias.raw || L->wv_bias.raw) {
+                int qrows = H * D * (h->output_gate_type == QW_GATE_NONE ? 1 : 2);
+                const float *bq = qw_bias_row(&L->wq_bias, qrows);
+                const float *bk = qw_bias_row(&L->wk_bias, KVH * D);
+                const float *bv = qw_bias_row(&L->wv_bias, KVH * D);
+                for (int j = 0; j < B; j++) {
+                    add_bias(qg + (size_t)j * qrows, bq, qrows);
+                    add_bias(kk + (size_t)j * KVH * D, bk, KVH * D);
+                    add_bias(vv + (size_t)j * KVH * D, bv, KVH * D);
+                }
+            }
             const double _tattn = kllm_now_ms();
             qw_attn_decode_b(m, st, il, pos0, B, qg, kk, vv, out);
             prof_b_attn += kllm_now_ms() - _tattn;

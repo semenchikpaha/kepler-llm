@@ -853,6 +853,46 @@ e("    ret;")
 e("}")
 e("")
 
+# ----------------------------------------------------------- vadd_bcast -----
+# dst[row, col] += bias[col] for row in [0, rows); one thread per element.
+e(".visible .entry vadd_bcast(")
+e("    .param .u64 d_ptr,")
+e("    .param .u64 b_ptr,")
+e("    .param .u32 rows,")
+e("    .param .u32 cols")
+e(")")
+e("{")
+e("    .reg .u32 %r<16>;")
+e("    .reg .u64 %rd<8>;")
+e("    .reg .f32 %f<4>;")
+e("    .reg .pred %p<4>;")
+e("    ld.param.u32 %r0, [cols];")
+e("    ld.param.u32 %r10, [rows];")
+e("    mov.u32 %r1, %tid.x;")
+e("    mov.u32 %r2, %ctaid.x;")
+e("    shl.b32 %r2, %r2, 8;")
+e("    add.u32 %r1, %r1, %r2;")
+e("    mul.lo.u32 %r11, %r10, %r0;")
+e("    setp.ge.u32 %p0, %r1, %r11;")
+e("    @%p0 bra VBC;")
+e("    div.u32 %r12, %r1, %r0;")
+e("    mul.lo.u32 %r13, %r12, %r0;")
+e("    sub.u32 %r12, %r1, %r13;")
+e("    ld.param.u64 %rd0, [d_ptr];")
+e("    ld.param.u64 %rd1, [b_ptr];")
+e("    mul.wide.u32 %rd2, %r1, 4;")
+e("    add.s64 %rd3, %rd0, %rd2;")
+e("    mul.wide.u32 %rd4, %r12, 4;")
+e("    add.s64 %rd5, %rd1, %rd4;")
+e("    ld.global.f32 %f0, [%rd3];")
+e("    ld.global.f32 %f1, [%rd5];")
+e("    add.f32 %f0, %f0, %f1;")
+e("    st.global.f32 [%rd3], %f0;")
+e("VBC:")
+e("    ret;")
+e("}")
+e("")
+
 # ------------------------------------------------------------ attn_prep ------
 # One block per q head (first nhead blocks) and per kv head (next nkv blocks).
 # q blocks: per-head rmsnorm with q_norm, then RoPE (NEOX), in place.
@@ -965,6 +1005,10 @@ e("    div.rn.f32 %f6, %f4, %f5;")
 e("    ld.param.f32 %f7, [eps];")
 e("    add.f32 %f6, %f6, %f7;")
 e("    rsqrt.approx.f32 %f6, %f6;")
+# A null qwn/kwn pointer (qwen2, llama) means no per-head RMSNorm: the
+# scale and weight become 1 so the values pass through untouched.
+e("    setp.eq.u64 %p14, %rd3, 0;")
+e("    @%p14 mov.f32 %f6, 0f3f800000;")
 e("    mov.u32 %r17, %r5;")
 e("APN:")
 e("    setp.ge.u32 %p6, %r17, %r0;")
@@ -973,7 +1017,8 @@ e("    mul.wide.u32 %rd9, %r17, 4;")
 e("    add.s64 %rd10, %rd2, %rd9;")
 e("    add.s64 %rd11, %rd3, %rd9;")
 e("    ld.global.f32 %f8, [%rd10];")
-e("    ld.global.f32 %f9, [%rd11];")
+e("    mov.f32 %f9, 0f3f800000;")
+e("    @!%p14 ld.global.f32 %f9, [%rd11];")
 e("    mul.f32 %f8, %f8, %f6;")
 e("    mul.f32 %f8, %f8, %f9;")
 e("    mov.u32 %r19, sh;")
@@ -1598,6 +1643,8 @@ PQ8_W:
     ld.param.f32 %f7, [eps];
     add.f32 %f6, %f6, %f7;
     rsqrt.approx.f32 %f6, %f6;
+    setp.eq.u64 %p11, %rd3, 0;
+    @%p11 mov.f32 %f6, 0f3f800000;
     mov.u32 %r17, %r5;
 PQ8_N:
     setp.ge.u32 %p6, %r17, %r0;
@@ -1606,7 +1653,8 @@ PQ8_N:
     add.s64 %rd10, %rd2, %rd9;
     add.s64 %rd11, %rd3, %rd9;
     ld.global.f32 %f8, [%rd10];
-    ld.global.f32 %f9, [%rd11];
+    mov.f32 %f9, 0f3f800000;
+    @!%p11 ld.global.f32 %f9, [%rd11];
     mul.f32 %f8, %f8, %f6;
     mul.f32 %f8, %f8, %f9;
     mov.u32 %r19, sh;
@@ -3375,6 +3423,8 @@ def _emit_paged_prep(name, pfx, q8):
     e("    ld.param.f32 %f7, [eps];")
     e("    add.f32 %f6, %f6, %f7;")
     e("    rsqrt.approx.f32 %f6, %f6;")
+    e("    setp.eq.u64 %p15, %rd3, 0;")
+    e("    @%p15 mov.f32 %f6, 0f3f800000;")
     e("    mov.u32 %r19, %r5;")
     e(f"{pfx}_N:")
     e("    setp.ge.u32 %p6, %r19, %r0;")
@@ -3383,7 +3433,8 @@ def _emit_paged_prep(name, pfx, q8):
     e("    add.s64 %rd16, %rd2, %rd15;")
     e("    add.s64 %rd17, %rd3, %rd15;")
     e("    ld.global.f32 %f8, [%rd16];")
-    e("    ld.global.f32 %f9, [%rd17];")
+    e("    mov.f32 %f9, 0f3f800000;")
+    e("    @!%p15 ld.global.f32 %f9, [%rd17];")
     e("    mul.f32 %f8, %f8, %f6;")
     e("    mul.f32 %f8, %f8, %f9;")
     e("    mov.u32 %r20, sh;")

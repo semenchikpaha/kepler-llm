@@ -469,8 +469,26 @@ static QwGpu *qw_gpu_new_impl(QwModel *m, int max_t, int il0, int il1,
             mats[nm] = &G->wk; srcs[nm] = &L->wk; names[nm++] = "attn_k";
             mats[nm] = &G->wv; srcs[nm] = &L->wv; names[nm++] = "attn_v";
             mats[nm] = &G->wo; srcs[nm] = &L->wo; names[nm++] = "attn_output";
-            if (upf(&G->d_q_norm, L->q_norm, h->head_dim, "q_norm") ||
-                upf(&G->d_k_norm, L->k_norm, h->head_dim, "k_norm")) goto fail;
+            // qwen2 and llama have no per-head q/k norms: leave the device
+            // pointers null and the attn_prep kernels pass q/k through.
+            if ((L->q_norm && upf(&G->d_q_norm, L->q_norm, h->head_dim, "q_norm")) ||
+                (L->k_norm && upf(&G->d_k_norm, L->k_norm, h->head_dim, "k_norm"))) goto fail;
+            // qwen2/llama optional q/k/v projection biases, dequantized once.
+            const int qwidth = h->n_head * h->head_dim *
+                               (h->output_gate_type == QW_GATE_NONE ? 1 : 2);
+            const int kvwidth = h->n_head_kv * h->head_dim;
+            if (L->wq_bias.raw) {
+                const float *b = qw_bias_row(&L->wq_bias, qwidth);
+                if (!b || upf(&G->d_qbias, b, (size_t)qwidth, "q_bias")) goto fail;
+            }
+            if (L->wk_bias.raw) {
+                const float *b = qw_bias_row(&L->wk_bias, kvwidth);
+                if (!b || upf(&G->d_kbias, b, (size_t)kvwidth, "k_bias")) goto fail;
+            }
+            if (L->wv_bias.raw) {
+                const float *b = qw_bias_row(&L->wv_bias, kvwidth);
+                if (!b || upf(&G->d_vbias, b, (size_t)kvwidth, "v_bias")) goto fail;
+            }
         }
         if (streamed) {
             if (qw_gpu_stream_pack_layer(g, il, mats, srcs, names, nm)) goto fail;
@@ -857,6 +875,7 @@ static void free_weights(QwGpu *g) {
         gpu_ops_free(G->d_w_alpha); gpu_ops_free(G->d_w_beta);
         gpu_ops_free(G->d_dt); gpu_ops_free(G->d_ssm_a);
         gpu_ops_free(G->d_q_norm); gpu_ops_free(G->d_k_norm);
+        gpu_ops_free(G->d_qbias); gpu_ops_free(G->d_kbias); gpu_ops_free(G->d_vbias);
     }
     gpu_ops_free(g->d_output_norm); gpu_ops_free(g->d_rope);
     g->has_output = 0;

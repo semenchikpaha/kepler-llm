@@ -66,6 +66,8 @@ int gpu_ops_gated_rmsnorm_n(unsigned long long out, unsigned long long z,
                             unsigned long long zstride);
 int gpu_ops_silu_mul(unsigned long long fg, unsigned long long fu, int n);
 int gpu_ops_add(unsigned long long dst, unsigned long long a, unsigned long long b, int n);
+// dst[row, col] += bias[col] for `rows` rows of `cols` floats.
+int gpu_ops_add_bcast(unsigned long long dst, unsigned long long bias, int rows, int cols);
 
 // argmax over `n` f32 values; writes max value and its (lowest) index.
 int gpu_ops_argmax(unsigned long long x, unsigned long long val_out,

@@ -123,6 +123,9 @@ typedef struct {
     AgentTask *task;
     char task_journal[PATH_MAX];
 } Chat;
+// Value to pass as `think` to chat_prompt_mode(): -1 when the loaded model has
+// no Qwen3 thinking block (qwen2, llama), else c->think.
+int chat_think_arg(const Chat *c);
 
 
 // Voice input for --mic. `cfg` supplies asr_model / asr_cmd / asr_auto_pull;

@@ -14,6 +14,11 @@
 #include <limits.h>
 #include <time.h>
 
+int chat_think_arg(const Chat *c) {
+    if (c->rt && !rt_think_tags(c->rt)) return -1;
+    return c->think;
+}
+
 // ---- cross-session prefix cache -------------------------------------------
 //
 // The system block (system prompt + tool schemas) is identical for every new
@@ -91,6 +96,15 @@ static void pfx_path(const Chat *c, const char *text, int cut, char *out, size_t
     uint64_t h = 0xcbf29ce484222325ull;
     const char *mf = c->model ? c->model : "";
     h = pfx_fnv(h, mf, strlen(mf));
+    // Weight file and build changes invalidate computed KV states.
+#ifndef KEPLER_VERSION
+#define KEPLER_VERSION "dev"
+#endif
+    h = pfx_fnv(h, KEPLER_VERSION, strlen(KEPLER_VERSION));
+    unsigned long long fsz = 0;
+    long long fmt = 0;
+    if (!kl_file_size(mf, &fsz)) h = pfx_fnv(h, &fsz, sizeof fsz);
+    if (!kl_file_mtime(mf, &fmt)) h = pfx_fnv(h, &fmt, sizeof fmt);
     int ctx = rt_n_ctx(c->rt);
     h = pfx_fnv(h, &ctx, sizeof ctx);
     h = pfx_fnv(h, text, (size_t)cut);
@@ -362,7 +376,7 @@ char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
         else if (rules) msgs[nm++] = (ChatMsg){ "system", rules };
         msgs[nm++] = (ChatMsg){ "user", u };
         ChatMode m = c->cmode ? c->cmode : CHAT_MODE_QWEN;
-        if (chat_prompt_mode(msgs, nm, c->tools, c->ntools, m, c->think, out, cap) < 0) {
+        if (chat_prompt_mode(msgs, nm, c->tools, c->ntools, m, chat_think_arg(c), out, cap) < 0) {
             free(sysbuf); free(out); free(rules); free(aug); return NULL;
         }
         free(sysbuf);
@@ -384,7 +398,7 @@ char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
         };
         if (chat_prompt_mode(msgs, 2, c->tools, c->ntools,
                              c->cmode ? c->cmode : CHAT_MODE_QWEN,
-                             c->think, out, cap) < 0) {
+                             chat_think_arg(c), out, cap) < 0) {
             free(note); free(rules); free(out); free(aug); return NULL;
         }
         free(note);
@@ -396,7 +410,7 @@ char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
     } else {
         ChatMsg m = { "user", u };
         if (chat_prompt_mode(&m, 1, NULL, 0, c->cmode ? c->cmode : CHAT_MODE_QWEN,
-                             c->think, out, cap) < 0) { free(rules); free(out); free(aug); return NULL; }
+                             chat_think_arg(c), out, cap) < 0) { free(rules); free(out); free(aug); return NULL; }
         size_t n = strlen(out);
         if (n + 2 > cap) { free(rules); free(out); free(aug); return NULL; }
         memmove(out + 1, out, n + 1);
@@ -552,7 +566,7 @@ static char *compact_render(Chat *c, const char *summary, int keep_from,
     if (user) msgs[nm++] = (ChatMsg){ "user", user };
     if (chat_prompt_mode(msgs, nm, c->tools, c->ntools,
                          c->cmode ? c->cmode : CHAT_MODE_QWEN,
-                         c->think, out, cap) < 0) {
+                         chat_think_arg(c), out, cap) < 0) {
         free(sysbuf); free(out); free(msgs); free(rules); return NULL;
     }
     free(sysbuf);

@@ -48,6 +48,14 @@ static int need_mat_into(QwModel *m, const char *name, QTensor *dst, int expM, i
     return 0;
 }
 
+// Optional bias vector (qwen2): repacked as a 1-row QTensor into `dst`.
+// Returns 1 when absent, 0 when loaded, -1 on error.
+static int load_bias_opt(QwModel *m, const char *name, QTensor *dst, int n) {
+    if (!gguf_find(&m->gguf, name)) return 1;
+    if (need_mat_into(m, name, dst, 1, n)) return -1;
+    return 0;
+}
+
 // Split the fused linear-attention matrix [qkv | z] into two tensors: `lower`
 // receives rows [0,a) and `dst` rows [a,b] (either may be NULL), then `src` is
 // released.  The quantized layout is kept (dequantizing the gate to F32 made
@@ -234,15 +242,16 @@ static int load_impl(QwModel *m, const char *path) {
         a = "qwen35";
     }
     const int is35 = !strcmp(a, "qwen35");
-    const int is3  = !strcmp(a, "qwen3");
+    const int is3  = !strcmp(a, "qwen3") || !strcmp(a, "qwen2");
     const int isllama = !strcmp(a, "llama");
     if (!is35 && !is3 && !isllama) {
         fprintf(stderr, "%s: architecture '%s' is not supported (this engine runs "
-                        "qwen35 hybrid, qwen3 dense, and llama dense models)\n",
+                        "qwen35 hybrid, qwen3/qwen2 dense, and llama dense models)\n",
                 path, a);
         return -1;
     }
     h->has_gdn = is35;
+    h->has_think = is35 || !strcmp(a, "qwen3");
     char key[160];
 #define U32(field, name) do { snprintf(key, sizeof key, "%s." name, a); if (gguf_u32(&m->gguf, key, (uint32_t*)&h->field)) { fprintf(stderr, "no %s\n", key); return -1; } } while (0)
 #define F32(field, name) do { snprintf(key, sizeof key, "%s." name, a); if (gguf_f32(&m->gguf, key, &h->field)) { fprintf(stderr, "no %s\n", key); return -1; } } while (0)
@@ -251,9 +260,9 @@ static int load_impl(QwModel *m, const char *path) {
     U32(n_ff, "feed_forward_length");
     U32(n_head, "attention.head_count");
     U32(n_head_kv, "attention.head_count_kv");
-    if (isllama) {
-        // Standard Llama GGUFs omit attention.key_length when it equals
-        // embedding_length / head_count.
+    if (isllama || !strcmp(a, "qwen2")) {
+        // Standard Llama and Qwen2 GGUFs omit attention.key_length when it
+        // equals embedding_length / head_count.
         snprintf(key, sizeof key, "%s.attention.key_length", a);
         if (gguf_u32(&m->gguf, key, (uint32_t *)&h->head_dim)) {
             if (h->n_head <= 0 || h->n_embd % h->n_head) {
@@ -436,8 +445,8 @@ static int load_impl(QwModel *m, const char *path) {
                     L->conv1d_t[(size_t)k * conv_dim + c] =
                         L->conv1d[(size_t)c * h->ssm_conv_kernel + k];
         } else {
-            // qwen35 fuses per-head q|gate (2D rows per head); dense qwen3
-            // stores compact q only (D rows per head, no output gate).
+            // qwen35 fuses per-head q|gate (2D rows per head); dense qwen3/qwen2
+            // store compact q only (D rows per head, no output gate).
             int qdim = h->n_head * h->head_dim * (h->has_gdn ? 2 : 1);
             int kdim = h->n_head_kv * h->head_dim;
             // blk.N.attn_q is [q_0|g_0|q_1|g_1|...]; every q fused: deinterleave
@@ -445,6 +454,14 @@ static int load_impl(QwModel *m, const char *path) {
             if (need_mat_into(m, tn("blk.%d.attn_q.weight%s", il, ""), OW(QW_OWN_Q), qdim, h->n_embd)) return -1;
             if (h->has_gdn)
                 mat_deinterleave_qgate(OW(QW_OWN_Q), h->n_head, h->head_dim);
+            // qwen2 adds bias vectors on q/k/v projections (GGUF name
+            // blk.N.attn_q.bias), loaded as 1-row tensors; qwen3/qwen35 omit them.
+            if (load_bias_opt(m, tn("blk.%d.attn_q.bias%s", il, ""), OW(QW_OWN_QB), qdim) < 0) return -1;
+            if (load_bias_opt(m, tn("blk.%d.attn_k.bias%s", il, ""), OW(QW_OWN_KB), kdim) < 0) return -1;
+            if (load_bias_opt(m, tn("blk.%d.attn_v.bias%s", il, ""), OW(QW_OWN_VB), kdim) < 0) return -1;
+            L->wq_bias = *OW(QW_OWN_QB);
+            L->wk_bias = *OW(QW_OWN_KB);
+            L->wv_bias = *OW(QW_OWN_VB);
             if (need_mat_into(m, tn("blk.%d.attn_k.weight%s", il, ""), OW(QW_OWN_K), kdim, h->n_embd)) return -1;
             if (need_mat_into(m, tn("blk.%d.attn_v.weight%s", il, ""), OW(QW_OWN_V), kdim, h->n_embd)) return -1;
             if (need_mat_into(m, tn("blk.%d.attn_output.weight%s", il, ""), OW(QW_OWN_O), h->n_embd, h->n_head * h->head_dim)) return -1;
@@ -452,15 +469,15 @@ static int load_impl(QwModel *m, const char *path) {
             L->wk = *OW(QW_OWN_K);
             L->wv = *OW(QW_OWN_V);
             L->wo = *OW(QW_OWN_O);
-            if (!isllama ||
-                gguf_find(&m->gguf, tn("blk.%d.attn_q_norm.weight%s", il, "")))
+            // Per-head q/k norms are mandatory for qwen3 but absent from qwen2
+            // and llama exports; load them when the file carries them.
+            if (gguf_find(&m->gguf, tn("blk.%d.attn_q_norm.weight%s", il, "")))
                 L->q_norm = need_f32(m, tn("blk.%d.attn_q_norm.weight%s", il, ""),
                                      h->head_dim);
-            if (!isllama ||
-                gguf_find(&m->gguf, tn("blk.%d.attn_k_norm.weight%s", il, "")))
+            if (gguf_find(&m->gguf, tn("blk.%d.attn_k_norm.weight%s", il, "")))
                 L->k_norm = need_f32(m, tn("blk.%d.attn_k_norm.weight%s", il, ""),
                                      h->head_dim);
-            if ((!isllama && (!L->q_norm || !L->k_norm))) return -1;
+            if (!strcmp(a, "qwen3") && (!L->q_norm || !L->k_norm)) return -1;
         }
 #undef OW
     }
@@ -501,6 +518,7 @@ void qw_layer_drop_host(QwModel *m, int il) {
     for (int k = 0; k < QW_OWN_SLOTS; k++) qf_drop_data(&slot[k]);
     QwLayer *L = &m->layers[il];
     qf_blank(&L->wq); qf_blank(&L->wk); qf_blank(&L->wv); qf_blank(&L->wo);
+    qf_blank(&L->wq_bias); qf_blank(&L->wk_bias); qf_blank(&L->wv_bias);
     qf_blank(&L->wqkv); qf_blank(&L->wgate); qf_blank(&L->w_ba); qf_blank(&L->w_ssm_out);
     qf_blank(&L->w_ffn_gate); qf_blank(&L->w_ffn_up); qf_blank(&L->w_ffn_down);
 }
@@ -542,6 +560,7 @@ void qw_free(QwModel *m) {
         memset(L, 0, sizeof *L);
     }
     free(m->gq_wq);
+    qw_bias_cache_clear();
     gguf_close(&m->gguf);
     memset(m, 0, sizeof *m);
 }

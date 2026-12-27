@@ -156,6 +156,11 @@ int gpu_paged_batch_step(GpuPagedBatch *b, QwModel *m, QwGpu *G,
                 gpu_prefill_gemv(&GL->wv, BB->xn, BB->v, B)) {
                 rc = -1; goto layer_done;
             }
+            if ((GL->d_qbias && gpu_ops_add_bcast(BB->q, GL->d_qbias, B, (int)BB->dqq)) ||
+                (GL->d_kbias && gpu_ops_add_bcast(BB->k, GL->d_kbias, B, (int)BB->dkk)) ||
+                (GL->d_vbias && gpu_ops_add_bcast(BB->v, GL->d_vbias, B, (int)BB->dvv))) {
+                rc = -1; goto layer_done;
+            }
             if (gpu_paged_batch_stage_tables(b, S, il)) {
                 rc = -1; goto layer_done;
             }

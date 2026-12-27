@@ -387,7 +387,7 @@ static char *render_resume(Chat *c, const ResumeMsg *m, int n) {
     for (int i = 0; i < n; i++) msgs[nm++] = (ChatMsg){ m[i].role, m[i].text };
     int ok = chat_prompt_mode(msgs, nm, c->tools, c->ntools,
                               c->cmode ? c->cmode : CHAT_MODE_QWEN,
-                              c->think, out, cap) >= 0;
+                              chat_think_arg(c), out, cap) >= 0;
     free(sysbuf);
     free(msgs);
     free(rules);

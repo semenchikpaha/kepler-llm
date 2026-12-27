@@ -35,6 +35,7 @@ typedef struct {
     unsigned long long d_attn_norm, d_post_norm;
     unsigned long long d_ssm_norm, d_conv1d, d_w_alpha, d_w_beta, d_dt, d_ssm_a;
     unsigned long long d_q_norm, d_k_norm;
+    unsigned long long d_qbias, d_kbias, d_vbias;   // qwen2/llama projection biases
     int ready;                          // attention/GDN part is resident
     int ffn_ready;                      // FFN matrices are resident too
     int streamed;                       // matrices live in host weights + VRAM slot

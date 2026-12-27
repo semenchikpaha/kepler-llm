@@ -16,6 +16,9 @@ static const KllmFamily families[] = {
     { "llm", "qwen3", "experimental",
       "Dense Qwen3: all full-attention layers, no output gate; GPU/CPU/hybrid (e.g. 0.6B)",
       "chat --ctx 4096 MODEL.gguf (GPU, CPU or hybrid; f16 KV by default)" },
+    { "llm", "qwen2", "experimental",
+      "Dense Qwen2/Qwen2.5: all full-attention layers, q/k/v biases; GPU/CPU/hybrid (e.g. 0.5B Coder)",
+      "chat --ctx 4096 MODEL.gguf (GPU, CPU or hybrid; f16 KV by default)" },
     { "llm", "gemma4", "experimental",
       "Gemma 4 text backbone (sliding/full attention, PLE) on the CPU path; "
       "E2B/E4B chat and tool calls checked, images via gemma4v, audio via gemma4a",

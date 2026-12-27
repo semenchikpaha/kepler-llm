@@ -16,7 +16,7 @@
 #define ARGMAX_PARTS 64
 
 typedef struct {
-    void *fn_gdn, *fn_l2, *fn_rms, *fn_conv, *fn_prep, *fn_grms, *fn_smul, *fn_add;
+    void *fn_gdn, *fn_l2, *fn_rms, *fn_conv, *fn_prep, *fn_grms, *fn_smul, *fn_add, *fn_addb;
     void *fn_aprep, *fn_adec, *fn_argmax, *fn_aprep8, *fn_adec8, *fn_apart8, *fn_amerge8;
     void *fn_atile, *fn_apaged, *fn_apaged8, *fn_aprepp, *fn_aprepp8;
     void *fn_apartmx, *fn_amrgmx, *fn_addrms, *fn_convprep, *fn_gdn_r8, *fn_prep_b;
@@ -33,7 +33,7 @@ int gpu_ops_init(void) {
     if (OS->inited) return 0;
     static const char *names[] = {
         "gdn", "l2norm_heads", "rmsnorm_w", "conv_silu", "gdn_prep",
-        "gated_rmsnorm", "silu_mul", "vadd", "attn_prep", "attn_decode",
+        "gated_rmsnorm", "silu_mul", "vadd", "vadd_bcast", "attn_prep", "attn_decode",
         "attn_prep_q8", "attn_decode_q8", "argmax_f32",
         "attn_decode_part_q8", "attn_merge_q8", "attn_prefill_cache_q8",
         "attn_paged_f32", "attn_paged_q8",
@@ -43,7 +43,7 @@ int gpu_ops_init(void) {
     };
     void *fns[] = {
         &OS->fn_gdn, &OS->fn_l2, &OS->fn_rms, &OS->fn_conv, &OS->fn_prep, &OS->fn_grms, &OS->fn_smul,
-        &OS->fn_add, &OS->fn_aprep, &OS->fn_adec, &OS->fn_aprep8, &OS->fn_adec8, &OS->fn_argmax,
+        &OS->fn_add, &OS->fn_addb, &OS->fn_aprep, &OS->fn_adec, &OS->fn_aprep8, &OS->fn_adec8, &OS->fn_argmax,
         &OS->fn_apart8, &OS->fn_amerge8, &OS->fn_atile, &OS->fn_apaged, &OS->fn_apaged8,
         &OS->fn_aprepp, &OS->fn_aprepp8, &OS->fn_apartmx, &OS->fn_amrgmx, &OS->fn_addrms,
         &OS->fn_convprep, &OS->fn_gdn_r8, &OS->fn_prep_b,
@@ -194,6 +194,15 @@ int gpu_ops_add(unsigned long long dst, unsigned long long a, unsigned long long
     unsigned grid = (unsigned)((n + 255) / 256);
     void *args[] = { &dst, &a, &b, &n };
     return gpu_kernel_launch(OS->fn_add, grid, 1, 1, 256, 1, 1, 0, args);
+}
+int gpu_ops_add_bcast(unsigned long long dst, unsigned long long bias, int rows, int cols) {
+    if (!OS->fn_addb || rows <= 0 || cols <= 0) return -1;
+    unsigned long long total = (unsigned long long)rows * (unsigned long long)cols;
+    if (total > 0x7fffffffULL) return -1;
+    unsigned n = (unsigned)total;
+    unsigned grid = (n + 255) / 256;
+    void *args[] = { &dst, &bias, &rows, &cols };
+    return gpu_kernel_launch(OS->fn_addb, grid, 1, 1, 256, 1, 1, 0, args);
 }
 
 // Two-stage argmax for large vocabularies: ARGMAX_PARTS CTAs x 256 threads
