@@ -275,7 +275,7 @@ tools/sessions_cli.o: tools/sessions_cli.c tools/sessions_cli.h include/session_
 tools/memory_cli.o: tools/memory_cli.c tools/memory_cli.h src/agent_tools_internal.h src/kl_json.h include/kl_util.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/schedule_cli.o: tools/schedule_cli.c tools/schedule_cli.h tools/schedule_speak.h tools/planner_serve.h src/agent_tools_internal.h include/kl_util.h
+tools/schedule_cli.o: tools/schedule_cli.c tools/schedule_cli.h tools/schedule_speak.h tools/planner_serve.h src/agent_tools_internal.h include/kl_util.h include/perception_worker.h include/perception_engine.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 tools/planner_serve.o: tools/planner_serve.c tools/planner_serve.h src/agent_tools_internal.h include/kl_util.h include/chat_config.h include/config.h include/model_dir.h tools/chat_engine.h

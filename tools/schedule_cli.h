@@ -6,11 +6,17 @@
 #ifndef KLLM_SCHEDULE_CLI_H
 #define KLLM_SCHEDULE_CLI_H
 
+#include "perception_engine.h"
+
 // `kepler schedule <subcommand> ...`; argv[0] is the subcommand.
 // `json` comes from the global --json flag. Returns a process exit code.
 int schedule_cmd(int argc, char **argv, int json);
 
-// `kepler daemon [--interval SEC] [--speak] [--json]`; foreground loop.
+// `kepler daemon [--interval SEC] [--speak] [--camera] [--json]`; foreground
+// loop. `camera_backend` overrides the perception backend for tests; NULL
+// opens the installed YuNet/SFace heads.
+int schedule_daemon_cmd_ex(int argc, char **argv, int json,
+                           const PerceptionBackend *camera_backend);
 int schedule_daemon_cmd(int argc, char **argv, int json);
 
 // `kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]`;

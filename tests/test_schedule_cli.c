@@ -17,6 +17,7 @@ int main(void) {
 #include "../include/tts.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
+#include "presence.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -152,6 +153,24 @@ static int run_fn(CliFn fn, int argc, char **argv, int json,
 static int run_cmd(int argc, char **argv, int json,
                    char **out, char **errout, int *rc_out) {
     return run_fn(schedule_cmd, argc, argv, json, out, errout, rc_out);
+}
+
+typedef struct {
+    int fail;
+    int calls;
+} CamMock;
+
+static int cam_mock_detect(void *ctx, const unsigned char *rgb, int w, int h,
+                           PerceptionFace *out, int max, char *err,
+                           size_t cap) {
+    (void)rgb; (void)w; (void)h; (void)out; (void)max;
+    CamMock *m = ctx;
+    m->calls++;
+    if (m->fail) {
+        snprintf(err, cap, "mock detector boom");
+        return -1;
+    }
+    return 0;
 }
 
 // Drive planner_serve_conn directly over a socketpair, returning the whole
@@ -2336,6 +2355,219 @@ int main(void) {
             free(cout);
             unlink(dout);
         }
+    }
+
+    {   // daemon --camera owns the perception worker and presence store
+        const char *old_pres = getenv("KEPLER_PRESENCE_DIR");
+        char *saved_pres = old_pres ? strdup(old_pres) : NULL;
+        const char *old_face = getenv("KEPLER_FACE_PROFILE");
+        char *saved_face = old_face ? strdup(old_face) : NULL;
+        const char *old_vsrc = getenv("KEPLER_VIDEO_SRC");
+        char *saved_vsrc = old_vsrc ? strdup(old_vsrc) : NULL;
+        const char *old_yunet = getenv("KEPLER_YUNET_MODEL");
+        char *saved_yunet = old_yunet ? strdup(old_yunet) : NULL;
+        char camdir[PATH_MAX], camneg[PATH_MAX], camFailDir[PATH_MAX];
+        char campres[PATH_MAX], camFailPres[PATH_MAX];
+        char camface[PATH_MAX], camfailface[PATH_MAX];
+        snprintf(camdir, sizeof camdir, "%s/camdaemon", dir);
+        snprintf(camneg, sizeof camneg, "%s/camneg", dir);
+        snprintf(camFailDir, sizeof camFailDir, "%s/camfaildaemon", dir);
+        snprintf(campres, sizeof campres, "%s/campresence", dir);
+        snprintf(camFailPres, sizeof camFailPres, "%s/camfailpresence", dir);
+        snprintf(camface, sizeof camface, "%s/camfaces.json", dir);
+        snprintf(camfailface, sizeof camfailface, "%s/camfailfaces.json", dir);
+        kl_env_set("KEPLER_PRESENCE_DIR", campres);
+        kl_env_set("KEPLER_FACE_PROFILE", camface);
+        kl_env_set("KEPLER_VIDEO_SRC", NULL);
+
+        char *chelp[] = { "--help" };
+        ok(run_fn(schedule_daemon_cmd, 1, chelp, 0, &out, &err, &rc) == 0 &&
+           rc == 0 && has(out, "--camera") &&
+           has(out, "--camera-source") && has(out, "KEPLER_VIDEO_SRC"),
+           "daemon camera: --help documents camera and source options");
+        free(out); free(err); out = err = NULL;
+        char *cmiss[] = { "--camera-source" };
+        ok(run_fn(schedule_daemon_cmd, 1, cmiss, 0, &out, &err, &rc) == 0 &&
+           rc == 1 && has(err, "--camera-source needs a value"),
+           "daemon camera: --camera-source requires a value");
+        free(out); free(err); out = err = NULL;
+        char *cempty[] = { "--camera-source", "" };
+        ok(run_fn(schedule_daemon_cmd, 2, cempty, 0, &out, &err, &rc) == 0 &&
+           rc == 1 && has(err, "--camera-source cannot be empty"),
+           "daemon camera: --camera-source rejects an empty source");
+        free(out); free(err); out = err = NULL;
+
+        kl_env_set("KEPLER_SCHEDULE_DIR", camneg);
+        kl_env_set("KEPLER_YUNET_MODEL", "/nonexistent/kepler-yunet.onnx");
+        char *negargs[] = { "--camera", "--interval", "1" };
+        ok(run_fn(schedule_daemon_cmd, 3, negargs, 0, &out, &err, &rc) == 0 &&
+           rc == 1 && has(err, "camera:") && has(err, "yunet"),
+           "daemon camera: startup fails clearly when YuNet is missing");
+        free(out); free(err); out = err = NULL;
+        kl_env_set("KEPLER_YUNET_MODEL", NULL);
+        char *lockerr = NULL;
+        void *probe = agent_schedule_daemon_lock(&lockerr);
+        ok(probe != NULL,
+           "daemon camera: failed camera startup releases the daemon lock");
+        if (probe) kl_file_unlock(probe);
+        free(lockerr); lockerr = NULL;
+
+        kl_env_set("KEPLER_SCHEDULE_DIR", camdir);
+        kl_env_set("KEPLER_PRESENCE_DIR", campres);
+        kl_env_set("KEPLER_FACE_PROFILE", camface);
+        CamMock camok;
+        memset(&camok, 0, sizeof camok);
+        PerceptionBackend cambe;
+        memset(&cambe, 0, sizeof cambe);
+        cambe.ctx = &camok;
+        cambe.detect = cam_mock_detect;
+        char ctout[] = "/tmp/ksched-camdaemon-XXXXXX";
+        int ctofd = mkstemp(ctout);
+        ok(ctofd >= 0, "daemon camera: create output capture file");
+        pid_t cpid = -1;
+        if (ctofd >= 0) {
+            fflush(stdout);
+            fflush(stderr);
+            cpid = fork();
+            if (cpid == 0) {
+                dup2(ctofd, STDOUT_FILENO);
+                dup2(ctofd, STDERR_FILENO);
+                close(ctofd);
+                char *cargs[] = { "--interval", "1", "--camera",
+                                  "--camera-source", "synthetic", "--json" };
+                _exit(schedule_daemon_cmd_ex(6, cargs, 0, &cambe));
+            }
+            close(ctofd);
+        }
+        int cam_active = 0;
+        for (int i = 0; i < 200 && cpid > 0 && !cam_active; i++) {
+            PresenceSnapshot ps;
+            if (presence_read(&ps, NULL, 0) == 0 && ps.camera.active &&
+                !strcmp(ps.camera.source, "synthetic") &&
+                ps.camera.width == 640 && ps.camera.height == 480 &&
+                ps.camera.fps == 1)
+                cam_active = 1;
+            else
+                sleep_ms(10);
+        }
+        ok(cam_active, "daemon camera: worker publishes an active presence snapshot");
+        int cam_alive = cpid > 0 && kill(cpid, 0) == 0;
+        ok(cam_alive, "daemon camera: daemon keeps running with the worker");
+        if (cpid > 0) {
+            kill(cpid, SIGTERM);
+            int status = 0, waited = 0;
+            for (int i = 0; i < 300; i++) {
+                if (waitpid(cpid, &status, WNOHANG) == cpid) {
+                    waited = 1;
+                    break;
+                }
+                sleep_ms(20);
+            }
+            if (!waited) {
+                kill(cpid, SIGKILL);
+                waitpid(cpid, &status, 0);
+            }
+            ok(waited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+               "daemon camera: SIGTERM stops the camera daemon cleanly");
+        }
+        PresenceSnapshot after;
+        ok(presence_read(&after, NULL, 0) == 0 && !after.camera.active,
+           "daemon camera: shutdown marks presence camera inactive");
+        char *ctout_text = read_file_all(ctout, NULL);
+        ok(ctout_text && has(ctout_text, "\"camera\":true") &&
+           has(ctout_text, "\"camera_source\":\"synthetic\""),
+           "daemon camera: JSON startup banner reports camera and source");
+        free(ctout_text);
+        unlink(ctout);
+
+        kl_env_set("KEPLER_SCHEDULE_DIR", camFailDir);
+        kl_env_set("KEPLER_PRESENCE_DIR", camFailPres);
+        kl_env_set("KEPLER_FACE_PROFILE", camfailface);
+        long long failnow = (long long)time(NULL);
+        long long failid = 0;
+        ok(agent_schedule_add("CameraAfterFail", "still here", failnow, 0,
+                              failnow, &failid, 0, &out, &err) == 0 &&
+           failid == 1,
+           "daemon camera: schedule reminder before failing-camera run");
+        free(out); free(err); out = err = NULL;
+        CamMock camfail;
+        memset(&camfail, 0, sizeof camfail);
+        camfail.fail = 1;
+        PerceptionBackend failbe;
+        memset(&failbe, 0, sizeof failbe);
+        failbe.ctx = &camfail;
+        failbe.detect = cam_mock_detect;
+        char cftout[] = "/tmp/ksched-camfail-XXXXXX";
+        int cftofd = mkstemp(cftout);
+        ok(cftofd >= 0, "daemon camera: create failure capture file");
+        pid_t cfpid = -1;
+        if (cftofd >= 0) {
+            fflush(stdout);
+            fflush(stderr);
+            cfpid = fork();
+            if (cfpid == 0) {
+                dup2(cftofd, STDOUT_FILENO);
+                dup2(cftofd, STDERR_FILENO);
+                close(cftofd);
+                char *cargs[] = { "--interval", "1", "--camera",
+                                  "--camera-source", "synthetic", "--json" };
+                _exit(schedule_daemon_cmd_ex(6, cargs, 0, &failbe));
+            }
+            close(cftofd);
+        }
+        char cfhist[PATH_MAX];
+        snprintf(cfhist, sizeof cfhist, "%s/history.jsonl", camFailDir);
+        int cam_failed_event = 0, cam_reminder = 0;
+        for (int i = 0; i < 250 && cfpid > 0 &&
+                        !(cam_failed_event && cam_reminder); i++) {
+            char *o = read_file_all(cftout, NULL);
+            if (o && has(o, "\"event\":\"camera_stopped\"") &&
+                has(o, "mock detector boom"))
+                cam_failed_event = 1;
+            free(o);
+            char *h = read_file_all(cfhist, NULL);
+            if (h && has(h, "\"title\":\"CameraAfterFail\""))
+                cam_reminder = 1;
+            free(h);
+            if (!(cam_failed_event && cam_reminder)) sleep_ms(20);
+        }
+        ok(cam_failed_event,
+           "daemon camera: runtime detector failure is reported as an event");
+        ok(cam_reminder,
+           "daemon camera: reminder loop keeps serving after camera failure");
+        ok(cfpid > 0 && kill(cfpid, 0) == 0,
+           "daemon camera: daemon stays alive after camera failure");
+        if (cfpid > 0) {
+            kill(cfpid, SIGTERM);
+            int status = 0, waited = 0;
+            for (int i = 0; i < 300; i++) {
+                if (waitpid(cfpid, &status, WNOHANG) == cfpid) {
+                    waited = 1;
+                    break;
+                }
+                sleep_ms(20);
+            }
+            if (!waited) {
+                kill(cfpid, SIGKILL);
+                waitpid(cfpid, &status, 0);
+            }
+            ok(waited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+               "daemon camera: failed-camera daemon exits cleanly on SIGTERM");
+        }
+        unlink(cftout);
+
+        if (saved_pres) kl_env_set("KEPLER_PRESENCE_DIR", saved_pres);
+        else kl_env_set("KEPLER_PRESENCE_DIR", NULL);
+        free(saved_pres);
+        if (saved_face) kl_env_set("KEPLER_FACE_PROFILE", saved_face);
+        else kl_env_set("KEPLER_FACE_PROFILE", NULL);
+        free(saved_face);
+        if (saved_vsrc) kl_env_set("KEPLER_VIDEO_SRC", saved_vsrc);
+        else kl_env_set("KEPLER_VIDEO_SRC", NULL);
+        free(saved_vsrc);
+        if (saved_yunet) kl_env_set("KEPLER_YUNET_MODEL", saved_yunet);
+        else kl_env_set("KEPLER_YUNET_MODEL", NULL);
+        free(saved_yunet);
     }
 
     {   // daemon systemd sd_notify protocol: READY=1, WATCHDOG=1, STOPPING=1

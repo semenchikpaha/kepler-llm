@@ -49,7 +49,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler memory list|search|suggest|set|forget|export|import|path
 ./tools/kepler schedule list|add|cancel|run|log|next|path
 ./tools/kepler queue list|add|show|cancel|clear|run|path
-./tools/kepler daemon [--interval DURATION] [--speak]
+./tools/kepler daemon [--interval DURATION] [--speak] [--camera [--camera-source SOURCE]]
 ./tools/kepler chatd start|stop|restart|status|ping|ask|speak|voice
 ./tools/kepler ask TEXT...           # то же, что `chatd ask`
 ./tools/kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]
@@ -243,6 +243,21 @@ owner-only действий нужен голос говорящего или я
 `list` отдаёт `{faces:[{name,role,prints}],count}`, `identify` —
 `{match,name,role,score,threshold,margin,faces}`, остальные команды —
 `{ok:true,...}`.
+
+## Фоновый наблюдатель: `kepler daemon --camera`
+
+`kepler daemon --camera` — единственный владелец камеры и perception-воркера,
+поэтому зрение живёт независимо от открытого чата и переживает его
+перезапуск. Чат, напоминания и инструменты читают только
+`presence.json`/`presence-events.json` (каталог `~/.local/share/kepler`,
+переопределяется `KEPLER_PRESENCE_DIR`; файлы `0600`, запись атомарная).
+Приватные сырые кадры на диск не пишутся; лица публикуются только как
+bbox/трек/имя из явно зачисленной книги `kepler face` и score, а без
+совпадения — анонимный `unknown`-трек. Для реальной камеры нужен `ffmpeg`
+в `PATH`: например `kepler daemon --camera --camera-source v4l2:/dev/video0`
+или `KEPLER_VIDEO_SRC=v4l2 kepler daemon --camera`. Для проверки без камеры
+используется `synthetic`; модели ставятся через `kepler vision pull yunet`
+и опционально `kepler vision pull sface`.
 
 ## Диагностика: `kepler debug`
 
@@ -1248,7 +1263,8 @@ kepler schedule run [--speak] [--json]       # разово обработать
 kepler schedule log [--limit N] [--json]     # журнал срабатываний
 kepler schedule next [--json]                # ближайший due (0 — пусто)
 kepler schedule path [--json]                # путь к schedule.jsonl
-kepler daemon [--interval DURATION] [--speak] [--json] # foreground-цикл доставки
+kepler daemon [--interval DURATION] [--speak] [--camera [--camera-source SOURCE]] [--json]
+                                                      # foreground-цикл доставки/зрения
 ```
 
 `add` принимает сообщение позиционно или через `--message`, триггер — ровно
@@ -1359,6 +1375,21 @@ sysfs можно подменить переменной `KEPLER_SYSFS_ROOT` (п
 дожидается записи результата и оставляет задачу `pending` с ошибкой
 `interrupted before completion` без расхода попытки. Готовый юнит —
 `contrib/kepler-daemon.service` (`Type=notify`, `WatchdogSec=120`).
+
+`--camera` (или `--camera-source SOURCE`, который включает камеру и задаёт
+источник) запускает в том же демоне фоновый perception-воркер: захват ~1 fps
+640×480, frame-diff гейт, YuNet по движению/heartbeat, SFace при появлении
+стабильного трека и атомарная запись `presence.json`/`presence-events.json`
+(сырые кадры не сохраняются). Источник: `SOURCE`, иначе `KEPLER_VIDEO_SRC`,
+иначе `synthetic` (физическая камера сама не открывается); поддерживаются
+`synthetic`/`test`, `v4l2[:DEV]`, `dshow:NAME` и `ffmpeg:INPUT` (для
+ffmpeg-источников нужен `ffmpeg` в `PATH`). Для старта нужен установленный
+YuNet (`kepler vision pull yunet`); SFace опционален. Ошибка моделей/источника
+на старте завершает демон с кодом 1 и освобождает блокировки. Если воркер
+падает уже после старта, демон пишет `kepler daemon: camera stopped: ...`,
+в `--json` — событие `{"event":"camera_stopped","error":"..."}`, помечает
+камеру неактивной в `presence.json` и продолжает доставлять напоминания и
+очередь. При `SIGTERM`/`SIGINT` воркер останавливается до снятия блокировок.
 
 `--speak` (или `KEPLER_SCHEDULE_SPEAK=1`) дополнительно озвучивает каждое
 сработавшее напоминание нативным TTS-голосом (Silero/VITS) через `audio_output`:
@@ -1477,8 +1508,10 @@ web-напоминания — `"web":"URL"` и `"web_sig":"<16 hex>"` (`due` и
 "version":1,"fired":N,"notified":N,"notify_failed":N,"missed":M,
 "next_due":T,"spoken":N,"speak_failed":N}`; `next` — `{"next_due":T}`; `path` — `{"path":"..."}`;
 `daemon --json` печатает событие `{"format":"kepler-schedule-daemon",
-"version":1,"event":"started","interval":...,"pid":...,"path":"..."}`,
-затем JSON-сводки `run` при срабатываниях.
+"version":1,"event":"started","interval":...,"pid":...,"path":"..."}`
+(с `"camera":true,"camera_source":"..."` при `--camera`), затем JSON-сводки
+`run` при срабатываниях; падение воркера камеры добавляет событие
+`"event":"camera_stopped","error":"..."`.
 
 Инструменты агента: `schedule_add` (требует подтверждения; `message`
 обязателен, `title`, ровно одно из `in`/`at`/`cron`/`watch`/`web`/`event`,

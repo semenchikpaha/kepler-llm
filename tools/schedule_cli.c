@@ -8,6 +8,7 @@
 #include "planner_serve.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
+#include "perception_worker.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -886,19 +887,39 @@ static void daemon_sleep(long long seconds) {
 static int daemon_usage_error(const char *msg, const char *arg) {
     if (arg) cli_err("%s: %s", msg, arg);
     else cli_err("%s", msg);
-    fputs("usage: kepler daemon [--interval DURATION] [--speak] [--json]\n", stderr);
+    fputs("usage: kepler daemon [--interval DURATION] [--speak] "
+          "[--camera [--camera-source SOURCE]] [--json]\n", stderr);
     return 1;
 }
 
-int schedule_daemon_cmd(int argc, char **argv, int json) {
+static const char *daemon_camera_source(const char *opt) {
+    if (opt && *opt) return opt;
+    const char *env = getenv("KEPLER_VIDEO_SRC");
+    if (env && *env) return env;
+    return "synthetic";
+}
+
+int schedule_daemon_cmd_ex(int argc, char **argv, int json,
+                           const PerceptionBackend *camera_backend) {
     long long interval = 30;
     int speak = env_flag_on("KEPLER_SCHEDULE_SPEAK");
+    int camera = 0;
+    const char *camera_source_opt = NULL;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--json")) json = 1;
         else if (!strcmp(a, "--speak")) speak = 1;
-        else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
-            fputs("usage: kepler daemon [--interval DURATION] [--speak] [--json]\n"
+        else if (!strcmp(a, "--camera")) camera = 1;
+        else if (!strcmp(a, "--camera-source")) {
+            if (++i >= argc)
+                return daemon_usage_error("--camera-source needs a value", NULL);
+            if (!argv[i][0])
+                return daemon_usage_error("--camera-source cannot be empty", NULL);
+            camera_source_opt = argv[i];
+            camera = 1;
+        } else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
+            fputs("usage: kepler daemon [--interval DURATION] [--speak] "
+                  "[--camera [--camera-source SOURCE]] [--json]\n"
                   "\n"
                   "Runs due reminders and queued tasks in a foreground loop\n"
                   "(default interval 30s, min 1s, max 24h). Queued tasks run\n"
@@ -911,7 +932,12 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
                   "systemd (NOTIFY_SOCKET set) it sends READY=1, WATCHDOG=1\n"
                   "heartbeats honoring WATCHDOG_USEC, and STOPPING=1 on exit.\n"
                   "--speak (or KEPLER_SCHEDULE_SPEAK=1) reads fired reminders\n"
-                  "aloud through the native voice on a background queue.\n", stdout);
+                  "aloud through the native voice on a background queue.\n"
+                  "--camera starts the background perception worker (YuNet/SFace,\n"
+                  "1 fps) that owns the camera and publishes presence.json for\n"
+                  "chat and speaker-targeted reminders. The video source is\n"
+                  "SOURCE (synthetic, v4l2[:DEV], dshow:NAME or ffmpeg:INPUT),\n"
+                  "else KEPLER_VIDEO_SRC, else synthetic; no raw frame is saved.\n", stdout);
             return 0;
         } else if (!strcmp(a, "--interval") || !strcmp(a, "-i")) {
             if (++i >= argc) return daemon_usage_error("--interval needs a value", NULL);
@@ -961,6 +987,26 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
             return 1;
         }
     }
+    const char *camera_source = camera ? daemon_camera_source(camera_source_opt)
+                                       : NULL;
+    PerceptionWorker *camera_worker = NULL;
+    if (camera) {
+        PerceptionWorkerConfig ccfg;
+        perception_worker_config_defaults(&ccfg);
+        ccfg.source = camera_source;
+        char cerr[400] = "";
+        camera_worker = perception_worker_start(&ccfg, camera_backend, cerr,
+                                                sizeof cerr);
+        if (!camera_worker) {
+            cli_err("camera: %s",
+                    cerr[0] ? cerr : "perception worker failed to start");
+            schedule_speak_queue_free(speakq);
+            free(path);
+            if (qlock) kl_file_unlock(qlock);
+            kl_file_unlock(lock);
+            return 1;
+        }
+    }
 
     g_sched_stop = 0;
     g_queue_cancel = 0;
@@ -972,6 +1018,7 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     kl_mutex_unlock(g_queue_mu);
     if (kl_signal_set_stop(sched_stop_handler) != 0) {
         cli_err("cannot install signal handlers");
+        if (camera_worker) perception_worker_stop(camera_worker);
         schedule_speak_queue_free(speakq);
         free(path);
         if (qlock) kl_file_unlock(qlock);
@@ -984,10 +1031,16 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
                "\"event\":\"started\",\"interval\":%lld,\"pid\":%ld,\"path\":",
                interval, pid);
         json_string(stdout, path ? path : "");
+        if (camera_worker) {
+            fputs(",\"camera\":true,\"camera_source\":", stdout);
+            json_string(stdout, camera_source);
+        }
         fputs("}\n", stdout);
     } else {
-        printf("schedule daemon: watching %s every %llds (pid %ld); "
-               "Ctrl-C to stop\n", path ? path : "?", interval, pid);
+        printf("schedule daemon: watching %s every %llds (pid %ld)",
+               path ? path : "?", interval, pid);
+        if (camera_worker) printf("; camera %s", camera_source);
+        fputs("; Ctrl-C to stop\n", stdout);
     }
     fflush(stdout);
     if (getenv("NOTIFY_SOCKET")) {
@@ -1014,6 +1067,25 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
 
     int rc = 0;
     while (!g_sched_stop) {
+        if (camera_worker && !perception_worker_running(camera_worker)) {
+            char cerr[256];
+            snprintf(cerr, sizeof cerr, "%s", perception_worker_error(camera_worker));
+            if (!cerr[0]) snprintf(cerr, sizeof cerr, "perception worker exited");
+            sched_sync();
+            kl_mutex_lock(g_print_mu);
+            fprintf(stderr, "kepler daemon: camera stopped: %s\n", cerr);
+            if (json) {
+                fputs("{\"format\":\"kepler-schedule-daemon\",\"version\":1,"
+                      "\"event\":\"camera_stopped\",\"error\":", stdout);
+                json_string(stdout, cerr);
+                fputs("}\n", stdout);
+            }
+            fflush(stderr);
+            fflush(stdout);
+            kl_mutex_unlock(g_print_mu);
+            perception_worker_stop(camera_worker);
+            camera_worker = NULL;
+        }
         long long now = (long long)time(NULL);
         char *out = NULL;
         AgentScheduleRunStats st;
@@ -1064,6 +1136,7 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     } else if (qlock) {
         agent_queue_set_cancel_flag(NULL);
     }
+    if (camera_worker) perception_worker_stop(camera_worker);
     schedule_speak_queue_free(speakq);
     sd_notify_send("STOPPING=1", NULL, 0);
     free(path);
@@ -1071,4 +1144,8 @@ int schedule_daemon_cmd(int argc, char **argv, int json) {
     if (qlock) kl_file_unlock(qlock);
     kl_file_unlock(lock);
     return rc;
+}
+
+int schedule_daemon_cmd(int argc, char **argv, int json) {
+    return schedule_daemon_cmd_ex(argc, argv, json, NULL);
 }

@@ -16,7 +16,7 @@
 //   kepler memory [list|search|set|forget|export|import|path]  local memory
 //   kepler schedule [list|add|cancel|run|log|next|path]  local reminders
 //   kepler queue [list|add|show|cancel|clear|run|path]   persistent tasks
-//   kepler daemon               foreground reminders + queue worker loop
+//   kepler daemon [--camera]    foreground reminders + queue (+ perception) loop
 //   kepler planner              visual HTML dashboard of schedule + queue
 //
 // Instances are tracked in ~/.local/share/kepler/runs/<name>.json and logs
@@ -85,7 +85,7 @@ static void help(FILE *f) {
 "  memory list|search|set|forget|export|import|path  local agent memory\n"
 "  schedule list|add|cancel|run|log|next|path  local reminders\n"
 "  queue list|add|show|cancel|clear|run|path  persistent task queue\n"
-"  daemon [--interval SEC] [--speak]  serve reminders/queue in the foreground\n"
+"  daemon [--interval SEC] [--speak] [--camera]  serve reminders/queue (+ vision) in the foreground\n"
 "  chatd  start|stop|restart|status|ask|speak|voice  persistent voice daemon\n"
 "  ask    TEXT...            one prompt through the running chatd service\n"
 "  planner [--month YYYY-MM] [--out FILE] [--open]  visual HTML dashboard\n"
