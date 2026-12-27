@@ -214,7 +214,7 @@ static int read_policy(const char *path, PolicyRow *rows, int *n, char *files,
 
 static int cmd_agents(int json) {
     static const char *const agent_tools[] = {
-        "read_file", "list_dir", "view_image", "write_file", "edit_file",
+        "read_file", "list_dir", "view_image", "view_camera", "write_file", "edit_file",
         "undo_edit", "change_log", "run_command", "screenshot",
         "active_window", "clipboard_read", "clipboard_write", "type_text",
         "press_key", "mouse"
@@ -265,7 +265,7 @@ static int cmd_agents(int json) {
         return 0;
     }
     puts("chat   plain conversation, no tools");
-    printf("agent  %s\n", "read_file list_dir view_image write_file edit_file "
+    printf("agent  %s\n", "read_file list_dir view_image view_camera write_file edit_file "
            "undo_edit change_log run_command screenshot active_window "
            "clipboard_read clipboard_write type_text press_key mouse");
     printf("plan   %s (read-only)\n", plan_names);

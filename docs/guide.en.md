@@ -371,7 +371,7 @@ kepler chat model.gguf --ctx auto
   memory, sessions, reminders and the queue, office documents (`write_doc`,
   `write_report`), the Linux and Windows (Win32: windows, clipboard, input,
   audio, notifications, brightness, screenshots, media status) desktop, and
-  vision (`view_image`, `screenshot`);
+  vision (`view_image`, `view_camera`, `screenshot`);
 - `plan` — read-only: files, search, web, memory, sessions, reminders, change
   and action logs, and safe checks, without writes or commands.
 
@@ -581,7 +581,9 @@ same machine).
   model still runs on the CPU path for images (`KLLM_CPU=1` is set only for
   a Gemma 4 mmproj); its embeddings sit between `<|image>` and `<image|>`
   without a pad token.
-  In `agent` mode `view_image`, `screenshot` (including `target=active`) and
+  In `agent` mode `view_image`, `view_camera` (one fresh camera frame per
+  approved call, temporary and not kept in history/profile), `screenshot`
+  (including `target=active`) and
   native desktop tools (`open`, `volume`, `player`, `brightness`, `notify`,
   `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `change_log`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, clipboard, typing, keys, mouse)

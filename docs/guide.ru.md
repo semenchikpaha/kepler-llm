@@ -361,7 +361,7 @@ kepler chat model.gguf --ctx auto
   `read_page`), память, сессии, напоминания и очередь, документы (`write_doc`,
   `write_report`), рабочий стол Linux и Windows (Win32: окна, буфер обмена,
   ввод, звук, уведомления, яркость, скриншоты, media status), зрение
-  (`view_image`, `screenshot`);
+  (`view_image`, `view_camera`, `screenshot`);
 - `plan` — только чтение: файлы, поиск, веб, память, сессии, напоминания,
   журналы изменений/действий и безопасные проверки без записи и команд.
 
@@ -590,7 +590,9 @@ FFN, оставшиеся на хосте. На GT 740M с 2 ГБ модель f
   текстовая модель Gemma 4 для картинок пока идёт по CPU-пути (`KLLM_CPU=1`
   выставляется только для Gemma 4 mmproj); эмбеддинги идут между
   `<|image>` и `<image|>` без pad-токена. В `agent`-режиме доступны
-  `view_image`, `screenshot` (включая `target=active`) и нативные инструменты
+  `view_image`, `view_camera` (один свежий кадр камеры по подтверждённому
+  вызову, временный и не попадающий в историю/профиль), `screenshot`
+  (включая `target=active`) и нативные инструменты
   рабочего стола (`open`, `volume`, `player`, `brightness`, `notify`,
   `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `change_log`, `system_info`, `list_processes`, `kill_process`,
   `list_windows`, `window`, `active_window`, буфер обмена, ввод

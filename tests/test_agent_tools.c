@@ -13,6 +13,7 @@ int main(void) {
 #include "../src/agent_tools_internal.h"
 #include "voice_profile.h"
 #include "calc.h"
+#include "vision.h"
 #include "kl_util.h"
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -113,6 +114,17 @@ static void restore_env(const char *name, char *v) {
     if (v) kl_env_set(name, v);
     else kl_env_set(name, NULL);
     free(v);
+}
+
+static void marker_path(const char *text, char *out, size_t cap) {
+    out[0] = 0;
+    const char *m = text ? strstr(text, RT_IMG_OPEN) : NULL;
+    if (!m) return;
+    m += strlen(RT_IMG_OPEN);
+    const char *e = strchr(m, RT_IMG_CLOSE[0]);
+    if (!e || (size_t)(e - m) >= cap) return;
+    memcpy(out, m, (size_t)(e - m));
+    out[e - m] = 0;
 }
 
 static uint32_t test_crc32(const unsigned char *p, size_t n) {
@@ -966,7 +978,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 49 && plan.n == 22, "tools: agent has 49, plan has 22");
+    check(all.n == 50 && plan.n == 22, "tools: agent has 50, plan has 22");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "find_files", "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
@@ -992,7 +1004,7 @@ int main(void) {
     check(plan2.n == plan.n && plan2.v == plan.v,
           "tools: plan set is built once and stable");
     const char *mut[] = { "write_file", "write_doc", "write_report",
-                          "edit_file", "undo_edit",
+                          "edit_file", "undo_edit", "view_camera",
                           "run_command", "screenshot", "open", "volume",
                           "player", "brightness", "notify", "kill_process",
                           "window", "clipboard_write", "type_text", "press_key",
@@ -1029,6 +1041,7 @@ int main(void) {
           agent_tool_needs_approval("memory_forget") &&
           agent_tool_needs_approval("enroll_speaker") &&
           agent_tool_needs_approval("transfer_owner") &&
+          agent_tool_needs_approval("view_camera") &&
           agent_tool_needs_approval("schedule_add") &&
           agent_tool_needs_approval("schedule_cancel") &&
           agent_tool_needs_approval("queue_add") &&
@@ -1057,6 +1070,7 @@ int main(void) {
           !agent_tool_is_read_only("read_page", "{}") &&
           !agent_tool_is_read_only("clipboard_read", "{}") &&
           !agent_tool_is_read_only("browser_action", "{}") &&
+          !agent_tool_is_read_only("view_camera", "{}") &&
           !agent_tool_is_read_only("write_file", "{}") &&
           !agent_tool_is_read_only("mcp_totally_unknown", "{}"),
           "tools: read-only classification and unknown tools ask");
@@ -6109,6 +6123,152 @@ int main(void) {
 
         remove_tree(edroot);
         kl_env_set("KEPLER_EDIT_DIR", editstate);
+    }
+
+    // ---- Tier 3: view_camera ---------------------------------------------
+    {
+        char *sv_src = save_env("KEPLER_VIDEO_SRC");
+        char *sv_cd = save_env("KEPLER_CAMERA_COOLDOWN_MS");
+        char *sv_bud = save_env("KEPLER_CAMERA_BUDGET");
+        char *sv_win = save_env("KEPLER_CAMERA_WINDOW_MS");
+        char *sv_to = save_env("KEPLER_CAMERA_TIMEOUT_MS");
+        char *sv_mem = save_env("KEPLER_MEMORY_DIR");
+        char memdir[700];
+        snprintf(memdir, sizeof memdir, "%s/cam-mem", dir);
+        kl_env_set("KEPLER_VIDEO_SRC", NULL);
+        kl_env_set("KEPLER_CAMERA_COOLDOWN_MS", "0");
+        kl_env_set("KEPLER_CAMERA_BUDGET", "30");
+        kl_env_set("KEPLER_CAMERA_WINDOW_MS", "3600000");
+        kl_env_set("KEPLER_CAMERA_TIMEOUT_MS", "3000");
+        kl_env_set("KEPLER_MEMORY_DIR", memdir);
+        agent_camera_reset_state();
+        agent_tools_set_active_speaker(NULL, NULL);
+
+        char *cs = agent_tool_summary("view_camera", "{}");
+        char *cr = agent_tool_resource("view_camera", "{}");
+        check(cs && !strcmp(cs, "view_camera()") && cr && !strcmp(cr, "camera") &&
+              agent_tool_needs_approval("view_camera") &&
+              agent_tool_is_audited("view_camera") &&
+              !agent_tool_is_read_only("view_camera", "{}"),
+              "camera: approval, audit, resource and summary");
+        free(cs);
+        free(cr);
+
+        char *cret = NULL;
+        check(agent_tool_run("view_camera", "{}", &cret) == 0 && cret &&
+              has(cret, "Camera frame 640x480") &&
+              has(cret, RT_IMG_OPEN) && has(cret, RT_IMG_CLOSE),
+              "camera: captures a fresh frame and returns an image marker");
+        char cpath[PATH_MAX] = "";
+        marker_path(cret, cpath, sizeof cpath);
+        check(cpath[0] && kl_file_exists(cpath),
+              "camera: temporary frame exists until turn cleanup");
+        unsigned char *crgb = NULL;
+        int cw = 0, ch = 0;
+        int dec = cpath[0] ? vision_image_load(cpath, &crgb, &cw, &ch) : -1;
+        check(dec == 0 && cw == 640 && ch == 480 && crgb &&
+              ((unsigned)crgb[0] | ((unsigned)crgb[1] << 8)) > 0 &&
+              crgb[2] == 0x5a,
+              "camera: frame is a decodable RGB24 BMP from the capture source");
+        free(crgb);
+
+        char *scrub = agent_camera_scrub_markers(cret);
+        check(scrub && !has(scrub, RT_IMG_OPEN) && !has(scrub, cpath) &&
+              has(scrub, "ephemeral camera frame"),
+              "camera: scrub replaces ephemeral marker before history");
+        free(scrub);
+        char *other = kl_asprintf("keep " RT_IMG_OPEN "/tmp/keep.png" RT_IMG_CLOSE);
+        char *os = agent_camera_scrub_markers(other);
+        check(os && !strcmp(os, other),
+              "camera: scrub keeps non-camera image markers");
+        free(other);
+        free(os);
+
+        agent_tools_set_active_speaker("CamGuest", "guest");
+        char *cret2 = NULL;
+        int cam2 = agent_tool_run("view_camera", "{}", &cret2);
+        char cpath2[PATH_MAX] = "";
+        marker_path(cret2, cpath2, sizeof cpath2);
+        char *mrec = NULL;
+        check(cam2 == 0 &&
+              agent_tool_run("memory_recall", "{\"speaker\":\"CamGuest\"}",
+                             &mrec) == 0 &&
+              mrec && has(mrec, "(no matching memories)") &&
+              !has(mrec, "kepler-camera") && !has(mrec, ".bmp"),
+              "camera: raw frame is not saved as profile media");
+        free(cret2);
+        free(mrec);
+        agent_tools_set_active_speaker(NULL, NULL);
+
+        agent_camera_cleanup_ephemeral();
+        check(cpath[0] && !kl_file_exists(cpath) &&
+              (!cpath2[0] || !kl_file_exists(cpath2)),
+              "camera: cleanup removes temporary frames");
+        free(cret);
+
+        kl_env_set("KEPLER_CAMERA_COOLDOWN_MS", "60000");
+        agent_camera_reset_state();
+        char *c1 = NULL, *c2 = NULL;
+        int ok1 = agent_tool_run("view_camera", "{}", &c1) == 0;
+        int fail2 = agent_tool_run("view_camera", "{}", &c2) == -1 &&
+                    has(c2, "cooldown");
+        char p1[PATH_MAX] = "";
+        marker_path(c1, p1, sizeof p1);
+        agent_camera_cleanup_ephemeral();
+        check(ok1 && fail2 && p1[0] && !kl_file_exists(p1),
+              "camera: cooldown rejects a rapid repeat and cleans the frame");
+        free(c1);
+        free(c2);
+
+        kl_env_set("KEPLER_CAMERA_COOLDOWN_MS", "0");
+        kl_env_set("KEPLER_CAMERA_BUDGET", "1");
+        kl_env_set("KEPLER_CAMERA_WINDOW_MS", "60000");
+        agent_camera_reset_state();
+        kl_env_set("KEPLER_VIDEO_SRC", "definitely-not-a-source");
+        char *f1 = NULL, *f2 = NULL;
+        check(agent_tool_run("view_camera", "{}", &f1) == -1 &&
+              has(f1, "camera capture failed"),
+              "camera: an invalid source fails cleanly");
+        check(agent_tool_run("view_camera", "{}", &f2) == -1 &&
+              has(f2, "camera capture failed") && !has(f2, "cooldown") &&
+              !has(f2, "budget"),
+              "camera: failed captures do not consume cooldown or budget");
+        free(f1);
+        free(f2);
+        kl_env_set("KEPLER_VIDEO_SRC", NULL);
+        char *b1 = NULL, *b2 = NULL;
+        int bok1 = agent_tool_run("view_camera", "{}", &b1) == 0;
+        int bfail2 = agent_tool_run("view_camera", "{}", &b2) == -1 &&
+                     has(b2, "budget");
+        agent_camera_cleanup_ephemeral();
+        check(bok1 && bfail2,
+              "camera: sliding-window budget rejects an over-budget capture");
+        free(b1);
+        free(b2);
+
+        kl_env_set("KEPLER_CAMERA_BUDGET", "0");
+        agent_camera_reset_state();
+        char *z1 = NULL;
+        check(agent_tool_run("view_camera", "{}", &z1) == -1 &&
+              has(z1, "budget"),
+              "camera: a zero budget always refuses");
+        free(z1);
+        kl_env_set("KEPLER_CAMERA_BUDGET", "-5");
+        agent_camera_reset_state();
+        char *z2 = NULL;
+        int zok = agent_tool_run("view_camera", "{}", &z2) == 0;
+        agent_camera_cleanup_ephemeral();
+        check(zok, "camera: an invalid budget falls back to the default");
+        free(z2);
+
+        agent_camera_reset_state();
+        remove_tree(memdir);
+        restore_env("KEPLER_VIDEO_SRC", sv_src);
+        restore_env("KEPLER_CAMERA_COOLDOWN_MS", sv_cd);
+        restore_env("KEPLER_CAMERA_BUDGET", sv_bud);
+        restore_env("KEPLER_CAMERA_WINDOW_MS", sv_win);
+        restore_env("KEPLER_CAMERA_TIMEOUT_MS", sv_to);
+        restore_env("KEPLER_MEMORY_DIR", sv_mem);
     }
 
     restore_env("KEPLER_EDIT_DIR", saved_edit);

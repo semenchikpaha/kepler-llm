@@ -510,17 +510,30 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `view_camera`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `change_log`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Промпт режимов `agent`/`plan` короткий и на английском: инструменты
   перечисляются компактными строками `name(param,opt?:type): описание`
   вместо повторения JSON-схем в каждом запросе (полные схемы остаются в
   `ChatTool` для Gemma и OpenAI-совместимого API/облачного шлюза); блок
-  всех 49 инструментов агента занимает ~1.2k токенов и помещается в ctx
+  всех 50 инструментов агента занимает ~1.2k токенов и помещается в ctx
   4k вместе с историей и ответом. В начало каждого не-raw пользовательского
   хода подставляется `[Local time: HH:MM, Weekday, YYYY-MM-DD. ...]`, чтобы
   модель отвечала на вопросы о времени/дате без вызова инструментов.
+  `view_camera` (только в `agent`, не в `plan`) по явному подтверждению
+  делает один свежий кадр 640×480 через `video_capture` (источник
+  `KEPLER_VIDEO_SRC`, по умолчанию `synthetic`), кладёт его во временный
+  BMP и отдаёт существующему `view_image`/VLM-пути как inline-маркер.
+  Временный файл удаляется в конце хода (и при выходе процесса); в
+  историю, журнал и `/resume` вместо пути пишется
+  `[ephemeral camera frame: image not kept]`, профиль-медиа не
+  сохраняется. Повторный вызов в пределах cooldown и лимита кадров
+  отклоняется: `KEPLER_CAMERA_COOLDOWN_MS` (по умолчанию 10000),
+  `KEPLER_CAMERA_BUDGET` (30, максимум 256; 0 — всегда отказ),
+  `KEPLER_CAMERA_WINDOW_MS` (3600000), `KEPLER_CAMERA_TIMEOUT_MS`
+  (3000, максимум 60000). Неудачный захват не расходует cooldown и
+  бюджет; вызов всегда требует подтверждения и пишется в audit.
   Ожидание заголовков `/completion` при холодном префилле — 180 с, а
   ошибка удалённой генерации сохраняется в `last_error` (`spoken_answer`
   остаётся пустым и TTS не читает сырой текст ошибки).

@@ -907,6 +907,10 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
                     tool_guard_block(c->guard, name, args, res);
                 else
                     tool_guard_finish(c->guard, name, args, res, ok);
+                // A camera frame is fresh by definition; never replay a
+                // cached marker that points at the previous temporary file.
+                if (ok && !strcmp(name, "view_camera"))
+                    tool_guard_invalidate(c->guard);
             }
             free(gnote);
             if (want_card && ran) {
@@ -974,7 +978,12 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
         // left after the assistant call, then record the trimmed text.
         trim_tool_results(c, results, nres);
         for (int i = 0; i < nres; i++) {
-            hist_push(c, "tool", results[i]);
+            // Ephemeral camera markers feed the VLM below, but the live
+            // history and journal keep only a text placeholder: the temp
+            // frame is deleted at the end of the turn.
+            char *stored = agent_camera_scrub_markers(results[i]);
+            hist_push(c, "tool", stored ? stored : results[i]);
+            free(stored);
             tmsgs[i].role = "tool";
             tmsgs[i].content = results[i];
         }
@@ -1129,6 +1138,7 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
         free(expanded);
         free(note);
     }
+    agent_camera_cleanup_ephemeral();
     agent_tools_set_active_speaker(NULL, NULL);
     // Keep the speaker context across a parked approval so the resumed turn
     // still attributes memory tools to the same person; clear it otherwise.

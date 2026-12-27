@@ -12,6 +12,13 @@ volatile sig_atomic_t *agent_tools_interrupt_flag(void);
 // Screenshot tool backend (agent_shot.c); called by agent_tool_run().
 int agent_tool_screenshot(const char *args, char **out);
 
+// On-demand camera frame tool (agent_camera.c): one fresh BMP via the
+// existing view_image/VLM marker path, removed at turn end.
+int agent_tool_view_camera(const char *args, char **out);
+void agent_camera_cleanup_ephemeral(void);
+char *agent_camera_scrub_markers(const char *text);
+void agent_camera_reset_state(void);
+
 // Full-screen capture primitives also used by the active-window and
 // voice-context paths.
 int agent_capture_desktop(const char *path);

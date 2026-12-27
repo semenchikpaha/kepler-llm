@@ -187,6 +187,9 @@ static const ChatTool g_agent[] = {
     { "view_image",
       "View image (PNG/JPEG/BMP/WebP/GIF) with vision.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}" },
+    { "view_camera",
+      "Capture one fresh camera frame for vision analysis (needs approval; temporary, not saved).",
+      "{\"type\":\"object\",\"properties\":{}}" },
     { "find_files",
       "Find paths whose name contains substring (case-insensitive).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}" },
@@ -894,6 +897,8 @@ char *agent_tool_summary(const char *name, const char *args) {
             for (char *p = cmd; *p; p++) if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
             return kl_asprintf("check_command(%s)", cmd);
         }
+    } else if (!strcmp(name, "view_camera")) {
+        return strdup("view_camera()");
     } else if (!strcmp(name, "calculate")) {
         char *expr = tool_arg_trimmed_dup(args, "expression");
         if (expr && *expr) {
@@ -1076,6 +1081,7 @@ char *agent_tool_resource(const char *name, const char *args) {
         return r;
     }
     if (!strcmp(name, "transfer_owner")) return strdup("voice:owner");
+    if (!strcmp(name, "view_camera")) return strdup("camera");
     if (!strcmp(name, "calculate")) {
         char *expr = tool_arg_trimmed_dup(args, "expression");
         return expr ? expr : strdup("");
@@ -3619,6 +3625,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "read_file"))  return tool_read_file(args, out);
     if (!strcmp(name, "list_dir"))   return tool_list_dir(args, out);
     if (!strcmp(name, "view_image")) return tool_view_image(args, out);
+    if (!strcmp(name, "view_camera")) return agent_tool_view_camera(args, out);
     if (!strcmp(name, "find_files")) return tool_find_files(args, out);
     if (!strcmp(name, "search_text")) return tool_search_text(args, out);
     if (!strcmp(name, "fetch_url")) return tool_fetch_url(args, out);
@@ -3666,7 +3673,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "press_key")) return tool_press_key(args, out);
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
-                       "view_image, find_files, search_text, fetch_url, web_search, read_page, "
+                       "view_image, view_camera, find_files, search_text, fetch_url, web_search, read_page, "
                        "memory_save, memory_recall, memory_extract, memory_forget, "
                        "enroll_speaker, transfer_owner, "
                        "session_search, session_read, "
