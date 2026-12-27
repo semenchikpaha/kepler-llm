@@ -10,6 +10,7 @@
 #include "kepler_voice.h"
 
 #include "asr.h"
+#include "speaker.h"
 #include "kl_util.h"
 #include "manifest.h"
 #include "model_dir.h"
@@ -143,6 +144,20 @@ static const char k_silero_vad_manifest[] =
     "  \"graph\": \"silero_vad.onnx\"\n"
     "}\n";
 
+static const char k_speaker_manifest[] =
+    "{\n"
+    "  \"kind\": \"speaker\",\n"
+    "  \"family\": \"campplus\",\n"
+    "  \"name\": \"3D-Speaker CAM++\",\n"
+    "  \"version\": \"zh-en-16k-common-advanced\",\n"
+    "  \"graph\": \"model.onnx\",\n"
+    "  \"framework\": \"3d-speaker\",\n"
+    "  \"sample_rate\": 16000,\n"
+    "  \"output_dim\": 192,\n"
+    "  \"normalize_samples\": 1,\n"
+    "  \"feature_normalize_type\": \"global-mean\"\n"
+    "}\n";
+
 static const VoicePackage g_packages[] = {
     {
         "gigaam-v4-ctc", "asr", "gigaam-v4-ctc",
@@ -223,6 +238,20 @@ static const VoicePackage g_packages[] = {
         NULL, 0, NULL, 1,
     },
     {
+        "speaker-campplus", "speaker", "speaker-campplus",
+        "csukuangfj/speaker-embedding-models",
+        "a8055d6daef723a6a4ecf4de233708575bf4994f",
+        "3D-Speaker CAM++ embeddings, 16 kHz fbank 80-mel -> 192-d L2 vector",
+        k_speaker_manifest, 1,
+        {
+            { "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+              "model.onnx", 28281165ULL,
+              "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
+              0 },
+        },
+        NULL, 0, NULL, 0,
+    },
+    {
         "silero-v5-6-ru", "tts", "silero_v5_6_ru",
         "aiparkmsg/silero-tts-v5_6_ru",
         "e292af96a257b3015689647dd31f1b80c092c62f",
@@ -291,6 +320,8 @@ static const VoicePackage *package_find(const char *arg) {
     else if (name_eq(arg, "rnnt-stream") || name_eq(arg, "stream"))
         arg = "gigaam-v4-rnnt-stream";
     else if (name_eq(arg, "vad")) arg = "gigaam-vad";
+    else if (name_eq(arg, "speaker") || name_eq(arg, "campplus"))
+        arg = "speaker-campplus";
     else if (name_eq(arg, "tts") || name_eq(arg, "silero") ||
              name_eq(arg, "silero-v5") || name_eq(arg, "silero-v5-6") ||
              name_eq(arg, "silero-tts") || name_eq(arg, "v5-6") ||
@@ -456,6 +487,15 @@ typedef struct {
     char graph[PATH_MAX];
     char problem[512];
 } VadStatus;
+
+typedef struct {
+    int found;
+    int ready;
+    char model[PATH_MAX];
+    char dir[PATH_MAX];
+    char graph[PATH_MAX];
+    char problem[512];
+} SpeakerStatus;
 
 static void manifest_path_or_empty(const char *model, const char *env_name,
                                    char *out, size_t cap) {
@@ -651,6 +691,43 @@ static void resolve_vad_at(const char *forced_model, VadStatus *s) {
 
 static void resolve_vad(VadStatus *s) {
     resolve_vad_at(NULL, s);
+}
+
+static void resolve_speaker_at(const char *forced_model, SpeakerStatus *s) {
+    memset(s, 0, sizeof *s);
+    const char *m = forced_model && *forced_model ? forced_model
+                                                  : speaker_default_model();
+    if (!m || !*m) {
+        snprintf(s->problem, sizeof s->problem,
+                 "no model (run: kepler voice pull speaker-campplus)");
+        return;
+    }
+    s->found = 1;
+    snprintf(s->model, sizeof s->model, "%s", m);
+    KeplerManifest mf;
+    if (manifest_read_checked(m, "KEPLER_SPEAKER_MANIFEST", &mf,
+                              s->problem, sizeof s->problem))
+        return;
+    const char *mg = manifest_get(&mf, "graph");
+    if (model_is_dir(m)) {
+        snprintf(s->dir, sizeof s->dir, "%s", m);
+        if (mg && *mg)
+            model_side_path(m, mg, s->graph, sizeof s->graph);
+        else
+            model_side_path(m, "model.onnx", s->graph, sizeof s->graph);
+    } else {
+        snprintf(s->graph, sizeof s->graph, "%s", m);
+    }
+    manifest_free(&mf);
+    if (!have_file(s->graph, NULL)) {
+        snprintf(s->problem, sizeof s->problem, "graph missing: %s", s->graph);
+        return;
+    }
+    s->ready = 1;
+}
+
+static void resolve_speaker(SpeakerStatus *s) {
+    resolve_speaker_at(NULL, s);
 }
 
 // Parse the flat "speakers": {"aidar": 0, ...} object in silero_ru.json.
@@ -1001,6 +1078,20 @@ static void print_vad_human(const VadStatus *v) {
     else printf("  hint:   KEPLER_VAD_GPU=1/0, native VAD trims chat --mic\n");
 }
 
+static void print_speaker_human(const SpeakerStatus *sp) {
+    printf("Speaker (native CAM++): %s\n",
+           sp->ready ? "ready" : (sp->found ? "incomplete" : "not installed"));
+    if (!sp->found) {
+        printf("  %s\n", sp->problem);
+        printf("  hint:   kepler voice pull speaker-campplus\n");
+        return;
+    }
+    if (sp->dir[0]) printf("  dir:    %s/\n", sp->dir);
+    print_path_line("graph:", sp->graph, 0);
+    if (!sp->ready) printf("  problem: %s\n", sp->problem);
+    else printf("  hint:   speaker_embed() in libkepler, voice profiles in chat\n");
+}
+
 static void print_json_path(FILE *f, const char *key, const char *path) {
     fprintf(f, "\"%s\":", key);
     if (path && path[0]) json_print_str(f, path);
@@ -1012,9 +1103,11 @@ static int status_cmd(int argc, char **argv, int json) {
     AsrStatus a;
     TtsStatus t;
     VadStatus v;
+    SpeakerStatus sp;
     resolve_asr(&a);
     resolve_tts(&t);
     resolve_vad(&v);
+    resolve_speaker(&sp);
     if (json) {
         FILE *f = stdout;
         fputs("{\"asr\":{\"ready\":", f);
@@ -1096,12 +1189,24 @@ static int status_cmd(int argc, char **argv, int json) {
         fputs(",\"problem\":", f);
         if (t.problem[0]) json_print_str(f, t.problem);
         else fputs("null", f);
+        fputs("},\"speaker\":{\"ready\":", f);
+        fprintf(f, "%s", sp.ready ? "true" : "false");
+        fputs(",\"installed\":", f);
+        fprintf(f, "%s", sp.found ? "true" : "false");
+        fputc(',', f);
+        print_json_path(f, "model", sp.model);
+        fputc(',', f);
+        print_json_path(f, "graph", sp.graph);
+        fputs(",\"problem\":", f);
+        if (sp.problem[0]) json_print_str(f, sp.problem);
+        else fputs("null", f);
         fputs("}}\n", f);
         return 0;
     }
     print_asr_human(&a);
     print_tts_human(&t);
     print_vad_human(&v);
+    print_speaker_human(&sp);
     return 0;
 }
 
@@ -1113,10 +1218,10 @@ static int status_ready(const AsrStatus *a, const TtsStatus *t,
 }
 
 static int check_cmd(int argc, char **argv, int json) {
-    int want_asr = 1, want_tts = 1, want_vad = 0;
+    int want_asr = 1, want_tts = 1, want_vad = 0, want_spk = 0;
     if (argc > 1) {
         if (argc > 2) {
-            fprintf(stderr, "usage: kepler voice check [asr|tts|vad]\n");
+            fprintf(stderr, "usage: kepler voice check [asr|tts|vad|speaker]\n");
             return 1;
         }
         if (name_eq(argv[1], "asr")) want_tts = 0;
@@ -1125,19 +1230,25 @@ static int check_cmd(int argc, char **argv, int json) {
             want_asr = 0;
             want_tts = 0;
             want_vad = 1;
+        } else if (name_eq(argv[1], "speaker") || name_eq(argv[1], "campplus")) {
+            want_asr = 0;
+            want_tts = 0;
+            want_spk = 1;
         } else if (!name_eq(argv[1], "all")) {
-            fprintf(stderr, "usage: kepler voice check [asr|tts|vad]\n");
+            fprintf(stderr, "usage: kepler voice check [asr|tts|vad|speaker]\n");
             return 1;
         }
     }
     AsrStatus a;
     TtsStatus t;
     VadStatus v;
+    SpeakerStatus sp;
     resolve_asr(&a);
     resolve_tts(&t);
     resolve_vad(&v);
+    resolve_speaker(&sp);
     int ok = status_ready(&a, &t, want_asr, want_tts) &&
-             (!want_vad || v.ready);
+             (!want_vad || v.ready) && (!want_spk || sp.ready);
     if (json) {
         FILE *f = stdout;
         int first = 1;
@@ -1170,6 +1281,15 @@ static int check_cmd(int argc, char **argv, int json) {
             if (v.problem[0]) json_print_str(f, v.problem);
             else fputs("null", f);
             fputc('}', f);
+            first = 0;
+        }
+        if (want_spk) {
+            if (!first) fputc(',', f);
+            fputs("\"speaker\":{\"ready\":", f);
+            fprintf(f, "%s,\"problem\":", sp.ready ? "true" : "false");
+            if (sp.problem[0]) json_print_str(f, sp.problem);
+            else fputs("null", f);
+            fputc('}', f);
         }
         fputs("}\n", f);
         return ok ? 0 : 1;
@@ -1183,6 +1303,9 @@ static int check_cmd(int argc, char **argv, int json) {
     if (want_vad)
         printf("vad: %s%s%s\n", v.ready ? "ready" : "not ready",
                v.ready ? "" : " - ", v.ready ? "" : v.problem);
+    if (want_spk)
+        printf("speaker: %s%s%s\n", sp.ready ? "ready" : "not ready",
+               sp.ready ? "" : " - ", sp.ready ? "" : sp.problem);
     return ok ? 0 : 1;
 }
 
@@ -1943,6 +2066,7 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
         AsrStatus a;
         TtsStatus t;
         VadStatus v;
+        SpeakerStatus sp;
         int ready = 0;
         if (!strcmp(p->kind, "asr")) {
             resolve_asr_at(dir, &a);
@@ -1950,6 +2074,9 @@ static int pull_one(const VoicePackage *p, const char *mirror, int dry_run,
         } else if (!strcmp(p->kind, "vad")) {
             resolve_vad_at(dir, &v);
             ready = v.ready;
+        } else if (!strcmp(p->kind, "speaker")) {
+            resolve_speaker_at(dir, &sp);
+            ready = sp.ready;
         } else {
             resolve_tts_at(dir, &t);
             ready = t.ready;
@@ -1977,6 +2104,7 @@ static int pull_cmd(int argc, char **argv, int json) {
                    "[--mirror URL] <package|all>...\n"
                    "packages: gigaam-v4-ctc, gigaam-v4-rnnt, "
                    "gigaam-v4-rnnt-stream (asr), gigaam-vad, silero-vad (vad), "
+                   "speaker-campplus (speaker), "
                    "silero-v5-6-ru, ru-vits (tts), all\n"
                    "mirror defaults to $KEPLER_VOICE_MIRROR or "
                    "https://huggingface.co\n");
@@ -1992,6 +2120,7 @@ static int pull_cmd(int argc, char **argv, int json) {
             fprintf(stderr, "kepler voice pull: unknown package '%s' "
                             "(try: gigaam-v4-ctc, gigaam-v4-rnnt, "
                             "gigaam-v4-rnnt-stream, gigaam-vad, silero-vad, "
+                            "speaker-campplus, "
                             "silero-v5-6-ru, ru-vits, all)\n",
                     argv[i]);
             return 1;
@@ -2030,13 +2159,13 @@ static void voice_help(FILE *f) {
 "\n"
 "  status                 discovered ASR/TTS/VAD models and readiness (default)\n"
 "  list                   installable packages and installed model dirs\n"
-"  check [asr|tts|vad]    verify ASR and TTS (or one engine) are ready\n"
+"  check [asr|tts|vad|speaker]  verify one engine (or all) is ready\n"
 "  pull [--dry-run] [--force] [--mirror URL] <pkg|all>...\n"
 "                         fetch pinned packages into ~/.local/share/kepler\n"
 "                         packages: gigaam-v4-ctc, gigaam-v4-rnnt,\n"
 "                                   gigaam-v4-rnnt-stream (asr), gigaam-vad,\n"
-"                                   silero-vad (vad), silero-v5-6-ru,\n"
-"                                   ru-vits (tts)\n"
+"                                   silero-vad (vad), speaker-campplus,\n"
+"                                   silero-v5-6-ru, ru-vits (tts)\n"
 "\n"
 "Global --json is honoured by status, list and check.\n");
 }

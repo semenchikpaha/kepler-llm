@@ -11,11 +11,11 @@
 
 static const KllmManifestKeyInfo k_keys[] = {
     { "kind", KLLM_MKIND_ALL, KLLM_MANIFEST_STRING,
-      "pipeline kind: tts, asr, vad, vision or audio" },
+      "pipeline kind: tts, asr, vad, vision, audio or speaker" },
     { "family", KLLM_MKIND_ALL, KLLM_MANIFEST_STRING,
       "model family from include/families.h" },
-    { "graph", KLLM_MKIND_TTS | KLLM_MKIND_ASR | KLLM_MKIND_VAD,
-      KLLM_MANIFEST_STRING, "main ONNX graph file" },
+    { "graph", KLLM_MKIND_TTS | KLLM_MKIND_ASR | KLLM_MKIND_VAD |
+      KLLM_MKIND_SPEAKER, KLLM_MANIFEST_STRING, "main ONNX graph file" },
     { "mmproj", KLLM_MKIND_VISION | KLLM_MKIND_AUDIO, KLLM_MANIFEST_STRING,
       "multimodal projector GGUF file" },
     { "vocab", KLLM_MKIND_ASR, KLLM_MANIFEST_STRING,
@@ -70,6 +70,16 @@ static const KllmManifestKeyInfo k_keys[] = {
       "text frontend profile: mms or grapheme" },
     { "speaker", KLLM_MKIND_TTS, KLLM_MANIFEST_INT_OR_STRING,
       "speaker number or voice name" },
+    { "framework", KLLM_MKIND_SPEAKER, KLLM_MANIFEST_STRING,
+      "embedding model framework (e.g. 3d-speaker)" },
+    { "sample_rate", KLLM_MKIND_SPEAKER, KLLM_MANIFEST_INT,
+      "expected input sample rate in Hz" },
+    { "output_dim", KLLM_MKIND_SPEAKER, KLLM_MANIFEST_INT,
+      "embedding vector length" },
+    { "normalize_samples", KLLM_MKIND_SPEAKER, KLLM_MANIFEST_INT,
+      "1 when samples must be scaled to [-1, 1]" },
+    { "feature_normalize_type", KLLM_MKIND_SPEAKER, KLLM_MANIFEST_STRING,
+      "feature normalisation (e.g. global-mean)" },
 };
 #define K_KEY_N ((int)(sizeof k_keys / sizeof k_keys[0]))
 
@@ -93,6 +103,7 @@ unsigned kllm_manifest_kind_bit(const char *kind) {
     if (!strcmp(kind, "vad"))    return KLLM_MKIND_VAD;
     if (!strcmp(kind, "vision")) return KLLM_MKIND_VISION;
     if (!strcmp(kind, "audio"))  return KLLM_MKIND_AUDIO;
+    if (!strcmp(kind, "speaker")) return KLLM_MKIND_SPEAKER;
     return 0;
 }
 

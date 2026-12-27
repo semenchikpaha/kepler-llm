@@ -166,6 +166,9 @@
       "bin": "tests/test_phrase"
     },
     {
+      "bin": "tests/test_speaker"
+    },
+    {
       "bin": "tests/test_front"
     },
     {
@@ -514,6 +517,9 @@
     },
     {
       "bin": "tests/test_phrase"
+    },
+    {
+      "bin": "tests/test_speaker"
     },
     {
       "bin": "tests/test_front"

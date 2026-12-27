@@ -146,6 +146,8 @@ int main(void) {
     kl_env_set("KEPLER_ASR_MANIFEST", NULL);
     kl_env_set("KEPLER_VAD_ONNX", NULL);
     kl_env_set("KEPLER_VAD_MANIFEST", NULL);
+    kl_env_set("KEPLER_SPEAKER_ONNX", NULL);
+    kl_env_set("KEPLER_SPEAKER_MANIFEST", NULL);
     kl_env_set("KEPLER_VOICE_MIRROR", NULL);
 
     // ---- empty HOME: honest not-installed status, check fails, dry-run ----
@@ -155,11 +157,13 @@ int main(void) {
     ok(out && strstr(out_body(out), "\"asr\":{\"ready\":false") &&
        strstr(out_body(out), "\"installed\":false") &&
        strstr(out_body(out), "\"tts\":{\"ready\":false") &&
-       strstr(out_body(out), "\"vad\":{\"ready\":false"),
+       strstr(out_body(out), "\"vad\":{\"ready\":false") &&
+       strstr(out_body(out), "\"speaker\":{\"ready\":false"),
        "empty: status --json reports all engines missing");
     ok(out && strstr(out_body(out), "gigaam-v4-ctc") &&
        strstr(out_body(out), "silero-v5-6-ru") &&
-       strstr(out_body(out), "gigaam-vad"),
+       strstr(out_body(out), "gigaam-vad") &&
+       strstr(out_body(out), "speaker-campplus"),
        "empty: status JSON carries install hints");
     free(out);
 
@@ -210,6 +214,7 @@ int main(void) {
        strstr(out_body(out), "gigaam-v4-rnnt-stream") &&
        strstr(out_body(out), "gigaam-vad") &&
        strstr(out_body(out), "silero-vad") &&
+       strstr(out_body(out), "speaker-campplus") &&
        strstr(out_body(out), "silero-v5-6-ru") &&
        strstr(out_body(out), "ru-vits") &&
        strstr(out_body(out), "missing") &&
@@ -273,6 +278,23 @@ int main(void) {
        strstr(out_body(out), "gigaam-v4-ctc") &&
        !strstr(out_body(out), "ru-vits"),
        "empty: pull dry-run accepts one package");
+    free(out);
+    out = run("%s voice pull speaker-campplus --dry-run", bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "csukuangfj/speaker-embedding-models/resolve/"
+                             "a8055d6daef723a6a4ecf4de233708575bf4994f/"
+                             "3dspeaker_speech_campplus_sv_zh_en_16k-common_"
+                             "advanced.onnx") &&
+       strstr(out_body(out), "model.onnx") &&
+       strstr(out_body(out), "would write manifest"),
+       "empty: speaker-campplus dry-run names the pinned graph");
+    free(out);
+    out = run("%s voice check speaker", bin);
+    ok(out && out_rc(out) == 1 &&
+       strstr(out_body(out), "speaker: not ready") &&
+       !strstr(out_body(out), "asr:") &&
+       !strstr(out_body(out), "tts:"),
+       "empty: check speaker targets the embedding model alone");
     free(out);
     out = run("%s voice pull silero-vad --dry-run", bin);
     ok(out && out_rc(out) == 0 &&
