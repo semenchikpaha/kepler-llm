@@ -987,6 +987,26 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
             return 1;
         }
     }
+    // Install the stop handlers before the camera worker starts publishing
+    // presence: a SIGTERM arriving right after the first snapshot must be
+    // handled (clean shutdown) instead of killing the daemon by default.
+    g_sched_stop = 0;
+    g_queue_cancel = 0;
+    sched_sync();
+    kl_mutex_lock(g_queue_mu);
+    g_queue_tick = 0;
+    g_queue_stop = 0;
+    g_queue_rc = 0;
+    kl_mutex_unlock(g_queue_mu);
+    if (kl_signal_set_stop(sched_stop_handler) != 0) {
+        cli_err("cannot install signal handlers");
+        schedule_speak_queue_free(speakq);
+        free(path);
+        if (qlock) kl_file_unlock(qlock);
+        kl_file_unlock(lock);
+        return 1;
+    }
+
     const char *camera_source = camera ? daemon_camera_source(camera_source_opt)
                                        : NULL;
     PerceptionWorker *camera_worker = NULL;
@@ -1006,24 +1026,6 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
             kl_file_unlock(lock);
             return 1;
         }
-    }
-
-    g_sched_stop = 0;
-    g_queue_cancel = 0;
-    sched_sync();
-    kl_mutex_lock(g_queue_mu);
-    g_queue_tick = 0;
-    g_queue_stop = 0;
-    g_queue_rc = 0;
-    kl_mutex_unlock(g_queue_mu);
-    if (kl_signal_set_stop(sched_stop_handler) != 0) {
-        cli_err("cannot install signal handlers");
-        if (camera_worker) perception_worker_stop(camera_worker);
-        schedule_speak_queue_free(speakq);
-        free(path);
-        if (qlock) kl_file_unlock(qlock);
-        kl_file_unlock(lock);
-        return 1;
     }
     long pid = kl_process_id();
     if (json) {
