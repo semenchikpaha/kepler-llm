@@ -49,6 +49,16 @@
   `last_answer` и не продлевает сессию; обновлён стиль озвучки (без
   markdown/списков/эмодзи). Тесты: `test_tts`, `test_speak`,
   `test_chat_config`, `test_planner_settings`, `test_voice_loop`.
+- Камеры/комнаты: `KEPLER_CAMERAS="room1=v4l2:/dev/video0,room4=synthetic"`
+  задаёт реестр alias→источник; `view_camera` принимает `room`/`camera`
+  (только alias, с нормализацией регистра/пробелов/«комната N»), `frames`
+  1..4 и `interval_ms` 0..2000 для burst-серии временных BMP-маркеров.
+  Без реестра остаётся один источник `KEPLER_VIDEO_SRC`. Список комнат
+  попадает в agent-правила; неизвестная комната отклоняется со списком
+  доступных alias, burst расходует бюджет по числу кадров. Тесты: новые
+  проверки `camera rooms` в `test_agent_tools`. Schedule daemon:
+  обработчики SIGTERM ставятся до запуска camera-worker (`fbf26b9`),
+  чтобы ранний сигнал не убивал процесс до чистого shutdown.
 
 ## 2026-12-28 — v0.6.2: голосовые профили, зрение и камера, SoA-8 Q4_K/Q6_K, Windows CI
 

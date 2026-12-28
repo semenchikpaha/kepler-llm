@@ -6133,6 +6133,7 @@ int main(void) {
         char *sv_win = save_env("KEPLER_CAMERA_WINDOW_MS");
         char *sv_to = save_env("KEPLER_CAMERA_TIMEOUT_MS");
         char *sv_mem = save_env("KEPLER_MEMORY_DIR");
+        char *sv_cams = save_env("KEPLER_CAMERAS");
         char memdir[700];
         snprintf(memdir, sizeof memdir, "%s/cam-mem", dir);
         kl_env_set("KEPLER_VIDEO_SRC", NULL);
@@ -6261,8 +6262,110 @@ int main(void) {
         check(zok, "camera: an invalid budget falls back to the default");
         free(z2);
 
+        // Named cameras and burst: KEPLER_CAMERAS is the only source of
+        // aliases; the model can pick a room but never a path or URL.
+        kl_env_set("KEPLER_CAMERAS", "room1=synthetic; room4=synthetic");
+        kl_env_set("KEPLER_CAMERA_COOLDOWN_MS", "0");
+        kl_env_set("KEPLER_CAMERA_BUDGET", "30");
+        kl_env_set("KEPLER_CAMERA_TIMEOUT_MS", "3000");
+        agent_camera_reset_state();
+        char *rs = agent_tool_summary("view_camera",
+                                      "{\"room\":\"room4\",\"frames\":3}");
+        char *rr = agent_tool_resource("view_camera", "{\"room\":\"room4\"}");
+        char *rl = agent_camera_rooms_listing();
+        check(rs && !strcmp(rs, "view_camera(room4, 3)") &&
+              rr && !strcmp(rr, "camera:room4") &&
+              rl && strstr(rl, "room1") && strstr(rl, "room4"),
+              "camera rooms: summary, resource and alias listing");
+        free(rs); free(rr); free(rl);
+
+        char *r1 = NULL;
+        int rok = agent_tool_run("view_camera", "{\"room\":\"Room 4\"}", &r1) == 0;
+        check(rok && r1 && has(r1, "Camera \"room4\" frame 1/1") &&
+              has(r1, RT_IMG_OPEN),
+              "camera rooms: named room matches alias and returns its frame");
+        char *rs1 = agent_camera_scrub_markers(r1);
+        check(rs1 && has(rs1, "ephemeral camera frame") &&
+              !has(rs1, RT_IMG_OPEN),
+              "camera rooms: named frame marker is scrubbed from history");
+        free(rs1);
+        free(r1);
+        agent_camera_cleanup_ephemeral();
+        agent_camera_reset_state();
+
+        char *bad = NULL;
+        check(agent_tool_run("view_camera", "{\"room\":\"attic\"}", &bad) == -1 &&
+              bad && has(bad, "unknown camera") && has(bad, "room1") &&
+              has(bad, "room4") && !has(bad, "synthetic"),
+              "camera rooms: unknown alias fails with aliases only");
+        free(bad);
+        char *amb = NULL;
+        check(agent_tool_run("view_camera", "{}", &amb) == -1 &&
+              amb && has(amb, "Available") && has(amb, "room1"),
+              "camera rooms: several cameras require a room alias");
+        free(amb);
+        char *bf = NULL;
+        check(agent_tool_run("view_camera",
+                             "{\"room\":\"room1\",\"frames\":5}", &bf) == -1 &&
+              bf && has(bf, "frames must be 1..4"),
+              "camera rooms: burst size is capped");
+        free(bf);
+
+        char *burst1 = NULL;
+        int brok = agent_tool_run("view_camera",
+                                  "{\"room\":\"комната 1\",\"frames\":3,"
+                                  "\"interval_ms\":10}", &burst1) == 0;
+        char bp[4][PATH_MAX];
+        memset(bp, 0, sizeof bp);
+        int nmarks = 0;
+        if (burst1) {
+            const char *pp = burst1;
+            while (nmarks < 4 && (pp = strstr(pp, RT_IMG_OPEN)) != NULL) {
+                pp += strlen(RT_IMG_OPEN);
+                const char *ce = strchr(pp, RT_IMG_CLOSE[0]);
+                if (!ce) break;
+                size_t plen = (size_t)(ce - pp);
+                if (plen < sizeof bp[0]) {
+                    memcpy(bp[nmarks], pp, plen);
+                    bp[nmarks][plen] = 0;
+                    nmarks++;
+                }
+                pp = ce + 1;
+            }
+        }
+        check(brok && nmarks == 3 &&
+              bp[0][0] && bp[1][0] && bp[2][0] &&
+              strcmp(bp[0], bp[1]) && strcmp(bp[1], bp[2]) &&
+              kl_file_exists(bp[0]) && kl_file_exists(bp[1]) &&
+              kl_file_exists(bp[2]),
+              "camera rooms: burst captures distinct frames");
+        agent_camera_cleanup_ephemeral();
+        check(!kl_file_exists(bp[0]) && !kl_file_exists(bp[1]) &&
+              !kl_file_exists(bp[2]),
+              "camera rooms: cleanup removes every burst frame");
+        free(burst1);
+
+        kl_env_set("KEPLER_CAMERA_BUDGET", "2");
+        agent_camera_reset_state();
+        char *budget_burst = NULL;
+        check(agent_tool_run("view_camera",
+                             "{\"room\":\"room1\",\"frames\":3}", &budget_burst) == -1 &&
+              budget_burst && has(budget_burst, "budget"),
+              "camera rooms: burst counts against the frame budget");
+        free(budget_burst);
+
+        kl_env_set("KEPLER_CAMERAS", "not-a-pair");
+        agent_camera_reset_state();
+        char *nc = NULL;
+        check(agent_tool_run("view_camera", "{}", &nc) == -1 &&
+              nc && has(nc, "no cameras configured"),
+              "camera rooms: an invalid camera registry fails cleanly");
+        free(nc);
+        kl_env_set("KEPLER_CAMERAS", NULL);
+
         agent_camera_reset_state();
         remove_tree(memdir);
+        restore_env("KEPLER_CAMERAS", sv_cams);
         restore_env("KEPLER_VIDEO_SRC", sv_src);
         restore_env("KEPLER_CAMERA_COOLDOWN_MS", sv_cd);
         restore_env("KEPLER_CAMERA_BUDGET", sv_bud);

@@ -18,6 +18,7 @@ int agent_tool_view_camera(const char *args, char **out);
 void agent_camera_cleanup_ephemeral(void);
 char *agent_camera_scrub_markers(const char *text);
 void agent_camera_reset_state(void);
+char *agent_camera_rooms_listing(void);
 
 // Full-screen capture primitives also used by the active-window and
 // voice-context paths.

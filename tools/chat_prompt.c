@@ -298,13 +298,23 @@ char *mode_rules_alloc(const Chat *c) {
           "absolute path (no echo/cat redirection); never overwrite an image "
           "unless asked; do not use desktop input tools unless asked. If a "
           "tool is denied, explain instead of retrying.";
+    char *rooms = agent_camera_rooms_listing();
+    size_t rlen = rooms ? strlen(rooms) : 0;
     size_t cap = strlen(base) + strlen(extra) + strlen(cwd) + strlen(home) +
-                 strlen(desk) + 32;
+                 strlen(desk) + rlen + 320;
     char *out = malloc(cap);
-    if (!out) return NULL;
+    if (!out) { free(rooms); return NULL; }
     snprintf(out, cap, "%s", base);
     size_t n = strlen(out);
-    snprintf(out + n, cap - n, extra, cwd, home, desk);
+    int wn = snprintf(out + n, cap - n, extra, cwd, home, desk);
+    if (wn > 0) n += (size_t)wn < cap - n ? (size_t)wn : cap - n - 1;
+    if (rooms && *rooms)
+        snprintf(out + n, cap - n,
+                 " Cameras: %s. If asked about another room, call view_camera "
+                 "with room set to one of those aliases (frames 1 to 4 for a "
+                 "burst); never invent a room and never pass a path or URL.",
+                 rooms);
+    free(rooms);
     return out;
 }
 

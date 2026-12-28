@@ -188,8 +188,8 @@ static const ChatTool g_agent[] = {
       "View image (PNG/JPEG/BMP/WebP/GIF) with vision.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}" },
     { "view_camera",
-      "Capture one fresh camera frame for vision analysis (needs approval; temporary, not saved).",
-      "{\"type\":\"object\",\"properties\":{}}" },
+      "Capture fresh camera frame(s) for vision (needs approval; temporary, not saved). Optional room alias from the configured cameras; frames 1-4 for a burst, interval_ms between frames.",
+      "{\"type\":\"object\",\"properties\":{\"room\":{\"type\":\"string\"},\"frames\":{\"type\":\"integer\"},\"interval_ms\":{\"type\":\"integer\"}}}" },
     { "find_files",
       "Find paths whose name contains substring (case-insensitive).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}" },
@@ -898,7 +898,28 @@ char *agent_tool_summary(const char *name, const char *args) {
             return kl_asprintf("check_command(%s)", cmd);
         }
     } else if (!strcmp(name, "view_camera")) {
-        return strdup("view_camera()");
+        char *room = agent_arg_dup(args, "room");
+        if (!room) room = agent_arg_dup(args, "camera");
+        if (room) {
+            char *a = room;
+            while (*a == ' ' || *a == '\t') a++;
+            char *b = a + strlen(a);
+            while (b > a && (b[-1] == ' ' || b[-1] == '\t')) b--;
+            *b = 0;
+            if (a != room) memmove(room, a, (size_t)(b - a) + 1);
+        }
+        int frames = agent_arg_int(args, "frames", 1);
+        char *res = NULL;
+        if (room && *room) {
+            res = frames > 1 ? kl_asprintf("view_camera(%s, %d)", room, frames)
+                             : kl_asprintf("view_camera(%s)", room);
+        } else if (frames > 1) {
+            res = kl_asprintf("view_camera(%d)", frames);
+        } else {
+            res = strdup("view_camera()");
+        }
+        free(room);
+        return res;
     } else if (!strcmp(name, "calculate")) {
         char *expr = tool_arg_trimmed_dup(args, "expression");
         if (expr && *expr) {
@@ -1081,7 +1102,22 @@ char *agent_tool_resource(const char *name, const char *args) {
         return r;
     }
     if (!strcmp(name, "transfer_owner")) return strdup("voice:owner");
-    if (!strcmp(name, "view_camera")) return strdup("camera");
+    if (!strcmp(name, "view_camera")) {
+        char *room = agent_arg_dup(args, "room");
+        if (!room) room = agent_arg_dup(args, "camera");
+        if (room) {
+            char *a = room;
+            while (*a == ' ' || *a == '\t') a++;
+            char *b = a + strlen(a);
+            while (b > a && (b[-1] == ' ' || b[-1] == '\t')) b--;
+            *b = 0;
+            if (a != room) memmove(room, a, (size_t)(b - a) + 1);
+        }
+        char *res = room && *room ? kl_asprintf("camera:%s", room)
+                                  : strdup("camera");
+        free(room);
+        return res;
+    }
     if (!strcmp(name, "calculate")) {
         char *expr = tool_arg_trimmed_dup(args, "expression");
         return expr ? expr : strdup("");
