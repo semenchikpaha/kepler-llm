@@ -85,6 +85,8 @@ static void usage(const char *a0) {
         "                       $XDG_RUNTIME_DIR/kepler/chatd.sock)\n"
         "      --wake-word W    require this word at the start of a hands-free\n"
         "                       request (off/any = accept any speech)\n"
+        "      --wake-ttl N     seconds a heard wake word keeps the mic open\n"
+        "                       without repeating it (0 = wake word each time)\n"
         "      --voice NAME     expect this enrolled voice profile (voice_only);\n"
         "                       other speakers are still heard with their own\n"
         "                       provisional profiles (off/any = no preference)\n"
