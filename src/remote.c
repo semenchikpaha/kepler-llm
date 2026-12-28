@@ -1,6 +1,7 @@
 // remote.c — llama.cpp server client (HTTP only, localhost in practice).
 #include "remote.h"
 #include "chat.h"
+#include "runtime.h"
 #include "clocksub.h"
 #include "kl_util.h"
 #include "kl_json.h"
@@ -717,9 +718,95 @@ int remote_set_history(Remote *r, const char *prompt) {
     if (n) memcpy(r->hist, prompt, n);
     r->hist_n = n;
     r->hist[n] = 0;
+    remote_scrub_images(r);
     int t = remote_token_count(r, r->hist);
     r->pos = t > 0 ? t : 0;
     return t;
+}
+
+// Replace RT_IMG markers in the stored transcript with a text placeholder.
+// The image bytes are uploaded only for the request that actually needs them,
+// so later questions do not pay for the vision prefill again.
+void remote_scrub_images(Remote *r) {
+    if (!r || !r->hist || !strstr(r->hist, RT_IMG_OPEN)) return;
+    Sb out = {0};
+    const char *p = r->hist;
+    while (*p) {
+        const char *m = strstr(p, RT_IMG_OPEN);
+        if (!m) { if (kl_buf_s(&out, p)) return; break; }
+        if (m > p && kl_buf_add(&out, p, (size_t)(m - p))) return;
+        const char *c = strchr(m + strlen(RT_IMG_OPEN), RT_IMG_CLOSE[0]);
+        if (!c) { if (kl_buf_s(&out, m)) return; break; }
+        if (kl_buf_s(&out, "[image]")) return;
+        p = c + 1;
+    }
+    if (!out.p && kl_buf_s(&out, "")) return;
+    free(r->hist);
+    r->hist = out.p;
+    r->hist_n = out.n;
+    r->hist_cap = out.cap;
+    r->pos = -1;
+}
+
+// ---- image upload for the local engine protocol ---------------------------
+// The server strips bare \x01 bytes from request text so an HTTP client cannot
+// inject local file markers. Chat instead uploads the bytes: every RT_IMG
+// marker in the outgoing prompt becomes \x01IMG:<n>\x01 and the file content
+// travels base64-encoded in the request "images" array; the server binds the
+// index to a temp file it wrote itself.
+static int rm_b64_put(Sb *b, const unsigned char *data, size_t n) {
+    static const char T[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (kl_buf_c(b, '"')) return -1;
+    for (size_t i = 0; i < n; i += 3) {
+        size_t rem = n - i;
+        unsigned v = (unsigned)data[i] << 16;
+        if (rem > 1) v |= (unsigned)data[i + 1] << 8;
+        if (rem > 2) v |= data[i + 2];
+        char q[4] = { T[(v >> 18) & 63], T[(v >> 12) & 63],
+                      rem > 1 ? T[(v >> 6) & 63] : '=',
+                      rem > 2 ? T[v & 63] : '=' };
+        if (kl_buf_add(b, q, 4)) return -1;
+    }
+    return kl_buf_c(b, '"');
+}
+
+static int rm_bind_images(const char *text, Sb *prompt, Sb *imgs, int *nimg) {
+    const char *p = text;
+    while (*p) {
+        const char *m = strstr(p, RT_IMG_OPEN);
+        if (!m) return kl_buf_s(prompt, p);
+        if (m > p && kl_buf_add(prompt, p, (size_t)(m - p))) return -1;
+        const char *path = m + strlen(RT_IMG_OPEN);
+        const char *close = strchr(path, RT_IMG_CLOSE[0]);
+        if (!close) return kl_buf_s(prompt, path);
+        size_t plen = (size_t)(close - path);
+        char ppath[PATH_MAX];
+        int added = 0;
+        if (plen > 0 && plen < sizeof ppath) {
+            memcpy(ppath, path, plen);
+            ppath[plen] = 0;
+            char *data = NULL, eb[128] = "";
+            size_t len = 0;
+            if (kl_file_read_all(ppath, 32u * 1024 * 1024, 1, &data, &len,
+                                 eb, sizeof eb) == 0 && len > 0) {
+                if (*nimg > 0 && kl_buf_c(imgs, ',')) { free(data); return -1; }
+                if (rm_b64_put(imgs, (const unsigned char *)data, len)) {
+                    free(data);
+                    return -1;
+                }
+                char mk[64];
+                snprintf(mk, sizeof mk, "%s%d%s", RT_IMG_OPEN, *nimg, RT_IMG_CLOSE);
+                if (kl_buf_s(prompt, mk)) { free(data); return -1; }
+                (*nimg)++;
+                added = 1;
+            }
+            free(data);
+        }
+        if (!added && kl_buf_s(prompt, "[image unavailable]")) return -1;
+        p = close + 1;
+    }
+    return 0;
 }
 
 static int sse_process(Remote *r, const char *line, int *final,
@@ -785,13 +872,33 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
                                       sink, ud, content, ptok, gtok,
                                       pms, gms, ttfb, err, errcap);
 
+    Sb wire = {0}, imgs = {0};
+    int nimg = 0;
+    const char *wire_text = r->hist;
+    if (strstr(r->hist, RT_IMG_OPEN)) {
+        if (rm_bind_images(r->hist, &wire, &imgs, &nimg)) {
+            kl_buf_free(&wire);
+            kl_buf_free(&imgs);
+            rm_hist_rollback(r, old_n);
+            if (err) snprintf(err, errcap, "out of memory");
+            return -1;
+        }
+        if (wire.p) wire_text = wire.p;
+    }
     Sb req = {0};
     kl_buf_add(&req, "{\"prompt\":", 10);
-    rm_sb_json(&req, r->hist);
+    rm_sb_json(&req, wire_text);
     if (r->model[0]) {
         kl_buf_add(&req, ",\"model\":", 9);
         rm_sb_json(&req, r->model);
     }
+    if (nimg > 0) {
+        kl_buf_add(&req, ",\"images\":[", 11);
+        if (imgs.p) kl_buf_add(&req, imgs.p, imgs.n);
+        kl_buf_add(&req, "]", 1);
+    }
+    kl_buf_free(&wire);
+    kl_buf_free(&imgs);
     kl_buf_addf(&req, ",\"n_predict\":%d,\"temperature\":%.4f,\"top_k\":%d,"
                   "\"top_p\":%.4f,\"min_p\":%.4f,\"repeat_penalty\":%.4f,"
                   "\"repeat_last_n\":%d,\"seed\":%llu,\"stream\":true,"

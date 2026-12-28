@@ -1138,6 +1138,10 @@ static int turn_impl(Chat *c, const char *line, HeadlessTurn *out) {
         free(expanded);
         free(note);
     }
+    // Old image markers were already fed to the model this turn; keep them out
+    // of the next user turn's remote prompt so vision is not re-prefilled on
+    // every follow-up question.
+    if (c->rem && !c->parked) remote_scrub_images(c->rem);
     agent_camera_cleanup_ephemeral();
     agent_tools_set_active_speaker(NULL, NULL);
     // Keep the speaker context across a parked approval so the resumed turn

@@ -109,6 +109,59 @@ char *img_text_clean_dup(const char *s) {
     return b.p ? b.p : strdup("");
 }
 
+// Decode one client-supplied image (bare base64 or data:...;base64,...) into a
+// temp file owned by `t`. The path is server-made, so a numeric marker in the
+// prompt may safely refer to it.
+char *img_store_b64(const char *s, ImgTemps *t) {
+    if (!s || !*s) return NULL;
+    const char *d = s;
+    if (!strncmp(s, "data:", 5)) {
+        const char *comma = strchr(s, ',');
+        if (!comma || !strstr(s, ";base64")) return NULL;
+        d = comma + 1;
+    }
+    size_t n = 0;
+    unsigned char *raw = b64_decode(d, strlen(d), &n);
+    if (!raw || !n) { free(raw); return NULL; }
+    char *p = img_write_temp(raw, n, t);
+    free(raw);
+    return p;
+}
+
+// Replace \x01IMG:<n>\x01 placeholders with RT_IMG markers for server-created
+// temp paths[n]; drop every other \x01 byte as img_text_clean does. A request
+// cannot point the marker at a local file because only indices validated here
+// survive, and the paths come from images the client uploaded.
+int img_text_bind(SB *b, const char *s, char *const *paths, int npaths) {
+    if (!s) return 0;
+    const char *p = s;
+    const size_t open_len = strlen(RT_IMG_OPEN);
+    while (*p) {
+        if (*p == '\x01' && !strncmp(p, RT_IMG_OPEN, open_len)) {
+            const char *num = p + open_len;
+            const char *end = num;
+            long idx = 0;
+            while (*end >= '0' && *end <= '9' && idx < 1000000)
+                idx = idx * 10 + (*end++ - '0');
+            if (end > num && *end == '\x01') {
+                if (idx >= 0 && idx < npaths && paths[idx] && paths[idx][0]) {
+                    if (kl_buf_s(b, RT_IMG_OPEN) || kl_buf_s(b, paths[idx]) ||
+                        kl_buf_s(b, RT_IMG_CLOSE))
+                        return -1;
+                }
+                p = end + 1;
+                continue;
+            }
+        }
+        if (*p == '\x01') { p++; continue; }
+        const char *q = p;
+        while (*q && *q != '\x01') q++;
+        if (q > p && kl_buf_add(b, p, (size_t)(q - p))) return -1;
+        p = q;
+    }
+    return 0;
+}
+
 // input_audio arrives as base64 PCM in a container the client names. Write it
 // to a temp WAV (the ASR engine reads a path) and hand back the transcript.
 static char *audio_temp(const unsigned char *b, size_t n) {

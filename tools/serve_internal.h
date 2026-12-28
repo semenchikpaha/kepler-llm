@@ -34,6 +34,10 @@ void append_images(J *m, ImgTemps *t, SB *b);
 // RT_IMG_OPEN control byte so a client cannot inject local image markers.
 int img_text_clean(SB *b, const char *s);
 char *img_text_clean_dup(const char *s);
+// Decode a client-uploaded image into a temp file; bind numeric image markers
+// in prompt text to these server-made paths only.
+char *img_store_b64(const char *s, ImgTemps *t);
+int img_text_bind(SB *b, const char *s, char *const *paths, int npaths);
 
 // Lazily loaded audio residents (owned by serve_audio.c, inspected by prewarm
 // and shutdown in serve.c).

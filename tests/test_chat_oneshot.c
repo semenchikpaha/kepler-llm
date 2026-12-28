@@ -303,6 +303,10 @@ int main(void) {
                        strstr(rbuf, "web_search") &&
                        strstr(rbuf, "never claim you lack internet access"),
                        "agent: system prompt steers live facts to web_search");
+                    ok(rn > 0 && strstr(rbuf, "view_camera") &&
+                       strstr(rbuf, "text-only") &&
+                       strstr(rbuf, "view_image"),
+                       "agent: system prompt steers seeing to view_camera/view_image");
                 } else {
                     ok(0, "agent fake engine started");
                 }

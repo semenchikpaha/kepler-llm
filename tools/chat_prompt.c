@@ -280,7 +280,13 @@ char *mode_rules_alloc(const Chat *c) {
                "web_search first with a concrete query, then fetch_url on a "
                "result if needed; never claim you lack internet access and "
                "never use run_command date/system_info for weather. Use the city "
-               "named by the user, or ask which city it is if none is given.";
+               "named by the user, or ask which city it is if none is given. "
+               "Vision tools: when asked whether you see the user, what is in "
+               "the room, to look around, or to take a photo, call view_camera "
+               "first; call view_image for an image file path. Never claim you "
+               "are a text-only model or cannot see images without trying the "
+               "tool; if a vision or camera tool returns an error, explain it "
+               "briefly. Describe only what the returned image shows.";
     if (!base) return NULL;
     char cwd[PATH_MAX] = ".", home[PATH_MAX] = "", desk[PATH_MAX] = "";
     if (kl_platform_cwd(cwd, sizeof cwd) != 0) snprintf(cwd, sizeof cwd, ".");

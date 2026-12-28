@@ -42,6 +42,11 @@ void remote_reset(Remote *r);
 // Replace the transcript that is resent as a prompt. Used after compaction
 // or a /reset. Returns the token count, or -1.
 int remote_set_history(Remote *r, const char *prompt);
+// Replace inline RT_IMG markers already stored in the remote transcript with a
+// short text placeholder. Between turns this keeps old images out of later
+// prompts (and out of the server's vision prefill), while tool rounds inside
+// one turn still keep the marker until the next user turn.
+void remote_scrub_images(Remote *r);
 int remote_token_count(Remote *r, const char *text);
 // Exact token ids for `text` (llama:// engines; -1 for cloud). Fills *ids
 // (caller frees) and updates the engine's EOS id seen in /tokenize.

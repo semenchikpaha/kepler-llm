@@ -1647,11 +1647,36 @@ int handle_completion(KlSocket fd, const char *body, size_t blen) {
     int npred = (int)j_get_num(&j, "n_predict", -1);
     int nstop = 0;
     char **stop = parse_stop(&j, "stop", &nstop);
-    char *text = img_text_clean_dup(prompt ? prompt : "");
+    // Optional uploaded images for numeric \x01IMG:<n>\x01 markers in prompt
+    // (the local chat client uses this instead of injecting local paths).
+    ImgTemps temps = {0};
+    char **ipaths = NULL;
+    int nipaths = 0;
+    J imgarr;
+    if (!j_find_key(&j, "images", &imgarr) && j_peek(&imgarr) == '[') {
+        J el;
+        while (!j_arr_next(&imgarr, &el)) {
+            char *raw = j_str(&el);
+            if (!raw) continue;
+            char **nv = realloc(ipaths, sizeof *ipaths * (size_t)(nipaths + 1));
+            if (!nv) { free(raw); break; }
+            ipaths = nv;
+            ipaths[nipaths++] = img_store_b64(raw, &temps);
+            free(raw);
+        }
+    }
+    SB tb = {0};
+    char *text = img_text_bind(&tb, prompt ? prompt : "", ipaths, nipaths)
+                     ? NULL : (tb.p ? tb.p : strdup(""));
     free(prompt);
+    if (ipaths) {
+        for (int i = 0; i < nipaths; i++) free(ipaths[i]);
+        free(ipaths);
+    }
     if (!text) {
         free_stop(stop, nstop);
         free(model);
+        imgtemps_clear(&temps);
         return http_reply(fd, 500, "Internal Server Error", "{\"error\":\"out of memory\"}\n");
     }
     int rc = run_generation(fd, 3, model ? model : (g_model_name ? g_model_name : ""),
@@ -1660,6 +1685,7 @@ int handle_completion(KlSocket fd, const char *body, size_t blen) {
     free_stop(stop, nstop);
     free(text);
     free(model);
+    imgtemps_clear(&temps);
     return rc;
 }
 
