@@ -1,3 +1,40 @@
+## 2026-12-28 — единый person store: лицо, голос, память, presence
+
+- `include/person_store.h` + `src/person_store.c`: общий профиль человека
+  (`person_id` вида `p-…`, имя, роль `owner`/`member`/`guest`, статус
+  `confirmed`/`provisional`, алиасы, заметки, first/last_seen) в приватном
+  JSON `~/.local/share/kepler/persons/persons.json` (`0600`, атомарная
+  запись, `KEPLER_PERSONS_FILE` для тестов/переноса). Роли/статусы
+  валидируются, алиасы и имена регистронезависимы; `guest-N` — временные
+  слоты, не закрепляются алиасами и переиспользуются.
+- Книги лиц и голосов получили необязательное поле `person` и
+  `face_book_person`/`face_book_set_person`/`voice_book_person`/
+  `voice_book_set_person`; старые файлы без поля читаются совместимо.
+  `person_store_sync` создаёт/дополняет профили по именам из книг, хранит
+  роль владельца, проставляет `person_id` в книги и дозаполняет поле
+  `person` в JSONL-записях памяти (`agent_memory_sync_person_ids`).
+  `memory_save` и переименование спикера сами подставляют `person_id` по
+  имени/алиасу, не создавая профиль.
+- `person_store_merge` сливает дубликат по имени везде: профиль, отпечатки
+  лиц и голоса (с сохранением owner-роли), персональные записи памяти
+  (`agent_memory_rename_speaker`), presence; имя-источник становится
+  алиасом цели. `person_store_forget` удаляет профиль со всеми алиасами,
+  отпечатки, память и присутствие. Промоушен `guest-N` в
+  `enroll_speaker`/`agent_profile_observe` и передача owner синхронизируют
+  хранилище и переносят гостя в постоянный профиль.
+- Промпт: `turn_speaker_note` добавляет `[Person profile: …]` для
+  распознанного говорящего, `turn_presence_note` — `[Person profiles in
+  view: …]` для известных лиц (только user-сообщение, кэш системного
+  префикса не ломается). Старт `kepler chat`, а также мутации
+  `kepler face`/`kepler voice` автоматически вызывают `person_store_sync`.
+- CLI: `kepler person list|show|sync|merge|forget|role|status|note|alias`
+  (`--json` у всех; `role` обновляет профиль и книги лиц/голоса).
+- Тесты: новый `tests/test_person_store` (16 проверок: id/алиасы/заметки,
+  sync/person_id, память, merge, промоушен гостя, forget, битый JSON) и
+  `tests/test_person_cli` (20 проверок CLI на изолированных HOME/книгах);
+  `tests/test_agent_tools` изолирован по `KEPLER_PERSONS_FILE`, обновлён
+  `tests/suites.json`.
+
 ## 2026-12-28 — прогрев system-префикса, pid-identity движка, чистые прерывания remote
 
 - Сразу после загрузки модели (и после перезагрузки движка на месте) чат

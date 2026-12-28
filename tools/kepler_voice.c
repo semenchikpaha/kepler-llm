@@ -17,6 +17,7 @@
 #include "tts.h"
 #include "vad.h"
 #include "voice_profile.h"
+#include "person_store.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -2361,6 +2362,14 @@ static void voice_help(FILE *f) {
 "Global --json is honoured by status, list and check.\n");
 }
 
+static int sync_person_store(int rc) {
+    if (rc == 0) {
+        char err[256] = "";
+        (void)person_store_sync(err, sizeof err);
+    }
+    return rc;
+}
+
 int voice_cmd(int argc, char **argv, int json) {
     if (argc > 0 && argv[0] && argv[0][0]) {
         const char *sub = argv[0];
@@ -2380,9 +2389,9 @@ int voice_cmd(int argc, char **argv, int json) {
         if (!strcmp(sub, "speakers") || !strcmp(sub, "voices"))
             return speakers_cmd(argc, argv, json);
         if (!strcmp(sub, "enroll") || !strcmp(sub, "add-voice"))
-            return enroll_cmd(argc - 1, argv + 1);
+            return sync_person_store(enroll_cmd(argc - 1, argv + 1));
         if (!strcmp(sub, "forget"))
-            return forget_cmd(argc - 1, argv + 1);
+            return sync_person_store(forget_cmd(argc - 1, argv + 1));
         if (sub[0] == '-') {
             fprintf(stderr, "kepler voice: unknown option '%s'\n\n", sub);
             voice_help(stderr);

@@ -13,6 +13,7 @@
 #include "kl_json.h"
 #include "kl_util.h"
 #include "memory_backend.h"
+#include "person_store.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -48,6 +49,7 @@ typedef struct {
     char *content;
     char *tags;
     char *prev;
+    char person[PERSON_ID_MAX];
     long long created;
     long long updated;
     long long prev_updated;
@@ -251,7 +253,7 @@ static int parse_line(const char *line, size_t len, long long now,
     KlJsonCur obj = { line, line + len };
     KlJsonCur v;
     char *f1 = NULL, *f2 = NULL, *f3 = NULL, *f4 = NULL, *f5 = NULL,
-         *f6 = NULL;
+         *f6 = NULL, *f7 = NULL;
     if (!kl_json_member(obj, "key", &v) || !(f1 = kl_json_str(&v)) ||
         !kl_json_member(obj, "scope", &v) || !(f2 = kl_json_str(&v)) ||
         !kl_json_member(obj, "content", &v) || !(f3 = kl_json_str(&v)))
@@ -278,6 +280,14 @@ static int parse_line(const char *line, size_t len, long long now,
         f5 = strdup("");
         if (!f5) goto bad;
     }
+    if (kl_json_member(obj, "person", &v)) {
+        f7 = kl_json_str(&v);
+        if (!f7 || has_control(f7) || (f7[0] && !person_valid_id(f7)))
+            goto bad;
+    } else {
+        f7 = strdup("");
+        if (!f7) goto bad;
+    }
     if (!*f1 || !*f2 || strlen(f1) > MEM_MAX_KEY ||
         strlen(f2) > MEM_MAX_SCOPE || strlen(f3) > MEM_MAX_CONTENT ||
         strlen(f4) > MEM_MAX_TAGS || strlen(f5) > MEM_MAX_CONTENT ||
@@ -296,7 +306,7 @@ static int parse_line(const char *line, size_t len, long long now,
     if (version < 1) version = 1;
     if (version > 1000000000LL) version = 1000000000;
     if (expires > 0 && expires <= now) {
-        free(f1); free(f2); free(f3); free(f4); free(f5); free(f6);
+        free(f1); free(f2); free(f3); free(f4); free(f5); free(f6); free(f7);
         return 0;
     }
     out->key = f1;
@@ -305,6 +315,8 @@ static int parse_line(const char *line, size_t len, long long now,
     out->content = f3;
     out->tags = f4;
     out->prev = f5;
+    snprintf(out->person, sizeof out->person, "%s", f7);
+    free(f7);
     out->created = created;
     out->updated = updated;
     out->prev_updated = prev_updated;
@@ -313,6 +325,7 @@ static int parse_line(const char *line, size_t len, long long now,
     *keep = 1;
     return 0;
 bad:
+    free(f7);
     free(f1); free(f2); free(f3); free(f4); free(f5); free(f6);
     return -1;
 }
@@ -600,6 +613,8 @@ static int mem_entry_json(KlBuf *b, const MemEntry *e) {
             kl_json_quote(b, e->speaker ? e->speaker : "") ||
             kl_buf_s(b, ",\"content\":") || kl_json_quote(b, e->content) ||
             kl_buf_s(b, ",\"tags\":") || kl_json_quote(b, e->tags) ||
+            (e->person[0] ? (kl_buf_s(b, ",\"person\":") ||
+                             kl_json_quote(b, e->person)) : 0) ||
             kl_buf_addf(b, ",\"created\":%lld,\"updated\":%lld,"
                            "\"version\":%d,\"expires\":%lld,"
                            "\"prev_updated\":%lld,\"prev\":",
@@ -1500,6 +1515,9 @@ int agent_memory_save_speaker(const char *key_in, const char *content_in,
         return mem_err(err, "ERROR: memory speaker is invalid or too long "
                             "(limit %d bytes).", MEM_MAX_SPEAKER);
     }
+    char person_id[PERSON_ID_MAX] = "";
+    if (speaker[0])
+        (void)person_store_id_for_name(speaker, person_id, sizeof person_id);
     if (!content_in || !has_nonspace(content_in)) {
         free(key); free(scope); free(tags); free(speaker);
         return mem_err(err, "ERROR: memory_save needs a non-empty \"content\".");
@@ -1544,6 +1562,7 @@ int agent_memory_save_speaker(const char *key_in, const char *content_in,
         free(e->tags);
         e->tags = tags;
         tags = NULL;
+        snprintf(e->person, sizeof e->person, "%s", person_id);
         e->expires = ttl > 0 ? now + ttl : 0;
     } else {
         if (list.n >= MEM_MAX_ENTRIES) {
@@ -1573,6 +1592,7 @@ int agent_memory_save_speaker(const char *key_in, const char *content_in,
         e->speaker = speaker;
         e->content = content;
         e->tags = tags;
+        snprintf(e->person, sizeof e->person, "%s", person_id);
         e->prev = strdup("");
         key = scope = tags = speaker = content = NULL;
         if (!e->prev) {
@@ -1648,6 +1668,8 @@ int agent_memory_rename_speaker(const char *old_in, const char *new_in,
     MemList list;
     if (mem_load(&list, err) != 0) { free(old_s); free(new_s); return -1; }
     int changed = 0, moved = 0;
+    char rename_pid[PERSON_ID_MAX] = "";
+    (void)person_store_id_for_name(new_s, rename_pid, sizeof rename_pid);
     for (int i = 0; i < list.n;) {
         const char *sp = list.v[i].speaker ? list.v[i].speaker : "";
         if (strcmp(sp, old_s) != 0) { i++; continue; }
@@ -1678,6 +1700,8 @@ int agent_memory_rename_speaker(const char *old_in, const char *new_in,
         }
         free(list.v[i].speaker);
         list.v[i].speaker = ns;
+        snprintf(list.v[i].person, sizeof list.v[i].person, "%s",
+                 rename_pid);
         moved++;
         changed = 1;
         i++;
@@ -1693,6 +1717,28 @@ int agent_memory_rename_speaker(const char *old_in, const char *new_in,
     return rc;
 }
 
+int agent_memory_sync_person_ids(PersonBook *pb, int *updated_out, char **err) {
+    if (updated_out) *updated_out = 0;
+    if (err) *err = NULL;
+    if (!pb) return 0;
+    MemList list;
+    if (mem_load(&list, err) != 0) return -1;
+    int changed = 0;
+    for (int i = 0; i < list.n; i++) {
+        char pid[PERSON_ID_MAX] = "";
+        const char *sp = list.v[i].speaker ? list.v[i].speaker : "";
+        if (sp[0]) (void)person_lookup_id(pb, sp, pid, sizeof pid);
+        if (strcmp(list.v[i].person, pid) != 0) {
+            snprintf(list.v[i].person, sizeof list.v[i].person, "%s", pid);
+            changed++;
+        }
+    }
+    int rc = 0;
+    if (changed > 0 && mem_write(&list, err) != 0) rc = -1;
+    list_free(&list);
+    if (rc == 0 && updated_out) *updated_out = changed;
+    return rc;
+}
 
 static int tag_matches(const char *tags, const char *want_folded) {
     char *copy = strdup(tags ? tags : "");

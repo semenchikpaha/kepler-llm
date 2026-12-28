@@ -17,6 +17,7 @@
 
 #define FACE_NAME_MAX 61
 #define FACE_ROLE_MAX 16
+#define FACE_PERSON_MAX 24
 
 // Default SFace cosine threshold (OpenCV Zoo demo) and margin between the
 // best and runner-up person. Calibrate per deployment; stored in the book
@@ -65,6 +66,11 @@ int face_book_transfer_owner(FaceBook *b, const char *from, const char *to,
 // Remove every print of `name`. Returns 1 when something was removed, 0 when
 // the name was unknown.
 int face_book_forget(FaceBook *b, const char *name);
+
+// Link to the shared person store id (empty string when not linked yet).
+// The field is stored in the reference file as optional "person".
+const char *face_book_person(const FaceBook *b, const char *name);
+int face_book_set_person(FaceBook *b, const char *name, const char *person_id);
 
 // Save atomically with mode 0600 (creates the parent directory). Returns 0 or
 // -1 with err filled.

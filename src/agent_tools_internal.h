@@ -212,6 +212,9 @@ int agent_memory_forget_speaker(const char *key, const char *scope,
 int agent_memory_rename_speaker(const char *old_speaker,
                                 const char *new_speaker, int *moved_out,
                                 char **err);
+struct PersonBook;
+int agent_memory_sync_person_ids(struct PersonBook *pb, int *updated_out,
+                                char **err);
 int agent_memory_extract(const char *text, const char *scope,
                          const char *tags, AgentMemoryCandidate **cands,
                          int *ncands, char **err);

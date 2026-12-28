@@ -10,6 +10,7 @@
 #include "clocksub.h"
 #include "kl_util.h"
 #include "presence.h"
+#include "person_store.h"
 #include "vision_find.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -371,6 +372,14 @@ static void turn_time_note(const Chat *c, time_t when, char *out, size_t cap) {
 
 // Speaker identity and per-person memory card for voice turns. Lives in the
 // user message (not the system block) so the shared prefix cache stays stable.
+static void note_append_line(char *out, size_t cap, const char *line) {
+    if (!out || !cap || !line || !*line) return;
+    size_t used = strlen(out);
+    if (used + 1 >= cap) return;
+    const char *sep = (used && out[used - 1] != '\n') ? "\n" : "";
+    snprintf(out + used, cap - used, "%s%s", sep, line);
+}
+
 static void turn_speaker_note(const Chat *c, char *out, size_t cap) {
     out[0] = 0;
     if (!cap || !c || !c->speaker_voice) return;
@@ -449,6 +458,14 @@ static void turn_speaker_note(const Chat *c, char *out, size_t cap) {
                      c->speaker_name, role, (double)c->speaker_score,
                      c->speaker_name, card_block);
         }
+        char perr[128] = "";
+        PersonBook *pb = person_store_load(perr, sizeof perr);
+        if (pb) {
+            char *pline = person_prompt_line(pb, c->speaker_name);
+            if (pline && *pline) note_append_line(out, cap, pline);
+            free(pline);
+            person_store_free(pb);
+        }
     } else if (c->speaker_owner_exists) {
         snprintf(out, cap,
                  "[Voice input from a speaker whose voice could not be matched "
@@ -481,8 +498,31 @@ static void turn_presence_note(const Chat *c, char *out, size_t cap) {
     int unmatched = 0;
     if (c->speaker_identified && c->speaker_name[0]) vname = c->speaker_name;
     else unmatched = 1;
-    presence_format_note(&s, kl_real_ms(), vname, c->speaker_role, unmatched,
-                         out, cap);
+    if (presence_format_note(&s, kl_real_ms(), vname, c->speaker_role,
+                             unmatched, out, cap) <= 0)
+        return;
+    char perr[128] = "";
+    PersonBook *pb = person_store_load(perr, sizeof perr);
+    if (!pb) return;
+    char line[768] = "";
+    int seen = 0;
+    for (int i = 0; i < s.nfaces && seen < 4; i++) {
+        if (!s.faces[i].known || !s.faces[i].name[0]) continue;
+        char *bl = person_brief_line(pb, s.faces[i].name);
+        if (!bl || !*bl) { free(bl); continue; }
+        size_t used = strlen(line);
+        if (used + 2 < sizeof line)
+            snprintf(line + used, sizeof line - used, "%s%s",
+                     used ? "; " : "", bl);
+        free(bl);
+        seen++;
+    }
+    if (line[0]) {
+        char block[832];
+        snprintf(block, sizeof block, "[Person profiles in view: %s]\n", line);
+        note_append_line(out, cap, block);
+    }
+    person_store_free(pb);
 }
 
 // Hands-free voice context for this turn. It lives in the user message like

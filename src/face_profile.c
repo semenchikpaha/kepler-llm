@@ -22,6 +22,7 @@
 typedef struct {
     char name[FACE_NAME_MAX];
     char role[FACE_ROLE_MAX];
+    char person[FACE_PERSON_MAX];
     float *vec;
     int dim;
 } FpEntry;
@@ -183,6 +184,17 @@ FaceBook *face_book_load(char *err, size_t cap) {
             if (rs && role_valid(rs)) snprintf(role, sizeof role, "%s", rs);
             free(rs);
         }
+        char person[FACE_PERSON_MAX] = "";
+        if (kl_json_member(entry, "person", &v)) {
+            char *ps = kl_json_str(&v);
+            if (ps && strlen(ps) < sizeof person) {
+                int ok = 1;
+                for (const unsigned char *q = (const unsigned char *)ps; *q; q++)
+                    if (*q < 0x20 || *q == 0x7f || *q == '"' || *q == '\\') ok = 0;
+                if (ok) snprintf(person, sizeof person, "%s", ps);
+            }
+            free(ps);
+        }
         float *vec = NULL;
         int dim = 0;
         if (!kl_json_member(entry, "embedding", &v) ||
@@ -198,6 +210,7 @@ FaceBook *face_book_load(char *err, size_t cap) {
         char e2[256] = "";
         int rc = face_book_add_role(b, name, role[0] ? role : NULL, vec, dim,
                                     e2, sizeof e2);
+        if (rc == 0 && person[0]) (void)face_book_set_person(b, name, person);
         free(vec);
         free(name);
         if (rc != 0) {
@@ -338,6 +351,34 @@ const char *face_book_role(const FaceBook *b, const char *name) {
         if (!strcmp(b->e[i].name, clean))
             return b->e[i].role[0] ? b->e[i].role : "member";
     return NULL;
+}
+
+const char *face_book_person(const FaceBook *b, const char *name) {
+    if (!b || !name) return NULL;
+    char clean[FACE_NAME_MAX];
+    trim_name(name, clean);
+    for (int i = 0; i < b->n; i++)
+        if (!strcmp(b->e[i].name, clean)) return b->e[i].person;
+    return NULL;
+}
+
+int face_book_set_person(FaceBook *b, const char *name, const char *person_id) {
+    if (!b || !name) return -1;
+    char clean[FACE_NAME_MAX];
+    trim_name(name, clean);
+    if (person_id && strlen(person_id) >= FACE_PERSON_MAX) return -1;
+    if (person_id) {
+        for (const unsigned char *q = (const unsigned char *)person_id; *q; q++)
+            if (*q < 0x20 || *q == 0x7f || *q == '"' || *q == '\\') return -1;
+    }
+    int found = 0;
+    for (int i = 0; i < b->n; i++) {
+        if (strcmp(b->e[i].name, clean) != 0) continue;
+        snprintf(b->e[i].person, sizeof b->e[i].person, "%s",
+                 person_id ? person_id : "");
+        found = 1;
+    }
+    return found ? 0 : -1;
 }
 
 const char *face_book_owner(const FaceBook *b) {
@@ -543,10 +584,12 @@ static int write_book_json(FILE *f, void *ctx) {
     if (fputs("  \"faces\": [\n", f) == EOF) return -1;
     for (int i = 0; i < b->n; i++) {
         const FpEntry *e = &b->e[i];
-        if (fprintf(f, "    {\"name\": \"%s\", \"role\": \"%s\", "
-                       "\"embedding\": [", e->name,
-                    e->role[0] ? e->role : "member") < 0)
+        if (fprintf(f, "    {\"name\": \"%s\", \"role\": \"%s\", ",
+                    e->name, e->role[0] ? e->role : "member") < 0)
             return -1;
+        if (e->person[0] && fprintf(f, "\"person\": \"%s\", ", e->person) < 0)
+            return -1;
+        if (fputs("\"embedding\": [", f) == EOF) return -1;
         for (int d = 0; d < e->dim; d++) {
             if (fprintf(f, "%s%.7g", d ? ", " : "", e->vec[d]) < 0)
                 return -1;

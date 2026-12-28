@@ -957,6 +957,10 @@ int main(void) {
     snprintf(editstate, sizeof editstate, "%s/editstate", dir);
     char *saved_edit = save_env("KEPLER_EDIT_DIR");
     kl_env_set("KEPLER_EDIT_DIR", editstate);
+    char persons_path[600];
+    snprintf(persons_path, sizeof persons_path, "%s/persons.json", dir);
+    char *saved_persons = save_env("KEPLER_PERSONS_FILE");
+    kl_env_set("KEPLER_PERSONS_FILE", persons_path);
 
     FILE *f = fopen(file, "wb");
     fputs("alpha\nbeta\ngamma\ndelta\n", f);
@@ -4344,6 +4348,10 @@ int main(void) {
         snprintf(vp_path, sizeof vp_path, "%s/voices/reference.json", dir);
         char *sv_vp = save_env("KEPLER_VOICE_PROFILE");
         kl_env_set("KEPLER_VOICE_PROFILE", vp_path);
+        char p_path[PATH_MAX];
+        snprintf(p_path, sizeof p_path, "%s/persons-dialog.json", dir);
+        char *sv_p = save_env("KEPLER_PERSONS_FILE");
+        kl_env_set("KEPLER_PERSONS_FILE", p_path);
         voice_profile_reset_recent();
         agent_tools_set_active_speaker(NULL, NULL);
         char *vres = NULL;
@@ -4407,7 +4415,13 @@ int main(void) {
         agent_tools_set_active_speaker(NULL, NULL);
         voice_profile_reset_recent();
         restore_env("KEPLER_VOICE_PROFILE", sv_vp);
+        restore_env("KEPLER_PERSONS_FILE", sv_p);
         kl_file_remove(vp_path, NULL, 0);
+        kl_file_remove(p_path, NULL, 0);
+        char p_lock[PATH_MAX + 8];
+        snprintf(p_lock, sizeof p_lock, "%s.lock", p_path);
+        unlink(p_lock);
+        (void)p_lock;
     }
 
     // ---- staged voice profile: voice -> facts -> name/media ----------------
@@ -4420,6 +4434,10 @@ int main(void) {
         char *sv_mem = save_env("KEPLER_MEMORY_DIR");
         kl_env_set("KEPLER_VOICE_PROFILE", vp_path);
         kl_env_set("KEPLER_MEMORY_DIR", mp_dir);
+        char p_path[PATH_MAX];
+        snprintf(p_path, sizeof p_path, "%s/persons-staged.json", dir);
+        char *sv_p = save_env("KEPLER_PERSONS_FILE");
+        kl_env_set("KEPLER_PERSONS_FILE", p_path);
         voice_profile_reset_recent();
         agent_tools_set_active_speaker(NULL, NULL);
         char pn[64] = "";
@@ -4516,7 +4534,14 @@ int main(void) {
         voice_profile_reset_recent();
         restore_env("KEPLER_VOICE_PROFILE", sv_vp);
         restore_env("KEPLER_MEMORY_DIR", sv_mem);
+        restore_env("KEPLER_PERSONS_FILE", sv_p);
         kl_file_remove(vp_path, NULL, 0);
+        kl_file_remove(p_path, NULL, 0);
+        {
+            char p_lock[PATH_MAX + 8];
+            snprintf(p_lock, sizeof p_lock, "%s.lock", p_path);
+            unlink(p_lock);
+        }
         remove_tree(mp_dir);
     }
 
@@ -6646,7 +6671,12 @@ int main(void) {
     }
 
     restore_env("KEPLER_EDIT_DIR", saved_edit);
+    restore_env("KEPLER_PERSONS_FILE", saved_persons);
     remove_tree(editstate);
+    unlink(persons_path);
+    char persons_lock[640];
+    snprintf(persons_lock, sizeof persons_lock, "%s.lock", persons_path);
+    unlink(persons_lock);
     unlink(report); unlink(cyr);
     unlink(file); unlink(bin); unlink(created); rmdir(sub); rmdir(spaced); rmdir(dir);
     printf("\nagent tools: %s (%d failures)\n", failures ? "FAILED" : "all checks passed", failures);

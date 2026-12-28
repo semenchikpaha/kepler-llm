@@ -175,6 +175,12 @@
       "bin": "tests/test_face_profile"
     },
     {
+      "bin": "tests/test_person_store"
+    },
+    {
+      "bin": "tests/test_person_cli"
+    },
+    {
       "bin": "tests/test_video_capture"
     },
     {

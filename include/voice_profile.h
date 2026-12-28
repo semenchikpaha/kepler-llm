@@ -13,6 +13,7 @@
 
 #define VP_NAME_MAX 61
 #define VP_ROLE_MAX 16
+#define VP_PERSON_MAX 24
 
 // Speaker roles stored with the profile: "owner" is the single primary
 // person (the first enrolled speaker, kept until an explicit transfer),
@@ -58,6 +59,11 @@ int voice_book_transfer_owner(VoiceBook *b, const char *from, const char *to,
 // Remove every print of `name`. Returns 1 when something was removed, 0 when
 // the name was unknown.
 int voice_book_forget(VoiceBook *b, const char *name);
+
+// Link to the shared person store id (empty string when not linked yet).
+// The field is stored in the reference file as optional "person".
+const char *voice_book_person(const VoiceBook *b, const char *name);
+int voice_book_set_person(VoiceBook *b, const char *name, const char *person_id);
 
 // Save atomically with mode 0600 (creates the parent directory). Returns 0 or
 // -1 with err filled.

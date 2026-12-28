@@ -10,6 +10,7 @@
 #include "kl_util.h"
 #include "session_search.h"
 #include "voice_profile.h"
+#include "person_store.h"
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -2489,6 +2490,12 @@ int agent_profile_observe(const char *speaker, const char *text,
             (void)agent_memory_rename_speaker(sp_copy, proposed, &moved,
                                               &rerr);
             free(rerr);
+            char serr[256] = "";
+            if (person_store_sync(serr, sizeof serr) == 0) {
+                serr[0] = 0;
+                (void)person_store_merge(sp_copy, proposed, serr,
+                                         sizeof serr);
+            }
             if (new_name && name_cap)
                 snprintf(new_name, name_cap, "%s", proposed);
             if (new_role && role_cap)
@@ -2549,6 +2556,11 @@ static int tool_enroll_speaker(const char *args, char **out) {
             char *rerr = NULL;
             (void)agent_memory_rename_speaker(active, name, &moved, &rerr);
             free(rerr);
+            char serr[256] = "";
+            if (person_store_sync(serr, sizeof serr) == 0) {
+                serr[0] = 0;
+                (void)person_store_merge(active, name, serr, sizeof serr);
+            }
             agent_tools_set_active_speaker(name, eff_role);
         }
     } else {
@@ -2564,6 +2576,10 @@ static int tool_enroll_speaker(const char *args, char **out) {
     }
     // First-run/unrecognized voice turn: subsequent memory tools in the same
     // turn should attribute facts to the person just enrolled.
+    if (!promoted) {
+        char serr[256] = "";
+        (void)person_store_sync(serr, sizeof serr);
+    }
     if (!promoted && !*agent_tools_active_speaker())
         agent_tools_set_active_speaker(name, eff_role);
     char owner[VP_NAME_MAX] = "";
@@ -2613,6 +2629,10 @@ static int tool_transfer_owner(const char *args, char **out) {
                            : "transfer_owner failed.");
         free(from); free(to);
         return -1;
+    }
+    {
+        char serr[256] = "";
+        (void)person_store_sync(serr, sizeof serr);
     }
     *out = kl_asprintf("transferred owner role from \"%s\" to \"%s\"",
                        from, to);

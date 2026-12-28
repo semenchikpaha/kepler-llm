@@ -34,6 +34,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler voice status|list|check|pull   # ASR/TTS/VAD пакеты и готовность
 ./tools/kepler vision status|list|check|pull  # лёгкие perception-модели (ONNX)
 ./tools/kepler face list|enroll|identify|forget  # локальная книга лиц (SFace, 0600)
+./tools/kepler person list|show|sync|merge|forget # единые профили людей (лицо+голос+память)
 ./tools/kepler run [model]          # меню/сервер (занятый порт -> следующий)
 ./tools/kepler chat [model]         # интерактивный чат
 ./tools/kepler ps                   # запущенные инстансы и слоты
@@ -243,6 +244,44 @@ owner-only действий нужен голос говорящего или я
 `list` отдаёт `{faces:[{name,role,prints}],count}`, `identify` —
 `{match,name,role,score,threshold,margin,faces}`, остальные команды —
 `{ok:true,...}`.
+
+## Люди: `kepler person`
+
+Единый локальный профиль человека связывает книгу лиц, книгу голосов,
+память агента и presence. Хранится в
+`~/.local/share/kepler/persons/persons.json` с правами `0600`
+(`KEPLER_PERSONS_FILE` переопределяет путь); эмбеддинги остаются в
+`faces/reference.json` и `voices/reference.json`, а каждая запись там
+несёт тот же `person_id` (поле `person`). Поля профиля: стабильный
+`id` (`p-…`), `name`, `role` (`owner`/`member`/`guest`), `status`
+(`confirmed`/`provisional`), `aliases`, `notes`, `first_seen`/`last_seen`.
+
+```sh
+kepler person list [--json]          # все профили: id, имя, роль, статус, алиасы
+kepler person show NAME|ID [--json]  # один профиль с заметками и алиасами
+kepler person sync                   # связать книги лиц/голоса и память с person_id
+kepler person merge FROM TO          # слить дубликат FROM в TO везде
+kepler person forget NAME|ID         # удалить профиль, отпечатки лиц/голоса и память
+kepler person role NAME|ID ROLE      # owner|member|guest (профиль + книги)
+kepler person status NAME|ID confirmed|provisional
+kepler person note NAME|ID TEXT...   # свободные заметки профиля
+kepler person alias NAME|ID ALIAS    # добавить алиас для поиска/слияния
+```
+
+`sync` (а также старт `kepler chat`, `kepler face enroll|forget|role|transfer`
+и `kepler voice enroll|forget`) создаёт недостающие профили по именам из книг,
+проставляет им `person_id` и подтягивает поле `person` в записи памяти;
+`guest-N` остаются провизорными и не закрепляются как постоянные алиасы,
+поэтому слот `guest-N` можно переиспользовать. `merge` переносит отпечатки
+лиц и голоса, переименовывает записи памяти, чистит presence и оставляет
+имя-источник алиасом цели. `forget` удаляет профиль по имени/алиасу/id,
+все его отпечатки лиц и голоса, персональные записи памяти и присутствие.
+В промпт голосового хода и presence-подсказку добавляется компактная строка
+профиля (`[Person profile: id=…, role=…, status=…; notes: …]` /
+`[Person profiles in view: …]`) — в пользовательское сообщение, не в
+системный блок, чтобы кэш префикса не сбрасывался. В `--json` `list`
+отдаёт `{persons:[…]}`, `show` — объект профиля, остальные команды —
+`{ok:true,…}`.
 
 ## Фоновый наблюдатель: `kepler daemon --camera`
 
@@ -939,15 +978,19 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   без поля читаются как общие), `content` (до 4096 байт, переводы строк и
   кавычки экранируются JSON), `tags` (необязательные теги через запятую),
   `created`/`updated`, `version`, `expires` (TTL в секундах: `ttl` при
-  сохранении, 0 — бессрочно) и `prev`/`prev_updated` (предыдущее значение).
+  сохранении, 0 — бессрочно), `prev`/`prev_updated` (предыдущее значение) и
+  необязательный `person` (`person_id` из общего хранилища людей; старые
+  записи без поля читаются как пустые и дозаполняются при синхронизации).
   `memory_save`/`memory_recall`/`memory_forget` принимают необязательный
   аргумент `speaker`: если он опущен в голосовом ходе с уверенно
   распознанным говорящим, используется активный спикер (`Anna`,
   `Boris`, …); явный `"speaker":""` принудительно адресует общие записи.
   В голосовом ходе идентичность и персональная карточка `speaker/<name>`
   добавляются в пользовательское сообщение (не в системный блок, чтобы
-  кеш префикса оставался стабильным), модель обращается к человеку по
-  имени; незнакомый принятый голос получает провизорный профиль `guest-N`
+  кеш префикса оставался стабильным); если у человека есть профиль
+  `kepler person`, рядом выводится компактная строка профиля (id/роль/
+  статус/заметки), а в presence-подсказку — профили видимых людей; модель
+  обращается к человеку по имени; незнакомый принятый голос получает провизорный профиль `guest-N`
   и тоже использует персональную память (после названного имени записи
   переносятся на него), а неоднозначный/шумовой голос не приписывается
   человеку. Профильные факты и материалы (`profile`, `profile,media`)

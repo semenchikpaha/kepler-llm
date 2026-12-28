@@ -768,11 +768,13 @@ static void test_worker(void) {
 int main(void) {
     char *root = test_mkdtemp("perc");
     if (!root) { fprintf(stderr, "test_perception: temp dir failed\n"); return 1; }
-    char pres[PATH_MAX], facep[PATH_MAX], err[256];
+    char pres[PATH_MAX], facep[PATH_MAX], err[256], personsp[PATH_MAX];
     snprintf(pres, sizeof pres, "%s/presence", root);
     snprintf(facep, sizeof facep, "%s/faces/reference.json", root);
+    snprintf(personsp, sizeof personsp, "%s/persons/persons.json", root);
     kl_env_set("KEPLER_PRESENCE_DIR", pres);
     kl_env_set("KEPLER_FACE_PROFILE", facep);
+    kl_env_set("KEPLER_PERSONS_FILE", personsp);
     kl_env_set("KEPLER_VIDEO_SRC", NULL);
     kl_env_set("KEPLER_YUNET_MODEL", NULL);
     kl_env_set("KEPLER_SFACE_MODEL", NULL);

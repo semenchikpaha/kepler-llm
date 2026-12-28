@@ -27,6 +27,7 @@
 #include "audio_capture.h"
 #include "asr.h"
 #include "tts.h"
+#include "person_store.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -181,6 +182,10 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--config") && i + 1 < argc) { kl_env_set("KEPLER_CONFIG", argv[++i]); }
     kc_load_default(&kc);
     kc_export_kv(&kc);
+    {   // Migrate existing face/voice books into the shared person store once.
+        char perr[256] = "";
+        (void)person_store_sync(perr, sizeof perr);
+    }
     if (!getenv("KLLM_CPU") && kc_backend_cpu(&kc)) kl_env_set("KLLM_CPU", "1");
     if (kc.threads > 0 && !getenv("KLLM_THREADS")) {
         char tb[16];

@@ -12,6 +12,7 @@
 #include "face_profile.h"
 #include "kl_util.h"
 #include "perception_engine.h"
+#include "person_store.h"
 #include "vision.h"
 #include "voice_profile.h"
 
@@ -491,21 +492,29 @@ static void face_help(FILE *f) {
         f);
 }
 
+static int sync_person_store(int rc) {
+    if (rc == 0) {
+        char err[256] = "";
+        (void)person_store_sync(err, sizeof err);
+    }
+    return rc;
+}
+
 int face_cmd(int argc, char **argv, int json) {
     const char *sub = argc > 0 ? argv[0] : NULL;
     if (!sub || !strcmp(sub, "list") || !strcmp(sub, "ls"))
         return list_cmd(argc > 0 ? argc - 1 : 0, argc > 0 ? argv + 1 : NULL,
                         json);
     if (!strcmp(sub, "enroll") || !strcmp(sub, "add-face"))
-        return enroll_cmd(argc - 1, argv + 1, json);
+        return sync_person_store(enroll_cmd(argc - 1, argv + 1, json));
     if (!strcmp(sub, "identify") || !strcmp(sub, "who"))
         return identify_cmd(argc - 1, argv + 1, json);
     if (!strcmp(sub, "forget"))
-        return forget_cmd(argc - 1, argv + 1, json);
+        return sync_person_store(forget_cmd(argc - 1, argv + 1, json));
     if (!strcmp(sub, "role"))
-        return role_cmd(argc - 1, argv + 1, json);
+        return sync_person_store(role_cmd(argc - 1, argv + 1, json));
     if (!strcmp(sub, "transfer"))
-        return transfer_cmd(argc - 1, argv + 1, json);
+        return sync_person_store(transfer_cmd(argc - 1, argv + 1, json));
     if (!strcmp(sub, "help") || !strcmp(sub, "--help") || !strcmp(sub, "-h")) {
         face_help(stdout);
         return 0;
