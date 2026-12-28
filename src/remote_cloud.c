@@ -493,13 +493,14 @@ int rm_cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
     Hr h;
     int status = 0;
     long long t0 = kllm_mono_ms();
-    if (rm_http_start(host, port, "POST", path, auth, req.p, req.n, 600000,
-                   &h, &status, err, errcap)) {
-        kl_buf_free(&req);
-        rm_hist_rollback(r, old_n);
-        return -1;
-    }
+    int hrc = rm_http_start(host, port, "POST", path, auth, req.p, req.n,
+                            600000, &h, &status, err, errcap);
     kl_buf_free(&req);
+    if (hrc) {
+        rm_hist_rollback(r, old_n);
+        if (hrc == REMOTE_ABORTED && err) snprintf(err, errcap, "interrupted");
+        return hrc;
+    }
 
     Sb sse = {0}, out = {0};
     char tmp[8192];
@@ -510,7 +511,10 @@ int rm_cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
     double t_first = -1;
     for (;;) {
         int n = rm_body_read(&h, tmp, sizeof tmp);
-        if (n < 0) break;
+        if (n < 0) {
+            if (rm_interrupt && *rm_interrupt) aborted = 1;
+            break;
+        }
         if (n == 0) break;
         if (kl_buf_add(&sse, tmp, (size_t)n)) { stream_err = 1; break; }
         for (;;) {
@@ -541,14 +545,33 @@ int rm_cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
     kl_buf_free(&sse);
 
     if (stream_err) {
+        if (aborted || (rm_interrupt && *rm_interrupt)) {
+            if (err) snprintf(err, errcap, "interrupted");
+            cloud_calls_free(calls, 16);
+            kl_buf_free(&out);
+            rm_hist_rollback(r, old_n);
+            return REMOTE_ABORTED;
+        }
         if (!err[0]) snprintf(err, errcap, "cloud gateway stream error");
         cloud_calls_free(calls, 16);
         kl_buf_free(&out);
         rm_hist_rollback(r, old_n);
         return -1;
     }
-    if (out.n == 0 && !final && !aborted) {
-        snprintf(err, errcap, "cloud gateway closed the stream");
+    // Same abort contract as the local engine: an interrupt with no text yet
+    // rolls the prompt back; with partial text the reply is kept with its
+    // closing marker and the caller still learns the turn was interrupted.
+    if (!aborted && !final && rm_interrupt && *rm_interrupt) aborted = 1;
+    if (aborted) {
+        if (err) snprintf(err, errcap, "interrupted");
+        if (out.n == 0) {
+            cloud_calls_free(calls, 16);
+            kl_buf_free(&out);
+            rm_hist_rollback(r, old_n);
+            return REMOTE_ABORTED;
+        }
+    } else if (!final) {
+        if (err) snprintf(err, errcap, "cloud gateway closed the stream");
         cloud_calls_free(calls, 16);
         kl_buf_free(&out);
         rm_hist_rollback(r, old_n);
@@ -587,6 +610,6 @@ int rm_cloud_generate_request(Remote *r, size_t old_n, int full_tokens,
     if (pms) *pms = t_first >= 0 ? t_first : wall;
     if (gms) *gms = wall - (t_first > 0 ? t_first : 0);
     if (ttfb) *ttfb = t_first;
-    return 0;
+    return aborted ? REMOTE_ABORTED : 0;
 }
 

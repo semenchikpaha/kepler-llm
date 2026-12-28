@@ -146,6 +146,7 @@ static void registry_port(int *pid_out, int *port_out) {
     FILE *f = fopen(path, "r");
     if (!f) return;
     char line[512];
+    unsigned long long proc_start = 0;
     while (fgets(line, sizeof line, f)) {
         char *eq = strchr(line, '=');
         if (!eq) continue;
@@ -155,8 +156,15 @@ static void registry_port(int *pid_out, int *port_out) {
         if (nl) *nl = 0;
         if (!strcmp(line, "pid")) *pid_out = atoi(v);
         else if (!strcmp(line, "port")) *port_out = atoi(v);
+        else if (!strcmp(line, "proc_start")) proc_start = strtoull(v, NULL, 10);
     }
     fclose(f);
+    // A recycled pid from a stale record must not pass as the engine: when
+    // the record carries proc_start, the live process must still match it.
+    if (*pid_out > 0 && proc_start) {
+        unsigned long long now = kl_process_start_id(*pid_out);
+        if (now && now != proc_start) *pid_out = 0;
+    }
 }
 
 int chat_engine_running(char *model_dir, size_t md_cap) {

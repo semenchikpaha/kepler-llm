@@ -29,6 +29,10 @@ typedef struct {
     char name[256], model[1024], log[1024], owner[16];
     int pid, port;
     long long started;
+    // Process start id (kernel ticks since boot) recorded when the pid was
+    // spawned. A recycled pid belonging to another process must not be
+    // mistaken for the recorded server; 0 means an older record without it.
+    unsigned long long proc_start;
 } Run;
 
 static void runs_dir(char *out, size_t cap) {
@@ -44,6 +48,16 @@ static void run_path(const char *name, char *out, size_t cap) {
 }
 
 static int alive(int pid) { return pid > 0 && kl_process_exists(pid) == 1; }
+
+// Is the pid in `r` still the process the record describes? A stale record
+// whose pid was recycled by an unrelated program must read as dead, or
+// `kepler serve status`/`stop` would address the wrong process.
+static int run_alive(const Run *r) {
+    if (!r || !alive(r->pid)) return 0;
+    if (!r->proc_start) return 1;        // written by an older build
+    unsigned long long now = kl_process_start_id(r->pid);
+    return now == 0 || now == r->proc_start;
+}
 
 static int run_load(const char *path, Run *r) {
     FILE *f = fopen(path, "r");
@@ -62,6 +76,8 @@ static int run_load(const char *path, Run *r) {
         else if (!strcmp(k, "pid")) r->pid = atoi(v);
         else if (!strcmp(k, "port")) r->port = atoi(v);
         else if (!strcmp(k, "started")) r->started = atoll(v);
+        else if (!strcmp(k, "proc_start"))
+            r->proc_start = strtoull(v, NULL, 10);
         else if (!strcmp(k, "owner")) snprintf(r->owner, sizeof r->owner, "%s", v);
     }
     fclose(f);
@@ -73,8 +89,10 @@ static void run_save(const Run *r) {
     run_path(r->name, path, sizeof path);
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "name=%s\nmodel=%s\nlog=%s\npid=%d\nport=%d\nstarted=%lld\n",
-            r->name, r->model, r->log, r->pid, r->port, r->started);
+    fprintf(f, "name=%s\nmodel=%s\nlog=%s\npid=%d\nport=%d\nstarted=%lld\n"
+               "proc_start=%llu\n",
+            r->name, r->model, r->log, r->pid, r->port, r->started,
+            r->proc_start);
     fclose(f);
 }
 
@@ -98,7 +116,7 @@ static void for_each_run(RunVisit fn, void *ctx) {
 static void list_run_cb(const char *path, const Run *r, void *ctx) {
     (void)path;
     printf("%-28s %-8d %-6d %s\n", r->name, r->pid, r->port,
-           alive(r->pid) ? "running" : "stale");
+           run_alive(r) ? "running" : "stale");
     printf("    model: %s\n    log:   %s\n", r->model, r->log);
     (*(int *)ctx)++;
 }
@@ -295,6 +313,7 @@ int kepler_cmd_run(KeplerConfig *c, const char *arg, int argc, char **argv, int 
     }
     int pid = (int)dpid;
     r.pid = pid;
+    r.proc_start = kl_process_start_id((long)pid);
     run_save(&r);
 
     // Wait for the server to survive model loading; report the log tail on failure.
@@ -330,7 +349,7 @@ static int engine_running(Run *r) {
     char p[600];
     engine_path(p, sizeof p);
     if (run_load(p, r)) return 0;
-    return alive(r->pid);
+    return run_alive(r);
 }
 
 // ------------------------------------------------------------ engine client
@@ -647,7 +666,7 @@ static int wait_exit_ms(int pid, int ms) {
 static void kill_engine_child(const char *path, const Run *r, void *ctx) {
     (void)ctx;
     if (strcmp(r->owner, "engine")) return;
-    if (alive(r->pid)) {
+    if (run_alive(r)) {
         kl_process_terminate(r->pid, 0);
         if (!wait_exit_ms(r->pid, stop_grace_ms())) {
             fprintf(stderr, "kepler: backend pid %d did not stop; forcing\n", r->pid);
@@ -680,7 +699,7 @@ static void stop_one(const char *name) {
     run_path(name, path, sizeof path);
     Run r;
     if (run_load(path, &r)) { fprintf(stderr, "kepler: no instance '%s'\n", name); return; }
-    if (alive(r.pid)) {
+    if (run_alive(&r)) {
         kl_process_terminate(r.pid, 0);
         if (!wait_exit_ms(r.pid, stop_grace_ms())) {
             fprintf(stderr, "kepler: %s pid %d did not stop; forcing\n", r.name, r.pid);
@@ -869,7 +888,7 @@ static void ps_json_cb(const char *path, const Run *r, void *ctx) {
     printf("%s{\"name\":\"%s\",\"model\":\"%s\",\"pid\":%d,\"port\":%d,"
            "\"status\":\"%s\",\"owner\":\"%s\"}",
            *first ? "" : ",", r->name, r->model, r->pid, r->port,
-           alive(r->pid) ? "running" : "stale", r->owner);
+           run_alive(r) ? "running" : "stale", r->owner);
     *first = 0;
 }
 
@@ -945,7 +964,7 @@ typedef struct { StopItem *it; int n, max; } StopCollect;
 static void collect_stop_cb(const char *path, const Run *r, void *ctx) {
     (void)path;
     StopCollect *sc = ctx;
-    if (sc->n >= sc->max || !alive(r->pid)) return;
+    if (sc->n >= sc->max || !run_alive(r)) return;
     StopItem *it = &sc->it[sc->n++];
     snprintf(it->name, sizeof it->name, "%s", r->name);
     it->pid = r->pid;

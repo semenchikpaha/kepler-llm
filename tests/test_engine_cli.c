@@ -427,6 +427,26 @@ int main(void) {
         unlink(npath);
     }
 
+    // A stale engine.json whose pid now belongs to an unrelated live process
+    // (a recycled pid) must not be reported as a running engine: the record
+    // carries proc_start, and a mismatch means the recorded engine is gone.
+    {
+        FILE *sf = fopen(regp, "w");
+        if (sf) {
+            // Project the pid upwards so it is very unlikely to be gone, and
+            // write a proc_start that cannot equal any real process start tick.
+            fprintf(sf, "pid=%d\nhost=127.0.0.1\nport=%d\nstarted=1\nproc_start=1\n",
+                    (int)getppid(), free_port());
+            fclose(sf);
+        }
+        snprintf(cmd, sizeof cmd, "%s serve status --json", bin);
+        out = run(cmd, &rc);
+        ok(rc == 0 && out && strstr(out, "\"engine\":\"stopped\""),
+           "stale engine.json with a recycled pid is reported as stopped");
+        free(out);
+        unlink(regp);
+    }
+
     // ---- backend replica pool (multi-GPU serving) ------------------------
     // Copy kepler and engine into a temp bin dir and point its sibling
     // "serve" at this test binary in fake-serve mode: no weights are loaded,

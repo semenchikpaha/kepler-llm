@@ -127,8 +127,10 @@ static void child_registry_write(const char *model) {
     model_name_of_path(model, name, sizeof name);
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "name=%s\nmodel=%s\nlog=%s/engine.log\npid=%d\nport=%d\nworkers=%d\nstarted=%lld\nowner=engine\n",
-            name, model, g_runs, child, port, count, (long long)started);
+    fprintf(f, "name=%s\nmodel=%s\nlog=%s/engine.log\npid=%d\nport=%d\nworkers=%d\n"
+               "started=%lld\nproc_start=%llu\nowner=engine\n",
+            name, model, g_runs, child, port, count, (long long)started,
+            kl_process_start_id(child));
     fclose(f);
 }
 
@@ -661,6 +663,31 @@ static int child_ready(int port) {
     return 1;
 }
 
+// Small probe request on a freshly started worker: the main thread closes a
+// probe connection without reading, so the worker's access log would say
+// "client-gone" for every loaded model. The probe also nudges the device
+// through one forward pass. Its raw "hi" prompt has no chat template, so it
+// never touches the on-disk prefix cache (the chat's own warmup fills that).
+static void warm_worker_briefly(int port) {
+    KlSocket fd = connect_local(port);
+    if (fd == KL_SOCKET_INVALID) return;
+    const char *body_s = "{\"prompt\":\"hi\",\"n_predict\":1,\"temperature\":0,"
+                         "\"stream\":false,\"cache_prompt\":true,\"id_slot\":0}";
+    size_t n = strlen(body_s);
+    char head[256];
+    int hl = snprintf(head, sizeof head,
+                      "POST /completion HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Type: application/json\r\nContent-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n", n);
+    if (send_all(fd, head, (size_t)hl) || send_all(fd, body_s, n)) {
+        kl_socket_close(fd);
+        return;
+    }
+    char buf[1024];
+    while (kl_socket_read(fd, buf, sizeof buf, NULL, 0) > 0) {}
+    kl_socket_close(fd);
+}
+
 static char g_self_exe[1024];
 static char g_self_dir[1024];
 
@@ -790,6 +817,7 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
             fprintf(stderr, "engine: loaded %s with %d worker(s) (first :%d, pid %ld, %.1fs)\n",
                     path, np, ports[0], pids[0], (double)ms / 1000.0);
             child_registry_write(path);
+            warm_worker_briefly(ports[0]);
             return 0;
         }
         kl_sleep_ms(100);
@@ -1285,8 +1313,9 @@ static void write_registry(void) {
     if (!g_reg[0]) return;
     FILE *f = fopen(g_reg, "w");
     if (!f) return;
-    fprintf(f, "pid=%d\nhost=%s\nport=%d\nstarted=%lld\n", (int)kl_process_id(), g_host, g_kc.port,
-            (long long)time(NULL));
+    long me = kl_process_id();
+    fprintf(f, "pid=%ld\nhost=%s\nport=%d\nstarted=%lld\nproc_start=%llu\n", me, g_host,
+            g_kc.port, (long long)time(NULL), kl_process_start_id(me));
     fclose(f);
 }
 

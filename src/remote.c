@@ -219,6 +219,15 @@ int rm_http_start(const char *host, const char *port, const char *method,
         long long got = read_line_h(h, line, sizeof line);
         if (got > 0) break;                 // a status line, even an odd one
         if (t + 1 >= tries) {
+            // Ctrl-C / Esc / spoken stop while waiting for the answer (the
+            // engine may be busy prefilling, or the request was interrupted
+            // before it reached the server): report the abort, not "no
+            // response", so the caller can say the turn was interrupted.
+            if (rm_interrupt && *rm_interrupt) {
+                snprintf(err, errcap, "interrupted");
+                kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID;
+                return REMOTE_ABORTED;
+            }
             snprintf(err, errcap, "no response");
             kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID; return -1;
         }
@@ -243,6 +252,11 @@ int rm_http_start(const char *host, const char *port, const char *method,
     h->left = -1;
     for (;;) {
         if (read_line_h(h, line, sizeof line) < 0) {
+            if (rm_interrupt && *rm_interrupt) {
+                snprintf(err, errcap, "interrupted");
+                kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID;
+                return REMOTE_ABORTED;
+            }
             snprintf(err, errcap, "bad response headers");
             kl_socket_close(h->fd); h->fd = KL_SOCKET_INVALID; return -1;
         }
@@ -305,6 +319,13 @@ static int take_bytes(Hr *h, char *out, size_t n) {
         n -= (size_t)r;
     }
     return 0;
+}
+
+// After a failed body read, tell a caller interrupt apart from a real read
+// error: wait_fd() returns -1 both when the flag was raised and when the
+// socket failed or the idle deadline expired.
+static int rm_interrupted(void) {
+    return rm_interrupt && *rm_interrupt;
 }
 
 int rm_body_read(Hr *h, char *buf, size_t cap) {
@@ -791,13 +812,25 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
     Hr h;
     int status = 0;
     long long t0 = kllm_mono_ms();
-    if (rm_http_start(host, port, "POST", "/completion", NULL, req.p, req.n,
-                   180000, &h, &status, err, errcap)) {
+    // An interrupt raised while the prompt was being tokenized or encoded:
+    // there is no request to abort, just hand the abort back to the caller.
+    if (rm_interrupt && *rm_interrupt) {
+        if (err) snprintf(err, errcap, "interrupted");
         kl_buf_free(&req);
         rm_hist_rollback(r, old_n);
-        return -1;
+        return REMOTE_ABORTED;
     }
+    int hrc = rm_http_start(host, port, "POST", "/completion", NULL, req.p,
+                            req.n, 180000, &h, &status, err, errcap);
     kl_buf_free(&req);
+    if (hrc) {
+        rm_hist_rollback(r, old_n);
+        // hrc == REMOTE_ABORTED: an interrupt arrived before the response
+        // headers (typically during a long prefill). Pass it through so the
+        // caller reports an interrupted turn instead of an engine error.
+        if (hrc == REMOTE_ABORTED && err) snprintf(err, errcap, "interrupted");
+        return hrc;
+    }
 
     Sb sse = {0}, out = {0};
     char tmp[8192];
@@ -806,7 +839,13 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
     double prompt_ms = -1, pred_ms = -1, t_first = -1;
     for (;;) {
         int n = rm_body_read(&h, tmp, sizeof tmp);
-        if (n < 0) break;
+        if (n < 0) {
+            // A body read that failed because the user pressed stop is an
+            // abort, not a broken stream: without this the partial answer
+            // (or the aborted prefill) is reported as an engine error.
+            if (rm_interrupted()) aborted = 1;
+            break;
+        }
         if (n == 0) break;
         if (kl_buf_add(&sse, tmp, (size_t)n)) break;
         for (;;) {
@@ -821,25 +860,50 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
             if (final) break;
         }
         if (aborted || final) break;
-        if (rm_interrupt && *rm_interrupt) { aborted = 1; break; }
+        if (rm_interrupted()) { aborted = 1; break; }
     }
     kl_socket_close(h.fd);
     kl_buf_free(&sse);
 
-    if (out.n == 0 && !final && !aborted) {
-        snprintf(err, errcap, "engine closed the stream");
-        kl_buf_free(&out);
-        rm_hist_rollback(r, old_n);
-        return -1;
+    // An interrupt can arrive at any point: before the headers (handled
+    // above), mid-prefill, or mid-stream. With no text yet the prompt is
+    // rolled back so an interrupted prefill never leaves an empty assistant
+    // turn. With partial text, the stop leaves the transcript and the stream
+    // is cut without the final event; the partial reply is kept with its
+    // closing marker and the caller is told the turn was interrupted.
+    if (aborted) {
+        if (err) snprintf(err, errcap, "interrupted");
+        if (out.n == 0) {
+            kl_buf_free(&out);
+            rm_hist_rollback(r, old_n);
+            return REMOTE_ABORTED;
+        }
+    } else if (!final) {
+        if (rm_interrupted()) {
+            if (err) snprintf(err, errcap, "interrupted");
+            if (out.n == 0) {
+                kl_buf_free(&out);
+                rm_hist_rollback(r, old_n);
+                return REMOTE_ABORTED;
+            }
+            aborted = 1;
+        } else {
+            snprintf(err, errcap, "engine closed the stream");
+            kl_buf_free(&out);
+            rm_hist_rollback(r, old_n);
+            return -1;
+        }
     }
     if (rm_hist_add(r, out.p ? out.p : "", out.n) ||
         rm_hist_add(r, "<|im_end|>", 10)) {
-        snprintf(err, errcap, "out of memory");
+        if (err) snprintf(err, errcap, "out of memory");
         kl_buf_free(&out);
         rm_hist_rollback(r, old_n);
         return -1;
     }
-    int after = remote_token_count(r, r->hist);
+    // Interrupt is still raised on an aborted partial reply, so the tokenize
+    // probe would abort at once; estimate it instead.
+    int after = aborted ? -1 : remote_token_count(r, r->hist);
     r->pos = after > 0 ? after : r->pos + (int)(out.n / 3);
 
     if (content) *content = out.p ? out.p : strdup("");
@@ -849,7 +913,7 @@ int remote_generate(Remote *r, const char *prompt_chunk, int npred,
     if (pms) *pms = prompt_ms >= 0 ? prompt_ms : (t_first >= 0 ? t_first : 0);
     if (gms) *gms = pred_ms >= 0 ? pred_ms : (double)(kllm_mono_ms() - t0) - (t_first > 0 ? t_first : 0);
     if (ttfb) *ttfb = t_first;
-    return 0;
+    return aborted ? REMOTE_ABORTED : 0;
 }
 
 // ---- KV snapshots over the engine API -------------------------------------

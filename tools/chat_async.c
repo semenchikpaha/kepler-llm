@@ -307,8 +307,12 @@ static void *worker_fn(void *arg) {
             g_intr = 0;
             g_esc_armed_ms = 0;
             char err[600] = "";
+            int was_open = !chat_model_ready(c);
             int ok = load_requested(c, model, ctx, err, sizeof err);
             g_intr = 0;
+            // A first open reached the engine directly; a reload of the live
+            // engine already warmed the fresh backend in engine_reload_in_place().
+            if (ok == 0 && was_open) chat_remote_warmup(c);
 
             loading_ui(c, NULL);
             if (ok == 0) {

@@ -56,10 +56,17 @@ int remote_snapshot_save(Remote *r, const char *path, int *tokens,
 int remote_snapshot_load(Remote *r, const char *path, const int *ids, int nids,
                          int *snap_tokens, char *err, size_t errcap);
 
+// Returned by remote_generate() when the caller interrupted the stream:
+// Ctrl-C, Esc, a spoken stop or the sink itself asked to stop. The partial
+// text already streamed is returned normally by callers that keep it.
+#define REMOTE_ABORTED (-2)
+
 // Append prompt_chunk, stream the completion through sink, then append the
 // generated text and <|im_end|> to the remote transcript. `content` receives
 // the full generated text (caller frees). On failure the transcript is rolled
-// back to its previous state.
+// back to its previous state. An abort before the first output token rolls
+// the prompt back as well and returns REMOTE_ABORTED, so an interrupted
+// prefill never leaves an empty assistant turn in the transcript.
 int remote_generate(Remote *r, const char *prompt_chunk, int npred,
                     float temp, int top_k, float top_p, float min_p,
                     float repeat_penalty, int repeat_last, uint64_t seed,

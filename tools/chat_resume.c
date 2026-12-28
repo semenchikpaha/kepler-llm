@@ -1098,6 +1098,9 @@ static int engine_reload_in_place(Chat *c, const char *model, int ctx) {
     c->snap_fail = 0;
     c->snap_turn = c->turn_no;
     journal_meta_write(c);
+    // Fresh backend for this model: fill its prefix cache with the system
+    // block before the rebuilt transcript or the next turn asks for it.
+    chat_remote_warmup(c);
 
     int keep = 0, k = 0, total = c->n_hist;
     engine_remote_rebuild(c, &keep, &k);

@@ -50,6 +50,7 @@
 #define run_turn              test_async_run_turn
 #define chat_open_model       test_async_open_model_fn
 #define chat_engine_reload    test_async_engine_reload
+#define chat_remote_warmup    test_async_remote_warmup
 #define session_journal_size  test_async_journal_size
 #define session_rollback      test_async_rollback
 #define resume_initial_session test_async_resume_initial
@@ -168,6 +169,9 @@ int session_rollback(Chat *c, const char *path, long long size) {
     (void)c; (void)path; (void)size; return 0;
 }
 int resume_initial_session(Chat *c) { (void)c; return 0; }
+
+static int g_warm_calls;
+void chat_remote_warmup(Chat *c) { (void)c; g_warm_calls++; }
 
 int chat_engine_reload(Chat *c, const char *model, int ctx) {
     snprintf(g_reload_model, sizeof g_reload_model, "%s", model ? model : "");
@@ -354,6 +358,7 @@ int main(void) {
     memset(&c3, 0, sizeof c3);
     g_ready = 0;
     g_open_calls = g_open_fail = 0;
+    g_warm_calls = 0;
     g_intr = 0;
     chat_async_start(&c3);
     chat_async_request_model(&c3, "/models/a.gguf", 4096);
@@ -361,6 +366,7 @@ int main(void) {
     check(g_open_calls == 1 && !strcmp(g_open_model, "/models/a.gguf") &&
           g_open_ctx == 4096,
           "initial model load goes through chat_open_model with ctx");
+    check(g_warm_calls == 1, "initial load warms the engine system prefix");
     check(g_ready && c3.model && !strcmp(c3.model, "/models/a.gguf"),
           "worker publishes the loaded model identity");
 
@@ -388,12 +394,14 @@ int main(void) {
     g_reload_calls = 0;
     g_reload_ret = -1;
     g_save_calls = 0;
+    g_warm_calls = 0;
     chat_async_request_model(&c3, "/models/missing.gguf", 4096);
     wait_idle(&c3, 2000);
     check(g_reload_calls == 1 && !strcmp(g_reload_model, "/models/missing.gguf"),
           "a later model switch uses the in-place reload");
     check(!strcmp(c3.cfg.model, "/models/a.gguf") && g_save_calls > 0,
           "failed load restores the saved model name");
+    check(g_warm_calls == 0, "failed load does not warm the engine prefix");
 
     chat_async_stop(&c3);
     free(c.model);

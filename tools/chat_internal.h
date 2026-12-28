@@ -283,6 +283,8 @@ void  ctx_clear(Chat *c);
 // the TUI worker exists.
 void chat_lock(void);
 void chat_unlock(void);
+// Prefix prefill of the system block on a freshly loaded remote engine.
+void chat_remote_warmup(Chat *c);
 
 // Model/engine opening shared by the synchronous startup and the background
 // TUI loader (tools/chat_load.c). `err` receives one line without "chat: ".

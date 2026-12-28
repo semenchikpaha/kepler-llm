@@ -26,6 +26,54 @@ static int engine_url(const char *m) {
                  !strncmp(m, "http://", 7) || !strncmp(m, "https://", 8));
 }
 
+// Swallow the tokens of the throwaway warmup reply.
+static int warm_discard_sink(void *ud, const char *piece, size_t n) {
+    (void)ud; (void)piece; (void)n;
+    return 0;
+}
+
+// Run the first-turn system block through the engine right after the model is
+// up, so the engine's KV (and its disk prefix cache) already holds it before
+// the user's first request. The prompt comes from make_turn_prompt() — the
+// very function the real first turn uses — so the bytes before the user
+// message (system prompt, mode rules, spoken style, tool schemas) are
+// identical and the engine reuses them. The reply is one token and discarded.
+static void remote_warm_prefix(Chat *c, const char *url) {
+    if (!c || !url || !*url || c->raw) return;
+    // Only the resident engine managed by Chat: it keeps the model and its KV
+    // and has the disk prefix cache. A plain URL might point at a server
+    // without one, or at a cloud gateway that bills every call.
+    if (strncmp(url, "llama://", 8) != 0) return;
+    const char *colon = strrchr(url, ':');
+    if (!colon || atoi(colon + 1) <= 0) return;
+    char *prompt = make_turn_prompt(c, "hi", 1);
+    if (!prompt) return;
+
+    char rerr[256] = "";
+    Remote *w = remote_open(url, rerr, sizeof rerr);
+    if (w) {
+        char werr[256] = "";
+        (void)remote_generate(w, prompt, 1, 0.0f, 0, 1.0f, 0.0f, 1.0f, 0,
+                              c->sp.seed, warm_discard_sink, NULL, NULL, NULL,
+                              NULL, NULL, NULL, NULL, werr, sizeof werr);
+        remote_close(w);
+    }
+    free(prompt);
+}
+
+// Re-run the system-block warmup for the model a Chat already has open. The
+// async worker and in-place engine reloads call this after a successful load;
+// tools must already be bound for c->mode (mcp_sync() does that).
+void chat_remote_warmup(Chat *c) {
+    if (!c) return;
+    char url[PATH_MAX];
+    url[0] = 0;
+    chat_lock();
+    if (c->rem) snprintf(url, sizeof url, "%s", remote_url(c->rem));
+    chat_unlock();
+    if (url[0]) remote_warm_prefix(c, url);
+}
+
 int chat_open_model(Chat *c, const char *want, int ctx, char *err, size_t errcap) {
     if (err && errcap) err[0] = 0;
     if (!c || !want || !*want) {

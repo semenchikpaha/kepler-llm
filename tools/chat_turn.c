@@ -1534,13 +1534,26 @@ int generate_remote(Chat *c, const char *pre, int stream, int hold_markup,
     free(raw);
     double wall = kllm_dt_ms(t0);
     if (rc) {
-        if (g_intr) {
-            // Double Esc stopped the stream: keep the partial answer, like
-            // the local path does on Ctrl-C, and let the caller report it.
+        int aborted = rc == REMOTE_ABORTED || g_intr;
+        if (aborted) {
+            // Double Esc, Ctrl-C or a spoken stop: keep the partial answer,
+            // like the local path does on Ctrl-C, and let the caller report
+            // it as interrupted. When nothing arrived (aborted during
+            // prefill) there is no partial answer: report an error with
+            // g_intr set, and turn_impl_core says the reply was interrupted
+            // instead of saving a blank assistant turn.
+            char *part = out_finish(&o, &out_n);
+            if (!part || out_n == 0) {
+                free(part);
+                ui_thinking_stop();
+                snprintf(c->last_err, sizeof c->last_err, "%s",
+                         err[0] ? err : "interrupted");
+                return -1;
+            }
             if (ppm <= 0) ppm = wall;
             if (ggm <= 0) ggm = wall;
             *ptok = pt; *pms = ppm; *gtok = gt; *gms = ggm; *ttfb = tf;
-            *asst = out_finish(&o, shown);
+            *asst = part;
             return 0;
         }
         out_finish(&o, &out_n);           // keep whatever already streamed

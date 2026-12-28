@@ -97,6 +97,7 @@ static inline int rm_hist_add(Remote *r, const char *s, size_t n) {
 static inline void rm_hist_rollback(Remote *r, size_t old_n) {
     r->hist_n = old_n;
     if (r->hist) r->hist[old_n] = 0;
+    r->pos = 0;   // stale until the transcript is tokenized again
 }
 
 static inline int rm_estimate_tokens(const char *text) {

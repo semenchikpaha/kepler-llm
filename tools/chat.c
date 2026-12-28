@@ -675,6 +675,10 @@ int main(int argc, char **argv) {
     // calls are denied unless --allow-tools/--auto or an allow rule approves
     // them; tools were bound by mcp_sync() above.
     mcp_sync(&c);
+    // The synchronous path (one-shot, voice, non-TTY REPL, daemon) opens the
+    // engine before tools are bound; warm its system prefix now that they are.
+    // The async TUI worker loads the model and warms it itself.
+    if (c.rem) chat_remote_warmup(&c);
     if (daemon_mode) {
         exit_code = chat_daemon_run(&c, socket_arg, c.session_journal);
         goto done;
