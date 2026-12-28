@@ -14,6 +14,7 @@ struct SessionLog {
     char *path;
     long *off;           // byte offset of every record
     int n, cap;
+    long long end;       // byte just past the last indexed record
     int broken;
 };
 
@@ -91,6 +92,45 @@ int slog_default_dir(char *out, size_t cap) {
     return 0;
 }
 
+int slog_is_internal_role(const char *role) {
+    if (!role) return 0;
+    return !strcmp(role, SLOG_ROLE_COMPACT) || !strcmp(role, SLOG_ROLE_RESET);
+}
+
+int slog_main_enabled(void) {
+    const char *e = getenv("KLLM_CHAT_MAIN");
+    if (!e || !*e) return 1;
+    return !(*e == '0' || *e == 'n' || *e == 'N' ||
+             !strcmp(e, "off") || !strcmp(e, "false"));
+}
+
+int slog_main_path(char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    const char *p = getenv("KLLM_CHAT_MAIN_JOURNAL");
+    if (p && *p) {
+        if (snprintf(out, cap, "%s", p) >= (int)cap) return -1;
+        return 0;
+    }
+    char dir[PATH_MAX];
+    if (slog_default_dir(dir, sizeof dir) != 0) return -1;
+    if (snprintf(out, cap, "%s/chat-main.jsonl", dir) >= (int)cap) return -1;
+    return 0;
+}
+
+// Cheap role test on an unparsed journal line: service markers are the only
+// internal roles and never need a full JSON decode to skip.
+static int line_is_internal(const char *line) {
+    if (!line) return 0;
+    while (*line == ' ' || *line == '\t') line++;
+    if (strncmp(line, "{\"role\":\"", 9) != 0) return 0;
+    const char *p = line + 9;
+    size_t n = 0;
+    while (p[n] && p[n] != '"' && n < 15) n++;
+    if (p[n] != '"' || strncmp(p + n, "\",\"content\":\"", 13) != 0) return 0;
+    return ((n == 7 && !memcmp(p, SLOG_ROLE_COMPACT, 7)) ||
+            (n == 5 && !memcmp(p, SLOG_ROLE_RESET, 5)));
+}
+
 static const char *default_dir(void) {
     static char buf[PATH_MAX];
     return slog_default_dir(buf, sizeof buf) == 0 ? buf : NULL;
@@ -126,6 +166,7 @@ SessionLog *slog_open(const char *dir) {
         free(l);
         return NULL;
     }
+    setvbuf(l->fp, NULL, _IONBF, 0);   // each append is one O_APPEND write
     if (kl_file_tell(l->fp) < 0) l->broken = 1;
     return l;
 }
@@ -144,9 +185,9 @@ int slog_count(const SessionLog *l) { return l ? l->n : 0; }
 // Record the byte offset of every complete line. A torn final append (no
 // newline) is not indexed: appending after it would glue two records together.
 static int index_scan(FILE *f, long **offp, int *np, long long *complete,
-                      char **first_text) {
+                      char **first_text, int *visible_n) {
     long *off = NULL;
-    int n = 0, cap = 0;
+    int n = 0, cap = 0, vis = 0;
     long long end = 0;
     char *line = NULL;
     size_t lc = 0;
@@ -166,16 +207,20 @@ static int index_scan(FILE *f, long **offp, int *np, long long *complete,
         }
         off[n++] = (long)at;
         end = at + got;
-        if (n == 1 && first_text) {
-            char *r = NULL, *t = NULL;
-            if (parse_line(line, &r, &t, NULL) == 0) *first_text = t;
-            free(r);
+        if (!line_is_internal(line)) {
+            vis++;
+            if (first_text && !*first_text) {
+                char *r = NULL, *t = NULL;
+                if (parse_line(line, &r, &t, NULL) == 0) *first_text = t;
+                free(r);
+            }
         }
     }
     free(line);
     *offp = off;
     *np = n;
     if (complete) *complete = end;
+    if (visible_n) *visible_n = vis;
     return 0;
 }
 
@@ -186,7 +231,7 @@ SessionLog *slog_open_path(const char *path) {
     long *off = NULL;
     int n = 0;
     long long complete = 0;
-    if (index_scan(rf, &off, &n, &complete, NULL) != 0) {
+    if (index_scan(rf, &off, &n, &complete, NULL, NULL) != 0) {
         fclose(rf);
         free(off);
         return NULL;
@@ -211,6 +256,7 @@ SessionLog *slog_open_path(const char *path) {
         free(l);
         return NULL;
     }
+    setvbuf(l->fp, NULL, _IONBF, 0);   // each append is one O_APPEND write
     // fopen("a") starts its stream position at 0 even though writes go to the
     // end; without this the stream offset would report 0 and the first new
     // record would be indexed at the wrong byte.
@@ -218,6 +264,7 @@ SessionLog *slog_open_path(const char *path) {
     l->off = off;
     l->n = n;
     l->cap = n;
+    l->end = complete;
     return l;
 }
 
@@ -246,12 +293,12 @@ int slog_peek(const char *path, int *count, char **first_text) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     long *off = NULL;
-    int n = 0;
-    int rc = index_scan(f, &off, &n, NULL, first_text);
+    int n = 0, vis = 0;
+    int rc = index_scan(f, &off, &n, NULL, first_text, &vis);
     fclose(f);
     free(off);
     if (rc != 0) return -1;
-    if (count) *count = n;
+    if (count) *count = vis;
     return 0;
 }
 
@@ -284,20 +331,81 @@ done:
     return rc;
 }
 
+// Another process (the main chat is shared by the text REPL and chatd) may
+// have appended since our index was built. Rescan before appending so record
+// indices stay aligned with the file.
+static int refresh_tail(SessionLog *l) {
+    unsigned long long sz = 0;
+    if (kl_file_size(l->path, &sz) != 0) return -1;
+    if ((long long)sz == l->end) return 0;
+    FILE *rf = fopen(l->path, "rb");
+    if (!rf) return -1;
+    long *off = NULL;
+    int n = 0;
+    long long complete = 0;
+    if (index_scan(rf, &off, &n, &complete, NULL, NULL) != 0) {
+        fclose(rf);
+        free(off);
+        return -1;
+    }
+    fclose(rf);
+    if ((unsigned long long)complete < sz) {
+        // A torn tail (crashed writer) would glue onto the next record.
+        if (kl_file_truncate(l->path, (unsigned long long)complete) != 0) {
+            free(off);
+            return -1;
+        }
+    }
+    free(l->off);
+    l->off = off;
+    l->n = n;
+    l->cap = n;
+    l->end = complete;
+    return 0;
+}
+
 int slog_append(SessionLog *l, const char *role, const char *text) {
     if (!l || l->broken || !l->fp) return -1;
-    long long at = kl_file_tell(l->fp);
-    if (at < 0 || at > LONG_MAX) { l->broken = 1; return -1; }
-    fputs("{\"role\":\"", l->fp);
-    kl_json_fput(l->fp, role ? role : "");
-    fputs("\",\"content\":\"", l->fp);
-    kl_json_fput(l->fp, text ? text : "");
-    fprintf(l->fp, "\",\"ts\":%lld}\n", (long long)time(NULL));
-    if (fflush(l->fp) != 0) {
+    if (refresh_tail(l) != 0) {
         l->broken = 1;
         fclose(l->fp);
         l->fp = NULL;
         return -1;
+    }
+    if (l->end < 0 || l->end > LONG_MAX) { l->broken = 1; return -1; }
+    long long at = l->end;
+    KlBuf b = {0};
+    if (kl_buf_s(&b, "{\"role\":") != 0 || kl_json_quote(&b, role) != 0 ||
+        kl_buf_s(&b, ",\"content\":") != 0 ||
+        kl_json_quote(&b, text) != 0 ||
+        kl_buf_addf(&b, ",\"ts\":%lld}\n", (long long)time(NULL)) != 0) {
+        kl_buf_free(&b);
+        return -1;
+    }
+    size_t wrote = fwrite(b.p, 1, b.n, l->fp);
+    int flush_rc = wrote == b.n ? fflush(l->fp) : -1;
+    if (wrote != b.n || flush_rc != 0) {
+        kl_buf_free(&b);
+        l->broken = 1;
+        fclose(l->fp);
+        l->fp = NULL;
+        return -1;
+    }
+    long long len = (long long)b.n;
+    kl_buf_free(&b);
+    unsigned long long sz_after = 0;
+    if (kl_file_size(l->path, &sz_after) == 0 &&
+        (long long)sz_after != at + len) {
+        // Another process (text REPL + chatd on the shared main journal)
+        // appended between our size check and this write. Rebuild the index
+        // from disk so every offset in l->off still names its own record.
+        if (refresh_tail(l) != 0) {
+            l->broken = 1;
+            fclose(l->fp);
+            l->fp = NULL;
+            return -1;
+        }
+        return 0;
     }
     if (l->n == l->cap) {
         int cap = l->cap ? l->cap * 2 : 64;
@@ -314,6 +422,7 @@ int slog_append(SessionLog *l, const char *role, const char *text) {
         l->cap = cap;
     }
     l->off[l->n++] = (long)at;
+    l->end += len;
     return 0;
 }
 
@@ -363,6 +472,206 @@ static size_t json_unescape(const char *p, const char *end, char *out) {
     }
     out[n] = 0;
     return n;
+}
+
+// ---- compaction summary sidecar ------------------------------------------
+
+static char *summary_path_for(const char *journal) {
+    if (!journal || !*journal) return NULL;
+    size_t n = strlen(journal) + 9;
+    char *p = malloc(n);
+    if (p) snprintf(p, n, "%s.summary", journal);
+    return p;
+}
+
+static int parse_nonneg_ll(const char **pp, long long *out) {
+    const char *p = *pp;
+    if (*p < '0' || *p > '9') return -1;
+    long long v = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (v > 1000000000000000LL) return -1;
+        v = v * 10 + (*p - '0');
+        p++;
+    }
+    *pp = p;
+    *out = v;
+    return 0;
+}
+
+// One JSONL sidecar line:
+// {"boundary":N,"keep":N,"compactions":N,"ts":N,"summary":"..."}
+static int compact_parse_line(const char *line, SlogCompact *e) {
+    if (!e) return -1;
+    memset(e, 0, sizeof *e);
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "{\"boundary\":", 12) != 0) return -1;
+    p += 12;
+    long long boundary = 0, keep = 0, comp = 0, stamp = 0;
+    if (parse_nonneg_ll(&p, &boundary) != 0 ||
+        strncmp(p, ",\"keep\":", 8) != 0) return -1;
+    p += 8;
+    if (parse_nonneg_ll(&p, &keep) != 0 ||
+        strncmp(p, ",\"compactions\":", 15) != 0) return -1;
+    p += 15;
+    if (parse_nonneg_ll(&p, &comp) != 0 ||
+        strncmp(p, ",\"ts\":", 6) != 0) return -1;
+    p += 6;
+    if (parse_nonneg_ll(&p, &stamp) != 0 ||
+        strncmp(p, ",\"summary\":\"", 12) != 0) return -1;
+    p += 12;
+    const char *q = p;
+    while (*q) {
+        if (*q == '\\' && q[1]) { q += 2; continue; }
+        if (*q == '"') break;
+        q++;
+    }
+    if (*q != '"') return -1;
+    const char *after = q + 1;
+    while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n')
+        after++;
+    if (*after != '}') return -1;
+    after++;
+    while (*after == ' ' || *after == '\t' || *after == '\r' || *after == '\n')
+        after++;
+    if (*after) return -1;
+    if (boundary > INT_MAX || keep > INT_MAX || comp > INT_MAX) return -1;
+    size_t sn = (size_t)(q - p);
+    char *sum = malloc(sn + 1);
+    if (!sum) return -1;
+    json_unescape(p, q, sum);
+    e->boundary = (int)boundary;
+    e->keep = (int)keep;
+    e->compactions = (int)comp;
+    e->ts = stamp;
+    e->summary = sum;
+    return 0;
+}
+
+static int compact_matches_journal(const char *journal, int boundary,
+                                   int keep) {
+    if (!journal || !*journal || boundary < 0 || keep < 0) return 0;
+    FILE *f = fopen(journal, "rb");
+    if (!f) return 0;
+    char *line = NULL;
+    size_t lc = 0;
+    int idx = 0, ok_boundary = 0, ok_keep = 0;
+    for (;;) {
+        long got = kl_file_getline(&line, &lc, f);
+        if (got < 0) break;
+        if (got == 0) continue;
+        if (line[got - 1] != '\n') break;   // torn tail is not a record
+        if (idx == boundary || idx == keep) {
+            char *r = NULL, *t = NULL;
+            if (parse_line(line, &r, &t, NULL) == 0) {
+                if (idx == boundary && r && !strcmp(r, SLOG_ROLE_COMPACT))
+                    ok_boundary = 1;
+                if (idx == keep && !slog_is_internal_role(r))
+                    ok_keep = 1;
+            }
+            free(r);
+            free(t);
+        }
+        idx++;
+    }
+    free(line);
+    fclose(f);
+    if (boundary >= idx) return 0;
+    if (keep > idx) return 0;
+    if (!ok_boundary) return 0;
+    if (keep < idx && !ok_keep) return 0;
+    return 1;
+}
+
+int slog_compact_append(const char *journal, int boundary, int keep,
+                        int compactions, const char *summary) {
+    char *sp = summary_path_for(journal);
+    if (!sp) return -1;
+    if (boundary < 0 || keep < 0) { free(sp); return -1; }
+    KlBuf b = {0};
+    int rc = -1;
+    if (kl_buf_addf(&b, "{\"boundary\":%d,\"keep\":%d,\"compactions\":%d,"
+                        "\"ts\":%lld,\"summary\":",
+                    boundary, keep, compactions,
+                    (long long)time(NULL)) != 0 ||
+        kl_json_quote(&b, summary ? summary : "") != 0 ||
+        kl_buf_s(&b, "}\n") != 0)
+        goto done;
+    char oerr[128] = "";
+    FILE *af = kl_file_open_append(sp, 0600, 1, oerr, sizeof oerr);
+    if (!af) goto done;
+    size_t wrote = fwrite(b.p, 1, b.n, af);
+    int close_rc = fclose(af);
+    if (wrote == b.n && close_rc == 0) rc = 0;
+done:
+    kl_buf_free(&b);
+    free(sp);
+    return rc;
+}
+
+int slog_compact_load(const char *journal, SlogCompact *out) {
+    if (out) memset(out, 0, sizeof *out);
+    if (!journal || !*journal || !out) return 0;
+    char *sp = summary_path_for(journal);
+    if (!sp) return 0;
+    FILE *f = fopen(sp, "rb");
+    free(sp);
+    if (!f) return 0;
+    SlogCompact best;
+    memset(&best, 0, sizeof best);
+    int have = 0;
+    char *line = NULL;
+    size_t lc = 0;
+    for (;;) {
+        long got = kl_file_getline(&line, &lc, f);
+        if (got < 0) break;
+        if (got == 0) continue;
+        if (line[got - 1] != '\n') break;   // torn final append
+        SlogCompact e;
+        if (compact_parse_line(line, &e) != 0) continue;
+        if (!compact_matches_journal(journal, e.boundary, e.keep)) {
+            slog_compact_free(&e);
+            continue;
+        }
+        if (have) slog_compact_free(&best);
+        best = e;
+        have = 1;
+    }
+    free(line);
+    fclose(f);
+    if (!have) return 0;
+    *out = best;
+    return 1;
+}
+
+void slog_compact_free(SlogCompact *e) {
+    if (!e) return;
+    free(e->summary);
+    memset(e, 0, sizeof *e);
+}
+
+int slog_last_role_record(const char *journal, const char *role) {
+    if (!journal || !*journal || !role) return -1;
+    FILE *f = fopen(journal, "rb");
+    if (!f) return -1;
+    char *line = NULL;
+    size_t lc = 0;
+    int idx = 0, last = -1;
+    for (;;) {
+        long got = kl_file_getline(&line, &lc, f);
+        if (got < 0) break;
+        if (got == 0) continue;
+        if (line[got - 1] != '\n') break;
+        char *r = NULL, *t = NULL;
+        if (parse_line(line, &r, &t, NULL) == 0 && r && !strcmp(r, role))
+            last = idx;
+        free(r);
+        free(t);
+        idx++;
+    }
+    free(line);
+    fclose(f);
+    return last;
 }
 
 // Parse one line of our own format:
@@ -426,6 +735,37 @@ static int read_at(FILE *f, long off, char **role, char **text,
     if (got < 0) { free(line); return -1; }
     int rc = parse_line(line, role, text, ts);
     free(line);
+    return rc;
+}
+
+int slog_visible_back(const SessionLog *l, int back) {
+    if (!l || !l->path || back < 0 || l->n <= 0) return -1;
+    FILE *f = fopen(l->path, "rb");
+    if (!f) return -1;
+    int cap = back + 1;
+    int *ring = malloc(sizeof(int) * (size_t)cap);
+    if (!ring) { fclose(f); return -1; }
+    char *line = NULL;
+    size_t lc = 0;
+    long long seen = 0;
+    int idx = 0, rc = -1;
+    for (;;) {
+        if (idx >= l->n) break;
+        long got = kl_file_getline(&line, &lc, f);
+        if (got < 0) break;
+        if (got == 0) continue;
+        if (line[got - 1] != '\n') break;
+        if (!line_is_internal(line)) {
+            ring[seen % cap] = idx;
+            seen++;
+        }
+        idx++;
+    }
+    free(line);
+    fclose(f);
+    if (seen > back)
+        rc = ring[(seen - 1 - (long long)back) % cap];
+    free(ring);
     return rc;
 }
 

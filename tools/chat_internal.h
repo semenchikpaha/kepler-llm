@@ -346,6 +346,7 @@ int  session_worker_run(Chat *c);
 
 // Session journal, scrollback, snapshots and /resume (tools/chat_session.c).
 void history_open(Chat *c);
+void journal_service_mark(Chat *c, const char *role);
 // Open/create one explicit journal for a headless child session (no REPL).
 void history_open_journal(Chat *c, const char *path);
 void history_close(Chat *c);

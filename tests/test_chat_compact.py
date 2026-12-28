@@ -102,9 +102,51 @@ def main():
         except OSError:
             pass
         journal_lines = 0
-        if journal:
-            with open(os.path.join(logs, journal[0]), encoding="utf-8") as f:
-                journal_lines = sum(1 for _ in f)
+        marker_lines = 0
+        sidecar = []
+        journal_path = os.path.join(logs, journal[0]) if journal else ""
+        if journal_path and os.path.exists(journal_path):
+            with open(journal_path, encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        obj = {}
+                    if obj.get("role") in ("compact", "reset"):
+                        marker_lines += 1
+                    else:
+                        journal_lines += 1
+        side_path = journal_path + ".summary"
+        if journal_path and os.path.exists(side_path):
+            with open(side_path, encoding="utf-8") as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        sidecar.append(json.loads(line))
+                    except ValueError:
+                        pass
+
+        # A compacted session must not leave a stale pre-compaction snapshot
+        # and must resume its digest/compaction count without duplicating the
+        # original messages.
+        resume_out = ""
+        resume_rc = -1
+        if journal_path:
+            renv = dict(env)
+            renv["KLLM_CHAT_MAIN"] = "0"
+            try:
+                rp = subprocess.run(
+                    [os.path.join(ROOT, "tools", "chat"), "--repl", "-m", model],
+                    input=f"/resume {journal_path}\n/session\n/exit\n",
+                    text=True, capture_output=True, cwd=ROOT, env=renv,
+                    timeout=240)
+                resume_rc = rp.returncode
+                resume_out = rp.stdout + rp.stderr
+            except subprocess.TimeoutExpired:
+                resume_out = "timed out"
 
     out = proc.stdout + proc.stderr
     folded = out.count("[context compacted:")
@@ -136,6 +178,32 @@ def main():
     check(bool(journal), "the session journal was created")
     check(journal_lines >= 2 * len(prompts),
           f"the journal has every message (got {journal_lines})")
+    check(marker_lines >= folded and marker_lines == folded,
+          f"one boundary marker per compaction (got {marker_lines}, folded {folded})")
+    check(len(sidecar) == folded, f"the sidecar has one digest per compaction (got {len(sidecar)})")
+    if sidecar:
+        last = sidecar[-1]
+        total = journal_lines + marker_lines
+        check(isinstance(last.get("summary"), str) and last.get("summary"),
+              "the sidecar keeps the digest text out of the journal")
+        check(isinstance(last.get("boundary"), int) and 0 <= last["boundary"] < total and
+              isinstance(last.get("keep"), int) and 0 <= last["keep"] <= total,
+              "the sidecar boundary/keep point into the journal")
+        check(last.get("compactions", 0) >= 1, "the sidecar carries the compaction count")
+    check(not os.path.exists(journal_path + ".kv") if journal_path else False,
+          "compaction removes the stale KV snapshot")
+    check(resume_rc == 0, f"resuming the compacted journal exits 0 (got {resume_rc})")
+    check("[resumed" in resume_out, "resume reports the restored session")
+    comp_count = 0
+    for ln in resume_out.splitlines():
+        if "compactions=" in ln:
+            try:
+                comp_count = int(ln.split("compactions=", 1)[1].split()[0])
+            except ValueError:
+                pass
+    check(comp_count >= folded, f"resume restores the compaction state (got {comp_count})")
+    check(not os.path.exists(journal_path + ".kv") if journal_path else False,
+          "resuming a compacted session keeps snapshots off")
 
     print(f"{failures} failure(s)")
     return 1 if failures else 0

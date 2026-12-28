@@ -1211,9 +1211,10 @@ void repl(Chat *c) {
     int tabs_ui = repl_tabs_ui(c);
     if (tabs_ui) chat_tabs_prestart(c);
     history_open(c);
-    // A hands-free start already loaded the model, so restore the saved
-    // active tab synchronously instead of waiting for a background worker.
-    if (tabs_ui && !c->async_tui && c->initial_journal[0] && chat_model_ready(c))
+    // Without the async TUI worker nothing else restores the journal: a
+    // hands-free start, a restored tab and the persistent main chat all have
+    // the model ready already, so rebuild the saved history/KV synchronously.
+    if (!c->async_tui && c->initial_journal[0] && chat_model_ready(c))
         resume_initial_session(c);
     if (tabs_ui) chat_tabs_sync(c);
     int tty = term_raw();

@@ -79,7 +79,8 @@ void history_render(Chat *c) {
     cui_clear(g_cui);
     for (int i = start; i < end; i++) {
         char *role = NULL, *text = NULL;
-        if (slog_read(c->log, i, &role, &text) == 0)
+        if (slog_read(c->log, i, &role, &text) == 0 &&
+            !slog_is_internal_role(role))
             history_note(role ? role : "", text ? text : "");
         free(role);
         free(text);
@@ -92,11 +93,23 @@ void history_open(Chat *c) {
     if (!c->repl || c->log || !c->cfg.log) return;
     chat_lock();
     // A restored tab or the background session worker opens the journal it
-    // was given instead of creating a fresh one.
+    // was given instead of creating a fresh one. The main chat (voice, text
+    // and chatd) always attaches to the persistent `chat-main.jsonl`; a
+    // manually opened tab keeps using its own journal.
     int is_new = 1;
+    char main_path[PATH_MAX];
     if (c->initial_journal[0]) {
         is_new = !kl_file_exists(c->initial_journal);
         c->log = slog_open_path(c->initial_journal);
+    } else if (slog_main_enabled() &&
+               slog_main_path(main_path, sizeof main_path) == 0) {
+        is_new = !kl_file_exists(main_path);
+        c->log = slog_open_path_create(main_path);
+        // Only an existing journal needs restoring; a freshly created empty
+        // one is already the live (empty) history.
+        if (c->log && !is_new)
+            snprintf(c->initial_journal, sizeof c->initial_journal, "%s",
+                     main_path);
     }
     if (!c->log) { c->log = slog_open(NULL); is_new = 1; }
     if (!c->log) { chat_unlock(); return; }
@@ -218,6 +231,23 @@ void hist_add(Chat *c, const char *role, const char *text) {
     chat_unlock();
 }
 
+// Append a bare service boundary (SLOG_ROLE_COMPACT / SLOG_ROLE_RESET) to the
+// journal without adding it to the in-memory conversation.
+void journal_service_mark(Chat *c, const char *role) {
+    if (!c || !role || !*role) return;
+    chat_lock();
+    if (c->log) {
+        if (slog_append(c->log, role, "") == 0) {
+            if (!c->paged) c->view_end = slog_count(c->log);
+        } else {
+            slog_close(c->log);
+            c->log = NULL;
+            c->paged = 0;
+        }
+    }
+    chat_unlock();
+}
+
 void hist_push(Chat *c, const char *role, const char *text) {
     chat_lock();
     hist_add(c, role, text);
@@ -331,12 +361,15 @@ void print_stats(Chat *c, int ptok, double pms, int gtok, double gms, double ttf
 typedef struct {
     FILE *f;
     int first;
+    int count;
 } SaveCtx;
 
 // One journal record as a JSON message. /save walks the whole journal, so a
-// compacted or scrolled-away turn is still in the export.
+// compacted or scrolled-away turn is still in the export. Service boundary
+// markers are not messages and stay out of the export.
 static int save_visit(void *vp, const char *role, const char *text) {
     SaveCtx *s = vp;
+    if (slog_is_internal_role(role)) return 0;
     if (!s->first) fputc(',', s->f);
     s->first = 0;
     fputs("{\"role\":\"", s->f);
@@ -344,6 +377,7 @@ static int save_visit(void *vp, const char *role, const char *text) {
     fputs("\",\"content\":\"", s->f);
     kl_json_fput(s->f, text ? text : "");
     fputs("\"}", s->f);
+    s->count++;
     return 0;
 }
 
@@ -364,10 +398,10 @@ void save_chat(Chat *c, const char *path) {
     int first = 1, count = 0;
     if (c->sys) { fputs("{\"role\":\"system\",\"content\":\"", f); kl_json_fput(f, c->sys); fputs("\"}", f); first = 0; count++; }
     if (c->log && slog_count(c->log) > 0) {
-        SaveCtx s = { f, first };
+        SaveCtx s = { f, first, 0 };
         slog_each(c->log, 0, -1, save_visit, &s);
         first = s.first;
-        count += slog_count(c->log);
+        count += s.count;
     } else {
         // No journal: at least keep what is still in memory, plus the digest
         // of the turns compaction removed.

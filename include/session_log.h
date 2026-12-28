@@ -50,6 +50,40 @@ int slog_count(const SessionLog *l);
 // location can be resolved; /sessions lists the *.jsonl files there.
 int slog_default_dir(char *out, size_t cap);
 
+// Persistent main chat journal: one long-lived journal for voice, text and
+// agent turns. KLLM_CHAT_MAIN=0 disables it (per-run chat-<time>.jsonl stays
+// the fallback); KLLM_CHAT_MAIN_JOURNAL=FILE overrides the path.
+int slog_main_enabled(void);
+int slog_main_path(char *out, size_t cap);
+
+// Service records written to the journal at a boundary (compaction/reset).
+// They carry an empty content and never appear in /save, search or the UI.
+#define SLOG_ROLE_COMPACT "compact"
+#define SLOG_ROLE_RESET   "reset"
+int slog_is_internal_role(const char *role);
+
+// Compaction summary sidecar `<journal>.summary` (JSON Lines, one entry per
+// compaction). The summary text is deliberately kept out of the journal:
+// the journal retains every original message plus a bare boundary marker,
+// while the digest, the marker record index and the first verbatim record
+// kept after the compaction live in the sidecar.
+typedef struct {
+    int boundary;        // journal record index of the compact marker
+    int keep;            // first journal record kept verbatim (may be n)
+    int compactions;
+    long long ts;
+    char *summary;       // malloc'd, free with slog_compact_free()
+} SlogCompact;
+
+int slog_compact_append(const char *journal, int boundary, int keep,
+                        int compactions, const char *summary);
+// Latest structurally valid sidecar entry that matches the journal. Returns
+// 1 and fills `out` (caller frees out->summary) or 0 when none is usable.
+int slog_compact_load(const char *journal, SlogCompact *out);
+void slog_compact_free(SlogCompact *e);
+// Last record index of an internal role (e.g. SLOG_ROLE_RESET), or -1.
+int slog_last_role_record(const char *journal, const char *role);
+
 // Read-only summary for /sessions: number of complete records and a copy of
 // the first record's text (malloc'd, may be NULL). Does not modify the file.
 int slog_peek(const char *path, int *count, char **first_text);
@@ -68,6 +102,12 @@ int slog_append(SessionLog *l, const char *role, const char *text);
 // parent directories when missing, writes one complete line with O_APPEND and
 // does not rebuild an in-memory index. Returns 0 on success.
 int slog_append_path(const char *path, const char *role, const char *text);
+
+// Record index of the visible message `back` visible messages before the
+// newest visible record in `l` (0 = newest). Internal service markers are
+// skipped and only the records indexed so far are considered. Returns -1 when
+// there are fewer visible records.
+int slog_visible_back(const SessionLog *l, int back);
 
 // Read record `i` (0-based). Both outputs are malloc'd, caller frees. Returns
 // 0 on success, -1 when out of range or the line cannot be parsed.

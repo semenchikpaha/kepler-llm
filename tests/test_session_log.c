@@ -187,6 +187,106 @@ int main(void) {
         check(fix_ok, "open_path truncates a torn tail before appending");
     }
 
+    // Service markers (compact/reset) are stored with empty content, are not
+    // messages for /save, search or /sessions, and have a sidecar summary.
+    char side[600];
+    snprintf(side, sizeof side, "%s/side.jsonl", dir);
+    SessionLog *ls = slog_open_path_create(side);
+    check(ls != NULL, "side journal opens");
+    if (ls) {
+        int ok2 = slog_append(ls, "user", "u0") == 0 &&
+                  slog_append(ls, "assistant", "a1") == 0 &&
+                  slog_append(ls, "user", "u2") == 0 &&
+                  slog_append(ls, "assistant", "a3") == 0 &&
+                  slog_append(ls, SLOG_ROLE_COMPACT, "") == 0 &&
+                  slog_append(ls, "user", "u5") == 0 &&
+                  slog_append(ls, "assistant", "a6") == 0 &&
+                  slog_append(ls, SLOG_ROLE_COMPACT, "") == 0 &&
+                  slog_append(ls, "user", "u8") == 0 &&
+                  slog_append(ls, "assistant", "a9") == 0 &&
+                  slog_append(ls, SLOG_ROLE_RESET, "") == 0;
+        check(ok2 && slog_count(ls) == 11, "service markers append as records");
+        check(slog_is_internal_role(SLOG_ROLE_COMPACT) &&
+              slog_is_internal_role(SLOG_ROLE_RESET) &&
+              !slog_is_internal_role("user") &&
+              !slog_is_internal_role("assistant"),
+              "only compact/reset are internal roles");
+        check(slog_visible_back(ls, 0) == 9 &&
+              slog_visible_back(ls, 1) == 8 &&
+              slog_visible_back(ls, 2) == 6 &&
+              slog_visible_back(ls, 3) == 5 &&
+              slog_visible_back(ls, 4) == 3 &&
+              slog_visible_back(ls, 7) == 0 &&
+              slog_visible_back(ls, 8) == -1,
+              "visible_back skips markers and counts from the newest");
+        check(slog_last_role_record(side, SLOG_ROLE_RESET) == 10 &&
+              slog_last_role_record(side, SLOG_ROLE_COMPACT) == 7,
+              "last_role_record finds markers");
+
+        check(slog_compact_append(side, 4, 2, 1, "digest one") == 0 &&
+              slog_compact_append(side, 7, 5, 2, "digest two") == 0,
+              "compaction sidecar entries append");
+        SlogCompact c;
+        check(slog_compact_load(side, &c) == 1 &&
+              c.boundary == 7 && c.keep == 5 && c.compactions == 2 &&
+              c.summary && !strcmp(c.summary, "digest two"),
+              "sidecar loads the latest valid compaction");
+        slog_compact_free(&c);
+
+        // A corrupt or stale latest entry falls back to the previous valid
+        // one instead of losing the digest or trusting bad indices.
+        char sp[640];
+        snprintf(sp, sizeof sp, "%s.summary", side);
+        FILE *sf = fopen(sp, "ab");
+        if (sf) {
+            fputs("{\"boundary\":999,\"keep\":0,\"compactions\":9,"
+                  "\"ts\":0,\"summary\":\"bad\"}\n"
+                  "{\"boundary\":7,\"keep\":5,\"compactions\":9,"
+                  "\"ts\":0,\"summary\":\"torn", sf);
+            fclose(sf);
+        }
+        check(slog_compact_load(side, &c) == 1 &&
+              c.boundary == 7 && c.summary &&
+              !strcmp(c.summary, "digest two"),
+              "stale/torn sidecar entries are ignored");
+        slog_compact_free(&c);
+
+        // Another writer (the second process on the main journal) appends
+        // between our writes: the next append re-indexes the file first.
+        check(slog_append_path(side, "user", "external") == 0 &&
+              slog_append(ls, "assistant", "local") == 0 &&
+              slog_count(ls) == 13,
+              "external append is picked up before the next write");
+        char *er = NULL, *et = NULL, *lr2 = NULL, *lt2 = NULL;
+        check(slog_read(ls, 11, &er, &et) == 0 && et &&
+              !strcmp(et, "external") &&
+              slog_read(ls, 12, &lr2, &lt2) == 0 && lt2 &&
+              !strcmp(lt2, "local"),
+              "records stay addressable after an external write");
+        free(er); free(et); free(lr2); free(lt2);
+        slog_close(ls);
+
+        int pn = 0;
+        char *pf = NULL;
+        check(slog_peek(side, &pn, &pf) == 0 && pn == 10 &&
+              pf && !strcmp(pf, "u0"),
+              "peek skips service markers in count and first text");
+        free(pf);
+    }
+
+    char mp[PATH_MAX];
+    check(slog_main_path(mp, sizeof mp) == 0 && strstr(mp, "chat-main.jsonl") &&
+          slog_main_enabled() == 1,
+          "main journal path defaults to chat-main.jsonl");
+    kl_env_set("KLLM_CHAT_MAIN_JOURNAL", side);
+    kl_env_set("KLLM_CHAT_MAIN", "0");
+    check(slog_main_path(mp, sizeof mp) == 0 && !strcmp(mp, side) &&
+          slog_main_enabled() == 0,
+          "KLLM_CHAT_MAIN=0 disables and the journal override wins");
+    kl_env_set("KLLM_CHAT_MAIN", NULL);
+    kl_env_set("KLLM_CHAT_MAIN_JOURNAL", NULL);
+    check(slog_main_enabled() == 1, "unsetting KLLM_CHAT_MAIN re-enables main");
+
     // A fresh journal in the same directory gets its own name.
     SessionLog *l2 = slog_open(dir);
     check(l2 && strcmp(slog_path(l2), "") != 0, "a second session opens too");

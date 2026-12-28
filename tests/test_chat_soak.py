@@ -13,6 +13,7 @@ are all exercised; the UI store has its own C test (tests/test_chat_ui).
 
 Needs a model, so it is a local check, not CI.
 """
+import json
 import os
 import subprocess
 import sys
@@ -164,9 +165,20 @@ def main():
         except OSError:
             pass
         journal_lines = 0
+        marker_lines = 0
         if journal:
             with open(os.path.join(logs, journal[0]), encoding="utf-8") as f:
-                journal_lines = sum(1 for _ in f)
+                for raw in f:
+                    if not raw.strip():
+                        continue
+                    try:
+                        role = json.loads(raw).get("role")
+                    except ValueError:
+                        role = None
+                    if role in ("compact", "reset"):
+                        marker_lines += 1
+                    else:
+                        journal_lines += 1
 
     elapsed = time.time() - t0
     folded = out.count("[context compacted:")
@@ -181,6 +193,8 @@ def main():
     check(bool(journal), "the session journal was created")
     check(journal_lines == 2 * turns,
           f"the journal keeps every message (got {journal_lines}, want {2 * turns})")
+    check(marker_lines >= folded,
+          f"compaction boundaries are marked (got {marker_lines}, folded {folded})")
 
     if len(samples) < 20:
         check(False, f"enough samples (got {len(samples)})")

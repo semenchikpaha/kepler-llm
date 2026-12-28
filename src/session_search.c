@@ -379,6 +379,7 @@ static void hit_free_fields(SessionSearchHit *h) {
 
 static int record_selected(const SearchCtx *cx, const char *role,
                            long long ts) {
+    if (slog_is_internal_role(role)) return 0;
     if (cx->role_filter && *cx->role_filter &&
         strcasecmp(role ? role : "", cx->role_filter) != 0)
         return 0;
@@ -828,6 +829,7 @@ static int read_cb(void *vctx, int index, const char *role,
     ReadCtx *rc = vctx;
     (void)off;
     rc->total = index + 1;
+    if (slog_is_internal_role(role)) return 0;
     int want;
     if (rc->record >= 0)
         want = index == rc->record;

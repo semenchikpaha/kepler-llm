@@ -215,16 +215,24 @@ static void tab_label(const char *path, char *out, size_t cap) {
     snprintf(out, cap, "%.*s", (int)n, b);
 }
 
-// Read the first record of a journal and turn a user message into a short
-// one-line tab label. Only the first line is read, never the whole journal.
+// Read the first visible record of a journal and turn a user message into a
+// short one-line tab label. Only the leading records are read (skipping bare
+// compact/reset boundaries), never the whole journal.
 static int tab_first_user(const char *path, char *out, size_t cap) {
     if (!path || !*path || cap == 0) return -1;
     FILE *f = fopen(path, "r");
     if (!f) return -1;
     char line[4096];
-    if (!fgets(line, sizeof line, f)) { fclose(f); return -1; }
+    int found = 0;
+    for (int i = 0; i < 8 && fgets(line, sizeof line, f); i++) {
+        if (strstr(line, "\"role\":\"compact\"") ||
+            strstr(line, "\"role\":\"reset\""))
+            continue;
+        found = strstr(line, "\"role\":\"user\"") != NULL;
+        break;
+    }
     fclose(f);
-    if (!strstr(line, "\"role\":\"user\"")) return -1;
+    if (!found) return -1;
     const char *p = strstr(line, "\"content\":\"");
     if (!p) return -1;
     p += strlen("\"content\":\"");

@@ -382,6 +382,7 @@ int handle_cmd(Chat *c, char *line) {
         snapshot_forget(c);
         c->snap_off = 1;
         ctx_clear(c);
+        journal_service_mark(c, SLOG_ROLE_RESET);
         chat_log("[context reset]\n");
     } else if (!strcmp(cmd, "compact")) {
         if (c->raw) chat_log("[raw mode has no chat context to compact]\n");
@@ -427,6 +428,7 @@ int handle_cmd(Chat *c, char *line) {
     } else if (!strcmp(cmd, "sys")) {
         free(c->sys); c->sys = *arg ? strdup(arg) : NULL;
         ctx_clear(c);
+        journal_service_mark(c, SLOG_ROLE_RESET);
         chat_log("[system %s; context reset]\n", c->sys ? "set" : "cleared");
     } else if (!strcmp(cmd, "models")) {
         models_command(c);

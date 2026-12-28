@@ -177,8 +177,8 @@ static void chatd_start_help(FILE *f) {
           "  --mode MODE        chat | agent | plan\n"
           "  --socket PATH      control socket (default: $KEPLER_CHATD_SOCKET,\n"
           "                     $XDG_RUNTIME_DIR/kepler/chatd.sock)\n"
-          "  --journal FILE     persistent JSONL journal (default:\n"
-          "                     <session dir>/chatd.jsonl)\n",
+          "  --journal FILE     persistent JSONL journal (default: the main\n"
+          "                     chat journal, <session dir>/chat-main.jsonl)\n",
           f);
 }
 

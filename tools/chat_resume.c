@@ -156,8 +156,8 @@ static void sessions_prune(Chat *c, int days, int mb, int yes, int quiet) {
         unsigned long long base_sz = 0;
         if (kl_file_size(path, &base_sz) != 0) continue;
         long long bytes = (long long)base_sz;
-        static const char *const ext[] = { ".kv", ".meta" };
-        for (int i = 0; i < 2; i++) {
+        static const char *const ext[] = { ".kv", ".meta", ".summary" };
+        for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++) {
             char x[PATH_MAX + 8];
             unsigned long long xsz = 0;
             if (snprintf(x, sizeof x, "%s%s", path, ext[i]) < (int)sizeof x &&
@@ -229,8 +229,8 @@ static void sessions_prune(Chat *c, int days, int mb, int yes, int quiet) {
         int removed = 0;
         for (int i = 0; i < n; i++) {
             if (!del[i]) continue;
-            static const char *const ext[] = { "", ".kv", ".meta" };
-            for (int k = 0; k < 3; k++) {
+            static const char *const ext[] = { "", ".kv", ".meta", ".summary" };
+            for (size_t k = 0; k < sizeof ext / sizeof ext[0]; k++) {
                 char x[PATH_MAX + 8];
                 if (snprintf(x, sizeof x, "%s%s", v[i].path, ext[k]) <
                     (int)sizeof x)
@@ -317,18 +317,27 @@ static int tool_prefix_len(const ResumeMsg *m, int max_drop) {
     return drop;
 }
 
-// Newest `max` records that fit `budget` bytes, returned in chronological
-// order. A lone oversized last message is still kept: dropping it would make
-// /resume silently lose the answer the user is looking at.
-static int resume_load(SessionLog *l, int n, int max, size_t budget,
+// Newest visible records in [start, n) that fit `max` messages and `budget`
+// bytes, returned in chronological order. Service markers (compact/reset) are
+// skipped. A lone oversized last message is still kept: dropping it would
+// make /resume silently lose the answer the user is looking at.
+static int resume_load(SessionLog *l, int n, int start, int max, size_t budget,
                        ResumeMsg *out, int *full) {
     int got = 0;
     size_t bytes = 0;
+    int skipped_internal = 0;
     if (full) *full = 0;
-    for (int i = n - 1; i >= 0 && got < max; i--) {
+    if (start < 0) start = 0;
+    for (int i = n - 1; i >= start && got < max; i--) {
         char *r = NULL, *t = NULL;
         long long ts = 0;
         if (slog_read_ts(l, i, &r, &t, &ts) != 0) { free(r); free(t); break; }
+        if (slog_is_internal_role(r)) {
+            free(r);
+            free(t);
+            skipped_internal = 1;
+            continue;
+        }
         size_t len = strlen(t ? t : "");
         if (got > 0 && bytes + len > budget) { free(r); free(t); break; }
         out[got].role = r;
@@ -349,21 +358,25 @@ static int resume_load(SessionLog *l, int n, int max, size_t budget,
         got -= drop;
     }
     // "Full" means this is the whole journal, not a tail cut by the message
-    // cap, the byte budget or a leading tool result. Only then does the live
-    // KV correspond to the journal's first token and a snapshot make sense.
-    if (full) *full = !drop && got == n;
+    // cap, byte budget, compact summary/marker or a leading tool result. Only
+    // then does the live KV correspond to the journal's first token and a
+    // snapshot make sense.
+    if (full) *full = !drop && !skipped_internal && start == 0 && got == n;
     return got;
 }
 
-// Render history [m, m+n) with the system prompt and the mode rules, then cut
-// the "assistant is next" header chat_prompt_mode() appends. The live KV after
-// a normal turn ends at <|im_end|>; the next turn supplies its own leading
-// newline, so keeping the header would leave an empty assistant turn.
-static char *render_resume(Chat *c, const ResumeMsg *m, int n) {
+// Render history [m, m+n) with the system prompt, the mode rules and an
+// optional compaction digest in the system block, then cut the "assistant is
+// next" header chat_prompt_mode() appends. The live KV after a normal turn
+// ends at <|im_end|>; the next turn supplies its own leading newline, so
+// keeping the header would leave an empty assistant turn.
+static char *render_resume(Chat *c, const ResumeMsg *m, int n,
+                           const char *summary) {
     char *rules = mode_rules_alloc(c);
     size_t cap = 65536;
     if (c->sys) cap += strlen(c->sys);
     if (rules) cap += strlen(rules);
+    if (summary) cap += strlen(summary);
     for (int i = 0; i < n; i++) cap += strlen(m[i].text ? m[i].text : "") + 32;
     for (int i = 0; i < c->ntools; i++)
         cap += strlen(c->tools[i].name ? c->tools[i].name : "") +
@@ -382,6 +395,11 @@ static char *render_resume(Chat *c, const ResumeMsg *m, int n) {
     if (rules)
         sn += (size_t)snprintf(sysbuf + sn, cap - sn, "%s%s",
                                sn ? "\n\n" : "", rules);
+    if (summary && *summary)
+        sn += (size_t)snprintf(sysbuf + sn, cap - sn,
+                               "%sEarlier conversation (compressed; keep the "
+                               "facts, file names and open tasks):%s",
+                               sn ? "\n\n" : "", summary);
     int nm = 0;
     if (sn) msgs[nm++] = (ChatMsg){ "system", sysbuf };
     for (int i = 0; i < n; i++) msgs[nm++] = (ChatMsg){ m[i].role, m[i].text };
@@ -702,7 +720,7 @@ int resume_session_ex(Chat *c, char *arg, int quiet) {
         }
     }
     if (n <= 0) {
-        if (c->log) slog_close(c->log);
+        if (c->log) { slog_close(c->log); c->log = NULL; }
         ctx_clear(c);
         c->log = l;
         if (!have_meta) journal_meta_write(c);
@@ -714,17 +732,54 @@ int resume_session_ex(Chat *c, char *arg, int quiet) {
     }
 
     int maxmsgs = 64;
+    SlogCompact comp;
+    int has_comp = slog_compact_load(path, &comp) == 1;
+    int last_reset = slog_last_role_record(path, SLOG_ROLE_RESET);
+    if (has_comp && last_reset > comp.boundary) {
+        slog_compact_free(&comp);
+        has_comp = 0;
+    }
+    int start = 0;
+    if (last_reset >= 0 && (!has_comp || last_reset > comp.boundary))
+        start = last_reset + 1;
+    if (has_comp) start = comp.keep;
+    if (start > n) start = n;
     size_t budget = ctx > 0 ? (size_t)ctx * 3 * 55 / 100 : 16384;
+    if (has_comp && comp.summary && *comp.summary) {
+        size_t sb = strlen(comp.summary) * 3;
+        budget = sb < budget ? budget - sb : 256;
+    }
     ResumeMsg *m = calloc((size_t)maxmsgs, sizeof *m);
-    if (!m) { slog_close(l); return 0; }
+    if (!m) {
+        if (has_comp) slog_compact_free(&comp);
+        slog_close(l);
+        return 0;
+    }
     int full = 0;
-    int got = resume_load(l, n, maxmsgs, budget, m, &full);
+    int got = resume_load(l, n, start, maxmsgs, budget, m, &full);
     if (got <= 0) {
         free(m);
+        if (has_comp) slog_compact_free(&comp);
+        // Everything before `start` was cleared by /reset (or the journal has
+        // no visible messages left): resume as an empty session instead of
+        // reporting a broken journal.
+        if (start >= n) {
+            if (c->log) { slog_close(c->log); c->log = NULL; }
+            ctx_clear(c);
+            c->log = l;
+            if (!have_meta) journal_meta_write(c);
+            c->view_end = n;
+            c->paged = 0;
+            c->snap_off = 1;
+            history_render(c);
+            if (!quiet) chat_log("[resumed %s (0 msgs)]\n", path);
+            return 1;
+        }
         slog_close(l);
         if (!quiet) chat_log("[resume: %s]\n", trc("cannot read the journal", "не читается журнал"));
         return 0;
     }
+    const char *summary = has_comp ? comp.summary : NULL;
 
     // Cloud gateways have no /tokenize, so the transcript is only measured
     // by the client-side estimate and resumed without a KV snapshot.
@@ -732,7 +787,30 @@ int resume_session_ex(Chat *c, char *arg, int quiet) {
     int *ids = ctx > 0 && !cloud ? malloc(sizeof(int) * (size_t)ctx) : NULL;
     char *prompt = NULL, *rtext = NULL;
     int k = -1, keep = got;
-    if (ids && c->rem) {
+    if (has_comp && c->rem) {
+        // A compacted transcript starts with system + summary + the kept
+        // verbatim segment; rebuild that full text for the remote engine and
+        // measure it the same way /resume does for a plain journal.
+        while (keep > 0) {
+            free(rtext);
+            rtext = render_resume(c, m + (got - keep), keep, summary);
+            if (!rtext) {
+                keep--;
+                keep -= tool_prefix_len(m + (got - keep), keep);
+                continue;
+            }
+            int kk = cloud ? remote_token_count(c->rem, rtext)
+                           : (ids ? chat_encode_ids(c, rtext, ids, ctx) : -1);
+            if (kk > 0 && (cloud ? (!ctx || (kk < ctx && kk <= ctx * 85 / 100))
+                                 : (kk < ctx && kk <= ctx * 85 / 100))) {
+                k = kk;
+                break;
+            }
+            k = -1;
+            keep--;
+            keep -= tool_prefix_len(m + (got - keep), keep);
+        }
+    } else if (ids && c->rem) {
         // A remote session sends one growing transcript string to the engine,
         // so encode the reconstructed text in one piece to match what the
         // engine will tokenize on the next /completion call.
@@ -768,7 +846,7 @@ int resume_session_ex(Chat *c, char *arg, int quiet) {
     } else if (ids) {
         while (keep > 0) {
             free(prompt);
-            prompt = render_resume(c, m + (got - keep), keep);
+            prompt = render_resume(c, m + (got - keep), keep, summary);
             if (!prompt) { keep--; continue; }
             k = rt_encode(c->rt, prompt, ids, ctx);
             if (k > 0 && k < ctx && (!ctx || k <= ctx * 85 / 100)) break;
@@ -777,7 +855,7 @@ int resume_session_ex(Chat *c, char *arg, int quiet) {
             keep -= tool_prefix_len(m + (got - keep), keep);
         }
     }
-    if (!c->rem) {
+    if (!c->rem && !has_comp) {
         // Prefer the per-turn chunking of the live session, so a snapshot can
         // match; fall back to the single-render ids when the window starts on
         // an assistant message or the model has no EOS token.
@@ -790,6 +868,7 @@ int resume_session_ex(Chat *c, char *arg, int quiet) {
         free(m);
         free(ids);
         free(rtext);
+        if (has_comp) slog_compact_free(&comp);
         slog_close(l);
         if (!quiet) chat_log("[resume: %s]\n", trc("the saved tail does not fit this context; "
                                       "use /ctx with a larger window",
@@ -798,9 +877,15 @@ int resume_session_ex(Chat *c, char *arg, int quiet) {
         return 0;
     }
 
-    if (c->log) slog_close(c->log);
+    if (c->log) { slog_close(c->log); c->log = NULL; }
     ctx_clear(c);
     c->log = l;
+    if (has_comp) {
+        c->summary = strdup(summary ? summary : "");
+        c->summary_upto = 0;
+        c->compactions = comp.compactions;
+        snapshot_forget(c);      // stale pre-compaction KV is never reused
+    }
     if (!have_meta) journal_meta_write(c);
     for (int i = got - keep; i < got; i++)
         hist_add(c, m[i].role, m[i].text);
@@ -810,7 +895,7 @@ int resume_session_ex(Chat *c, char *arg, int quiet) {
     // a whole turn), so it only has to be a prefix of the re-encoded prompt.
     // A tail window that is not the whole journal cannot correspond to the
     // journal's first token, so it neither restores nor overwrites a snapshot.
-    int full_window = full && keep == got;
+    int full_window = full && keep == got && !has_comp;
     int rc = -1, from_snap = 0;
     if (c->rem) {
         if (remote_set_history(c->rem, rtext ? rtext : "") >= 0) rc = 0;

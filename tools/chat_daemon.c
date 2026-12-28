@@ -972,6 +972,9 @@ static int open_journal(Daemon *d, const char *journal_arg) {
     if (journal_arg && *journal_arg) {
         if (snprintf(path, sizeof path, "%s", journal_arg) >= (int)sizeof path)
             return -1;
+    } else if (slog_main_enabled() &&
+               slog_main_path(path, sizeof path) == 0) {
+        // Same persistent journal as the interactive main chat.
     } else {
         char dir[PATH_MAX];
         if (slog_default_dir(dir, sizeof dir) != 0 ||

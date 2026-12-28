@@ -131,6 +131,7 @@ typedef struct {
 
 static int export_visit(void *vp, const char *role, const char *text) {
     ExportCtx *e = vp;
+    if (slog_is_internal_role(role)) return 0;
     if (!e->first) fputc(',', e->f);
     e->first = 0;
     fputs("{\"role\":\"", e->f);
@@ -186,7 +187,7 @@ int sessions_delete(const char *arg) {
         perror(path);
         return -1;
     }
-    static const char *const ext[] = { ".kv", ".meta" };
+    static const char *const ext[] = { ".kv", ".meta", ".summary" };
     for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++) {
         char side[PATH_MAX];
         if (snprintf(side, sizeof side, "%s%s", path, ext[i]) < (int)sizeof side)

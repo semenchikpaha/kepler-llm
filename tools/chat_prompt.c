@@ -873,6 +873,17 @@ char *compact_build(Chat *c, const char *user, int *after) {
         // A rebuild that leaves more tokens than the live state is not a
         // compaction; shrink the budgets and fold more instead.
         if (out && n > 0 && n <= target && n < before) {
+            // Map the first kept message to its journal record before the
+            // in-memory prefix is dropped: /resume needs to know where the
+            // verbatim segment after the boundary starts. The live history is
+            // the suffix of the journal's visible records, so walk back from
+            // the newest visible record instead of scanning the whole file for
+            // one ordinal.
+            int keep_record = -1;
+            if (c->log && keep_from < c->n_hist) {
+                int back = c->n_hist - keep_from - 1;
+                keep_record = slog_visible_back(c->log, back);
+            }
             free(c->summary);
             c->summary = sum;
             // The digest now covers [0, keep_from): drop those strings so the
@@ -880,7 +891,24 @@ char *compact_build(Chat *c, const char *user, int *after) {
             hist_drop_prefix(c, keep_from);
             c->summary_upto = 0;
             c->compactions++;
-            if (c->rem) remote_set_history(c->rem, out);
+            // The journal keeps the originals; mark the boundary with an empty
+            // service record and keep the digest in the sidecar instead.
+            if (c->log) {
+                if (slog_append(c->log, SLOG_ROLE_COMPACT, "") == 0) {
+                    int marker_idx = slog_count(c->log) - 1;
+                    if (!c->paged) c->view_end = slog_count(c->log);
+                    if (keep_record < 0) keep_record = marker_idx + 1;
+                    const char *jp = slog_path(c->log);
+                    if (jp)
+                        (void)slog_compact_append(jp, marker_idx, keep_record,
+                                                  c->compactions, sum);
+                } else {
+                    slog_close(c->log);
+                    c->log = NULL;
+                    c->paged = 0;
+                }
+            }
+            if (c->rem) remote_reset(c->rem);
             else rt_reset(c->rt);
             c->started = 1;
             c->mode_dirty = 0;
