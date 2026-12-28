@@ -321,12 +321,54 @@ static void ru_number(char *out, size_t cap, unsigned long long n) {
 // larger margin so a whole group fits without re-checking every word.
 #define NUMPHRASE_MAX 512
 
+// A minus sign read aloud as "минус": ASCII hyphen before a number is unary
+// after start/space/opening punctuation, while a hyphen between digits or
+// letters ("1-2", "кто-то") stays a literal dash. U+2212 is always unary.
+static int unary_minus_at(const char *text, size_t len, size_t i,
+                          size_t *sign_len) {
+    size_t n = 0;
+    if (text[i] == '-') {
+        if (i > 0) {
+            unsigned char p = (unsigned char)text[i - 1];
+            if (!(p == ' ' || p == '\t' || p == '\n' || p == '\r' ||
+                  p == '(' || p == '[' || p == '{' || p == ':' || p == ',' ||
+                  p == ';' || p == '=' || p == '+' || p == '"' || p == '\''))
+                return 0;   // letter/digit before it: range or compound word
+        }
+        n = 1;
+    } else if (i + 2 < len && (unsigned char)text[i] == 0xe2 &&
+               (unsigned char)text[i + 1] == 0x88 &&
+               (unsigned char)text[i + 2] == 0x92) {
+        n = 3;
+    } else {
+        return 0;
+    }
+    if (i + n < len && text[i + n] >= '0' && text[i + n] <= '9') {
+        *sign_len = n;
+        return 1;
+    }
+    return 0;
+}
+
 static char *expand_numbers(const char *text) {
     size_t len = strlen(text);
     size_t cap = len * 8 + 128, o = 0, i = 0;
     char *out = malloc(cap);
     if (!out) return NULL;
     while (i < len) {
+        size_t sign_len = 0;
+        if (unary_minus_at(text, len, i, &sign_len)) {
+            if (o + 12 > cap) {
+                while (o + 12 > cap) cap *= 2;
+                char *np = realloc(out, cap);
+                if (!np) { free(out); return NULL; }
+                out = np;
+            }
+            memcpy(out + o, "минус ", 11);   // 5 Cyrillic letters + space
+            o += 11;
+            i += sign_len;
+            continue;
+        }
         if (text[i] < '0' || text[i] > '9') {
             if (o + 2 > cap) {
                 cap *= 2;
