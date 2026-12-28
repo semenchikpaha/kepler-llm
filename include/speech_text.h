@@ -46,6 +46,15 @@ char *speech_wake_strip(const char *text, const char *wake);
 // partials before the full pass.
 int speech_wake_match(const char *text, const char *wake);
 
+// Hands-free "not addressed to me" sentinel: the model answers exactly "0"
+// (or "[skip]") for background talk, and the client suppresses the spoken
+// reply, history UI and wake-session extension. speech_voice_skip checks a
+// complete reply; speech_voice_skip_prefix tells a streaming client whether
+// the text so far could still become that sentinel, so it can hold back the
+// first token before feeding TTS.
+int speech_voice_skip(const char *text);
+int speech_voice_skip_prefix(const char *text, size_t len);
+
 // True when a wake-gated streaming partial already contains a request that
 // looks semantically finished, so the hands-free endpoint may use a shorter
 // silence probe instead of the full 4-second pause. Bare wake words,

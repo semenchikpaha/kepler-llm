@@ -243,6 +243,7 @@ const char *last_answer(const Chat *c) {
         const char *role = c->h_role[i], *text = c->h_text[i];
         if (!role || !text || strcmp(role, "assistant") || !*text) continue;
         if (strstr(text, "<tool_call>") || strstr(text, "<function=")) continue;
+        if (speech_voice_skip(text)) continue;   // silent "not to me" reply
         chat_unlock();
         return text;
     }

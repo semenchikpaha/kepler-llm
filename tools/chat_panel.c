@@ -45,6 +45,7 @@ static const SRow g_srows[] = {
     { "speak_auto",  "auto-speak replies",   "озвучивать автоматически", 3, 0, 0, 0, 0, 0, 0 },
     { "hands_free",  "hands-free voice",     "голосовой режим",   3, 0, 0, 0, 0, 0, 0 },
     { "wake_word",   "wake word",            "слово вызова",      8, 0, 0, 0, 0, 0, 0 },
+    { "wake_ttl",    "wake session, s",      "сессия wake, с",    2, 0, 0, 0, 0, 3600, 30 },
     { "barge_in",    "barge-in by wake word", "перебивать по слову", 3, 0, 0, 0, 0, 0, 0 },
     { "place",       "device layout",        "раскладка",         7, 0, 0, 0, 0, 0, 0 },
     { "temp",        "temperature",          "температура",       1, 0.0f, 2.0f, 0.05f, 0, 0, 0 },
@@ -84,6 +85,7 @@ static int *sint(ChatConfig *c, const char *k) {
     if (!strcmp(k, "n_predict")) return &c->n_predict;
     if (!strcmp(k, "max_steps")) return &c->max_steps;
     if (!strcmp(k, "compact_pct")) return &c->compact_pct;
+    if (!strcmp(k, "wake_ttl")) return &c->wake_ttl;
     return NULL;
 }
 

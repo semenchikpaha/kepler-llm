@@ -31,12 +31,22 @@ int main(void) {
 int run_turn_calls;
 int run_turn_stop_after;
 int run_turn_hf_seen = -1;
+int run_turn_skips;
+int run_turn_skip_at;
+int run_turn_voice_turn = -1;
+int run_turn_wake_heard = -1;
+long run_turn_session_until;
 char run_turn_last[512];
 volatile sig_atomic_t g_intr;
 
 void run_turn(Chat *c, const char *line) {
     run_turn_calls++;
     run_turn_hf_seen = c ? c->cfg.hands_free : -1;
+    run_turn_voice_turn = c ? c->voice_turn : -1;
+    run_turn_wake_heard = c ? c->voice_wake_heard : -1;
+    run_turn_session_until = c ? (long)c->voice_session_until : 0;
+    if (c) c->voice_skipped = run_turn_skips ||
+        (run_turn_skip_at > 0 && run_turn_calls == run_turn_skip_at);
     snprintf(run_turn_last, sizeof run_turn_last, "%s", line ? line : "");
     if (run_turn_stop_after > 0 && run_turn_calls >= run_turn_stop_after)
         g_intr = 1;   // simulate Ctrl+C after this turn
@@ -277,6 +287,42 @@ int main(void) {
     ex = chat_hands_free_loop(&c);
     check(ex == 0 && run_turn_calls == 1 && !strcmp(run_turn_last, "сделай это"),
           "loop: built-in wake word, spoken goodbye keeps session alive");
+
+    // Wake session: a bare wake word opens the window; further phrases need
+    // no wake word; a skipped "not to me" reply still runs the turn but is
+    // reported as skipped and does not extend the window.
+    run_turn_calls = 0;
+    run_turn_stop_after = 0;
+    run_turn_skips = 0;
+    run_turn_voice_turn = -1;
+    run_turn_wake_heard = -1;
+    run_turn_session_until = 0;
+    g_intr = 0;
+    put_text(queue,
+             "Кеплер\n"
+             "какая погода\n"
+             "просто разговор\n"
+             "закрой окно\n");
+    memset(&c, 0, sizeof c);
+    c.cfg = cfg;
+    c.cfg.hands_free = 1;
+    c.cfg.wake_ttl = 300;
+    snprintf(c.cfg.lang, sizeof c.cfg.lang, "ru");
+    snprintf(c.cfg.wake_word, sizeof c.cfg.wake_word, "кеплер");
+    // The second request is a background phrase whose model reply is the
+    // sentinel; the loop still finishes normally and stops after turn three.
+    run_turn_skips = 0;
+    run_turn_skip_at = 2;
+    run_turn_stop_after = 3;
+    ex = chat_hands_free_loop(&c);
+    check(ex == 0 && run_turn_calls == 3 &&
+          !strcmp(run_turn_last, "закрой окно") &&
+          run_turn_voice_turn == 1 && run_turn_wake_heard == 0 &&
+          run_turn_session_until > (long)time(NULL),
+          "wake session: bare wake word opens the session; no-wake phrases run");
+    check(!c.voice_turn && !c.voice_wake_heard && !c.voice_session_until,
+          "wake session: per-turn voice context is cleared after the turn");
+    run_turn_skip_at = 0;
 
     // Barge-in (opt-in, needs a wake word): while a reply is playing, a
     // phrase without the wake word is discarded and TTS keeps going; a phrase

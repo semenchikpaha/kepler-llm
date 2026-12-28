@@ -33,6 +33,30 @@ static int hf_stop(void *ctx) {
     return g_intr != 0;
 }
 
+static char *hf_trim_dup(const char *text) {
+    if (!text) return NULL;
+    const char *a = text;
+    while (*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n') a++;
+    const char *b = a + strlen(a);
+    while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r' ||
+                     b[-1] == '\n')) b--;
+    if (b == a) return NULL;
+    size_t n = (size_t)(b - a);
+    char *out = malloc(n + 1);
+    if (!out) return NULL;
+    memcpy(out, a, n);
+    out[n] = 0;
+    return out;
+}
+
+static void hf_fmt_hhmm(time_t when, char *out, size_t cap) {
+    struct tm tm;
+    if (kl_time_local(when, &tm) == 0)
+        snprintf(out, cap, "%02d:%02d", tm.tm_hour, tm.tm_min);
+    else
+        snprintf(out, cap, "?");
+}
+
 // Test seams: the voice loop tests include this file and replace playback
 // with a fake while exercising the barge-in handshake.
 static int (*hf_speak_busy_fn)(void) = chat_speak_busy;
@@ -489,6 +513,10 @@ int chat_hands_free_loop(Chat *c) {
     else
         chat_log(ru ? "[hands-free: можно говорить без обращения]\n"
                     : "[hands-free: no wake word, any speech is a request]\n");
+    if (c->cfg.wake_word[0] && c->cfg.wake_ttl > 0)
+        chat_log(ru ? "[hands-free: wake-сессия %d с без повторного слова вызова]\n"
+                    : "[hands-free: wake session %d s without repeating the wake word]\n",
+                 c->cfg.wake_ttl);
     if (c->cfg.barge_in) {
         if (!c->cfg.wake_word[0])
             chat_log(ru ? "[hands-free: barge-in требует слово вызова; выключен]\n"
@@ -499,15 +527,32 @@ int chat_hands_free_loop(Chat *c) {
                      c->cfg.wake_word);
     }
 
+    time_t awake_until = 0;
     while (!g_intr) {
         char *barged = NULL;
         if (hf_wait_speech(c, &barged)) break;
         int failed = 0, wake_missed = 0;
         HfWakeSig sig = {0};
         char *heard = barged;
+        int session = 0;
+        if (c->cfg.wake_word[0] && c->cfg.wake_ttl > 0) {
+            time_t now = time(NULL);
+            if (awake_until && now >= awake_until) {
+                awake_until = 0;
+                chat_log(ru ? "[hands-free: wake-сессия истекла; скажите «%s»]\n"
+                            : "[hands-free: wake session expired; say \"%s\"]\n",
+                         c->cfg.wake_word);
+            }
+            session = awake_until > now;
+        }
         if (heard) {
             chat_log(ru ? "[hands-free: перебиваю]\n"
                         : "[hands-free: barge-in]\n");
+        } else if (session) {
+            ui_voice_hint(ru ? "слушаю…" : "listening…");
+            heard = chat_voice_listen_active_ex(20000, &c->cfg, hf_stop, NULL,
+                                                &failed, hf_voice_partial, NULL);
+            ui_voice_hint(NULL);
         } else {
             ui_voice_hint(ru ? "слушаю…" : "listening…");
             heard = chat_voice_listen_wake_ex(20000, &c->cfg, hf_stop, NULL,
@@ -529,7 +574,7 @@ int chat_hands_free_loop(Chat *c) {
                 c->cfg.hands_free = 0;
                 return 0;
             }
-            if (wake_missed) {
+            if (wake_missed && !session) {
                 // Ambient talk and noise are transcribed every once in a while
                 // and never contain the wake word. Logging that spent the
                 // whole screen on repeated "wake word not heard" lines; only
@@ -543,15 +588,51 @@ int chat_hands_free_loop(Chat *c) {
         }
         if (!heard) continue;
 
-        char *request = speech_wake_strip(heard, c->cfg.wake_word);
+        int wake_heard = 0;
+        char *request = NULL;
+        if (c->cfg.wake_word[0]) {
+            wake_heard = speech_wake_match(heard, c->cfg.wake_word);
+            if (wake_heard) {
+                request = speech_wake_strip(heard, c->cfg.wake_word);
+                if (!request) {
+                    // Bare wake word: open (or refresh) the listening session.
+                    if (c->cfg.wake_ttl > 0) {
+                        awake_until = time(NULL) + c->cfg.wake_ttl;
+                        if (!barged && !sig.fired) hf_wake_signal(&sig);
+                        char when[16];
+                        hf_fmt_hhmm(awake_until, when, sizeof when);
+                        chat_log(ru ? "[hands-free: сессия активна до %s; слушаю]\n"
+                                    : "[hands-free: session active until %s; listening]\n",
+                                 when);
+                    } else {
+                        const char *dbg = getenv("KEPLER_VOICE_DEBUG");
+                        if (dbg && *dbg && *dbg != '0')
+                            chat_log(ru ? "[hands-free: не услышал wake word]\n"
+                                        : "[hands-free: wake word not heard]\n");
+                    }
+                    free(heard);
+                    continue;
+                }
+            } else if (awake_until && time(NULL) < awake_until) {
+                request = hf_trim_dup(heard);
+            }
+        } else {
+            request = speech_wake_strip(heard, c->cfg.wake_word);
+            if (request) wake_heard = 1;
+        }
         free(heard);
         if (!request) {
             const char *dbg = getenv("KEPLER_VOICE_DEBUG");
-            if (c->cfg.wake_word[0] && dbg && *dbg && *dbg != '0')
+            if (!session && c->cfg.wake_word[0] && dbg && *dbg && *dbg != '0')
                 chat_log(ru ? "[hands-free: не услышал wake word]\n"
                             : "[hands-free: wake word not heard]\n");
             continue;
         }
+        int in_session = c->cfg.wake_word[0] && c->cfg.wake_ttl > 0 &&
+                         (wake_heard || (awake_until && time(NULL) < awake_until));
+        time_t projected_until = 0;
+        if (in_session)
+            projected_until = time(NULL) + c->cfg.wake_ttl;
         int cmd = speech_voice_command(request);
         if (cmd == 1) {
             free(request);
@@ -560,6 +641,7 @@ int chat_hands_free_loop(Chat *c) {
             hf_speak_stop_fn();
             chat_log(ru ? "[hands-free: остановлено; слушаю дальше]\n"
                         : "[hands-free: stopped; still listening]\n");
+            if (in_session && wake_heard) awake_until = projected_until;
             continue;
         }
         if (cmd == 2) {
@@ -568,6 +650,7 @@ int chat_hands_free_loop(Chat *c) {
                           "нажмите Ctrl+C в терминале или /hands-free off]\n"
                         : "[hands-free: voice cannot leave the mode; press "
                           "Ctrl+C in the terminal or /hands-free off]\n");
+            if (in_session && wake_heard) awake_until = projected_until;
             continue;
         }
         if (cmd == 3) {
@@ -581,6 +664,7 @@ int chat_hands_free_loop(Chat *c) {
                 chat_log(ru ? "[hands-free: нечего повторять]\n"
                             : "[hands-free: nothing to repeat]\n");
             }
+            if (in_session && wake_heard) awake_until = projected_until;
             continue;
         }
         if (cmd == 4) {
@@ -591,13 +675,15 @@ int chat_hands_free_loop(Chat *c) {
             chat_log(ru ? "[hands-free: голосовой режим включён]\n"
                         : "[hands-free: hands-free mode on]\n");
             if (c->cfg.speak) hf_speak_play_fn(&c->cfg, msg);
+            if (in_session && wake_heard) awake_until = projected_until;
             continue;
         }
 
         // Full-pass fallback (no streaming ASR) only knows the wake word
         // after the whole phrase is transcribed: still confirm it audibly.
         // Control words (stop/repeat/goodbye) do not need the listening cue.
-        if (!barged && !sig.fired) hf_wake_signal(&sig);
+        if (!barged && !sig.fired && (wake_heard || session || in_session))
+            hf_wake_signal(&sig);
 
         // In the full-screen UI run_turn() prints the user message itself;
         // logging it here as well showed every spoken request twice.
@@ -612,13 +698,28 @@ int chat_hands_free_loop(Chat *c) {
                 free(sched_reply);
             }
             free(request);
+            if (in_session) awake_until = projected_until;
             if (g_intr) break;
             continue;
         }
         ChatVoiceSpeaker spk;
         chat_voice_last_speaker(&spk);
         chat_set_voice_speaker(c, &spk);
+        c->voice_turn = 1;
+        c->voice_wake_heard = wake_heard;
+        c->voice_session_until = projected_until;
+        c->voice_skipped = 0;
         run_turn(c, request);
+        int skipped = c->voice_skipped;
+        c->voice_turn = 0;
+        c->voice_wake_heard = 0;
+        c->voice_session_until = 0;
+        if (skipped) {
+            chat_log(ru ? "[hands-free: не ко мне]\n"
+                        : "[hands-free: not addressed to me]\n");
+        } else if (c->cfg.wake_word[0] && c->cfg.wake_ttl > 0) {
+            awake_until = time(NULL) + c->cfg.wake_ttl;
+        }
         free(request);
         if (g_intr) break;
     }
@@ -649,10 +750,13 @@ static void hfbg_sync_init(void) {
 static void hfbg_sync(void) { kl_once(&g_hfbg_sync_once, hfbg_sync_init); }
 static int g_hfbg_on, g_hfbg_stop, g_hfbg_failed;
 static int g_hfbg_allow_idle, g_hfbg_allow_barge, g_hfbg_skip_barge;
+static time_t g_hfbg_until;       // active wake-session deadline (epoch)
+static int g_hfbg_turn_active;    // dispatched voice turn still in the worker
 static ChatConfig g_hfbg_cfg;
 typedef struct {
     char *text;
     ChatVoiceSpeaker spk;
+    int wake_heard;
 } HfbgItem;
 static HfbgItem g_hfbg_q[HF_BG_QUEUE];
 static int g_hfbg_qn;
@@ -680,7 +784,7 @@ static int hfbg_stop_barge(void *ctx) {
     return stop;
 }
 
-static void hfbg_push(const char *text) {
+static void hfbg_push(const char *text, int wake_heard) {
     if (!text || !*text) return;
     char *copy = strdup(text);
     if (!copy) return;
@@ -690,6 +794,7 @@ static void hfbg_push(const char *text) {
     if (g_hfbg_qn < HF_BG_QUEUE) {
         g_hfbg_q[g_hfbg_qn].text = copy;
         g_hfbg_q[g_hfbg_qn].spk = spk;
+        g_hfbg_q[g_hfbg_qn].wake_heard = wake_heard;
         g_hfbg_qn++;
     } else free(copy);
     kl_cond_broadcast(g_hfbg_cv);
@@ -787,7 +892,7 @@ static void *hfbg_thread_fn(void *arg) {
             if (heard && speech_wake_match(heard, cfg.wake_word)) {
                 hf_speak_stop_fn();
                 char *request = speech_wake_strip(heard, cfg.wake_word);
-                if (request) hfbg_push(request);
+                if (request) hfbg_push(request, 1);
                 free(request);
             }
             free(heard);
@@ -795,12 +900,34 @@ static void *hfbg_thread_fn(void *arg) {
         }
         if (!idle) continue;
 
+        int session = 0;
+        if (cfg.wake_word[0] && cfg.wake_ttl > 0) {
+            time_t now = time(NULL), until;
+            hfbg_sync(); kl_mutex_lock(g_hfbg_m);
+            until = g_hfbg_until;
+            if (until && now >= until) {
+                g_hfbg_until = 0;
+                kl_mutex_unlock(g_hfbg_m);
+                chat_log(ru ? "[hands-free: wake-сессия истекла; скажите «%s»]\n"
+                            : "[hands-free: wake session expired; say \"%s\"]\n",
+                         cfg.wake_word);
+                until = 0;
+            } else {
+                kl_mutex_unlock(g_hfbg_m);
+            }
+            session = until > now;
+        }
         ui_voice_hint(ru ? "слушаю…" : "listening…");
         HfWakeSig sig = {0};
-        heard = chat_voice_listen_wake_ex(20000, &cfg, hfbg_stop_idle, NULL,
-                                          &failed, &wake_missed,
-                                          hf_wake_signal, &sig,
-                                          hf_voice_partial, NULL);
+        if (session)
+            heard = chat_voice_listen_active_ex(20000, &cfg, hfbg_stop_idle,
+                                                NULL, &failed, hf_voice_partial,
+                                                NULL);
+        else
+            heard = chat_voice_listen_wake_ex(20000, &cfg, hfbg_stop_idle, NULL,
+                                              &failed, &wake_missed,
+                                              hf_wake_signal, &sig,
+                                              hf_voice_partial, NULL);
         ui_voice_hint(NULL);
         if (hfbg_hard_stopped()) { free(heard); break; }
         // A pause (turn/model/settings busy) stops capture early; discard its
@@ -815,23 +942,60 @@ static void *hfbg_thread_fn(void *arg) {
             break;
         }
         if (!heard) continue;
-        char *request = speech_wake_strip(heard, cfg.wake_word);
+        int wake_heard = 0;
+        char *request = NULL;
+        if (cfg.wake_word[0]) {
+            wake_heard = speech_wake_match(heard, cfg.wake_word);
+            if (wake_heard) {
+                request = speech_wake_strip(heard, cfg.wake_word);
+                if (!request) {
+                    if (cfg.wake_ttl > 0) {
+                        time_t until = time(NULL) + cfg.wake_ttl;
+                        hfbg_sync(); kl_mutex_lock(g_hfbg_m);
+                        g_hfbg_until = until;
+                        kl_mutex_unlock(g_hfbg_m);
+                        if (!sig.fired) hf_wake_signal(&sig);
+                        char when[16];
+                        hf_fmt_hhmm(until, when, sizeof when);
+                        chat_log(ru ? "[hands-free: сессия активна до %s; слушаю]\n"
+                                    : "[hands-free: session active until %s; listening]\n",
+                                 when);
+                    }
+                    free(heard);
+                    continue;
+                }
+            } else if (session) {
+                request = hf_trim_dup(heard);
+            }
+        } else {
+            request = speech_wake_strip(heard, cfg.wake_word);
+            if (request) wake_heard = 1;
+        }
         free(heard);
         if (!request) continue;
-        if (!sig.fired) hf_wake_signal(&sig);
-        hfbg_push(request);
+        if (!sig.fired && (wake_heard || !cfg.wake_word[0])) hf_wake_signal(&sig);
+        hfbg_push(request, wake_heard);
         free(request);
     }
     return NULL;
 }
 
-static void hfbg_dispatch(Chat *c, char *request, const ChatVoiceSpeaker *spk) {
+static void hfbg_session_extend(const ChatConfig *cfg) {
+    if (!cfg || !cfg->wake_word[0] || cfg->wake_ttl <= 0) return;
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
+    g_hfbg_until = time(NULL) + cfg->wake_ttl;
+    kl_mutex_unlock(g_hfbg_m);
+}
+
+static void hfbg_dispatch(Chat *c, char *request, const ChatVoiceSpeaker *spk,
+                          int wake_heard) {
     const int ru = hf_ru(c);
     int cmd = speech_voice_command(request);
     if (cmd == 1) {
         hf_speak_stop_fn();
         chat_log(ru ? "[hands-free: остановлено; слушаю дальше]\n"
                     : "[hands-free: stopped; still listening]\n");
+        if (wake_heard) hfbg_session_extend(&c->cfg);
         return;
     }
     if (cmd == 2) {
@@ -839,6 +1003,7 @@ static void hfbg_dispatch(Chat *c, char *request, const ChatVoiceSpeaker *spk) {
                       "нажмите Ctrl+C в терминале или /hands-free off]\n"
                     : "[hands-free: voice cannot leave the mode; press "
                       "Ctrl+C in the terminal or /hands-free off]\n");
+        if (wake_heard) hfbg_session_extend(&c->cfg);
         return;
     }
     if (cmd == 3) {
@@ -851,6 +1016,7 @@ static void hfbg_dispatch(Chat *c, char *request, const ChatVoiceSpeaker *spk) {
             chat_log(ru ? "[hands-free: нечего повторять]\n"
                         : "[hands-free: nothing to repeat]\n");
         }
+        if (wake_heard) hfbg_session_extend(&c->cfg);
         return;
     }
     if (cmd == 4) {
@@ -860,6 +1026,7 @@ static void hfbg_dispatch(Chat *c, char *request, const ChatVoiceSpeaker *spk) {
         chat_log(ru ? "[hands-free: голосовой режим включён]\n"
                     : "[hands-free: hands-free mode on]\n");
         if (c->cfg.speak) hf_speak_play_fn(&c->cfg, msg);
+        if (wake_heard) hfbg_session_extend(&c->cfg);
         return;
     }
     if (!ui_on())
@@ -895,6 +1062,8 @@ void chat_hands_free_stop(Chat *c) {
     g_hfbg_on = 0;
     g_hfbg_stop = 0;
     g_hfbg_failed = 0;
+    g_hfbg_until = 0;
+    g_hfbg_turn_active = 0;
     for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i].text);
     g_hfbg_qn = 0;
     kl_mutex_unlock(g_hfbg_m);
@@ -920,6 +1089,8 @@ void chat_hands_free_sync(Chat *c) {
         g_hfbg_failed = 0;
         g_hfbg_allow_idle = g_hfbg_allow_barge = 0;
         g_hfbg_skip_barge = 0;
+        g_hfbg_until = 0;
+        g_hfbg_turn_active = 0;
         for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i].text);
         g_hfbg_qn = 0;
         g_hfbg_cfg = snap;
@@ -968,11 +1139,25 @@ void chat_hands_free_sync(Chat *c) {
     }
 
     int busy = chat_async_busy(c);
+    if (g_hfbg_turn_active && !busy) {
+        g_hfbg_turn_active = 0;
+        int skipped = c->voice_skipped;
+        int was_voice = c->voice_turn;
+        c->voice_turn = 0;
+        c->voice_wake_heard = 0;
+        c->voice_session_until = 0;
+        if (was_voice && skipped) {
+            chat_log(ru ? "[hands-free: не ко мне]\n"
+                        : "[hands-free: not addressed to me]\n");
+        } else if (was_voice) {
+            hfbg_session_extend(&c->cfg);
+        }
+    }
     int speaking = chat_speak_busy();
     if (!busy) {
         HfbgItem item;
         if (hfbg_pop(&item)) {
-            hfbg_dispatch(c, item.text, &item.spk);
+            hfbg_dispatch(c, item.text, &item.spk, item.wake_heard);
             free(item.text);
             busy = chat_async_busy(c);
             speaking = chat_speak_busy();

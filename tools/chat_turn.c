@@ -483,6 +483,7 @@ static void task_end(Chat *c, AgentTask *t, AgentTaskState st,
 static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
     int headless = out != NULL;
     c->parked = 0;
+    c->voice_skipped = 0;
     if (out) memset(out, 0, sizeof *out);
     int old_headless = g_headless;
     if (headless) g_headless = 1;
@@ -670,7 +671,11 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
             const char *cp = clean;
             while (cp && (*cp == ' ' || *cp == '\t' || *cp == '\n' || *cp == '\r'))
                 cp++;
-            int empty_answer = !had_marker && !g_intr && (!cp || !*cp);
+            int skip_reply = c->voice_turn && !c->raw && !had_marker && !g_intr &&
+                             speech_voice_skip(clean);
+            if (skip_reply) c->voice_skipped = 1;
+            int empty_answer = !skip_reply && !had_marker && !g_intr &&
+                               (!cp || !*cp);
             if (g_intr) {
                 turn_say_interrupted(c, shown, chat_speak_busy());
                 headless_fail(out, "interrupted");
@@ -700,7 +705,7 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
                 headless_fail(out, "tool call was not complete (increase -n and retry)");
                 task_failed = 1;
             }
-            if (headless && !out->failed && !g_intr) {
+            if (headless && !out->failed && !g_intr && !skip_reply) {
                 out->answer = clean;
                 out->spoken_answer = chat_spoken_summary(clean);
                 clean = NULL;
@@ -1052,7 +1057,8 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
         print_stats(c, total_pt, total_pms, total_gt, total_gms, ttfb);
     }
     if (!c->parked && !headless && c->cfg.speak && c->cfg.speak_auto &&
-        !g_intr && !c->raw && (!voice_on || !last_voice_round)) {
+        !g_intr && !c->raw && !c->voice_skipped &&
+        (!voice_on || !last_voice_round)) {
         const char *answer = last_answer(c);
         if (answer) chat_speak_play(&c->cfg, answer);
     }
@@ -1366,6 +1372,19 @@ typedef struct {
     size_t out_n;
 } Out;
 
+// Emit visible streamed text to the screen and TTS. In a hands-free voice
+// turn the leading bytes are held back while they could still be the silent
+// "0" sentinel, so a background phrase never reaches TTS or the transcript.
+static int out_show(Out *o, const char *vis, size_t vn) {
+    if (!vis || vn == 0) return 1;
+    if (o->voice && o->c && o->c->voice_turn &&
+        speech_voice_skip_prefix(o->as + o->out_n, o->an - o->out_n))
+        return 0;
+    ui_write_out(vis, vn);
+    if (o->voice) chat_speak_stream_feed(vis, vn);
+    return 1;
+}
+
 static void out_piece(Out *o, const char *piece, int pn) {
     if (pn <= 0) return;
     Chat *c = o->c;
@@ -1404,9 +1423,7 @@ static void out_piece(Out *o, const char *piece, int pn) {
             if ((size_t)(mk - o->as) > o->out_n) {
                 const char *vis = o->as + o->out_n;
                 size_t vn = (size_t)(mk - o->as) - o->out_n;
-                ui_write_out(vis, vn);
-                if (o->voice) chat_speak_stream_feed(vis, vn);
-                o->out_n = (size_t)(mk - o->as);
+                if (out_show(o, vis, vn)) o->out_n = (size_t)(mk - o->as);
             }
             o->hold_markup = 0;
             o->stream_done = 1;
@@ -1415,27 +1432,26 @@ static void out_piece(Out *o, const char *piece, int pn) {
             if (safe > o->out_n) {
                 const char *vis = o->as + o->out_n;
                 size_t vn = safe - o->out_n;
-                ui_write_out(vis, vn);
-                if (o->voice) chat_speak_stream_feed(vis, vn);
-                o->out_n = safe;
+                if (out_show(o, vis, vn)) o->out_n = safe;
             }
         }
     } else if (o->stream && !o->stream_done) {
-        ui_write_out(piece, (size_t)pn);
-        if (o->voice) chat_speak_stream_feed(piece, (size_t)pn);
-        o->out_n = o->an;
+        const char *vis = o->as + o->out_n;
+        size_t vn = o->an - o->out_n;
+        if (out_show(o, vis, vn)) o->out_n = o->an;
     }
 }
 
 // Finish streaming: release a held-back tail that turned out to be plain text.
 static char *out_finish(Out *o, size_t *shown) {
-    if (o->stream && o->hold_markup && !o->stream_done &&
-        o->as && o->an > o->out_n) {
+    int voice_skip = o->voice && o->c && o->c->voice_turn &&
+                     o->as && speech_voice_skip(o->as);
+    if (o->stream && !voice_skip &&
+        (o->hold_markup || (o->voice && o->c && o->c->voice_turn)) &&
+        !o->stream_done && o->as && o->an > o->out_n) {
         const char *vis = o->as + o->out_n;
         size_t vn = o->an - o->out_n;
-        ui_write_out(vis, vn);
-        if (o->voice) chat_speak_stream_feed(vis, vn);
-        o->out_n = o->an;
+        if (out_show(o, vis, vn)) o->out_n = o->an;
     }
     *shown = o->out_n;
     ui_thinking_stop();

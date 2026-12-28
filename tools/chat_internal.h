@@ -23,6 +23,7 @@
 #include "agent_task.h"
 #include <limits.h>
 #include <signal.h>
+#include <time.h>
 
 enum { MODE_CHAT = 0, MODE_AGENT, MODE_PLAN };
 typedef struct {
@@ -134,6 +135,16 @@ typedef struct {
     int speaker_identified;
     int speaker_owner_exists;
     int speaker_provisional;   // voice-only guest-N profile, not yet named
+
+    // Hands-free voice context of the current turn (tools/chat_voice_loop.c):
+    // voice_turn marks microphone input, voice_wake_heard records an explicit
+    // wake word in this phrase, voice_session_until is the wake-session
+    // deadline (epoch seconds; 0 = none) and voice_skipped is set when the
+    // model answered with the silent "not addressed to me" sentinel.
+    int voice_turn;
+    int voice_wake_heard;
+    time_t voice_session_until;
+    int voice_skipped;
 } Chat;
 // Value to pass as `think` to chat_prompt_mode(): -1 when the loaded model has
 // no Qwen3 thinking block (qwen2, llama), else c->think.
@@ -196,6 +207,13 @@ char *chat_voice_listen_wake_ex(int max_ms, const ChatConfig *cfg,
                                 ChatVoiceWakeFn on_wake, void *wake_ctx,
                                 void (*on_partial)(void *, const char *),
                                 void *pctx);
+// Active wake session variant: any speech is transcribed without a wake
+// word (the session TTL is managed by the hands-free loop).
+char *chat_voice_listen_active_ex(int max_ms, const ChatConfig *cfg,
+                                  int (*stop_poll)(void *), void *ctx,
+                                  int *failed,
+                                  void (*on_partial)(void *, const char *),
+                                  void *pctx);
 // Continuous voice loop (tools/chat_voice_loop.c): listen, run a turn, wait
 // for TTS, repeat. Half-duplex by default; with cfg.barge_in and a wake word
 // the microphone stays open during playback and the wake word interrupts TTS.

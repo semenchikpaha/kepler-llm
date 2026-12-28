@@ -966,6 +966,7 @@ static int ps_apply_form(ChatConfig *cfg, KeplerConfig *kc, const PsField *f,
         ps_form_set(cfg, f, nf, "place", "Раскладка устройств", bad, sizeof bad) ||
         ps_form_set(cfg, f, nf, "lang", "Язык интерфейса", bad, sizeof bad) ||
         ps_form_set(cfg, f, nf, "wake_word", "Слово вызова", bad, sizeof bad) ||
+        ps_form_set(cfg, f, nf, "wake_ttl", "Сессия wake, с", bad, sizeof bad) ||
         ps_form_set(cfg, f, nf, "asr_model", "Модель распознавания", bad, sizeof bad) ||
         ps_form_set(cfg, f, nf, "speak_max", "Лимит озвучки", bad, sizeof bad) ||
         ps_form_set(cfg, f, nf, "dict_hold", "Удержание диктовки", bad, sizeof bad) ||
@@ -1070,6 +1071,7 @@ static int ps_action_preset(KlSocket fd, const PsField *f, int nf) {
         { "mode", voice ? "agent" : "chat" },
         { "place", "auto" },
         { "wake_word", voice ? "кеплер" : "" },
+        { "wake_ttl", voice ? "300" : "0" },
     };
     for (size_t i = 0; i < sizeof vals / sizeof vals[0]; i++)
         chatc_set(&cfg, vals[i][0], vals[i][1]);
@@ -1385,6 +1387,10 @@ static int ps_render_settings(KlSocket fd, const char *csrf, const char *notice,
     kl_buf_s(&b, "<label class=\"field\">Слово вызова (wake word)<input type=\"text\" "
                  "name=\"wake_word\" maxlength=\"63\" placeholder=\"кеплер\" value=\"");
     ps_html_esc(&b, cfg.wake_word);
+    kl_buf_s(&b, "\"></label>\n");
+    kl_buf_s(&b, "<label class=\"field\">Сессия после слова вызова, с (0 = слово каждый раз)"
+                 "<input type=\"number\" name=\"wake_ttl\" min=\"0\" max=\"86400\" value=\"");
+    kl_buf_addf(&b, "%d", cfg.wake_ttl);
     kl_buf_s(&b, "\"></label>\n");
     kl_buf_s(&b, "<label class=\"field\">Модель распознавания речи (ASR)<select name=\"asr_model\">");
     {

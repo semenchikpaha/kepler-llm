@@ -1070,6 +1070,56 @@ int speech_wake_match(const char *text, const char *wake) {
     return hit;
 }
 
+// Leading/trailing ASCII whitespace around the sentinel is ignored; the
+// canonical reply is "0", with "[skip]" and "[не ко мне]" accepted as
+// explicit fallbacks for models that ignore the exact-token instruction.
+static const char *const g_voice_skip_tokens[] = {
+    "0", "[skip]", "[\xd0\xbd\xd0\xb5 \xd0\xba\xd0\xbe \xd0\xbc\xd0\xbd\xd0\xb5]"
+};
+#define VOICE_SKIP_N ((int)(sizeof g_voice_skip_tokens / sizeof g_voice_skip_tokens[0]))
+
+static void voice_skip_trim(const char *text, size_t len, const char **start,
+                            size_t *out_len) {
+    size_t a = 0, b = len;
+    while (a < b) {
+        unsigned char c = (unsigned char)text[a];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+        a++;
+    }
+    while (b > a) {
+        unsigned char c = (unsigned char)text[b - 1];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+        b--;
+    }
+    *start = text + a;
+    *out_len = b - a;
+}
+
+int speech_voice_skip(const char *text) {
+    if (!text) return 0;
+    const char *s;
+    size_t n;
+    voice_skip_trim(text, strlen(text), &s, &n);
+    for (int i = 0; i < VOICE_SKIP_N; i++) {
+        size_t tn = strlen(g_voice_skip_tokens[i]);
+        if (n == tn && !memcmp(s, g_voice_skip_tokens[i], n)) return 1;
+    }
+    return 0;
+}
+
+int speech_voice_skip_prefix(const char *text, size_t len) {
+    if (!text) return 1;
+    const char *s;
+    size_t n;
+    voice_skip_trim(text, len, &s, &n);
+    if (n == 0) return 1;
+    for (int i = 0; i < VOICE_SKIP_N; i++) {
+        size_t tn = strlen(g_voice_skip_tokens[i]);
+        if (n <= tn && !memcmp(s, g_voice_skip_tokens[i], n)) return 1;
+    }
+    return 0;
+}
+
 static int voice_eq(const char *folded, const char *phrase) {
     size_t n = strlen(phrase);
     return !strncmp(folded, phrase, n) && folded[n] == 0;

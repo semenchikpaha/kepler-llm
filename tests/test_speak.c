@@ -251,6 +251,25 @@ static void test_hands_free_text(void) {
           speech_wake_match("   ", "") == 0,
           "wake match: empty wake accepts any non-empty speech");
 
+    // Silent "not addressed to me" sentinel used during a wake session.
+    check(speech_voice_skip("0") && speech_voice_skip(" 0\n") &&
+          speech_voice_skip("[skip]") && speech_voice_skip(" [skip] ") &&
+          speech_voice_skip("[не ко мне]"),
+          "voice skip: canonical 0 and fallback tokens");
+    check(!speech_voice_skip("") && !speech_voice_skip("0.5") &&
+          !speech_voice_skip("ноль") && !speech_voice_skip("0 градусов") &&
+          !speech_voice_skip("10") && !speech_voice_skip(NULL),
+          "voice skip: ordinary replies are not the sentinel");
+    check(speech_voice_skip_prefix("", 0) &&
+          speech_voice_skip_prefix("  ", 2) &&
+          speech_voice_skip_prefix("0", 1) &&
+          speech_voice_skip_prefix(" 0\n", 3) &&
+          speech_voice_skip_prefix("[sk", 3) &&
+          !speech_voice_skip_prefix("0.5", 3) &&
+          !speech_voice_skip_prefix("ноль", 4) &&
+          !speech_voice_skip_prefix("10", 2),
+          "voice skip: streaming prefix holds only candidates for the sentinel");
+
     // Empty wake word: any speech is a request; built-in calls are optional.
     s = speech_wake_strip("просто вопрос", "");
     check(s && !strcmp(s, "просто вопрос"), "wake: empty accepts any speech");

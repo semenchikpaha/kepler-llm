@@ -342,6 +342,16 @@ int main(int argc, char **argv) {
                 snprintf(c.cfg.wake_word, sizeof c.cfg.wake_word, "%s", v);
             i++;
         }
+        else if (!strcmp(a, "--wake-ttl"))                      {
+            char *end = NULL;
+            long ttl = strtol(v, &end, 10);
+            if (!*v || !end || *end || ttl < 0 || ttl > 86400) {
+                fprintf(stderr, "chat: --wake-ttl needs seconds (0..86400)\n");
+                return 1;
+            }
+            c.cfg.wake_ttl = (int)ttl;
+            i++;
+        }
         else if (!strcmp(a, "--voice"))                         {
             if (!strcmp(v, "off") || !strcmp(v, "any") || !strcmp(v, "-"))
                 c.cfg.voice_only[0] = 0;

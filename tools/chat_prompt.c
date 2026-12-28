@@ -312,8 +312,9 @@ char *mode_rules_alloc(const Chat *c) {
 // the system prompt, so it never shows up in the history or the journal.
 static const char *speak_style(const Chat *c) {
     if (!(c->cfg.speak && c->cfg.speak_auto)) return NULL;
-    return "Answer is spoken aloud: short sentences, conclusion first, no "
-           "tables/code/long lists; write numbers and units in words.";
+    return "Answer is spoken aloud: short sentences, conclusion first, plain "
+           "text only (no markdown, tables, code, lists or emoji); write "
+           "numbers and units in words.";
 }
 
 // Current local date and time, injected into every non-raw user turn. It lives
@@ -453,6 +454,46 @@ static void turn_presence_note(const Chat *c, char *out, size_t cap) {
                          out, cap);
 }
 
+// Hands-free voice context for this turn. It lives in the user message like
+// the speaker/presence notes so the shared system prefix stays byte-stable.
+// During a wake session the model must decide whether the phrase is actually
+// addressed to it and answer with the exact sentinel "0" for background talk.
+static void turn_voice_note(const Chat *c, char *out, size_t cap) {
+    out[0] = 0;
+    if (!cap || !c || !c->voice_turn) return;
+    time_t now = time(NULL);
+    int active = c->voice_session_until > now;
+    char until[16] = "";
+    if (active) {
+        struct tm tm;
+        if (kl_time_local(c->voice_session_until, &tm) == 0)
+            snprintf(until, sizeof until, "%02d:%02d", tm.tm_hour, tm.tm_min);
+        else
+            active = 0;
+    }
+    const char *wake = c->cfg.wake_word[0] ? c->cfg.wake_word : "kepler";
+    const char *tail =
+        " If this phrase is not addressed to you (background conversation, TV, "
+        "someone talking to another person), reply with exactly 0 and nothing "
+        "else; do not call tools. Never say 0 as a real answer. Reply for "
+        "reading aloud: plain short sentences, no markdown, lists, emoji or "
+        "code, numbers and units in words.]\n";
+    if (c->voice_wake_heard && active)
+        snprintf(out, cap,
+                 "[Voice input: wake word \"%s\" heard; hands-free session "
+                 "active until %s; you may be addressed without the wake word.%s",
+                 wake, until, tail);
+    else if (c->voice_wake_heard)
+        snprintf(out, cap,
+                 "[Voice input: wake word \"%s\" heard.%s", wake, tail);
+    else if (active)
+        snprintf(out, cap,
+                 "[Voice input: hands-free session active until %s; wake word "
+                 "not repeated.%s", until, tail);
+    else
+        snprintf(out, cap, "[Voice input.%s", tail);
+}
+
 char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
     char *rules = mode_rules_alloc(c);
     size_t cap = strlen(user) + (c->sys ? strlen(c->sys) : 0) +
@@ -470,18 +511,20 @@ char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
         free(rules);
         return out;
     }
-    char tnote[512], snote[2304], pnote[1536];
+    char tnote[512], snote[2304], pnote[1536], vnote[1024];
     turn_time_note(c, when, tnote, sizeof tnote);
     turn_speaker_note(c, snote, sizeof snote);
     turn_presence_note(c, pnote, sizeof pnote);
+    turn_voice_note(c, vnote, sizeof vnote);
     size_t ulen = strlen(user), tlen = strlen(tnote),
-           slen = strlen(snote), plen = strlen(pnote);
-    char *aug = malloc(ulen + tlen + slen + plen + 1);
+           slen = strlen(snote), plen = strlen(pnote), vlen = strlen(vnote);
+    char *aug = malloc(ulen + tlen + slen + plen + vlen + 1);
     if (!aug) { free(rules); free(out); return NULL; }
     memcpy(aug, tnote, tlen);
     memcpy(aug + tlen, snote, slen);
     memcpy(aug + tlen + slen, pnote, plen);
-    memcpy(aug + tlen + slen + plen, user, ulen + 1);
+    memcpy(aug + tlen + slen + plen, vnote, vlen);
+    memcpy(aug + tlen + slen + plen + vlen, user, ulen + 1);
     const char *u = aug;
     if (first) {
         ChatMsg msgs[2]; int nm = 0;

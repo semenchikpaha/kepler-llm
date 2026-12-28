@@ -280,7 +280,7 @@ int main(void) {
         ChatConfig c;
         chatc_defaults(&c);
         check(chatc_load(&c) == 0 && c.hands_free == 1 && c.speak_auto == 1 &&
-              !strcmp(c.wake_word, "кеплер") && c.ctx == 16384 &&
+              !strcmp(c.wake_word, "кеплер") && c.wake_ttl == 300 && c.ctx == 16384 &&
               c.asr_auto_pull == 1 && c.dict_silence == 900 &&
               c.n_predict == 768 && c.max_steps == 12 && c.compact_pct == 85,
               "settings: saved chat.conf reloads through chatc_load");
@@ -298,7 +298,7 @@ int main(void) {
         chatc_load(&c);
         check(has(resp, "303 See Other") && has(resp, "level=error") == 0 &&
               c.hands_free == 0 && c.speak == 0 && c.speak_auto == 0 &&
-              !strcmp(c.mode, "chat"),
+              c.wake_ttl == 0 && !strcmp(c.mode, "chat"),
               "settings: text preset disables voice");
         free(resp);
 
@@ -313,7 +313,8 @@ int main(void) {
         check(has(resp, "303 See Other") && has(resp, "level=error") == 0 &&
               c.hands_free == 1 && c.speak == 1 && c.speak_auto == 1 &&
               c.asr_auto_pull == 1 && !strcmp(c.mode, "agent") &&
-              !strcmp(c.wake_word, "кеплер") && c.barge_in == 0,
+              !strcmp(c.wake_word, "кеплер") && c.wake_ttl == 300 &&
+              c.barge_in == 0,
               "settings: voice preset enables hands-free, wake word, TTS and agent");
         free(resp);
     }

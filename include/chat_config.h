@@ -47,6 +47,7 @@ typedef struct {
     int  dict_silence;    // ms of silence that ends a dictation turn (0 = 1600)
     int  hands_free;      // continuous listen -> answer -> speak loop
     char wake_word[64];   // required leading word; empty = any speech
+    int  wake_ttl;        // seconds a heard wake word keeps the mic open (0 = every phrase)
     char voice_only[VP_NAME_MAX]; // only accept this enrolled speaker (--voice)
     int  barge_in;        // hands-free: interrupt TTS on wake word while speaking
     char place[16];       // auto | voice_gpu | voice_cpu | llm_cpu | sequential

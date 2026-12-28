@@ -605,8 +605,10 @@ typedef struct {
 // Caller holds `v->mu`. Sticky: once a partial/final matches the wake word,
 // later revisions cannot unhear it.
 static void voice_stream_mark_wake(VoiceStream *v, const char *text) {
-    if (!v->wake[0] || v->wake_heard || !text) return;
-    if (speech_wake_match(text, v->wake)) v->wake_heard = 1;
+    if (v->wake_heard || !text) return;
+    // Empty wake word = active wake session (or an unrestricted listen):
+    // every non-empty hypothesis counts as addressed to the assistant.
+    if (!v->wake[0] || speech_wake_match(text, v->wake)) v->wake_heard = 1;
 }
 
 static int voice_stream_wake_seen(VoiceStream *v) {
@@ -1008,7 +1010,7 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
                                void *pctx, int *failed,
                                const char *wake_gate, int *wake_missed,
                                ChatVoiceWakeFn on_wake, void *wake_ctx,
-                               int quiet_idle) {
+                               int quiet_idle, int listen_any) {
     if (failed) *failed = 0;
     if (wake_missed) *wake_missed = 0;
     AudioCapture *cap = audio_capture_open(16000);
@@ -1029,6 +1031,11 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
         AsrEngine *asr = native_get(cfg, ru, 1);
         if (asr && voice_stream_start(&vs, asr, on_partial, pctx, NULL) == 0)
             streaming = 1;
+    } else if (!push_to_talk && listen_any) {
+        AsrEngine *asr = native_get(cfg, ru, 1);
+        if (asr && asr_streaming(asr) &&
+            voice_stream_start(&vs, asr, on_partial, pctx, NULL) == 0)
+            wake_gated = 1;
     } else if (!push_to_talk && wake_gate && *wake_gate) {
         AsrEngine *asr = native_get(cfg, ru, 1);
         if (asr && asr_streaming(asr) &&
@@ -1054,7 +1061,8 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
     }
     AudioClip clip = {0};
     int hang = cfg && cfg->dict_silence > 0 ? cfg->dict_silence : VOICE_HANG_MS;
-    if (wake_gated && hang < VOICE_WAKE_HANG_MS) hang = VOICE_WAKE_HANG_MS;
+    if (wake_gated && !listen_any && hang < VOICE_WAKE_HANG_MS)
+        hang = VOICE_WAKE_HANG_MS;
     if (hang < 200) hang = 200;
     int rc;
     if (streaming)
@@ -1074,8 +1082,9 @@ static char *record_transcribe(int max_ms, const ChatConfig *cfg,
             vo.hop_ms = 80;      // recheck quickly while a pause holds
             vo.endpoint_ms = VOICE_VAD_ENDPOINT_MS;
             vo.vad.min_speech_ms = 150;  // match the energy VAD's minimum burst
-            early.min_silence_ms = wake_gated ? VOICE_WAKE_PROBE_MS
-                                              : VOICE_EARLY_PROBE_MS;
+            early.min_silence_ms = wake_gated && !listen_any
+                                       ? VOICE_WAKE_PROBE_MS
+                                       : VOICE_EARLY_PROBE_MS;
             char verr[256] = {0};
             early.stream = vad_stream_open(v, &vo, verr, sizeof verr);
             if (!early.stream)
@@ -1246,7 +1255,7 @@ char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
                                void (*on_partial)(void *, const char *),
                                void *pctx) {
     return record_transcribe(max_ms, cfg, stop_poll, ctx, 1,
-                             on_partial, pctx, NULL, NULL, NULL, NULL, NULL, 0);
+                             on_partial, pctx, NULL, NULL, NULL, NULL, NULL, 0, 0);
 }
 
 // Hands-free: one silence-terminated turn, no push-to-talk timing. `failed`
@@ -1255,7 +1264,7 @@ char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
 char *chat_voice_listen(int max_ms, const ChatConfig *cfg,
                         int (*stop_poll)(void *), void *ctx, int *failed) {
     return record_transcribe(max_ms, cfg, stop_poll, ctx, 0, NULL, NULL,
-                             failed, NULL, NULL, NULL, NULL, 0);
+                             failed, NULL, NULL, NULL, NULL, 0, 0);
 }
 
 char *chat_voice_listen_wake_ex(int max_ms, const ChatConfig *cfg,
@@ -1268,7 +1277,19 @@ char *chat_voice_listen_wake_ex(int max_ms, const ChatConfig *cfg,
     // Hands-free listens continuously: an idle 20 s window or a brief pause
     // is normal, so do not repeat "listening / no speech" every cycle.
     return record_transcribe(max_ms, cfg, stop_poll, ctx, 0, on_partial, pctx,
-                             failed, wake, wake_missed, on_wake, wake_ctx, 1);
+                             failed, wake, wake_missed, on_wake, wake_ctx, 1, 0);
+}
+
+// Active wake session: stream and endpoint any phrase without requiring the
+// wake word (the server already accepted it within wake_ttl). `on_wake` is
+// not used here; `on_partial` still drives the live voice hint.
+char *chat_voice_listen_active_ex(int max_ms, const ChatConfig *cfg,
+                                  int (*stop_poll)(void *), void *ctx,
+                                  int *failed,
+                                  void (*on_partial)(void *, const char *),
+                                  void *pctx) {
+    return record_transcribe(max_ms, cfg, stop_poll, ctx, 0, on_partial, pctx,
+                             failed, NULL, NULL, NULL, NULL, 1, 1);
 }
 
 char *chat_voice_listen_wake(int max_ms, const ChatConfig *cfg,
