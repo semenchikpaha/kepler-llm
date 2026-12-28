@@ -510,14 +510,14 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `view_camera`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
-| `plan` | `read_file`, `list_dir`, `view_image`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `change_log`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `view_camera`, `list_devices`, `listen_mic`, `speak`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
+| `plan` | `read_file`, `list_dir`, `view_image`, `list_devices`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `change_log`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Промпт режимов `agent`/`plan` короткий и на английском: инструменты
   перечисляются компактными строками `name(param,opt?:type): описание`
   вместо повторения JSON-схем в каждом запросе (полные схемы остаются в
   `ChatTool` для Gemma и OpenAI-совместимого API/облачного шлюза); блок
-  всех 50 инструментов агента занимает ~1.2k токенов и помещается в ctx
+  всех 53 инструментов агента занимает ~1.3k токенов и помещается в ctx
   4k вместе с историей и ответом. В начало каждого не-raw пользовательского
   хода подставляется `[Local time: HH:MM, Weekday, YYYY-MM-DD. ...]`, чтобы
   модель отвечала на вопросы о времени/дате без вызова инструментов.
@@ -526,12 +526,24 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `KEPLER_VIDEO_SRC`, по умолчанию `synthetic`), кладёт его во временный
   BMP и отдаёт существующему `view_image`/VLM-пути как inline-маркер.
   Для нескольких комнат/камер задаётся реестр
-  `KEPLER_CAMERAS="room1=v4l2:/dev/video0, room4=synthetic"`: модель
-  передаёт только alias из списка (`room`, `camera`), без произвольных
-  путей/URL; для обзора можно запросить `frames` 1..4 и `interval_ms`
-  (0..2000, по умолчанию 300) — вернётся серия отдельных временных
-  кадров-маркеров. При активном реестре список комнат добавляется в
-  agent-правила; неизвестный alias отклоняется со списком доступных.
+  `KEPLER_CAMERAS="room1=v4l2:/dev/video0, room4=synthetic"` или общий
+  реестр устройств `KEPLER_DEVICES` (по строке на устройство:
+  `alias=kind:source[|room=...][|zone=...][|caps=...][|label=...]`;
+  `kind` = `camera`/`mic`/`speaker`/`sensor`/`switch`, по одному устройству
+  на строку, атрибуты `|` или `;`; без `KEPLER_DEVICES` работает fallback
+  на `KEPLER_CAMERAS` с разделителями `,`/`;`/`\n`). Модель передаёт только alias из списка
+  (`view_camera`: `device`/`room`/`camera`), без произвольных путей/URL;
+  для обзора можно запросить `frames` 1..4 и `interval_ms` (0..2000, по
+  умолчанию 300) — вернётся серия отдельных временных кадров-маркеров.
+  `list_devices` (read-only, доступен и в `plan`) показывает алиасы,
+  типы, комнаты и возможности без источников/путей/URL; `listen_mic`
+  (`device`, `seconds` 1..15) пишет с микрофона, обрезает тишину,
+  прогоняет локальный ASR и возвращает расшифровку (сырое аудио не
+  сохраняется); `speak` (`device`, `text`) озвучивает текст локальным TTS.
+  `listen_mic` и `speak` требуют подтверждения и пишутся в audit; для
+  аудиоустройств всегда доступен системный алиас `default`. При активном
+  реестре карта устройств добавляется в agent-правила; неизвестный alias
+  отклоняется со списком доступных.
   Временные файлы удаляются в конце хода (и при выходе процесса); в
   историю, журнал и `/resume` вместо пути пишется
   `[ephemeral camera frame: image not kept]`, профиль-медиа не
@@ -541,7 +553,9 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   расходует кадры по числу снимков), `KEPLER_CAMERA_WINDOW_MS`
   (3600000), `KEPLER_CAMERA_TIMEOUT_MS` (3000, максимум 60000).
   Неудачный захват не расходует cooldown и бюджет; вызов всегда требует
-  подтверждения и пишется в audit.
+  подтверждения и пишется в audit. Для `listen_mic` источники `file:`/`wav:`
+  и `KEPLER_ASR_CMD` используются в тестах; `speak` с `AUDIO_OUT_CMD`
+  (`null`/`discard`/`cmd:...`) выбирает вывод.
   Ожидание заголовков `/completion` при холодном префилле — 180 с, а
   ошибка удалённой генерации сохраняется в `last_error` (`spoken_answer`
   остаётся пустым и TTS не читает сырой текст ошибки).

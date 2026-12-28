@@ -11,6 +11,7 @@ int main(void) {
 // test_agent_tools — argument parsing and the local tools, no model needed.
 #include "agent_tools.h"
 #include "../src/agent_tools_internal.h"
+#include "audio_capture.h"
 #include "voice_profile.h"
 #include "calc.h"
 #include "vision.h"
@@ -978,9 +979,10 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 50 && plan.n == 22, "tools: agent has 50, plan has 22");
+    check(all.n == 53 && plan.n == 23, "tools: agent has 53, plan has 23");
     static const char *const ro_names[] = {
-        "read_file", "list_dir", "view_image", "find_files", "search_text",
+        "read_file", "list_dir", "view_image", "list_devices", "find_files",
+        "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
         "memory_extract", "session_search", "session_read",
         "schedule_list", "queue_list", "change_log", "check_command",
@@ -1005,6 +1007,7 @@ int main(void) {
           "tools: plan set is built once and stable");
     const char *mut[] = { "write_file", "write_doc", "write_report",
                           "edit_file", "undo_edit", "view_camera",
+                          "listen_mic", "speak",
                           "run_command", "screenshot", "open", "volume",
                           "player", "brightness", "notify", "kill_process",
                           "window", "clipboard_write", "type_text", "press_key",
@@ -1042,6 +1045,9 @@ int main(void) {
           agent_tool_needs_approval("enroll_speaker") &&
           agent_tool_needs_approval("transfer_owner") &&
           agent_tool_needs_approval("view_camera") &&
+          agent_tool_needs_approval("listen_mic") &&
+          agent_tool_needs_approval("speak") &&
+          !agent_tool_needs_approval("list_devices") &&
           agent_tool_needs_approval("schedule_add") &&
           agent_tool_needs_approval("schedule_cancel") &&
           agent_tool_needs_approval("queue_add") &&
@@ -1067,6 +1073,9 @@ int main(void) {
           agent_tool_is_read_only("read_file", "{\"path\":\"/tmp/x\"}") &&
           agent_tool_is_read_only("screenshot", "{}") &&
           agent_tool_is_read_only("calculate", "{}") &&
+          agent_tool_is_read_only("list_devices", "{}") &&
+          !agent_tool_is_read_only("listen_mic", "{}") &&
+          !agent_tool_is_read_only("speak", "{}") &&
           !agent_tool_is_read_only("read_page", "{}") &&
           !agent_tool_is_read_only("clipboard_read", "{}") &&
           !agent_tool_is_read_only("browser_action", "{}") &&
@@ -6134,6 +6143,8 @@ int main(void) {
         char *sv_to = save_env("KEPLER_CAMERA_TIMEOUT_MS");
         char *sv_mem = save_env("KEPLER_MEMORY_DIR");
         char *sv_cams = save_env("KEPLER_CAMERAS");
+        char *sv_devs = save_env("KEPLER_DEVICES");
+        kl_env_set("KEPLER_DEVICES", NULL);
         char memdir[700];
         snprintf(memdir, sizeof memdir, "%s/cam-mem", dir);
         kl_env_set("KEPLER_VIDEO_SRC", NULL);
@@ -6372,6 +6383,266 @@ int main(void) {
         restore_env("KEPLER_CAMERA_WINDOW_MS", sv_win);
         restore_env("KEPLER_CAMERA_TIMEOUT_MS", sv_to);
         restore_env("KEPLER_MEMORY_DIR", sv_mem);
+        restore_env("KEPLER_DEVICES", sv_devs);
+    }
+
+    // ---- Tier 3: shared device registry and audio tools --------------------
+    {
+        char *sv_dev = save_env("KEPLER_DEVICES");
+        char *sv_cams = save_env("KEPLER_CAMERAS");
+        char *sv_vsrc = save_env("KEPLER_VIDEO_SRC");
+        char *sv_cd = save_env("KEPLER_CAMERA_COOLDOWN_MS");
+        char *sv_bud = save_env("KEPLER_CAMERA_BUDGET");
+        char *sv_to = save_env("KEPLER_CAMERA_TIMEOUT_MS");
+        char *sv_acmd = save_env("KEPLER_ASR_CMD");
+        char *sv_anat = save_env("KEPLER_ASR_NATIVE");
+        char *sv_tts = save_env("KEPLER_TTS_ONNX");
+        char *sv_tman = save_env("KEPLER_TTS_MANIFEST");
+        char *sv_out = save_env("AUDIO_OUT_CMD");
+
+        char wavp[700], silp[700], scriptp[700];
+        snprintf(wavp, sizeof wavp, "%s/dev-mic.wav", dir);
+        snprintf(silp, sizeof silp, "%s/dev-silence.wav", dir);
+        snprintf(scriptp, sizeof scriptp, "%s/fake-asr.sh", dir);
+        short *pcm = calloc(24000, sizeof(short));
+        if (pcm) {
+            for (int i = 8000; i < 16000; i++) pcm[i] = 6000;
+            audio_write_wav(wavp, pcm, 24000, 16000);
+            free(pcm);
+        }
+        short silent[8000];
+        memset(silent, 0, sizeof silent);
+        audio_write_wav(silp, silent, 8000, 16000);
+        write_test_file(scriptp, "#!/bin/sh\necho 'hello from kitchen'\n");
+        chmod(scriptp, 0755);
+
+        char *devspec = kl_asprintf(
+            "front=camera:synthetic|room=Kitchen|caps=view,burst|label=Front door\n"
+            "yard=camera:rtsp://10.0.0.5/private-stream?token=topsecret|caps=view\n"
+            "mic1=mic:file:%s|room=Kitchen\n"
+            "mic2=mic:file:%s|room=Hall\n"
+            "micbad=mic:file:/nonexistent/very-secret.wav\n"
+            "spk1=speaker:null|room=Living\n"
+            "lamp1=switch:mqtt://broker.local/secret-topic|room=Living|caps=on,off",
+            wavp, silp);
+        kl_env_set("KEPLER_DEVICES", devspec);
+        kl_env_set("KEPLER_CAMERAS", NULL);
+        kl_env_set("KEPLER_VIDEO_SRC", NULL);
+        kl_env_set("KEPLER_ASR_CMD", scriptp);
+        kl_env_set("KEPLER_ASR_NATIVE", "0");
+        kl_env_set("KEPLER_TTS_ONNX", "/nonexistent/kepler-tts-model");
+        kl_env_set("KEPLER_TTS_MANIFEST", NULL);
+        kl_env_set("AUDIO_OUT_CMD", NULL);
+        kl_env_set("KEPLER_CAMERA_COOLDOWN_MS", "0");
+        kl_env_set("KEPLER_CAMERA_BUDGET", "30");
+        kl_env_set("KEPLER_CAMERA_TIMEOUT_MS", "3000");
+        agent_camera_reset_state();
+
+        char *pl = agent_devices_prompt_listing();
+        check(pl && has(pl, "front") && has(pl, "mic1") && has(pl, "lamp1") &&
+              has(pl, "room=Kitchen") && has(pl, "system default") &&
+              !has(pl, "synthetic") && !has(pl, "rtsp") && !has(pl, "topsecret") &&
+              !has(pl, "broker") && !has(pl, "mqtt") && !has(pl, "nonexistent"),
+              "devices: prompt listing has aliases/kinds/rooms without sources");
+        free(pl);
+
+        char *ds = agent_tool_summary("list_devices", "{\"kind\":\"mic\"}");
+        char *dr = agent_tool_resource("list_devices", "{\"kind\":\"mic\"}");
+        check(ds && !strcmp(ds, "list_devices(mic)") &&
+              dr && !strcmp(dr, "devices:mic"),
+              "devices: list_devices summary and resource");
+        free(ds); free(dr);
+
+        char *ld = NULL;
+        check(agent_tool_run("list_devices", "{}", &ld) == 0 && ld &&
+              has(ld, "Devices (7)") && has(ld, "front: camera") &&
+              has(ld, "mic1: mic") && has(ld, "spk1: speaker") &&
+              has(ld, "lamp1: switch") && has(ld, "room=Kitchen") &&
+              has(ld, "caps=on,off") && has(ld, "label=Front door") &&
+              has(ld, "default") &&
+              !has(ld, "synthetic") && !has(ld, "rtsp") &&
+              !has(ld, "topsecret") && !has(ld, "broker") &&
+              !has(ld, "mqtt") && !has(ld, "nonexistent") && !has(ld, "file:"),
+              "devices: list_devices maps aliases without leaking sources");
+        free(ld);
+
+        char *ldmic = NULL, *ldkit = NULL, *ldbadkind = NULL;
+        check(agent_tool_run("list_devices", "{\"kind\":\"microphone\"}",
+                             &ldmic) == 0 && ldmic &&
+              has(ldmic, "Devices (3)") && has(ldmic, "mic1: mic") &&
+              has(ldmic, "mic2: mic") && has(ldmic, "micbad: mic") &&
+              !has(ldmic, "front") && !has(ldmic, "synthetic"),
+              "devices: list_devices filters by kind synonym");
+        check(agent_tool_run("list_devices",
+                             "{\"room\":\"kitchen\"}", &ldkit) == 0 &&
+              ldkit && has(ldkit, "Devices (2)") && has(ldkit, "front") &&
+              has(ldkit, "mic1") && !has(ldkit, "yard") && !has(ldkit, "mic2"),
+              "devices: list_devices filters by room");
+        check(agent_tool_run("list_devices", "{\"kind\":\"spaceship\"}",
+                             &ldbadkind) == -1 && ldbadkind &&
+              has(ldbadkind, "unknown device kind"),
+              "devices: list_devices rejects an unknown kind");
+        free(ldmic); free(ldkit); free(ldbadkind);
+
+        char *vcs = agent_tool_summary("view_camera",
+                                       "{\"device\":\"front\"}");
+        char *vcr = agent_tool_resource("view_camera",
+                                        "{\"device\":\"front\"}");
+        check(vcs && !strcmp(vcs, "view_camera(front)") &&
+              vcr && !strcmp(vcr, "camera:front"),
+              "devices: view_camera accepts device alias in summary/resource");
+        free(vcs); free(vcr);
+
+        char *vc1 = NULL;
+        int vok = agent_tool_run("view_camera", "{\"device\":\"front\"}",
+                                 &vc1) == 0;
+        char vp[PATH_MAX] = "";
+        marker_path(vc1, vp, sizeof vp);
+        check(vok && vc1 && has(vc1, "Camera \"front\" frame 1/1") &&
+              has(vc1, RT_IMG_OPEN) && vp[0] && kl_file_exists(vp) &&
+              !has(vc1, "synthetic"),
+              "devices: view_camera captures a named camera from the registry");
+        agent_camera_cleanup_ephemeral();
+        check(vp[0] && !kl_file_exists(vp),
+              "devices: named camera frame is cleaned up");
+        free(vc1);
+
+        agent_camera_reset_state();
+        char *vc2 = NULL;
+        int vok2 = agent_tool_run("view_camera", "{\"room\":\"Kitchen\"}",
+                                  &vc2) == 0;
+        check(vok2 && vc2 && has(vc2, "Camera \"front\" frame 1/1") &&
+              !has(vc2, "synthetic"),
+              "devices: view_camera resolves a camera by its room");
+        agent_camera_cleanup_ephemeral();
+        free(vc2);
+
+        char *vbad = NULL;
+        check(agent_tool_run("view_camera", "{\"room\":\"attic\"}",
+                             &vbad) == -1 && vbad &&
+              has(vbad, "unknown camera") && has(vbad, "front") &&
+              has(vbad, "yard") && !has(vbad, "rtsp") &&
+              !has(vbad, "topsecret"),
+              "devices: unknown camera lists aliases only, never sources");
+        free(vbad);
+        char *vamb = NULL;
+        check(agent_tool_run("view_camera", "{}", &vamb) == -1 &&
+              vamb && has(vamb, "several cameras") && has(vamb, "front") &&
+              has(vamb, "yard") && !has(vamb, "rtsp"),
+              "devices: several cameras require an alias or room");
+        free(vamb);
+
+        char *lms = agent_tool_summary("listen_mic",
+                                       "{\"device\":\"mic1\",\"seconds\":7}");
+        char *lmr = agent_tool_resource("listen_mic",
+                                        "{\"device\":\"mic1\"}");
+        char *sps = agent_tool_summary("speak",
+                                       "{\"device\":\"spk1\",\"text\":\"Hi there\"}");
+        char *spr = agent_tool_resource("speak", "{\"device\":\"spk1\"}");
+        check(lms && !strcmp(lms, "listen_mic(mic1, 7)") &&
+              lmr && !strcmp(lmr, "mic:mic1") &&
+              sps && !strcmp(sps, "speak(spk1, \"Hi there\")") &&
+              spr && !strcmp(spr, "speaker:spk1"),
+              "devices: listen_mic/speak summary and resource");
+        free(lms); free(lmr); free(sps); free(spr);
+
+        char *lm = NULL;
+        check(agent_tool_run("listen_mic", "{\"device\":\"Mic 1\"}", &lm) == 0 &&
+              lm && has(lm, "Microphone \"mic1\"") &&
+              has(lm, "hello from kitchen") && !has(lm, wavp) &&
+              !has(lm, "file:"),
+              "devices: listen_mic transcribes a mock file microphone");
+        free(lm);
+        char *lmsil = NULL;
+        check(agent_tool_run("listen_mic", "{\"device\":\"mic2\"}",
+                             &lmsil) == 0 && lmsil &&
+              has(lmsil, "no speech detected") && !has(lmsil, silp) &&
+              !has(lmsil, "file:"),
+              "devices: listen_mic reports silence without keeping audio");
+        free(lmsil);
+        char *lmbad = NULL;
+        check(agent_tool_run("listen_mic", "{\"device\":\"micbad\"}",
+                             &lmbad) == -1 && lmbad &&
+              has(lmbad, "cannot read configured microphone audio") &&
+              !has(lmbad, "very-secret"),
+              "devices: listen_mic capture error hides the source path");
+        free(lmbad);
+        char *lmunk = NULL;
+        check(agent_tool_run("listen_mic", "{\"device\":\"attic\"}",
+                             &lmunk) == -1 && lmunk &&
+              has(lmunk, "unknown microphone") && has(lmunk, "mic1") &&
+              has(lmunk, "default") && !has(lmunk, wavp) &&
+              !has(lmunk, "file:"),
+              "devices: unknown microphone lists aliases only");
+        free(lmunk);
+        char *lmsec = NULL;
+        check(agent_tool_run("listen_mic", "{\"seconds\":0}",
+                             &lmsec) == -1 && lmsec &&
+              has(lmsec, "seconds must be 1..15"),
+              "devices: listen_mic caps the window");
+        free(lmsec);
+        char *lmamb = NULL;
+        check(agent_tool_run("listen_mic", "{}", &lmamb) == -1 &&
+              lmamb && has(lmamb, "several microphones") &&
+              has(lmamb, "mic1") && has(lmamb, "default"),
+              "devices: several microphones require an alias");
+        free(lmamb);
+
+        char *spbad = NULL;
+        check(agent_tool_run("speak", "{\"device\":\"attic\",\"text\":\"Hi\"}",
+                             &spbad) == -1 && spbad &&
+              has(spbad, "unknown speaker") && has(spbad, "spk1") &&
+              has(spbad, "default") && !has(spbad, "null") &&
+              !has(spbad, "mqtt"),
+              "devices: unknown speaker lists aliases only");
+        free(spbad);
+        char *spempty = NULL;
+        check(agent_tool_run("speak", "{\"text\":\"  \"}", &spempty) == -1 &&
+              spempty && has(spempty, "non-empty"),
+              "devices: speak rejects empty text");
+        free(spempty);
+        char *spfail = NULL;
+        check(agent_tool_run("speak", "{\"device\":\"spk1\",\"text\":\"Hello\"}",
+                             &spfail) == -1 && spfail &&
+              has(spfail, "TTS unavailable") && !has(spfail, "null"),
+              "devices: speak fails cleanly when no TTS model is configured");
+        free(spfail);
+
+        kl_env_set("KEPLER_DEVICES", "not-a-device");
+        char *ldinv = NULL, *vcinv = NULL;
+        check(agent_tool_run("list_devices", "{}", &ldinv) == -1 &&
+              ldinv && has(ldinv, "no valid devices configured"),
+              "devices: invalid registry is reported");
+        free(ldinv);
+        check(agent_tool_run("view_camera", "{}", &vcinv) == -1 &&
+              vcinv && has(vcinv, "no cameras configured"),
+              "devices: invalid registry leaves no cameras");
+        free(vcinv);
+
+        kl_env_set("KEPLER_DEVICES", NULL);
+        kl_env_set("KEPLER_CAMERAS", "room1=synthetic; room4=synthetic");
+        char *ldc = NULL;
+        check(agent_tool_run("list_devices", "{}", &ldc) == 0 && ldc &&
+              has(ldc, "room1: camera") && has(ldc, "room4: camera") &&
+              !has(ldc, "synthetic"),
+              "devices: KEPLER_CAMERAS remains a camera-only fallback");
+        free(ldc);
+        kl_env_set("KEPLER_CAMERAS", NULL);
+        agent_camera_reset_state();
+        free(devspec);
+
+        restore_env("KEPLER_DEVICES", sv_dev);
+        restore_env("KEPLER_CAMERAS", sv_cams);
+        restore_env("KEPLER_VIDEO_SRC", sv_vsrc);
+        restore_env("KEPLER_CAMERA_COOLDOWN_MS", sv_cd);
+        restore_env("KEPLER_CAMERA_BUDGET", sv_bud);
+        restore_env("KEPLER_CAMERA_TIMEOUT_MS", sv_to);
+        restore_env("KEPLER_ASR_CMD", sv_acmd);
+        restore_env("KEPLER_ASR_NATIVE", sv_anat);
+        restore_env("KEPLER_TTS_ONNX", sv_tts);
+        restore_env("KEPLER_TTS_MANIFEST", sv_tman);
+        restore_env("AUDIO_OUT_CMD", sv_out);
+        unlink(wavp); unlink(silp); unlink(scriptp);
     }
 
     restore_env("KEPLER_EDIT_DIR", saved_edit);

@@ -20,6 +20,50 @@ char *agent_camera_scrub_markers(const char *text);
 void agent_camera_reset_state(void);
 char *agent_camera_rooms_listing(void);
 
+// Shared device registry (agent_devices.c): cameras, microphones, speakers,
+// sensors, switches. KEPLER_DEVICES is the authoritative registry; without it
+// KEPLER_CAMERAS stays a camera-only alias map and a single default camera is
+// synthesized from KEPLER_VIDEO_SRC. Model-facing names are aliases only:
+// sources/paths/URLs are never returned in listings or errors.
+#define AGENT_DEVICE_MAX        32
+#define AGENT_DEVICE_ALIAS_MAX  64
+#define AGENT_DEVICE_SOURCE_MAX 512
+#define AGENT_DEVICE_ROOM_MAX   64
+#define AGENT_DEVICE_CAPS_MAX   128
+#define AGENT_DEVICE_LABEL_MAX  96
+
+typedef struct {
+    char alias[AGENT_DEVICE_ALIAS_MAX];
+    char kind[16];
+    char source[AGENT_DEVICE_SOURCE_MAX];
+    char room[AGENT_DEVICE_ROOM_MAX];
+    char caps[AGENT_DEVICE_CAPS_MAX];
+    char label[AGENT_DEVICE_LABEL_MAX];
+} AgentDevice;
+
+// Normalize an alias the same way for every device kind (lowercase ASCII and
+// Cyrillic, drop spaces/underscores/dashes).
+void agent_device_norm(const char *in, char *out, size_t cap);
+// Load all configured devices. Returns the count (0 when an explicit registry
+// is invalid or nothing is configured).
+int agent_devices_load(AgentDevice *out, int max);
+// Load only devices of `kind` (e.g. "camera", "mic", "speaker").
+int agent_devices_load_kind(AgentDevice *out, int max, const char *kind);
+// Find a device of `kind` (NULL matches any kind) by alias/room. Empty name
+// picks "default" or the only device of that kind. Returns index or -1.
+int agent_device_find(const AgentDevice *devs, int n, const char *kind,
+                      const char *name);
+// Comma-joined aliases of one kind (source-free, for model-facing text).
+void agent_device_aliases(const AgentDevice *devs, int n, const char *kind,
+                          char *out, size_t cap);
+// Compact source-free registry line for the system prompt ("" when only the
+// implicit single default camera exists).
+char *agent_devices_prompt_listing(void);
+
+int agent_tool_list_devices(const char *args, char **out);
+int agent_tool_listen_mic(const char *args, char **out);
+int agent_tool_speak(const char *args, char **out);
+
 // Full-screen capture primitives also used by the active-window and
 // voice-context paths.
 int agent_capture_desktop(const char *path);

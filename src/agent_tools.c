@@ -188,8 +188,17 @@ static const ChatTool g_agent[] = {
       "View image (PNG/JPEG/BMP/WebP/GIF) with vision.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}" },
     { "view_camera",
-      "Capture fresh camera frame(s) for vision (needs approval; temporary, not saved). Optional room alias from the configured cameras; frames 1-4 for a burst, interval_ms between frames.",
-      "{\"type\":\"object\",\"properties\":{\"room\":{\"type\":\"string\"},\"frames\":{\"type\":\"integer\"},\"interval_ms\":{\"type\":\"integer\"}}}" },
+      "Capture fresh camera frame(s) for vision (needs approval; temporary, not saved). Optional device or room alias from list_devices; frames 1-4 for a burst, interval_ms between frames.",
+      "{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\"},\"room\":{\"type\":\"string\"},\"frames\":{\"type\":\"integer\"},\"interval_ms\":{\"type\":\"integer\"}}}" },
+    { "list_devices",
+      "List configured device aliases by kind and room (cameras, microphones, speakers, sensors, switches); sources, paths and URLs are never exposed.",
+      "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\"},\"room\":{\"type\":\"string\"}}}" },
+    { "listen_mic",
+      "Listen to a microphone alias for 1-15 seconds (default = system microphone), trim silence, run local ASR and return the transcript; raw audio is discarded (needs approval).",
+      "{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\"},\"seconds\":{\"type\":\"integer\"}}}" },
+    { "speak",
+      "Speak text aloud through a speaker alias (default = system output) with local TTS (needs approval).",
+      "{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}" },
     { "find_files",
       "Find paths whose name contains substring (case-insensitive).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}" },
@@ -341,7 +350,8 @@ static const ChatTool g_agent[] = {
 // window).
 static int tool_read_only(const char *name) {
     static const char *const names[] = {
-        "read_file", "list_dir", "view_image", "find_files", "search_text",
+        "read_file", "list_dir", "view_image", "list_devices", "find_files",
+        "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
         "memory_extract", "session_search", "session_read",
         "schedule_list", "queue_list", "check_command", "calculate", "system_info",
@@ -900,6 +910,7 @@ char *agent_tool_summary(const char *name, const char *args) {
     } else if (!strcmp(name, "view_camera")) {
         char *room = agent_arg_dup(args, "room");
         if (!room) room = agent_arg_dup(args, "camera");
+        if (!room) room = agent_arg_dup(args, "device");
         if (room) {
             char *a = room;
             while (*a == ' ' || *a == '\t') a++;
@@ -919,6 +930,76 @@ char *agent_tool_summary(const char *name, const char *args) {
             res = strdup("view_camera()");
         }
         free(room);
+        return res;
+    } else if (!strcmp(name, "list_devices")) {
+        char *kind = tool_arg_trimmed_dup(args, "kind");
+        char *room = tool_arg_trimmed_dup(args, "room");
+        if (!room) room = tool_arg_trimmed_dup(args, "zone");
+        char *res;
+        if (kind && *kind && room && *room)
+            res = kl_asprintf("list_devices(%s, %s)", kind, room);
+        else if (kind && *kind)
+            res = kl_asprintf("list_devices(%s)", kind);
+        else if (room && *room)
+            res = kl_asprintf("list_devices(room=%s)", room);
+        else
+            res = strdup("list_devices()");
+        free(kind);
+        free(room);
+        return res;
+    } else if (!strcmp(name, "listen_mic")) {
+        char *dev = agent_arg_dup(args, "device");
+        if (!dev) dev = agent_arg_dup(args, "mic");
+        if (dev) {
+            char *a = dev;
+            while (*a == ' ' || *a == '\t') a++;
+            char *b = a + strlen(a);
+            while (b > a && (b[-1] == ' ' || b[-1] == '\t')) b--;
+            *b = 0;
+            if (a != dev) memmove(dev, a, (size_t)(b - a) + 1);
+        }
+        int seconds = agent_arg_int(args, "seconds", 5);
+        char *res;
+        if (dev && *dev) {
+            res = seconds != 5 ? kl_asprintf("listen_mic(%s, %d)", dev, seconds)
+                               : kl_asprintf("listen_mic(%s)", dev);
+        } else if (seconds != 5) {
+            res = kl_asprintf("listen_mic(%d)", seconds);
+        } else {
+            res = strdup("listen_mic()");
+        }
+        free(dev);
+        return res;
+    } else if (!strcmp(name, "speak")) {
+        char *dev = agent_arg_dup(args, "device");
+        if (!dev) dev = agent_arg_dup(args, "speaker");
+        if (dev) {
+            char *a = dev;
+            while (*a == ' ' || *a == '\t') a++;
+            char *b = a + strlen(a);
+            while (b > a && (b[-1] == ' ' || b[-1] == '\t')) b--;
+            *b = 0;
+            if (a != dev) memmove(dev, a, (size_t)(b - a) + 1);
+        }
+        char *text = agent_arg_dup(args, "text");
+        if (!text) text = agent_arg_dup(args, "message");
+        for (char *p = text; p && *p; p++)
+            if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+        char shown[100] = "";
+        if (text && *text)
+            snprintf(shown, sizeof shown, "%.80s%s", text,
+                     strlen(text) > 80 ? "..." : "");
+        char *res;
+        if (dev && *dev && shown[0])
+            res = kl_asprintf("speak(%s, \"%s\")", dev, shown);
+        else if (dev && *dev)
+            res = kl_asprintf("speak(%s)", dev);
+        else if (shown[0])
+            res = kl_asprintf("speak(\"%s\")", shown);
+        else
+            res = strdup("speak()");
+        free(dev);
+        free(text);
         return res;
     } else if (!strcmp(name, "calculate")) {
         char *expr = tool_arg_trimmed_dup(args, "expression");
@@ -1105,6 +1186,7 @@ char *agent_tool_resource(const char *name, const char *args) {
     if (!strcmp(name, "view_camera")) {
         char *room = agent_arg_dup(args, "room");
         if (!room) room = agent_arg_dup(args, "camera");
+        if (!room) room = agent_arg_dup(args, "device");
         if (room) {
             char *a = room;
             while (*a == ' ' || *a == '\t') a++;
@@ -1116,6 +1198,53 @@ char *agent_tool_resource(const char *name, const char *args) {
         char *res = room && *room ? kl_asprintf("camera:%s", room)
                                   : strdup("camera");
         free(room);
+        return res;
+    }
+    if (!strcmp(name, "list_devices")) {
+        char *kind = tool_arg_trimmed_dup(args, "kind");
+        char *room = tool_arg_trimmed_dup(args, "room");
+        char *res;
+        if (kind && *kind && room && *room)
+            res = kl_asprintf("devices:%s@%s", kind, room);
+        else if (kind && *kind)
+            res = kl_asprintf("devices:%s", kind);
+        else if (room && *room)
+            res = kl_asprintf("devices:room:%s", room);
+        else
+            res = strdup("devices");
+        free(kind);
+        free(room);
+        return res;
+    }
+    if (!strcmp(name, "listen_mic")) {
+        char *dev = agent_arg_dup(args, "device");
+        if (!dev) dev = agent_arg_dup(args, "mic");
+        if (dev) {
+            char *a = dev;
+            while (*a == ' ' || *a == '\t') a++;
+            char *b = a + strlen(a);
+            while (b > a && (b[-1] == ' ' || b[-1] == '\t')) b--;
+            *b = 0;
+            if (a != dev) memmove(dev, a, (size_t)(b - a) + 1);
+        }
+        char *res = dev && *dev ? kl_asprintf("mic:%s", dev) : strdup("mic");
+        free(dev);
+        return res;
+    }
+    if (!strcmp(name, "speak")) {
+        char *dev = agent_arg_dup(args, "device");
+        if (!dev) dev = agent_arg_dup(args, "speaker");
+        if (dev) {
+            char *a = dev;
+            while (*a == ' ' || *a == '\t') a++;
+            char *b = a + strlen(a);
+            while (b > a && (b[-1] == ' ' || b[-1] == '\t')) b--;
+            *b = 0;
+            if (a != dev) memmove(dev, a, (size_t)(b - a) + 1);
+        }
+        char *res = dev && *dev ? kl_asprintf("speaker:%s", dev)
+                                : strdup("speaker");
+        free(dev);
         return res;
     }
     if (!strcmp(name, "calculate")) {
@@ -3662,6 +3791,9 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "list_dir"))   return tool_list_dir(args, out);
     if (!strcmp(name, "view_image")) return tool_view_image(args, out);
     if (!strcmp(name, "view_camera")) return agent_tool_view_camera(args, out);
+    if (!strcmp(name, "list_devices")) return agent_tool_list_devices(args, out);
+    if (!strcmp(name, "listen_mic")) return agent_tool_listen_mic(args, out);
+    if (!strcmp(name, "speak")) return agent_tool_speak(args, out);
     if (!strcmp(name, "find_files")) return tool_find_files(args, out);
     if (!strcmp(name, "search_text")) return tool_search_text(args, out);
     if (!strcmp(name, "fetch_url")) return tool_fetch_url(args, out);
@@ -3709,7 +3841,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "press_key")) return tool_press_key(args, out);
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
-                       "view_image, view_camera, find_files, search_text, fetch_url, web_search, read_page, "
+                       "view_image, view_camera, list_devices, listen_mic, speak, "
+                       "find_files, search_text, fetch_url, web_search, read_page, "
                        "memory_save, memory_recall, memory_extract, memory_forget, "
                        "enroll_speaker, transfer_owner, "
                        "session_search, session_read, "

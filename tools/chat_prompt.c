@@ -299,22 +299,43 @@ char *mode_rules_alloc(const Chat *c) {
           "unless asked; do not use desktop input tools unless asked. If a "
           "tool is denied, explain instead of retrying.";
     char *rooms = agent_camera_rooms_listing();
+    char *devs = agent_devices_prompt_listing();
     size_t rlen = rooms ? strlen(rooms) : 0;
+    size_t dlen = devs ? strlen(devs) : 0;
     size_t cap = strlen(base) + strlen(extra) + strlen(cwd) + strlen(home) +
-                 strlen(desk) + rlen + 320;
+                 strlen(desk) + rlen + dlen + 1024;
     char *out = malloc(cap);
-    if (!out) { free(rooms); return NULL; }
+    if (!out) { free(rooms); free(devs); return NULL; }
     snprintf(out, cap, "%s", base);
     size_t n = strlen(out);
     int wn = snprintf(out + n, cap - n, extra, cwd, home, desk);
     if (wn > 0) n += (size_t)wn < cap - n ? (size_t)wn : cap - n - 1;
-    if (rooms && *rooms)
-        snprintf(out + n, cap - n,
-                 " Cameras: %s. If asked about another room, call view_camera "
-                 "with room set to one of those aliases (frames 1 to 4 for a "
-                 "burst); never invent a room and never pass a path or URL.",
-                 rooms);
+    if (rooms && *rooms) {
+        wn = snprintf(out + n, cap - n,
+                      " Cameras: %s. If asked about another room, call view_camera "
+                      "with room set to one of those aliases (frames 1 to 4 for a "
+                      "burst); never invent a room and never pass a path or URL.",
+                      rooms);
+        if (wn > 0) n += (size_t)wn < cap - n ? (size_t)wn : cap - n - 1;
+    }
+    if (devs && *devs) {
+        if (c->mode == MODE_PLAN)
+            wn = snprintf(out + n, cap - n,
+                          " Device map: %s. Use list_devices for aliases, kinds, "
+                          "rooms and capabilities; aliases are names only, never "
+                          "pass a path, URL or command.", devs);
+        else
+            wn = snprintf(out + n, cap - n,
+                          " Device map: %s. Use list_devices to inspect; "
+                          "view_camera(device or room), listen_mic(device, seconds) "
+                          "and speak(device, text) accept only aliases from this "
+                          "map or \"default\", never a path, URL or command. If "
+                          "unsure what is happening, look or listen or ask; ask "
+                          "before critical actions.", devs);
+        if (wn > 0) n += (size_t)wn < cap - n ? (size_t)wn : cap - n - 1;
+    }
     free(rooms);
+    free(devs);
     return out;
 }
 

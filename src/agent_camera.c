@@ -81,171 +81,20 @@ static long long camera_env_ll(const char *name, long long def,
     return n;
 }
 
-typedef struct {
-    char alias[64];
-    char source[512];
-} CameraRoom;
-
-static void camera_slice_trim(const char **start, const char **end) {
-    const char *a = *start, *b = *end;
-    while (a < b && (*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n')) a++;
-    while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r' ||
-                     b[-1] == '\n')) b--;
-    *start = a;
-    *end = b;
-}
-
-// Lowercase ASCII and Cyrillic, drop spaces/underscores/dashes: lets the
-// model say "Room 4", "комната 4" or "room4" without retrying.
-static void camera_norm_alias(const char *in, char *out, size_t cap) {
-    size_t n = 0;
-    const unsigned char *p = (const unsigned char *)(in ? in : "");
-    while (*p && n + 2 < cap) {
-        unsigned char c = *p;
-        if (c == ' ' || c == '\t' || c == '_' || c == '-') { p++; continue; }
-        if (c >= 'A' && c <= 'Z') {
-            out[n++] = (char)(c - 'A' + 'a');
-            p++;
-        } else if (c == 0xD0 && p[1] >= 0x90 && p[1] <= 0xAF) {
-            out[n++] = (char)0xD0;
-            out[n++] = (char)(p[1] + 0x20);
-            p += 2;
-        } else if (c == 0xD0 && p[1] == 0x81) {
-            out[n++] = (char)0xD1;
-            out[n++] = (char)0x91;
-            p += 2;
-        } else if (c == 0xD0 && p[1] >= 0xB0 && p[1] <= 0xBF) {
-            out[n++] = (char)0xD0;
-            out[n++] = (char)p[1];
-            p += 2;
-        } else if (c == 0xD1 && p[1] >= 0x80 && p[1] <= 0x8F) {
-            out[n++] = (char)0xD1;
-            out[n++] = (char)p[1];
-            p += 2;
-        } else if (c == 0xD1 && p[1] == 0x91) {
-            out[n++] = (char)0xD1;
-            out[n++] = (char)0x91;
-            p += 2;
-        } else {
-            out[n++] = (char)c;
-            p++;
-        }
-    }
-    out[n] = 0;
-}
-
-static int camera_registry_parse(const char *spec, CameraRoom *rooms, int max) {
-    int n = 0;
-    const char *p = spec ? spec : "";
-    while (*p && n < max) {
-        const char *e = p;
-        while (*e && *e != ',' && *e != ';' && *e != '\n') e++;
-        const char *eq = memchr(p, '=', (size_t)(e - p));
-        if (eq) {
-            const char *a = p, *ae = eq;
-            const char *src = eq + 1, *se = e;
-            camera_slice_trim(&a, &ae);
-            camera_slice_trim(&src, &se);
-            size_t alen = (size_t)(ae - a), slen = (size_t)(se - src);
-            if (alen > 0 && slen > 0 && alen < sizeof rooms[n].alias &&
-                slen < sizeof rooms[n].source) {
-                memcpy(rooms[n].alias, a, alen);
-                rooms[n].alias[alen] = 0;
-                memcpy(rooms[n].source, src, slen);
-                rooms[n].source[slen] = 0;
-                n++;
-            }
-        }
-        p = *e ? e + 1 : e;
-    }
-    return n;
-}
-
-// KEPLER_CAMERAS="room1=v4l2:/dev/video0,room4=synthetic" is the only way
-// to name multiple sources; with it unset the single legacy default remains.
-static int camera_registry_load(CameraRoom *rooms, int max) {
-    const char *spec = getenv("KEPLER_CAMERAS");
-    if (spec && *spec) return camera_registry_parse(spec, rooms, max);
-    if (max <= 0) return 0;
-    snprintf(rooms[0].alias, sizeof rooms[0].alias, "default");
-    const char *src = getenv("KEPLER_VIDEO_SRC");
-    snprintf(rooms[0].source, sizeof rooms[0].source, "%s",
-             src && *src ? src : "synthetic");
-    return 1;
-}
-
-static int camera_room_alias_eq(const char *alias, const char *key) {
-    if (!strcmp(alias, key)) return 1;
-    static const char *const prefixes[] = {
-        "room", "camera", "cam", "комната", "камера"
-    };
-    size_t klen = strlen(key);
-    for (size_t i = 0; i < sizeof prefixes / sizeof prefixes[0]; i++) {
-        size_t pl = strlen(prefixes[i]);
-        if (strncmp(alias, prefixes[i], pl) == 0 && alias[pl] &&
-            strlen(alias + pl) == klen && !strcmp(alias + pl, key))
-            return 1;
-    }
-    size_t alen = strlen(alias);
-    if (alen > klen && !strcmp(alias + alen - klen, key)) {
-        // "4" / "комната 4" can name alias "room4" only when unambiguous.
-        int digit_key = key[0] >= '0' && key[0] <= '9';
-        if (digit_key) return 1;
-    }
-    return 0;
-}
-
-static int camera_room_find(const CameraRoom *rooms, int n, const char *name) {
-    if (!name || !*name) {
-        for (int i = 0; i < n; i++) {
-            char norm[96];
-            camera_norm_alias(rooms[i].alias, norm, sizeof norm);
-            if (!strcmp(norm, "default")) return i;
-        }
-        return n == 1 ? 0 : -1;
-    }
-    char key[96];
-    camera_norm_alias(name, key, sizeof key);
-    // Drop a leading Russian/English word so "комната 4" matches "room4".
-    static const char *const words[] = { "комната", "камера", "room", "camera", "cam" };
-    for (size_t w = 0; w < sizeof words / sizeof words[0]; w++) {
-        size_t wl = strlen(words[w]);
-        if (!strncmp(key, words[w], wl) && key[wl]) {
-            memmove(key, key + wl, strlen(key + wl) + 1);
-            break;
-        }
-    }
-    if (!*key) return -1;
-    int found = -1, matches = 0;
-    for (int i = 0; i < n; i++) {
-        char norm[96];
-        camera_norm_alias(rooms[i].alias, norm, sizeof norm);
-        if (camera_room_alias_eq(norm, key)) {
-            found = i;
-            matches++;
-        }
-    }
-    return matches == 1 ? found : -1;
-}
-
-static void camera_rooms_join(const CameraRoom *rooms, int n, char *out,
+static void camera_rooms_join(const AgentDevice *rooms, int n, char *out,
                               size_t cap) {
-    if (!out || !cap) return;
-    out[0] = 0;
-    size_t used = 0;
-    for (int i = 0; i < n; i++) {
-        int need = snprintf(out + used, cap - used, "%s%s",
-                            used ? ", " : "", rooms[i].alias);
-        if (need < 0 || (size_t)need >= cap - used) break;
-        used += (size_t)need;
-    }
+    agent_device_aliases(rooms, n, NULL, out, cap);
 }
 
 char *agent_camera_rooms_listing(void) {
-    CameraRoom rooms[CAMERA_MAX_ROOMS];
-    int n = camera_registry_load(rooms, CAMERA_MAX_ROOMS);
-    if (n == 1 && !strcmp(rooms[0].alias, "default")) return strdup("");
-    char buf[CAMERA_MAX_ROOMS * 70];
+    AgentDevice rooms[AGENT_DEVICE_MAX];
+    int n = agent_devices_load_kind(rooms, AGENT_DEVICE_MAX, "camera");
+    if (n == 1) {
+        char norm[96];
+        agent_device_norm(rooms[0].alias, norm, sizeof norm);
+        if (!strcmp(norm, "default")) return strdup("");
+    }
+    char buf[AGENT_DEVICE_MAX * (AGENT_DEVICE_ALIAS_MAX + 2)];
     camera_rooms_join(rooms, n, buf, sizeof buf);
     return strdup(buf);
 }
@@ -540,19 +389,64 @@ static int camera_write_bmp(const unsigned char *rgb, int w, int h,
     return 0;
 }
 
+// Never echo a configured source/path/URL back to the model: replace the
+// full source and its post-scheme part in a backend error message.
+static char *camera_redact_source(const char *msg, const char *source) {
+    if (!msg) return strdup("");
+    if (!source || strlen(source) < 3) return strdup(msg);
+    const char *parts[2] = { source, NULL };
+    const char *colon = strchr(source, ':');
+    if (colon && strlen(colon + 1) >= 3) parts[1] = colon + 1;
+    char *cur = strdup(msg);
+    if (!cur) return NULL;
+    for (int pi = 0; pi < 2; pi++) {
+        const char *needle = parts[pi];
+        if (!needle || !*needle) continue;
+        size_t nl = strlen(needle);
+        KlBuf b = {0};
+        const char *p = cur;
+        int hit = 0;
+        while (*p) {
+            const char *m = strstr(p, needle);
+            if (!m) {
+                if (kl_buf_s(&b, p) != 0) { kl_buf_free(&b); free(cur); return NULL; }
+                break;
+            }
+            hit = 1;
+            if (kl_buf_add(&b, p, (size_t)(m - p)) != 0 ||
+                kl_buf_s(&b, "<configured source>") != 0) {
+                kl_buf_free(&b);
+                free(cur);
+                return NULL;
+            }
+            p = m + nl;
+        }
+        if (hit) {
+            if (!b.p && kl_buf_s(&b, "") != 0) { kl_buf_free(&b); free(cur); return NULL; }
+            free(cur);
+            cur = b.p;
+        } else {
+            kl_buf_free(&b);
+        }
+    }
+    return cur;
+}
+
 int agent_tool_view_camera(const char *args, char **out) {
     if (out) *out = NULL;
     if (!out) return -1;
 
-    CameraRoom rooms[CAMERA_MAX_ROOMS];
-    int nr = camera_registry_load(rooms, CAMERA_MAX_ROOMS);
+    AgentDevice rooms[AGENT_DEVICE_MAX];
+    int nr = agent_devices_load_kind(rooms, AGENT_DEVICE_MAX, "camera");
     if (nr <= 0) {
-        *out = strdup("ERROR: no cameras configured; set KEPLER_CAMERAS "
-                      "as alias=source entries.");
+        *out = strdup("ERROR: no cameras configured; set KEPLER_DEVICES "
+                      "(alias=camera:source) or KEPLER_CAMERAS "
+                      "(alias=source) entries.");
         return -1;
     }
     char *room_arg = agent_arg_dup(args, "room");
     if (!room_arg) room_arg = agent_arg_dup(args, "camera");
+    if (!room_arg) room_arg = agent_arg_dup(args, "device");
     if (room_arg) {
         char *a = room_arg;
         while (*a == ' ' || *a == '\t') a++;
@@ -563,9 +457,10 @@ int agent_tool_view_camera(const char *args, char **out) {
         if (a != room_arg) memmove(room_arg, a, (size_t)(b - a) + 1);
     }
     int explicit_room = room_arg && *room_arg;
-    int ri = camera_room_find(rooms, nr, explicit_room ? room_arg : NULL);
+    int ri = agent_device_find(rooms, nr, "camera",
+                               explicit_room ? room_arg : NULL);
     if (ri < 0) {
-        char avail[CAMERA_MAX_ROOMS * 70];
+        char avail[AGENT_DEVICE_MAX * (AGENT_DEVICE_ALIAS_MAX + 2)];
         camera_rooms_join(rooms, nr, avail, sizeof avail);
         if (explicit_room)
             *out = kl_asprintf("ERROR: unknown camera \"%s\". Available: %s. "
@@ -613,7 +508,10 @@ int agent_tool_view_camera(const char *args, char **out) {
                                            rooms[ri].source : NULL,
                                            w, h, CAMERA_FPS);
     if (!cap) {
-        *out = kl_asprintf("ERROR: camera capture failed: %s", video_error());
+        char *safe = camera_redact_source(video_error(), rooms[ri].source);
+        *out = kl_asprintf("ERROR: camera capture failed: %s",
+                           safe ? safe : "capture error");
+        free(safe);
         free(rgb);
         camera_abort();
         return -1;
@@ -643,9 +541,13 @@ int agent_tool_view_camera(const char *args, char **out) {
                 *out = kl_asprintf("ERROR: camera capture timed out after %d ms%s.",
                                    timeout,
                                    frames > 1 ? " (burst frame)" : "");
-            else
+            else {
+                char *safe = camera_redact_source(video_error(),
+                                                  rooms[ri].source);
                 *out = kl_asprintf("ERROR: camera capture failed: %s",
-                                   video_error());
+                                   safe ? safe : "capture error");
+                free(safe);
+            }
             fail = 1;
             break;
         }
