@@ -1225,7 +1225,8 @@ static char *q_tail_text(const char *s, size_t n, int truncated) {
 // *output/*error allocated, or -1 with *error set for an internal setup
 // failure.
 static int q_exec_impl(char *const *argv, long long timeout_s, int split,
-                       long long out_cap, long long err_cap, int *exit_code,
+                       long long out_cap, long long err_cap,
+                       const char *const *env_set, int *exit_code,
                        char **output, char **stderr_out, char **error,
                        int *interrupted) {
     *output = NULL;
@@ -1237,6 +1238,7 @@ static int q_exec_impl(char *const *argv, long long timeout_s, int split,
     size_t ec = err_cap > 0 ? (size_t)err_cap : oc;
     KlProcessSpec spec = { 0 };
     spec.argv = (const char *const *)argv;
+    spec.env_set = env_set;
     if (timeout_s > 0)
         spec.timeout_ms = timeout_s > INT_MAX / 1000
             ? INT_MAX : (int)(timeout_s * 1000);
@@ -1311,8 +1313,8 @@ static int q_exec_impl(char *const *argv, long long timeout_s, int split,
 
 static int q_exec(char *const *argv, long long timeout_s, int *exit_code,
                   char **output, char **error, int *interrupted) {
-    return q_exec_impl(argv, timeout_s, 0, Q_TAIL_CAP, 0, exit_code, output,
-                       NULL, error, interrupted);
+    return q_exec_impl(argv, timeout_s, 0, Q_TAIL_CAP, 0, NULL, exit_code,
+                       output, NULL, error, interrupted);
 }
 
 static char *sanitize_error_text(const char *s) {
@@ -1529,9 +1531,20 @@ static int q_exec_agent(char *const *argv, long long timeout_s,
     if (result) memset(result, 0, sizeof *result);
     int child_exit = 127;
     char *child_err = NULL, *stdout_tail = NULL, *stderr_tail = NULL;
+    // A child agent runs one level deeper than its caller; run_subagent uses
+    // this to refuse nested spawning even if a caller overrides the policy.
+    int depth = 0;
+    const char *de = getenv("KEPLER_SUBAGENT_DEPTH");
+    if (de && *de) {
+        depth = atoi(de);
+        if (depth < 0) depth = 0;
+    }
+    char env_depth[64];
+    snprintf(env_depth, sizeof env_depth, "KEPLER_SUBAGENT_DEPTH=%d", depth + 1);
+    const char *env_set[] = { env_depth, "KEPLER_SUBAGENT=1", NULL };
     int rc = q_exec_impl(argv, timeout_s, 1, Q_AGENT_CAPTURE, Q_MAX_OUTPUT,
-                         &child_exit, &stdout_tail, &stderr_tail, &child_err,
-                         interrupted);
+                         env_set, &child_exit, &stdout_tail, &stderr_tail,
+                         &child_err, interrupted);
     if (rc != 0) {
         *error = child_err ? child_err : strdup("ERROR: out of memory.");
         child_err = NULL;
@@ -1714,10 +1727,11 @@ fail:
 
 // Insert a prepared task (argv or agent fields populated) into the store.
 // Takes ownership of *t and frees it on failure.
-static int queue_insert_task(QueueTask *t, long long due, int max_attempts,
-                             long long timeout, long long now,
-                             long long *id_out, int json, char **out,
-                             char **err) {
+static int queue_insert_task_ex(QueueTask *t, long long due,
+                                int max_attempts, long long timeout,
+                                long long now, int start_now,
+                                long long *id_out, int json, char **out,
+                                char **err) {
     if (id_out) *id_out = 0;
     if (out) *out = NULL;
     if (err) *err = NULL;
@@ -1791,16 +1805,18 @@ static int queue_insert_task(QueueTask *t, long long due, int max_attempts,
         t->journal = make_child_journal(t->id, now);
     }
     t->due = due;
-    t->attempts = 0;
+    t->attempts = start_now ? 1 : 0;
     t->max_attempts = max_attempts;
     t->timeout = timeout;
-    t->status = strdup("pending");
+    t->status = strdup(start_now ? "running" : "pending");
     t->exit_code = 0;
     t->output = strdup("");
     t->error = strdup("");
     t->created = now;
     t->updated = now;
-    t->last_run = 0;
+    t->last_run = start_now ? now : 0;
+    t->started = start_now ? now : 0;
+    t->finished = 0;
     if (!t->status || !t->output || !t->error) {
         q_err(err, "ERROR: out of memory.");
         goto done_not_pushed;
@@ -1859,6 +1875,14 @@ done:
     return rc;
 }
 
+static int queue_insert_task(QueueTask *t, long long due, int max_attempts,
+                             long long timeout, long long now,
+                             long long *id_out, int json, char **out,
+                             char **err) {
+    return queue_insert_task_ex(t, due, max_attempts, timeout, now, 0,
+                                id_out, json, out, err);
+}
+
 int agent_queue_add(char *const *argv, int argc, long long due,
                     int max_attempts, long long timeout, long long now,
                     long long *id_out, int json, char **out, char **err) {
@@ -1884,14 +1908,12 @@ int agent_queue_add(char *const *argv, int argc, long long due,
                              json, out, err);
 }
 
-int agent_queue_add_agent(const AgentQueueAgentSpec *spec, long long due,
-                          int max_attempts, long long timeout, long long now,
-                          long long *id_out, int json, char **out, char **err) {
-    if (id_out) *id_out = 0;
-    if (out) *out = NULL;
-    if (err) *err = NULL;
-    if (now <= 0)
-        return q_err(err, "ERROR: invalid current time.");
+// Validate an agent specification and fill an owned QueueTask (without an id,
+// due time or journal yet; queue_insert_task_ex assigns those). Shared by
+// agent_queue_add_agent (background queue) and agent_queue_run_subagent.
+static int agent_task_from_spec(const AgentQueueAgentSpec *spec, QueueTask *t,
+                                char **err) {
+    memset(t, 0, sizeof *t);
     if (!spec)
         return q_err(err, "ERROR: agent task specification is missing.");
     if (!valid_prompt(spec->prompt))
@@ -1938,40 +1960,51 @@ int agent_queue_add_agent(const AgentQueueAgentSpec *spec, long long due,
         return q_err(err, "ERROR: agent parent session must be between 1 "
                           "and %d bytes without control characters.",
                      Q_MAX_PARENT);
-    QueueTask t;
-    memset(&t, 0, sizeof t);
-    t.agent = 1;
-    t.prompt = strdup(spec->prompt);
-    t.mode = strdup(mode);
-    if (task_id) t.task_id = strdup(task_id);
-    if (parent) t.parent_session = strdup(parent);
-    t.max_steps = steps;
-    t.allow_tools = spec->allow_tools ? 1 : 0;
-    t.auto_approve = spec->auto_approve ? 1 : 0;
-    t.ctx = spec->ctx;
-    t.npred = spec->npred;
-    if (model) t.model = strdup(model);
+    t->agent = 1;
+    t->prompt = strdup(spec->prompt);
+    t->mode = strdup(mode);
+    if (task_id) t->task_id = strdup(task_id);
+    if (parent) t->parent_session = strdup(parent);
+    t->max_steps = steps;
+    t->allow_tools = spec->allow_tools ? 1 : 0;
+    t->auto_approve = spec->auto_approve ? 1 : 0;
+    t->ctx = spec->ctx;
+    t->npred = spec->npred;
+    if (model) t->model = strdup(model);
     if (spec->npolicy > 0) {
-        t.policy = calloc((size_t)spec->npolicy + 1, sizeof *t.policy);
-        t.npolicy = spec->npolicy;
-        if (t.policy) {
+        t->policy = calloc((size_t)spec->npolicy + 1, sizeof *t->policy);
+        t->npolicy = spec->npolicy;
+        if (t->policy) {
             for (int i = 0; i < spec->npolicy; i++) {
-                t.policy[i] = strdup(spec->policy[i]);
-                if (!t.policy[i]) break;
+                t->policy[i] = strdup(spec->policy[i]);
+                if (!t->policy[i]) break;
             }
         }
     }
-    int ok = t.prompt && t.mode && (!model || t.model) &&
-             (!task_id || t.task_id) && (!parent || t.parent_session);
-    for (int i = 0; ok && i < t.npolicy; i++)
-        if (!t.policy || !t.policy[i]) ok = 0;
+    int ok = t->prompt && t->mode && (!model || t->model) &&
+             (!task_id || t->task_id) && (!parent || t->parent_session);
+    for (int i = 0; ok && i < t->npolicy; i++)
+        if (!t->policy || !t->policy[i]) ok = 0;
     if (!ok) {
-        task_free(&t);
+        task_free(t);
         q_err(err, "ERROR: out of memory.");
         return -1;
     }
-    return queue_insert_task(&t, due, max_attempts, timeout, now, id_out,
-                             json, out, err);
+    return 0;
+}
+
+int agent_queue_add_agent(const AgentQueueAgentSpec *spec, long long due,
+                          int max_attempts, long long timeout, long long now,
+                          long long *id_out, int json, char **out, char **err) {
+    if (id_out) *id_out = 0;
+    if (out) *out = NULL;
+    if (err) *err = NULL;
+    if (now <= 0)
+        return q_err(err, "ERROR: invalid current time.");
+    QueueTask t;
+    if (agent_task_from_spec(spec, &t, err) != 0) return -1;
+    return queue_insert_task_ex(&t, due, max_attempts, timeout, now, 0,
+                                id_out, json, out, err);
 }
 
 typedef struct {
@@ -2496,7 +2529,8 @@ static int scan_next_due(const char *dir, long long *next_out, char **err) {
 }
 
 static int queue_run_impl(long long now, int max_tasks, int json,
-                          int held_lock, AgentQueueRunStats *stats,
+                          int held_lock, long long only_id,
+                          AgentQueueRunStats *stats,
                           char **out, char **err) {
     if (stats) memset(stats, 0, sizeof *stats);
     if (out) *out = NULL;
@@ -2504,12 +2538,16 @@ static int queue_run_impl(long long now, int max_tasks, int json,
     if (now <= 0)
         return q_err(err, "ERROR: invalid current time.");
     if (max_tasks <= 0) max_tasks = Q_MAX_TASKS;
+    if (only_id > 0) max_tasks = 1;
     char *dir = queue_dir();
     if (!dir)
         return q_err(err, "ERROR: cannot locate queue directory "
                           "(set HOME, XDG_DATA_HOME or KEPLER_QUEUE_DIR).");
     void *wlock = NULL;
-    if (!held_lock) {
+    // A synchronous subagent run (only_id > 0) does not own the worker loop:
+    // it runs one task already marked running and keeps worker.lock free for
+    // a background worker that may be serving other tasks.
+    if (!held_lock && only_id <= 0) {
         wlock = q_open_lock(dir, "worker.lock", 1,
                             "another kepler queue worker is already running.",
                             err);
@@ -2524,8 +2562,9 @@ static int queue_run_impl(long long now, int max_tasks, int json,
     int rc = -1;
 
     // Recover tasks left "running" by a crashed worker. Holding worker.lock
-    // proves no live worker owns them.
-    {
+    // proves no live worker owns them. A synchronous run must not touch other
+    // tasks, so recovery is skipped there.
+    if (only_id <= 0) {
         void *lock = q_lock_store(dir, err);
         if (!lock) goto done;
         TaskList list;
@@ -2591,6 +2630,11 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         QueueTask *pick = NULL;
         for (int i = 0; i < list.n; i++) {
             QueueTask *t = &list.v[i];
+            if (only_id > 0) {
+                if (t->id == only_id && status_is(t->status, "running"))
+                    pick = t;
+                continue;
+            }
             if (!status_is(t->status, "pending") || t->due > now) continue;
             if (!pick || t->due < pick->due ||
                 (t->due == pick->due && t->id < pick->id))
@@ -2610,7 +2654,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         }
         long long id = pick->id;
         long long timeout = pick->timeout;
-        pick->attempts++;
+        if (only_id <= 0) pick->attempts++;
         set_str(&pick->status, strdup("running"));
         if (!pick->status) {
             free(cmd);
@@ -2840,9 +2884,14 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         }
         if (terminal) {
             cur->finished = now;
-            parent_rec = task_result_json(cur);
-            if (parent_rec && cur->parent_session && *cur->parent_session)
-                parent_path = resolve_parent_journal(cur->parent_session);
+            // Background tasks notify the parent journal; a synchronous
+            // subagent already returns this envelope as its tool result, so
+            // the parent journal gets no duplicate record.
+            if (only_id <= 0) {
+                parent_rec = task_result_json(cur);
+                if (parent_rec && cur->parent_session && *cur->parent_session)
+                    parent_path = resolve_parent_journal(cur->parent_session);
+            }
         }
         cur->updated = now;
         if (write_tasks(&list, dir, err) != 0) {
@@ -2911,10 +2960,59 @@ done:
 
 int agent_queue_run(long long now, int max_tasks, int json,
                     AgentQueueRunStats *stats, char **out, char **err) {
-    return queue_run_impl(now, max_tasks, json, 0, stats, out, err);
+    return queue_run_impl(now, max_tasks, json, 0, 0, stats, out, err);
 }
 
 int agent_queue_run_locked(long long now, int max_tasks, int json,
                            AgentQueueRunStats *stats, char **out, char **err) {
-    return queue_run_impl(now, max_tasks, json, 1, stats, out, err);
+    return queue_run_impl(now, max_tasks, json, 1, 0, stats, out, err);
+}
+
+int agent_queue_run_subagent(const AgentQueueAgentSpec *spec,
+                             long long timeout, long long now,
+                             long long *id_out, char **result_json,
+                             char **err) {
+    if (id_out) *id_out = 0;
+    if (result_json) *result_json = NULL;
+    if (err) *err = NULL;
+    if (now <= 0)
+        return q_err(err, "ERROR: invalid current time.");
+    QueueTask t;
+    if (agent_task_from_spec(spec, &t, err) != 0) return -1;
+    // One attempt only: a synchronous subagent reports its failure to the
+    // caller instead of silently retrying in the background.
+    long long id = 0;
+    if (queue_insert_task_ex(&t, now, 1, timeout, now, 1, &id, 0, NULL,
+                             err) != 0)
+        return -1;
+    AgentQueueRunStats st;
+    memset(&st, 0, sizeof st);
+    if (queue_run_impl(now, 1, 0, 0, id, &st, NULL, err) != 0) return -1;
+    char *dir = queue_dir();
+    if (!dir)
+        return q_err(err, "ERROR: cannot locate queue directory "
+                          "(set HOME, XDG_DATA_HOME or KEPLER_QUEUE_DIR).");
+    char *json = NULL;
+    void *lock = q_lock_store(dir, err);
+    if (!lock) {
+        free(dir);
+        return -1;
+    }
+    TaskList list;
+    if (load_tasks(dir, &list, err) != 0) {
+        kl_file_unlock(lock);
+        free(dir);
+        return -1;
+    }
+    QueueTask *cur = find_task(&list, id);
+    if (cur) json = task_result_json(cur);
+    tasks_free(&list);
+    kl_file_unlock(lock);
+    free(dir);
+    if (!json)
+        return q_err(err, "ERROR: subagent result is unavailable.");
+    if (id_out) *id_out = id;
+    if (result_json) *result_json = json;
+    else free(json);
+    return 0;
 }

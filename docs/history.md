@@ -1523,6 +1523,33 @@
   внешняя допись), `tests/test_chat_compact.py` (маркеры/сайдкар/резюме),
   `make test-fast` 96/96, строгий `-Werror -fsyntax-only`, `git diff --check`.
 
+## 2026-12-29 — субагенты: синхронный `run_subagent` и роли-шаблоны
+
+- Инструмент `run_subagent` (54-й агентный, только в `agent`, требует
+  подтверждения, ресурс политики — роль) запускает дочернюю headless-сессию
+  синхронно поверх `agent_queue_run_subagent`: задача сразу вставляется
+  `running`, выполняется на месте одной попыткой без `worker.lock` и без
+  записи `task_result` в журнал родителя; результат — компактный конверт
+  `task_result` (`status`, `child_session`, `journal`, `summary`,
+  `findings`, `sources`, `artifacts`, `open_questions`, `actions`, `error`).
+  Неудача ребёнка — `status:"failed"` в конверте, а не ошибка вызова.
+- Роли-шаблоны: `research` (по умолчанию, `plan`, read-only файлы/веб/память/
+  журналы/`list_devices`), `files` (`agent`, правка файлов/доков,
+  `run_command * ask` с `allow_tools`), `camera`, `devices`, `general`
+  (набор `agent`). У ролей с allowlist политика начинается с `* * deny`;
+  всем запрещены `run_subagent`, `queue_add`, `queue_cancel`. Дочернему
+  процессу выставляется `KEPLER_SUBAGENT_DEPTH=<глубина+1>`, вложенный
+  спавн отклоняется при `KEPLER_SUBAGENT_DEPTH >= KEPLER_SUBAGENT_MAX_DEPTH`
+  (по умолчанию 1).
+- Промпт агентного режима подсказывает звать `run_subagent` для объёмных
+  подзадач и брать полный транскрипт из журнала ребёнка через
+  `session_search`/`session_read`; документация и `PLAN-DRAFT.md` §14.9
+  обновлены.
+- Проверки: `tests/test_agent_tools` (валидация, роли, argv/политика, глубина,
+  конверт, изоляция журнала родителя), `tests/test_chatd` (56 функций
+  шлюза), `make test-fast`, строгий `-Werror -fsyntax-only`,
+  `git diff --check`.
+
 ## Как ведётся журнал
 
 - Каждое логическое изменение — один коммит с префиксом

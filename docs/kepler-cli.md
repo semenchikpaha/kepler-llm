@@ -549,14 +549,14 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `view_camera`, `list_devices`, `listen_mic`, `speak`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `view_camera`, `list_devices`, `listen_mic`, `speak`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `run_subagent`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
 | `plan` | `read_file`, `list_dir`, `view_image`, `list_devices`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `change_log`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Промпт режимов `agent`/`plan` короткий и на английском: инструменты
   перечисляются компактными строками `name(param,opt?:type): описание`
   вместо повторения JSON-схем в каждом запросе (полные схемы остаются в
   `ChatTool` для Gemma и OpenAI-совместимого API/облачного шлюза); блок
-  всех 53 инструментов агента занимает ~1.3k токенов и помещается в ctx
+  всех 54 инструментов агента занимает ~1.3k токенов и помещается в ctx
   4k вместе с историей и ответом. В начало каждого не-raw пользовательского
   хода подставляется `[Local time: HH:MM, Weekday, YYYY-MM-DD. ...]`, чтобы
   модель отвечала на вопросы о времени/дате без вызова инструментов.
@@ -656,7 +656,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 - `write_file`/`write_doc`/`write_report`/`edit_file`/`undo_edit`/`run_command`/MCP и инструменты ввода/буфера обмена/запуска,
   а также `read_page`, `browser_action`, `memory_save`/`memory_forget`,
   `enroll_speaker`/`transfer_owner`,
-  `schedule_add`/`schedule_cancel`, `queue_add`/`queue_cancel` (`open`,
+  `schedule_add`/`schedule_cancel`, `queue_add`/`queue_cancel`,
+  `run_subagent` (`open`,
   `volume`, `player`, `brightness`, `notify`, `kill_process`, `window`,
   `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
   спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
@@ -682,7 +683,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `transfer_owner` — `voice:owner`; для `schedule_add` — заголовок напоминания
   (по умолчанию `Reminder`), для `schedule_list` — `schedule`, для
   `schedule_cancel` — `id:<N>`, для `queue_list`/`queue_add` — `queue`,
-  для `queue_cancel` — `id:<N>`, для `check_command` — командная строка,
+  для `queue_cancel` — `id:<N>`, для `run_subagent` — роль (`research` по
+  умолчанию), для `check_command` — командная строка,
   для `calculate` — выражение.
 - `find_files` (без подтверждения) рекурсивно ищет под `path` (по умолчанию
   текущий каталог) файлы и каталоги, у которых относительный путь содержит
@@ -1636,6 +1638,31 @@ web-напоминания — `"web":"URL"` и `"web_sig":"<16 hex>"` (`due` и
 создаёт фоновую headless-задачу, которую позже выполняет `kepler queue
 run` или `kepler daemon`. `plan` содержит `queue_list`, но не добавление
 и отмену задач.
+
+Субагент запускается синхронно инструментом `run_subagent` (в `agent`,
+требует подтверждения; ресурс политики — имя роли): `prompt` обязателен,
+`role` — один из шаблонов, `max_steps` 1..100 (по умолчанию 20), `timeout`
+1..86400 с (180), `allow_tools`, `model`, `ctx`, `npred`. Роли:
+`research` (по умолчанию, `--mode plan`: только чтение файлов/веба/памяти/
+журналов и `list_devices`), `files` (`--mode agent`; правка файлов/доков и
+отчётов, `run_command` только с `allow_tools`), `camera`
+(`view_camera`/`view_image`), `devices` (`list_devices`, `listen_mic`,
+`speak`, `view_camera`), `general` (набор `agent`, изменения — через
+`allow_tools`). У ролей с allowlist политика начинается с `* * deny`, затем
+разрешённые инструменты; всем ролям запрещены `run_subagent`, `queue_add`
+и `queue_cancel`, а дочернему процессу выставляется
+`KEPLER_SUBAGENT_DEPTH=<глубина+1>` (при `KEPLER_SUBAGENT_DEPTH >=
+KEPLER_SUBAGENT_MAX_DEPTH` (по умолчанию 1) вложенный спавн отклоняется).
+Запуск идёт через тот же механизм, что и агентная очередь: дочерняя
+headless-сессия с отдельным журналом `task-<id>.jsonl`, но задача сразу
+помечается `running` и выполняется на месте без `worker.lock`, одной
+попыткой и без записи `task_result` в журнал родителя. Инструмент
+возвращает компактный JSON-конверт `task_result` (`status`, `child_session`,
+`journal`, `summary`, `spoken_answer`, `findings`, `sources`, `artifacts`,
+`open_questions`, `actions`, `error`, ...); при неудаче ребёнка это
+`status:"failed"` с `error`, а не отдельная ошибка вызова. Сводка —
+`run_subagent(role, "prompt-oneline")` (до 60 символов + `...`). Полный
+дочерний транскрипт доступен через `session_search`/`session_read`.
 
 ### Очередь задач
 

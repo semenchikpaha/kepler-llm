@@ -287,7 +287,13 @@ char *mode_rules_alloc(const Chat *c) {
                "first; call view_image for an image file path. Never claim you "
                "are a text-only model or cannot see images without trying the "
                "tool; if a vision or camera tool returns an error, explain it "
-               "briefly. Describe only what the returned image shows.";
+               "briefly. Describe only what the returned image shows. "
+               "For a focused research, file or device subtask whose details "
+               "would flood this chat, call run_subagent (role: research, "
+               "files, camera, devices or general): it runs one sequential "
+               "child session and returns only a compact report; use "
+               "session_search/session_read on child_session if you need the "
+               "full transcript.";
     if (!base) return NULL;
     char cwd[PATH_MAX] = ".", home[PATH_MAX] = "", desk[PATH_MAX] = "";
     if (kl_platform_cwd(cwd, sizeof cwd) != 0) snprintf(cwd, sizeof cwd, ".");

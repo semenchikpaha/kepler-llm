@@ -983,7 +983,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 53 && plan.n == 23, "tools: agent has 53, plan has 23");
+    check(all.n == 54 && plan.n == 23, "tools: agent has 54, plan has 23");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "list_devices", "find_files",
         "search_text",
@@ -1017,7 +1017,8 @@ int main(void) {
                           "window", "clipboard_write", "type_text", "press_key",
                           "mouse", "memory_save", "memory_forget",
                           "schedule_add", "schedule_cancel",
-                          "queue_add", "queue_cancel", "browser_action",
+                          "queue_add", "queue_cancel", "run_subagent",
+                          "browser_action",
                           "enroll_speaker", "transfer_owner" };
     int mut_ok = 1;
     for (size_t i = 0; i < sizeof mut / sizeof mut[0]; i++)
@@ -1056,6 +1057,7 @@ int main(void) {
           agent_tool_needs_approval("schedule_cancel") &&
           agent_tool_needs_approval("queue_add") &&
           agent_tool_needs_approval("queue_cancel") &&
+          agent_tool_needs_approval("run_subagent") &&
           !agent_tool_needs_approval("queue_list") &&
           !agent_tool_needs_approval("change_log") &&
           !agent_tool_needs_approval("memory_recall") &&
@@ -5739,6 +5741,206 @@ int main(void) {
         else kl_env_set("KEPLER_QUEUE_DIR", NULL);
         free(saved_q);
         remove_tree(qdir);
+    }
+
+    {   // run_subagent: role templates, policy, envelope, journal isolation
+        char sroot[PATH_MAX], sq[PATH_MAX], slogdir[PATH_MAX], sbin[PATH_MAX];
+        char sarg[PATH_MAX], spj[PATH_MAX];
+        snprintf(sroot, sizeof sroot, "%s/subagent", dir);
+        snprintf(sq, sizeof sq, "%s/subagent/queue", dir);
+        snprintf(slogdir, sizeof slogdir, "%s/subagent/sessions", dir);
+        snprintf(sbin, sizeof sbin, "%s/subagent/fake-chat.sh", dir);
+        snprintf(sarg, sizeof sarg, "%s/subagent/args.txt", dir);
+        snprintf(spj, sizeof spj, "%s/subagent/parent.jsonl", dir);
+        mkdir(sroot, 0700);
+
+        char *saved_q = getenv("KEPLER_QUEUE_DIR");
+        saved_q = saved_q ? strdup(saved_q) : NULL;
+        char *saved_cb = getenv("KEPLER_CHAT_BIN");
+        saved_cb = saved_cb ? strdup(saved_cb) : NULL;
+        char *saved_log = getenv("KLLM_CHAT_LOG_DIR");
+        saved_log = saved_log ? strdup(saved_log) : NULL;
+        char *saved_dp = getenv("KEPLER_SUBAGENT_DEPTH");
+        saved_dp = saved_dp ? strdup(saved_dp) : NULL;
+        kl_env_set("KEPLER_QUEUE_DIR", sq);
+        kl_env_set("KLLM_CHAT_LOG_DIR", slogdir);
+        kl_env_set("KEPLER_SUBAGENT_DEPTH", NULL);
+
+        char script[2048];
+        snprintf(script, sizeof script,
+                 "#!/bin/sh\n"
+                 "for a in \"$@\"; do printf 'ARG:%%s\\n' \"$a\"; done > '%s'\n"
+                 "printf 'DEPTH:%%s\\n' \"$KEPLER_SUBAGENT_DEPTH\" >> '%s'\n"
+                 "printf 'SUB:%%s\\n' \"$KEPLER_SUBAGENT\" >> '%s'\n"
+                 "printf '%%s\\n' '{\"type\":\"response\",\"answer\":\"Found facts\","
+                 "\"ptok\":1,\"gtok\":1,\"error\":null,\"exit_code\":0}'\n",
+                 sarg, sarg, sarg);
+        FILE *sf = fopen(sbin, "w");
+        int sf_ok = sf && fputs(script, sf) != EOF;
+        if (sf) fclose(sf);
+        chmod(sbin, 0755);
+        check(sf_ok && chmod(sbin, 0755) == 0, "subagent: create fake chat");
+        kl_env_set("KEPLER_CHAT_BIN", sbin);
+
+        char *sres = NULL;
+        check(agent_tool_run("run_subagent", "{}", &sres) == -1 && sres &&
+              has(sres, "needs a non-empty \"prompt\""),
+              "subagent: requires a prompt");
+        free(sres); sres = NULL;
+        check(agent_tool_run("run_subagent",
+              "{\"prompt\":\"x\",\"role\":\"wizard\"}", &sres) == -1 && sres &&
+              has(sres, "unknown role \"wizard\""),
+              "subagent: rejects unknown role");
+        free(sres); sres = NULL;
+        check(agent_tool_run("run_subagent",
+              "{\"prompt\":\"x\",\"max_steps\":0}", &sres) == -1 && sres &&
+              has(sres, "\"max_steps\" must be between 1 and 100"),
+              "subagent: rejects out-of-range max_steps");
+        free(sres); sres = NULL;
+        check(agent_tool_run("run_subagent",
+              "{\"prompt\":\"x\",\"timeout\":0}", &sres) == -1 && sres &&
+              has(sres, "\"timeout\" must be between 1 and 86400"),
+              "subagent: rejects out-of-range timeout");
+        free(sres); sres = NULL;
+        check(agent_tool_run("run_subagent",
+              "{\"prompt\":\"x\",\"ctx\":-1}", &sres) == -1 && sres &&
+              has(sres, "\"ctx\" must be between 0 and"),
+              "subagent: rejects negative ctx");
+        free(sres); sres = NULL;
+        check(agent_tool_run("run_subagent",
+              "{\"prompt\":\"x\",\"npred\":-1}", &sres) == -1 && sres &&
+              has(sres, "\"npred\" must be between 0 and"),
+              "subagent: rejects negative npred");
+        free(sres); sres = NULL;
+        kl_env_set("KEPLER_SUBAGENT_DEPTH", "1");
+        check(agent_tool_run("run_subagent", "{\"prompt\":\"x\"}", &sres) == -1 &&
+              sres && has(sres, "nested subagents are disabled"),
+              "subagent: depth guard refuses nested spawning");
+        free(sres); sres = NULL;
+        kl_env_set("KEPLER_SUBAGENT_DEPTH", NULL);
+
+        char *ssum = agent_tool_summary("run_subagent",
+                                        "{\"prompt\":\"Find\\nfiles\"}");
+        check(ssum && !strcmp(ssum, "run_subagent(research, \"Find files\")"),
+              "subagent: summary defaults role and flattens prompt");
+        free(ssum);
+        ssum = agent_tool_summary("run_subagent",
+                                  "{\"role\":\"files\",\"prompt\":\"Fix it\"}");
+        check(ssum && !strcmp(ssum, "run_subagent(files, \"Fix it\")"),
+              "subagent: summary names explicit role");
+        free(ssum);
+        char *sr = agent_tool_resource("run_subagent", "{\"prompt\":\"x\"}");
+        check(sr && !strcmp(sr, "research"),
+              "subagent: policy resource defaults to research role");
+        free(sr);
+        sr = agent_tool_resource("run_subagent",
+                                 "{\"role\":\"camera\",\"prompt\":\"x\"}");
+        check(sr && !strcmp(sr, "camera"),
+              "subagent: policy resource is the role name");
+        free(sr);
+
+        unlink(sarg);
+        unlink(spj);
+        agent_tools_set_journal(spj);
+        check(agent_tool_run("run_subagent", "{\"prompt\":\"Find facts\"}",
+                             &sres) == 0 && sres &&
+              has(sres, "\"type\":\"task_result\"") &&
+              has(sres, "\"status\":\"done\"") &&
+              has(sres, "\"summary\":\"Found facts\"") &&
+              has(sres, "\"spoken_answer\":\"Found facts\"") &&
+              has(sres, "\"child_session\":\"task-") &&
+              has(sres, "\"journal\":") &&
+              has(sres, "\"findings\":[]") &&
+              has(sres, "\"sources\":[]") &&
+              has(sres, "\"artifacts\":[]") &&
+              has(sres, "\"open_questions\":[]") &&
+              has(sres, "\"actions\":[]") &&
+              has(sres, "\"error\":\"\"") &&
+              has(sres, spj),
+              "subagent: research returns compact result envelope");
+        free(sres); sres = NULL;
+        char *sout = read_file_all(sarg, NULL);
+        check(sout &&
+              has(sout, "ARG:--mode\nARG:plan\n") &&
+              has(sout, "ARG:--policy\nARG:* * deny\n") &&
+              has(sout, "ARG:--policy\nARG:read_file * allow\n") &&
+              has(sout, "ARG:--policy\nARG:run_subagent * deny\n") &&
+              has(sout, "ARG:--policy\nARG:queue_add * deny\n") &&
+              has(sout, "ARG:--policy\nARG:queue_cancel * deny\n") &&
+              has(sout, "ARG:--max-steps\nARG:20\n") &&
+              has(sout, "ARG:--format\nARG:json\n") &&
+              has(sout, "ARG:--session-journal\n") &&
+              !has(sout, "ARG:--allow-tools\n") &&
+              has(sout, "DEPTH:1\n") && has(sout, "SUB:1\n") &&
+              has(sout, "\n\n\xd0\x97\xd0\xb0\xd0\xb4\xd0\xb0\xd1\x87\xd0\xb0:\nFind facts\n"),
+              "subagent: research uses plan mode, allowlist policy and depth env");
+        free(sout); sout = NULL;
+        char *pf = read_file_all(spj, NULL);
+        check(!pf || !has(pf, "task_result"),
+              "subagent: does not duplicate result into parent journal");
+        free(pf);
+
+        unlink(sarg);
+        check(agent_tool_run("run_subagent",
+              "{\"role\":\"files\",\"prompt\":\"Edit note\","
+              "\"allow_tools\":true,\"max_steps\":5,\"timeout\":30,"
+              "\"ctx\":4096,\"npred\":64,\"model\":\"/tmp/sub.gguf\"}",
+              &sres) == 0 && sres &&
+              has(sres, "\"status\":\"done\"") &&
+              has(sres, "\"summary\":\"Found facts\""),
+              "subagent: files role runs with options");
+        free(sres); sres = NULL;
+        sout = read_file_all(sarg, NULL);
+        check(sout &&
+              has(sout, "ARG:--mode\nARG:agent\n") &&
+              has(sout, "ARG:--policy\nARG:* * deny\n") &&
+              has(sout, "ARG:--policy\nARG:write_file * allow\n") &&
+              has(sout, "ARG:--policy\nARG:run_command * ask\n") &&
+              has(sout, "ARG:--policy\nARG:run_subagent * deny\n") &&
+              has(sout, "ARG:--max-steps\nARG:5\n") &&
+              has(sout, "ARG:--allow-tools\n") &&
+              has(sout, "ARG:--model\nARG:/tmp/sub.gguf\n") &&
+              has(sout, "ARG:--ctx\nARG:4096\n") &&
+              has(sout, "ARG:-n\nARG:64\n"),
+              "subagent: files role passes agent mode, ask policy and options");
+        free(sout); sout = NULL;
+        agent_tools_set_journal(NULL);
+
+        // A failed child is still a completed tool call: the tool returns the
+        // compact failed envelope instead of an ad-hoc error string.
+        char fscript[512];
+        snprintf(fscript, sizeof fscript,
+                 "#!/bin/sh\nprintf '%%s\\n' "
+                 "'{\"type\":\"response\",\"answer\":\"partial\","
+                 "\"ptok\":1,\"gtok\":1,\"error\":\"boom failure\","
+                 "\"exit_code\":1}'\n");
+        FILE *ff = fopen(sbin, "w");
+        int ff_ok = ff && fputs(fscript, ff) != EOF;
+        if (ff) fclose(ff);
+        chmod(sbin, 0755);
+        check(ff_ok, "subagent: create failing fake chat");
+        check(agent_tool_run("run_subagent", "{\"prompt\":\"Fail please\"}",
+                             &sres) == 0 && sres &&
+              has(sres, "\"status\":\"failed\"") &&
+              has(sres, "\"error\":\"boom failure\"") &&
+              has(sres, "\"exit_code\":1") &&
+              has(sres, "\"summary\":\"partial\""),
+              "subagent: child failure returns failed envelope");
+        free(sres); sres = NULL;
+
+        if (saved_q) kl_env_set("KEPLER_QUEUE_DIR", saved_q);
+        else kl_env_set("KEPLER_QUEUE_DIR", NULL);
+        free(saved_q);
+        if (saved_cb) kl_env_set("KEPLER_CHAT_BIN", saved_cb);
+        else kl_env_set("KEPLER_CHAT_BIN", NULL);
+        free(saved_cb);
+        if (saved_log) kl_env_set("KLLM_CHAT_LOG_DIR", saved_log);
+        else kl_env_set("KLLM_CHAT_LOG_DIR", NULL);
+        free(saved_log);
+        if (saved_dp) kl_env_set("KEPLER_SUBAGENT_DEPTH", saved_dp);
+        else kl_env_set("KEPLER_SUBAGENT_DEPTH", NULL);
+        free(saved_dp);
+        remove_tree(sroot);
     }
 
     // ---- edit_file / undo_edit / change_log --------------------------------

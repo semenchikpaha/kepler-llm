@@ -421,6 +421,15 @@ int agent_queue_add(char *const *argv, int argc, long long due,
 int agent_queue_add_agent(const AgentQueueAgentSpec *spec, long long due,
                           int max_attempts, long long timeout, long long now,
                           long long *id_out, int json, char **out, char **err);
+// Synchronous subagent run for the run_subagent tool: insert the agent task
+// already marked running (so no background worker can pick it up), execute it
+// to completion now and return its compact task_result envelope JSON. The full
+// child transcript stays in the child journal; no task_result record is
+// appended to the parent journal (the tool result already carries it).
+int agent_queue_run_subagent(const AgentQueueAgentSpec *spec,
+                             long long timeout, long long now,
+                             long long *id_out, char **result_json,
+                             char **err);
 int agent_queue_list(int limit, const char *status_filter, long long now,
                      int json, char **out, char **err);
 int agent_queue_show(long long id, int json, char **out, char **err);

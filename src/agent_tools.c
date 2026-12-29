@@ -260,6 +260,9 @@ static const ChatTool g_agent[] = {
     { "queue_cancel",
       "Cancel task by id (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"required\":[\"id\"]}" },
+    { "run_subagent",
+      "Run a subagent synchronously in a separate child session and return only its compact report (summary, findings, sources, artifacts, open_questions, actions, error); the full transcript stays in the child journal for session_search/session_read. Sequential; nested spawning is disabled. role templates: research (default, read-only web/files/session search), files (edit files/docs, optional run_command with allow_tools), camera (view_camera/view_image), devices (list_devices/listen_mic/speak/view_camera), general (agent defaults, mutations need allow_tools). Needs approval.",
+      "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"max_steps\":{\"type\":\"integer\"},\"timeout\":{\"type\":\"integer\"},\"allow_tools\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"ctx\":{\"type\":\"integer\"},\"npred\":{\"type\":\"integer\"}},\"required\":[\"prompt\"]}" },
     { "write_file",
       "Write text file at absolute path; refuses to overwrite an image.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}" },
@@ -844,6 +847,39 @@ char *agent_tool_summary(const char *name, const char *args) {
         if (tool_arg_ll(args, "id", &id) == 0)
             return kl_asprintf("queue_cancel(#%lld)", id);
         return strdup("queue_cancel(?)");
+    } else if (!strcmp(name, "run_subagent")) {
+        char *role = tool_arg_trimmed_dup(args, "role");
+        if (!role || !*role) {
+            free(role);
+            role = strdup("research");
+        }
+        char *prompt = agent_arg_dup(args, "prompt");
+        if (!prompt) prompt = strdup("");
+        size_t n = prompt ? strlen(prompt) : 0;
+        size_t shown = n < 60 ? n : 60;
+        char *clean = malloc(shown + 4);
+        if (clean && role) {
+            size_t k = 0;
+            for (size_t i = 0; i < shown; i++) {
+                char c = prompt[i];
+                if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+                clean[k++] = c;
+            }
+            if (n > shown) {
+                memcpy(clean + k, "...", 3);
+                k += 3;
+            }
+            clean[k] = 0;
+            char *r = kl_asprintf("run_subagent(%s, \"%s\")", role, clean);
+            free(clean);
+            free(role);
+            free(prompt);
+            return r;
+        }
+        free(clean);
+        free(role);
+        free(prompt);
+        return strdup("run_subagent(?)");
     } else if (!strcmp(name, "write_file")) {
         char path[512];
         char *content = agent_arg_dup(args, "content");
@@ -1277,6 +1313,14 @@ char *agent_tool_resource(const char *name, const char *args) {
         if (tool_arg_ll(args, "id", &id) == 0)
             return kl_asprintf("id:%lld", id);
         return strdup("");
+    }
+    if (!strcmp(name, "run_subagent")) {
+        char *role = tool_arg_trimmed_dup(args, "role");
+        if (!role || !*role) {
+            free(role);
+            role = strdup("research");
+        }
+        return role ? role : strdup("research");
     }
     char raw[1024];
     if (!strcmp(name, "edit_file") || !strcmp(name, "undo_edit") ||
@@ -3284,6 +3328,259 @@ static int tool_queue_cancel(const char *args, char **out) {
     return 0;
 }
 
+// ---- run_subagent ----------------------------------------------------------
+
+// Named subagent templates (role -> mode, prompt and explicit tool allowlist).
+// They mirror GigaAgent's idea of subagents as registered tools with their own
+// context and report, without its graph runtime: each run is a headless child
+// `chat` session with its own journal; the parent gets only the compact result
+// envelope and can search/read the child journal if it needs details.
+typedef struct {
+    const char *name;
+    const char *mode;
+    const char *instruction;
+    const char *const *allow;
+    int nallow;
+    int deny_all;          // start with `* * deny`, then allow the listed tools
+    int run_command_ask;   // allow run_command to ask (allowed with allow_tools)
+} SubagentRole;
+
+static const char *const subagent_research_tools[] = {
+    "read_file", "list_dir", "find_files", "search_text", "view_image",
+    "fetch_url", "web_search", "read_page", "memory_recall",
+    "memory_extract", "session_search", "session_read", "list_devices",
+    "calculate", "system_info", "check_command", "list_processes",
+    "list_windows", "active_window", "change_log", "schedule_list",
+    "queue_list",
+};
+static const char *const subagent_files_tools[] = {
+    "read_file", "list_dir", "find_files", "search_text", "view_image",
+    "write_file", "edit_file", "undo_edit", "write_doc", "write_report",
+    "fetch_url", "web_search", "read_page", "memory_recall", "memory_save",
+    "session_search", "session_read", "change_log", "calculate",
+    "system_info", "check_command",
+};
+static const char *const subagent_camera_tools[] = {
+    "view_camera", "view_image", "list_devices", "read_file", "list_dir",
+    "find_files", "search_text", "memory_recall", "session_search",
+    "session_read", "calculate", "system_info",
+};
+static const char *const subagent_devices_tools[] = {
+    "list_devices", "view_camera", "view_image", "listen_mic", "speak",
+    "read_file", "list_dir", "find_files", "search_text", "memory_recall",
+    "memory_save", "session_search", "session_read", "schedule_list",
+    "calculate", "system_info",
+};
+
+static const SubagentRole g_subagent_roles[] = {
+    { "research", "plan",
+      "Ты субагент-исследователь. Собери факты по задаче (файлы, журналы, веб), проверь источники. В финальном ответе дай только краткий отчёт: выводы, ключевые факты, источники/пути. Не пересказывай процесс.",
+      subagent_research_tools,
+      (int)(sizeof subagent_research_tools / sizeof subagent_research_tools[0]),
+      1, 0 },
+    { "files", "agent",
+      "Ты субагент по файлам и коду. Выполни задачу в рабочем каталоге, правь файлы аккуратно и обратимо. В финальном ответе дай только краткий отчёт: что найдено/изменено (пути), проверки, что осталось.",
+      subagent_files_tools,
+      (int)(sizeof subagent_files_tools / sizeof subagent_files_tools[0]),
+      1, 1 },
+    { "camera", "agent",
+      "Ты субагент по камерам. Используй view_camera/view_image только по alias из реестра устройств, опиши увиденное. В финальном ответе дай только краткий отчёт: что видно, уверенность, что осталось непонятно.",
+      subagent_camera_tools,
+      (int)(sizeof subagent_camera_tools / sizeof subagent_camera_tools[0]),
+      1, 0 },
+    { "devices", "agent",
+      "Ты субагент по устройствам умного дома. Работай только с alias из list_devices; на критические действия отвечай, что нужно подтверждение владельца. В финальном ответе дай только краткий отчёт.",
+      subagent_devices_tools,
+      (int)(sizeof subagent_devices_tools / sizeof subagent_devices_tools[0]),
+      1, 0 },
+    { "general", "agent",
+      "Ты субагент-исполнитель. Выполни задачу доступными инструментами и верни только краткий отчёт: результат, пути/источники, следующие шаги.",
+      NULL, 0, 0, 0 },
+};
+
+static const SubagentRole *subagent_role_find(const char *name) {
+    if (!name || !*name) return &g_subagent_roles[0];
+    for (size_t i = 0; i < sizeof g_subagent_roles / sizeof g_subagent_roles[0]; i++)
+        if (!strcmp(g_subagent_roles[i].name, name)) return &g_subagent_roles[i];
+    return NULL;
+}
+
+static int subagent_policy_build(const SubagentRole *r, char ***out,
+                                 int *n_out, char **err) {
+    *out = NULL;
+    *n_out = 0;
+    *err = NULL;
+    char *pol[AGENT_QUEUE_MAX_POLICY];
+    int n = 0;
+#define SUBAGENT_POL_ADD(fmt, ...)                                          \
+    do {                                                                    \
+        if (n >= AGENT_QUEUE_MAX_POLICY) goto too_many;                     \
+        pol[n] = kl_asprintf(fmt, __VA_ARGS__);                             \
+        if (!pol[n]) goto oom;                                              \
+        n++;                                                                \
+    } while (0)
+    if (r->deny_all) SUBAGENT_POL_ADD("%s", "* * deny");
+    for (int i = 0; i < r->nallow; i++)
+        SUBAGENT_POL_ADD("%s * allow", r->allow[i]);
+    if (r->run_command_ask) SUBAGENT_POL_ADD("%s", "run_command * ask");
+    // A subagent never spawns or queues another agent (depth is also guarded
+    // with KEPLER_SUBAGENT_DEPTH in the child environment).
+    SUBAGENT_POL_ADD("%s", "run_subagent * deny");
+    SUBAGENT_POL_ADD("%s", "queue_add * deny");
+    SUBAGENT_POL_ADD("%s", "queue_cancel * deny");
+#undef SUBAGENT_POL_ADD
+    char **v = calloc((size_t)n + 1, sizeof *v);
+    if (!v) goto oom;
+    for (int i = 0; i < n; i++) v[i] = pol[i];
+    *out = v;
+    *n_out = n;
+    return 0;
+too_many:
+    *err = strdup("ERROR: run_subagent role policy is too large.");
+    goto fail;
+oom:
+    *err = strdup("ERROR: out of memory.");
+fail:
+    for (int i = 0; i < n; i++) free(pol[i]);
+    return -1;
+}
+
+static int tool_run_subagent(const char *args, char **out) {
+    char *prompt = agent_arg_dup(args, "prompt");
+    if (!prompt || !*prompt) {
+        free(prompt);
+        *out = strdup("ERROR: run_subagent needs a non-empty \"prompt\".");
+        return -1;
+    }
+    const char *depth_s = getenv("KEPLER_SUBAGENT_DEPTH");
+    int depth = depth_s && *depth_s ? atoi(depth_s) : 0;
+    if (depth < 0) depth = 0;
+    const char *maxd_s = getenv("KEPLER_SUBAGENT_MAX_DEPTH");
+    int max_depth = maxd_s && *maxd_s ? atoi(maxd_s) : 1;
+    if (max_depth < 1) max_depth = 1;
+    if (depth >= max_depth) {
+        free(prompt);
+        *out = kl_asprintf("ERROR: run_subagent: nested subagents are disabled "
+                           "(depth %d, limit %d; KEPLER_SUBAGENT_MAX_DEPTH).",
+                           depth, max_depth);
+        return -1;
+    }
+    char *role_name = tool_arg_trimmed_dup(args, "role");
+    if (!role_name || !*role_name) {
+        free(role_name);
+        role_name = strdup("research");
+    }
+    const SubagentRole *role = subagent_role_find(role_name);
+    if (!role) {
+        *out = kl_asprintf("ERROR: run_subagent unknown role \"%s\"; "
+                           "available: research, files, camera, devices, "
+                           "general.", role_name);
+        free(role_name);
+        free(prompt);
+        return -1;
+    }
+    long long max_steps = AGENT_QUEUE_DEFAULT_STEPS, timeout = 180;
+    long long ctx = 0, npred = 0;
+    int hs = tool_arg_ll(args, "max_steps", &max_steps);
+    int ht = tool_arg_ll(args, "timeout", &timeout);
+    int hc = tool_arg_ll(args, "ctx", &ctx);
+    int hn = tool_arg_ll(args, "npred", &npred);
+    char *model = agent_arg_dup(args, "model");
+    if (model && !*model) {
+        free(model);
+        model = NULL;
+    }
+    int allow_tools = tool_arg_bool(args, "allow_tools", 0);
+    int rc = -1;
+    char **policy = NULL;
+    int npolicy = 0;
+    char *pol_err = NULL, *full = NULL, *err = NULL;
+    if (hs == -1 || (hs == 0 && (max_steps < 1 ||
+                                 max_steps > AGENT_QUEUE_MAX_STEPS))) {
+        *out = kl_asprintf("ERROR: run_subagent \"max_steps\" must be between "
+                           "1 and %d.", AGENT_QUEUE_MAX_STEPS);
+        goto done;
+    }
+    if (ht == -1 || (ht == 0 && (timeout < 1 ||
+                                 timeout > AGENT_QUEUE_MAX_TIMEOUT))) {
+        *out = kl_asprintf("ERROR: run_subagent \"timeout\" must be between 1 "
+                           "and %lld seconds.", AGENT_QUEUE_MAX_TIMEOUT);
+        goto done;
+    }
+    if (hc == -1 || (hc == 0 && (ctx < 0 ||
+                                 ctx > AGENT_QUEUE_MAX_TOKEN_LIMIT))) {
+        *out = kl_asprintf("ERROR: run_subagent \"ctx\" must be between 0 and "
+                           "%d.", AGENT_QUEUE_MAX_TOKEN_LIMIT);
+        goto done;
+    }
+    if (hn == -1 || (hn == 0 && (npred < 0 ||
+                                 npred > AGENT_QUEUE_MAX_TOKEN_LIMIT))) {
+        *out = kl_asprintf("ERROR: run_subagent \"npred\" must be between 0 "
+                           "and %d.", AGENT_QUEUE_MAX_TOKEN_LIMIT);
+        goto done;
+    }
+    size_t plen = strlen(prompt);
+    size_t need = strlen(role->instruction) + plen + 32;
+    full = malloc(need);
+    if (!full) {
+        *out = strdup("ERROR: out of memory.");
+        goto done;
+    }
+    snprintf(full, need, "%s\n\nЗадача:\n%s", role->instruction, prompt);
+    if (strlen(full) >= AGENT_QUEUE_MAX_PROMPT) {
+        *out = kl_asprintf("ERROR: run_subagent prompt is too long (max %d "
+                           "bytes including the role instruction).",
+                           AGENT_QUEUE_MAX_PROMPT - 1);
+        goto done;
+    }
+    if (subagent_policy_build(role, &policy, &npolicy, &pol_err) != 0) {
+        *out = pol_err ? pol_err : strdup("ERROR: run_subagent policy failed.");
+        pol_err = NULL;
+        goto done;
+    }
+    char *parent = journal_path_dup();
+    if (parent && !*parent) {
+        free(parent);
+        parent = NULL;
+    }
+    AgentQueueAgentSpec spec;
+    memset(&spec, 0, sizeof spec);
+    spec.prompt = full;
+    spec.mode = role->mode;
+    spec.max_steps = (int)max_steps;
+    spec.policy = (const char *const *)policy;
+    spec.npolicy = npolicy;
+    spec.allow_tools = allow_tools;
+    spec.auto_approve = 0;
+    spec.model = model;
+    spec.ctx = (int)ctx;
+    spec.npred = (int)npred;
+    spec.parent_session = parent;
+    long long id = 0;
+    char *res = NULL;
+    if (agent_queue_run_subagent(&spec, timeout, (long long)time(NULL),
+                                 &id, &res, &err) != 0) {
+        *out = err ? err : strdup("ERROR: run_subagent failed.");
+        err = NULL;
+    } else {
+        *out = res;
+        res = NULL;
+        rc = 0;
+    }
+    free(parent);
+done:
+    free(err);
+    free(pol_err);
+    free(full);
+    free(model);
+    free(role_name);
+    free(prompt);
+    for (int i = 0; i < npolicy; i++) free(policy[i]);
+    free(policy);
+    if (rc != 0 && !*out) *out = strdup("ERROR: run_subagent failed.");
+    return rc;
+}
+
 // ---- run_command -----------------------------------------------------------
 
 #if !defined(_WIN32)
@@ -3834,6 +4131,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "queue_add")) return tool_queue_add(args, out);
     if (!strcmp(name, "queue_list")) return tool_queue_list(args, out);
     if (!strcmp(name, "queue_cancel")) return tool_queue_cancel(args, out);
+    if (!strcmp(name, "run_subagent")) return tool_run_subagent(args, out);
     if (!strcmp(name, "write_file")) return tool_write_file(args, out);
     if (!strcmp(name, "write_doc")) return tool_write_doc(args, out);
     if (!strcmp(name, "write_report")) return tool_write_report(args, out);
@@ -3867,7 +4165,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
                        "enroll_speaker, transfer_owner, "
                        "session_search, session_read, "
                        "schedule_add, schedule_list, schedule_cancel, "
-                       "queue_add, queue_list, queue_cancel, "
+                       "queue_add, queue_list, queue_cancel, run_subagent, "
                        "write_file, write_doc, write_report, edit_file, "
                        "undo_edit, change_log, run_command, "
                        "check_command, calculate, screenshot, open, "
