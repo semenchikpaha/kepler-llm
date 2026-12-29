@@ -13,7 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 static int fails;
 static void check(int ok, const char *what) {
@@ -124,7 +123,7 @@ int main(void) {
 
     {
         // Fresh store with only the seeded names, then sync.
-        unlink(ppath);
+        remove(ppath);
         kl_env_set("KEPLER_PERSONS_FILE", ppath);
         check(person_store_sync(err, sizeof err) == 0,
               "person_store_sync links books and creates records");
