@@ -14,6 +14,9 @@
 #include "agent_tools_internal.h"
 #include "runtime.h"
 #include "video_capture.h"
+#include "perception_engine.h"
+#include "face_profile.h"
+#include "person_store.h"
 #include "kl_platform.h"
 #include "kl_util.h"
 
@@ -58,6 +61,8 @@ typedef struct {
 } CameraState;
 
 static CameraState g_cam;
+static PerceptionEngine *g_cam_face_engine;
+static int g_cam_face_tried;
 static KlMutex *g_cam_mtx;
 static int g_cam_mtx_once;
 static void camera_mtx_init(void) { g_cam_mtx = kl_mutex_new(); }
@@ -141,6 +146,12 @@ void agent_camera_cleanup_ephemeral(void) {
 
 static void camera_atexit_handler(void) {
     agent_camera_cleanup_ephemeral();
+    KlMutex *mu = camera_mtx();
+    if (mu) kl_mutex_lock(mu);
+    if (g_cam_face_engine) perception_engine_free(g_cam_face_engine);
+    g_cam_face_engine = NULL;
+    g_cam_face_tried = 0;
+    if (mu) kl_mutex_unlock(mu);
 }
 
 static void camera_ensure_atexit(void) {
@@ -432,6 +443,143 @@ static char *camera_redact_source(const char *msg, const char *source) {
     return cur;
 }
 
+// ---- person hint from a camera frame ---------------------------------------
+
+static int camera_faces_enabled(void) {
+    const char *v = getenv("KEPLER_CAMERA_FACES");
+    if (!v || !*v) return 1;
+    return strcmp(v, "0") != 0 && strcmp(v, "false") != 0 &&
+           strcmp(v, "off") != 0;
+}
+
+static PerceptionEngine *camera_face_engine(void) {
+    KlMutex *mu = camera_mtx();
+    if (!mu) return NULL;
+    kl_mutex_lock(mu);
+    if (!g_cam_face_tried) {
+        g_cam_face_tried = 1;
+        char err[256] = "";
+        g_cam_face_engine = perception_engine_open(err, sizeof err);
+    }
+    PerceptionEngine *e = g_cam_face_engine;
+    kl_mutex_unlock(mu);
+    return e;
+}
+
+// Build a compact presence hint (names/roles/match/profiles) from a frame.
+// Face matches are presence hints only, never authorization. Returns NULL when
+// disabled or when the frame cannot be analyzed; an allocated string otherwise
+// (including "no faces detected").
+char *agent_camera_face_hint_ex(const PerceptionBackend *be,
+                                const unsigned char *rgb, int w, int h) {
+    if (!be || !be->detect || !rgb || w <= 0 || h <= 0) return NULL;
+    if (!camera_faces_enabled()) return NULL;
+    PerceptionFace faces[16];
+    char derr[256] = "";
+    int n = be->detect(be->ctx, rgb, w, h, faces, 16, derr, sizeof derr);
+    if (n < 0) return NULL;
+    if (n > 16) n = 16;
+    if (n == 0) return strdup("Face hint from frame: no faces detected.");
+
+    struct {
+        char name[FACE_NAME_MAX];
+        char role[FACE_ROLE_MAX];
+        float score;
+    } known[16];
+    int nknown = 0, nunknown = 0;
+
+    FaceBook *book = NULL;
+    char ferr[256] = "";
+    if (be->embed) {
+        book = face_book_load(ferr, sizeof ferr);
+        if (!book) {
+            // A broken face book should not turn known faces into "unknown":
+            // report only that faces were detected.
+            book = NULL;
+        }
+    }
+    float *emb = NULL;
+    int have_book = book && face_book_unique_count(book) > 0;
+    if (have_book) emb = malloc(4096 * sizeof *emb);
+    for (int i = 0; i < n; i++) {
+        int matched = 0;
+        if (have_book && emb && be->embed) {
+            int dim = 0;
+            char eerr[256] = "";
+            if (be->embed(be->ctx, rgb, w, h, &faces[i], emb, 4096, &dim,
+                          eerr, sizeof eerr) == 0 && dim > 0) {
+                float sc = 0.0f;
+                int idx = face_book_identify_ex(book, emb, dim,
+                                                FACE_COSINE_THRESHOLD_DEFAULT,
+                                                FACE_COSINE_MARGIN_DEFAULT,
+                                                &sc);
+                if (idx >= 0) {
+                    const char *nm = face_book_unique_name(book, idx);
+                    const char *rl = nm ? face_book_role(book, nm) : NULL;
+                    if (nm && *nm) {
+                        int dup = -1;
+                        for (int k = 0; k < nknown; k++)
+                            if (!strcmp(known[k].name, nm)) { dup = k; break; }
+                        if (dup >= 0) {
+                            if (sc > known[dup].score) known[dup].score = sc;
+                        } else if (nknown < 16) {
+                            snprintf(known[nknown].name,
+                                     sizeof known[nknown].name, "%s", nm);
+                            snprintf(known[nknown].role,
+                                     sizeof known[nknown].role, "%s",
+                                     rl && *rl ? rl : "member");
+                            known[nknown].score = sc;
+                            nknown++;
+                        }
+                        matched = 1;
+                    }
+                }
+            }
+        }
+        if (!matched) nunknown++;
+    }
+    free(emb);
+    face_book_free(book);
+
+    PersonBook *pb = person_store_load(ferr, sizeof ferr);
+    KlBuf b = {0};
+    int ok = 1;
+    if (kl_buf_s(&b, "Face hint from frame: ") != 0) ok = 0;
+    if (ok && nknown > 0) {
+        if (kl_buf_s(&b, "known ") != 0) ok = 0;
+        for (int k = 0; k < nknown && ok; k++) {
+            char extra[160] = "";
+            const PersonRecord *pr = pb ? person_find(pb, known[k].name)
+                                        : NULL;
+            if (pr)
+                snprintf(extra, sizeof extra, ", id=%s, %s", pr->id,
+                         pr->status[0] ? pr->status : "confirmed");
+            if (kl_buf_addf(&b, "%s%s (%s%s, match %.2f)", k ? "; " : "",
+                            known[k].name, known[k].role, extra,
+                            (double)known[k].score) != 0)
+                ok = 0;
+        }
+        if (ok && nunknown > 0) ok = kl_buf_s(&b, "; ") == 0;
+    }
+    if (ok && nunknown > 0)
+        ok = kl_buf_addf(&b, "%d unknown face%s (no enrolled match)",
+                         nunknown, nunknown == 1 ? "" : "s") == 0;
+    if (ok)
+        ok = kl_buf_s(&b, ". Face presence is a hint only, never "
+                           "authorization for owner-only actions.") == 0;
+    if (pb) person_store_free(pb);
+    if (!ok) { kl_buf_free(&b); return NULL; }
+    return b.p ? b.p : NULL;
+}
+
+char *agent_camera_face_hint(const unsigned char *rgb, int w, int h) {
+    if (!rgb || w <= 0 || h <= 0 || !camera_faces_enabled()) return NULL;
+    PerceptionEngine *e = camera_face_engine();
+    if (!e) return NULL;
+    PerceptionBackend be = perception_engine_backend(e);
+    return agent_camera_face_hint_ex(&be, rgb, w, h);
+}
+
 int agent_tool_view_camera(const char *args, char **out) {
     if (out) *out = NULL;
     if (!out) return -1;
@@ -528,6 +676,7 @@ int agent_tool_view_camera(const char *args, char **out) {
         return -1;
     }
     int made = 0;
+    char *fhint = NULL;
     unsigned long long after = 0;
     int fail = 0;
     char err[256] = "";
@@ -552,6 +701,7 @@ int agent_tool_view_camera(const char *args, char **out) {
             break;
         }
         after = meta.seq;
+        if (!fhint && !fail) fhint = agent_camera_face_hint(rgb, w, h);
         volatile sig_atomic_t *flag = agent_tools_interrupt_flag();
         if (flag && *flag) {
             *out = strdup("ERROR: camera capture interrupted.");
@@ -584,6 +734,7 @@ int agent_tool_view_camera(const char *args, char **out) {
             free(paths[i]);
         }
         free(paths);
+        free(fhint);
         camera_abort();
         return -1;
     }
@@ -593,6 +744,7 @@ int agent_tool_view_camera(const char *args, char **out) {
             free(paths[i]);
         }
         free(paths);
+        free(fhint);
         return -1;
     }
     KlBuf b = {0};
@@ -614,9 +766,18 @@ int agent_tool_view_camera(const char *args, char **out) {
     free(paths);
     if (!bok || !b.p) {
         kl_buf_free(&b);
+        free(fhint);
         *out = strdup("ERROR: out of memory.");
         return -1;
     }
+    if (fhint && *fhint &&
+        (kl_buf_c(&b, '\n') != 0 || kl_buf_s(&b, fhint) != 0)) {
+        kl_buf_free(&b);
+        free(fhint);
+        *out = strdup("ERROR: out of memory.");
+        return -1;
+    }
+    free(fhint);
     *out = b.p;
     return 0;
 }

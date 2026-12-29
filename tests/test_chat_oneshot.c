@@ -305,8 +305,12 @@ int main(void) {
                        "agent: system prompt steers live facts to web_search");
                     ok(rn > 0 && strstr(rbuf, "view_camera") &&
                        strstr(rbuf, "text-only") &&
-                       strstr(rbuf, "view_image"),
-                       "agent: system prompt steers seeing to view_camera/view_image");
+                       strstr(rbuf, "view_image") &&
+                       strstr(rbuf, "listen_mic") &&
+                       strstr(rbuf, "2 GB VRAM") &&
+                       strstr(rbuf, "ask before recording") &&
+                       strstr(rbuf, "not authorization"),
+                       "agent: prompt steers camera/mic, privacy and limits");
                 } else {
                     ok(0, "agent fake engine started");
                 }

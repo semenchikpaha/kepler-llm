@@ -5,6 +5,7 @@
 #define KLLM_AGENT_TOOLS_INTERNAL_H
 #include <signal.h>
 #include <stddef.h>
+#include "perception_engine.h"
 
 // Frontend Ctrl-C flag owned by agent_tools.c.
 volatile sig_atomic_t *agent_tools_interrupt_flag(void);
@@ -19,6 +20,11 @@ void agent_camera_cleanup_ephemeral(void);
 char *agent_camera_scrub_markers(const char *text);
 void agent_camera_reset_state(void);
 char *agent_camera_rooms_listing(void);
+// Compact face/person hint from a camera frame (NULL when face models or the
+// camera-faces switch are unavailable). ex() uses a caller backend for tests.
+char *agent_camera_face_hint(const unsigned char *rgb, int w, int h);
+char *agent_camera_face_hint_ex(const PerceptionBackend *be,
+                                const unsigned char *rgb, int w, int h);
 
 // Shared device registry (agent_devices.c): cameras, microphones, speakers,
 // sensors, switches. KEPLER_DEVICES is the authoritative registry; without it

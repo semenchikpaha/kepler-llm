@@ -11,6 +11,8 @@ int main(void) {
 // test_agent_tools — argument parsing and the local tools, no model needed.
 #include "agent_tools.h"
 #include "agent_graph.h"
+#include "face_profile.h"
+#include "person_store.h"
 #include "../src/agent_tools_internal.h"
 #include "audio_capture.h"
 #include "voice_profile.h"
@@ -116,6 +118,48 @@ static void restore_env(const char *name, char *v) {
     if (v) kl_env_set(name, v);
     else kl_env_set(name, NULL);
     free(v);
+}
+
+// Fake perception backend for the camera person-hint test (no ONNX models).
+typedef struct {
+    int ndetect;
+    int fail;
+} FakeFaceCtx;
+
+static int fake_face_detect(void *ctx, const unsigned char *rgb, int w, int h,
+                            PerceptionFace *out, int max, char *err,
+                            size_t errcap) {
+    (void)rgb; (void)w; (void)h;
+    FakeFaceCtx *c = ctx;
+    if (c->fail) {
+        if (err && errcap) snprintf(err, errcap, "fake detector failure");
+        return -1;
+    }
+    int n = c->ndetect;
+    if (n > max) n = max;
+    memset(out, 0, (size_t)n * sizeof *out);
+    for (int i = 0; i < n; i++) {
+        out[i].x = i == 0 ? 10.0f : 100.0f;
+        out[i].y = 10.0f;
+        out[i].w = 20.0f;
+        out[i].h = 20.0f;
+        out[i].score = 0.9f;
+    }
+    return n;
+}
+
+static int fake_face_embed(void *ctx, const unsigned char *rgb, int w, int h,
+                           const PerceptionFace *face, float *out, int out_cap,
+                           int *dim, char *err, size_t errcap) {
+    (void)ctx; (void)rgb; (void)w; (void)h;
+    if (out_cap < 8) {
+        if (err && errcap) snprintf(err, errcap, "buffer too small");
+        return -1;
+    }
+    memset(out, 0, 8 * sizeof *out);
+    out[face->x < 50.0f ? 0 : 1] = 1.0f;
+    *dim = 8;
+    return 0;
 }
 
 static void marker_path(const char *text, char *out, size_t cap) {
@@ -6525,7 +6569,9 @@ int main(void) {
         char *sv_mem = save_env("KEPLER_MEMORY_DIR");
         char *sv_cams = save_env("KEPLER_CAMERAS");
         char *sv_devs = save_env("KEPLER_DEVICES");
+        char *sv_faces = save_env("KEPLER_CAMERA_FACES");
         kl_env_set("KEPLER_DEVICES", NULL);
+        kl_env_set("KEPLER_CAMERA_FACES", "0");
         char memdir[700];
         snprintf(memdir, sizeof memdir, "%s/cam-mem", dir);
         kl_env_set("KEPLER_VIDEO_SRC", NULL);
@@ -6765,6 +6811,84 @@ int main(void) {
         restore_env("KEPLER_CAMERA_TIMEOUT_MS", sv_to);
         restore_env("KEPLER_MEMORY_DIR", sv_mem);
         restore_env("KEPLER_DEVICES", sv_devs);
+        restore_env("KEPLER_CAMERA_FACES", sv_faces);
+    }
+
+    // ---- camera face/person hint ------------------------------------------
+    {
+        char froot[] = "/tmp/kepler-facehint-XXXXXX";
+        char *fr = mkdtemp(froot);
+        check(fr != NULL, "face hint: create temporary directory");
+        if (fr) {
+            char *sv_face = save_env("KEPLER_FACE_PROFILE");
+            char *sv_pers = save_env("KEPLER_PERSONS_FILE");
+            char *sv_faces = save_env("KEPLER_CAMERA_FACES");
+            char fpath[PATH_MAX], ppath[PATH_MAX];
+            snprintf(fpath, sizeof fpath, "%s/reference.json", fr);
+            snprintf(ppath, sizeof ppath, "%s/persons.json", fr);
+            kl_env_set("KEPLER_FACE_PROFILE", fpath);
+            kl_env_set("KEPLER_PERSONS_FILE", ppath);
+            kl_env_set("KEPLER_CAMERA_FACES", NULL);
+
+            float v[8] = { 1.0f, 0, 0, 0, 0, 0, 0, 0 };
+            char ferr[128] = "";
+            FaceBook *fb = face_book_load(ferr, sizeof ferr);
+            check(fb && face_book_add_role(fb, "Alice", "owner", v, 8, ferr,
+                                           sizeof ferr) == 0 &&
+                  face_book_save(fb, ferr, sizeof ferr) == 0,
+                  "face hint: enroll Alice in the temporary face book");
+            face_book_free(fb);
+            PersonBook *pb = person_store_load(ferr, sizeof ferr);
+            check(pb && person_ensure(pb, "Alice", "owner", "confirmed") &&
+                  person_store_save(pb, ferr, sizeof ferr) == 0,
+                  "face hint: create Alice in the temporary person store");
+            person_store_free(pb);
+
+            FakeFaceCtx fctx;
+            memset(&fctx, 0, sizeof fctx);
+            fctx.ndetect = 2;
+            PerceptionBackend fbe = { &fctx, fake_face_detect,
+                                      fake_face_embed, NULL };
+            unsigned char frgb[3] = { 1, 2, 3 };
+            char *hint = agent_camera_face_hint_ex(&fbe, frgb, 1, 1);
+            check(hint && has(hint, "known ") &&
+                  has(hint, "Alice (owner") && has(hint, "match 1.00") &&
+                  has(hint, "id=") && has(hint, "confirmed") &&
+                  has(hint, "1 unknown face (no enrolled match)") &&
+                  has(hint, "hint only, never authorization"),
+                  "face hint: identifies a known person and unknown faces");
+            free(hint);
+
+            fctx.ndetect = 0;
+            hint = agent_camera_face_hint_ex(&fbe, frgb, 1, 1);
+            check(hint && has(hint, "no faces detected"),
+                  "face hint: reports a frame without faces");
+            free(hint);
+
+            fctx.ndetect = 2;
+            fctx.fail = 1;
+            hint = agent_camera_face_hint_ex(&fbe, frgb, 1, 1);
+            check(hint == NULL,
+                  "face hint: detector failure is skipped silently");
+            free(hint);
+
+            fctx.fail = 0;
+            kl_env_set("KEPLER_CAMERA_FACES", "0");
+            check(agent_camera_face_hint_ex(&fbe, frgb, 1, 1) == NULL &&
+                  agent_camera_face_hint(frgb, 1, 1) == NULL,
+                  "face hint: KEPLER_CAMERA_FACES=0 disables detection");
+            kl_env_set("KEPLER_CAMERA_FACES", NULL);
+
+            check(agent_camera_face_hint_ex(NULL, frgb, 1, 1) == NULL &&
+                  agent_camera_face_hint_ex(&fbe, NULL, 1, 1) == NULL &&
+                  agent_camera_face_hint_ex(&fbe, frgb, 0, 1) == NULL,
+                  "face hint: rejects invalid arguments");
+
+            restore_env("KEPLER_FACE_PROFILE", sv_face);
+            restore_env("KEPLER_PERSONS_FILE", sv_pers);
+            restore_env("KEPLER_CAMERA_FACES", sv_faces);
+            remove_tree(fr);
+        }
     }
 
     // ---- Tier 3: shared device registry and audio tools --------------------

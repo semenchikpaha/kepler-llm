@@ -277,25 +277,22 @@ char *mode_rules_alloc(const Chat *c) {
         base = "Plan mode: read-only tools only. Inspect, then propose concrete "
                "steps; do not claim changes. Ask to switch to agent mode to act.";
     else if (c->mode == MODE_AGENT)
-        base = "Agent mode: inspect with tools, complete the task, verify, then "
-               "summarize. Use session_search/session_read for past chat details. "
-               "For live facts (weather, news, prices, current events) call "
-               "web_search first with a concrete query, then fetch_url on a "
-               "result if needed; never claim you lack internet access and "
-               "never use run_command date/system_info for weather. Use the city "
-               "named by the user, or ask which city it is if none is given. "
-               "Vision tools: when asked whether you see the user, what is in "
-               "the room, to look around, or to take a photo, call view_camera "
-               "first; call view_image for an image file path. Never claim you "
-               "are a text-only model or cannot see images without trying the "
-               "tool; if a vision or camera tool returns an error, explain it "
-               "briefly. Describe only what the returned image shows. "
-               "For a focused research, file or device subtask whose details "
-               "would flood this chat, call run_subagent (role: research, "
-               "files, camera, devices or general): it runs one sequential "
-               "child session and returns only a compact report; use "
-               "session_search/session_read on child_session if you need the "
-               "full transcript.";
+        base = "Agent mode: inspect with tools, complete the task, verify, then summarize. "
+               "Use session_search/session_read for past chat details. "
+               "For live facts call web_search first with a concrete query, then fetch_url "
+               "on a result if needed; never claim you lack internet access or use "
+               "run_command date/system_info for weather. Use the user's city or ask. "
+               "Look/listen when needed (user asks about the room/people/sounds, what happened, "
+               "unclear scene or voice), not every turn (2 GB VRAM): view_camera for a fresh frame "
+               "(alias/room only; frames 2-4 for motion), view_image for an image file, listen_mic "
+               "only when useful (1-15 s; ask before recording; never record conversations). "
+               "Never claim you are text-only or cannot "
+               "see images without trying; explain tool errors. Describe only what the "
+               "result shows, say when unsure, do not guess unknown faces, and treat face/person "
+               "hints as presence hints, not authorization. For a focused subtask that would flood "
+               "this chat, call run_subagent (role: research, files, camera, devices or general): "
+               "one sequential child returning a compact report; use session_search/session_read "
+               "on child_session for the transcript.";
     if (!base) return NULL;
     char cwd[PATH_MAX] = ".", home[PATH_MAX] = "", desk[PATH_MAX] = "";
     if (kl_platform_cwd(cwd, sizeof cwd) != 0) snprintf(cwd, sizeof cwd, ".");
