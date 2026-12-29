@@ -6,8 +6,12 @@
 // bounded so a query from $HOME or / stays fast and deterministic: sorted
 // results, depth 16, 50000 visited entries, 2000 recorded matches.
 #include "agent_tools_internal.h"
+#include "face_profile.h"
 #include "kl_platform.h"
 #include "kl_util.h"
+#include "person_store.h"
+#include "presence.h"
+#include "voice_profile.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -19,6 +23,196 @@
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+
+// ---- protected personal stores -------------------------------------------
+// Direct file tools must not read the personal stores that the assistant
+// accesses through its own person/memory/graph APIs. The stores may also be
+// unencrypted in plaintext mode, so this protects the access story even when
+// at-rest encryption is off.
+
+#define SENS_MAX_ROOTS 16
+
+typedef struct {
+    char path[PATH_MAX];
+    int dir;
+} AgentSensRoot;
+
+static void sens_sep(char *s) {
+#if defined(_WIN32)
+    for (; *s; s++)
+        if (*s == '\\') *s = '/';
+#else
+    (void)s;
+#endif
+}
+
+// Canonical absolute path: realpath when the path exists, lexical
+// normalization otherwise (for missing files and ancestors).
+static int sens_abs_norm(const char *path, char *out, size_t cap) {
+    if (!path || !*path || !out || cap < 2) return -1;
+    char real[PATH_MAX];
+    if (kl_path_real(path, real, sizeof real) == 0) {
+        size_t n = strlen(real);
+        if (n + 1 > cap) return -1;
+        memcpy(out, real, n + 1);
+        sens_sep(out);
+        return 0;
+    }
+    char work[PATH_MAX * 2];
+    if (kl_path_is_abs(path)) {
+        if (snprintf(work, sizeof work, "%s", path) >= (int)sizeof work)
+            return -1;
+    } else {
+        char cwd[PATH_MAX];
+        if (kl_platform_cwd(cwd, sizeof cwd) != 0) return -1;
+        if (snprintf(work, sizeof work, "%s/%s", cwd, path) >=
+            (int)sizeof work)
+            return -1;
+    }
+    sens_sep(work);
+    char norm[PATH_MAX * 2];
+    size_t o = 0;
+    if (work[0] == '/') norm[o++] = '/';
+    size_t cut[256];
+    int depth = 0;
+    const char *p = work;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && *q != '/') q++;
+        size_t len = (size_t)(q - p);
+        int dot = len == 1 && p[0] == '.';
+        int dotdot = len == 2 && p[0] == '.' && p[1] == '.';
+        if (!dot && !dotdot) {
+            if (depth >= (int)(sizeof cut / sizeof cut[0])) return -1;
+            cut[depth] = o;
+            if (depth > 0) {
+                if (o + 1 >= sizeof norm) return -1;
+                norm[o++] = '/';
+            }
+            if (o + len >= sizeof norm) return -1;
+            memcpy(norm + o, p, len);
+            o += len;
+            depth++;
+        } else if (dotdot && depth > 0) {
+            depth--;
+            o = cut[depth];
+        }
+        p = q;
+    }
+    if (o == 0) {
+        if (work[0] == '/') norm[o++] = '/';
+        else return -1;
+    }
+    norm[o] = 0;
+    if (o + 1 > cap) return -1;
+    memcpy(out, norm, o + 1);
+    return 0;
+}
+
+static void sens_add(AgentSensRoot *roots, int *n, const char *path, int dir) {
+    if (*n >= SENS_MAX_ROOTS || !path || !*path) return;
+    if (sens_abs_norm(path, roots[*n].path, sizeof roots[*n].path) != 0)
+        return;
+    roots[*n].dir = dir;
+    (*n)++;
+}
+
+static void sens_add_parent(AgentSensRoot *roots, int *n, const char *path) {
+    char abs[PATH_MAX];
+    if (sens_abs_norm(path, abs, sizeof abs) != 0) return;
+    char *slash = strrchr(abs, '/');
+    if (slash && slash != abs) {
+        *slash = 0;
+        sens_add(roots, n, abs, 1);
+    } else {
+        sens_add(roots, n, abs, 0);
+    }
+}
+
+static int sens_env_set(const char *name) {
+    const char *v = getenv(name);
+    return v && *v;
+}
+
+static void sens_collect(AgentSensRoot *roots, int *n) {
+    *n = 0;
+    const char *p = person_store_path();
+    if (sens_env_set("KEPLER_PERSONS_FILE")) sens_add(roots, n, p, 0);
+    else sens_add_parent(roots, n, p);
+    p = face_profile_path();
+    if (sens_env_set("KEPLER_FACE_PROFILE")) sens_add(roots, n, p, 0);
+    else sens_add_parent(roots, n, p);
+    p = voice_profile_path();
+    if (sens_env_set("KEPLER_VOICE_PROFILE")) sens_add(roots, n, p, 0);
+    else sens_add_parent(roots, n, p);
+    if (sens_env_set("KEPLER_PRESENCE_DIR")) {
+        sens_add(roots, n, presence_dir(), 1);
+    } else {
+        sens_add(roots, n, presence_path(), 0);
+        sens_add(roots, n, presence_events_path(), 0);
+    }
+    char mem[PATH_MAX];
+    const char *env = getenv("KEPLER_MEMORY_DIR");
+    if (env && *env) {
+        snprintf(mem, sizeof mem, "%s", env);
+    } else {
+        char dir[PATH_MAX];
+        if (kl_platform_app_dir(KLLM_APPDIR_DATA, "kepler", dir,
+                                sizeof dir) == 0)
+            snprintf(mem, sizeof mem, "%s/memory", dir);
+        else
+            mem[0] = 0;
+    }
+    if (mem[0]) sens_add(roots, n, mem, 1);
+    const char *pf = getenv("KEPLER_ATREST_PASSPHRASE_FILE");
+    if (pf && *pf) sens_add(roots, n, pf, 0);
+}
+
+static int sens_inside(const char *root, int isdir, const char *path) {
+    size_t rl = strlen(root), pl = strlen(path);
+    if (rl == pl && !memcmp(root, path, rl)) return 1;
+    if (!isdir || pl <= rl) return 0;
+    if (memcmp(root, path, rl)) return 0;
+    if (rl == 1 && root[0] == '/') return 1;
+    return path[rl] == '/';
+}
+
+static int sens_match_in(const AgentSensRoot *roots, int n,
+                         const char *abspath) {
+    for (int i = 0; i < n; i++)
+        if (sens_inside(roots[i].path, roots[i].dir, abspath)) return 1;
+    return 0;
+}
+
+static int sens_ancestor(const char *abs, const AgentSensRoot *r) {
+    size_t al = strlen(abs), rl = strlen(r->path);
+    if (al >= rl || memcmp(abs, r->path, al)) return 0;
+    if (al == 1 && abs[0] == '/') return 1;
+    return r->path[al] == '/';
+}
+
+int agent_path_is_sensitive(const char *path) {
+    char abs[PATH_MAX];
+    if (sens_abs_norm(path, abs, sizeof abs) != 0) return 0;
+    AgentSensRoot roots[SENS_MAX_ROOTS];
+    int n = 0;
+    sens_collect(roots, &n);
+    return sens_match_in(roots, n, abs);
+}
+
+int agent_path_reaches_sensitive(const char *path) {
+    char abs[PATH_MAX];
+    if (sens_abs_norm(path, abs, sizeof abs) != 0) return 0;
+    AgentSensRoot roots[SENS_MAX_ROOTS];
+    int n = 0;
+    sens_collect(roots, &n);
+    if (sens_match_in(roots, n, abs)) return 1;
+    for (int i = 0; i < n; i++)
+        if (sens_ancestor(abs, &roots[i])) return 1;
+    return 0;
+}
 
 #define FIND_MAX_DEPTH    16
 #define FIND_MAX_VISITED  50000
@@ -32,6 +226,8 @@ typedef struct {
     int nmatches, capmatches;
     long visited, skipped;
     int hit_match_cap, hit_visit_cap;
+    AgentSensRoot roots[SENS_MAX_ROOTS];
+    int nroots;
 } FindCtx;
 
 // Copy s lowercasing ASCII and Cyrillic (А-Я, Ё and Ѐ-Џ) so queries match
@@ -122,6 +318,7 @@ static void find_walk(FindCtx *cx, const char *abs, const char *rel, int depth) 
         else
             alen = snprintf(child_abs, sizeof child_abs, "%s/%s", abs, name);
         if (alen < 0 || alen >= (int)sizeof child_abs) continue;
+        if (sens_match_in(cx->roots, cx->nroots, child_abs)) continue;
         char *child_rel = NULL;
         if (!rel || !*rel) {
             child_rel = strdup(name);
@@ -194,15 +391,29 @@ int agent_find_files(const char *path, const char *query, int limit,
         *out = kl_asprintf("ERROR: %s is not a directory", path);
         return -1;
     }
+    char absroot[PATH_MAX];
+    if (sens_abs_norm(path, absroot, sizeof absroot) != 0) {
+        if (snprintf(absroot, sizeof absroot, "%s", path) >=
+            (int)sizeof absroot) {
+            *out = strdup("ERROR: path too long");
+            return -1;
+        }
+    }
     FindCtx cx;
     memset(&cx, 0, sizeof cx);
-    cx.root = path;
+    sens_collect(cx.roots, &cx.nroots);
+    if (sens_match_in(cx.roots, cx.nroots, absroot)) {
+        *out = kl_asprintf("ERROR: %s is part of a protected personal data "
+                           "store; use the memory/person tools.", path);
+        return -1;
+    }
+    cx.root = absroot;
     cx.query_folded = fold_utf8_dup(query);
     if (!cx.query_folded) {
         *out = strdup("ERROR: out of memory");
         return -1;
     }
-    find_walk(&cx, path, "", 0);
+    find_walk(&cx, absroot, "", 0);
     if (cx.nmatches > 1)
         qsort(cx.matches, (size_t)cx.nmatches, sizeof(char *), cmp_path);
 
@@ -273,6 +484,8 @@ typedef struct {
     int nmatches, capmatches;
     long visited, skipped;
     int hit_match_cap, hit_visit_cap;
+    AgentSensRoot roots[SENS_MAX_ROOTS];
+    int nroots;
 } GrepCtx;
 
 static int grep_append(GrepCtx *g, const char *rel, int lineno,
@@ -398,6 +611,7 @@ static void grep_walk(GrepCtx *g, const char *abs, const char *rel, int depth) {
         else
             alen = snprintf(child_abs, sizeof child_abs, "%s/%s", abs, name);
         if (alen < 0 || alen >= (int)sizeof child_abs) continue;
+        if (sens_match_in(g->roots, g->nroots, child_abs)) continue;
         char *child_rel = NULL;
         if (!rel || !*rel) {
             child_rel = strdup(name);
@@ -455,16 +669,30 @@ int agent_search_text(const char *path, const char *query, int limit,
         *out = kl_asprintf("ERROR: %s is not a directory", path);
         return -1;
     }
+    char absroot[PATH_MAX];
+    if (sens_abs_norm(path, absroot, sizeof absroot) != 0) {
+        if (snprintf(absroot, sizeof absroot, "%s", path) >=
+            (int)sizeof absroot) {
+            *out = strdup("ERROR: path too long");
+            return -1;
+        }
+    }
     GrepCtx g;
     memset(&g, 0, sizeof g);
-    g.root = path;
+    sens_collect(g.roots, &g.nroots);
+    if (sens_match_in(g.roots, g.nroots, absroot)) {
+        *out = kl_asprintf("ERROR: %s is part of a protected personal data "
+                           "store; use the memory/person tools.", path);
+        return -1;
+    }
+    g.root = absroot;
     g.query = query;
     g.query_folded = fold_utf8_dup(query);
     if (!g.query_folded) {
         *out = strdup("ERROR: out of memory");
         return -1;
     }
-    grep_walk(&g, path, "", 0);
+    grep_walk(&g, absroot, "", 0);
     if (g.nmatches > 1)
         qsort(g.matches, (size_t)g.nmatches, sizeof *g.matches, cmp_grep);
 

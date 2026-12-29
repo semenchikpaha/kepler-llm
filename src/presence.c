@@ -278,7 +278,7 @@ static int write_snapshot_json(KlBuf *o, const PresenceSnapshot *s) {
 
 static int ensure_dir_locked(const char *dir, const char *lockname,
                              void **lock_out, char *err, size_t cap) {
-    if (dir[0]) kl_mkdir_p(dir);
+    if (dir[0]) (void)kl_dir_create_p(dir, 0700, NULL, 0);
     char lockpath[1200];
     snprintf(lockpath, sizeof lockpath, "%s/%s", dir, lockname);
     char lerr[200] = "";

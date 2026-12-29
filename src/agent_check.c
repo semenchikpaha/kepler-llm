@@ -392,6 +392,15 @@ static int check_validate(const char *command, char *buf, size_t cap,
         if (!*err) *err = strdup("command not allowed");
         return -1;
     }
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!a || !*a || a[0] == '-') continue;
+        if (agent_path_reaches_sensitive(a)) {
+            *err = kl_asprintf("%s touches a protected personal data store",
+                               a);
+            return -1;
+        }
+    }
     return 0;
 }
 

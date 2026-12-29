@@ -52,6 +52,14 @@ void agent_tools_set_journal(const char *path) {
     kl_mutex_unlock(journal_mtx());
 }
 
+static int tool_sensitive_deny(const char *path, char **out) {
+    if (!agent_path_is_sensitive(path)) return 0;
+    *out = kl_asprintf("ERROR: %s is part of a protected personal data store; "
+                       "direct file access is not allowed (use the person/"
+                       "memory tools).", path);
+    return 1;
+}
+
 static char *journal_path_dup(void) {
     kl_mutex_lock(journal_mtx());
     char *copy = g_journal_path ? strdup(g_journal_path) : NULL;
@@ -1203,12 +1211,35 @@ static int tool_command_read_only(const char *cmd) {
     return agent_check_command_read_only(cmd);
 }
 
+static int tool_args_sensitive(const char *name, const char *args) {
+    char raw[PATH_MAX], path[PATH_MAX];
+    if (!strcmp(name, "read_file") || !strcmp(name, "table_query") ||
+        !strcmp(name, "view_image")) {
+        if (agent_arg_str(args, "path", raw, sizeof raw) == 0 && raw[0] &&
+            agent_tool_expand_path(raw, path, sizeof path) == 0)
+            return agent_path_is_sensitive(path);
+        return 0;
+    }
+    if (!strcmp(name, "list_dir") || !strcmp(name, "find_files") ||
+        !strcmp(name, "search_text")) {
+        if (agent_arg_str(args, "path", raw, sizeof raw) == 0 && raw[0]) {
+            if (agent_tool_expand_path(raw, path, sizeof path) != 0) return 0;
+        } else if (kl_platform_cwd(path, sizeof path) != 0) {
+            return 0;
+        }
+        return agent_path_is_sensitive(path);
+    }
+    return 0;
+}
+
 // Classify one concrete call: 1 when it is provably read-only and needs no
 // approval by default. Unknown/MCP names, sensitive reads (read_page,
-// clipboard_read), browser_action and mutating desktop/git calls are 0. `args`
-// may be NULL/empty; the mixed getters default to their read action.
+// clipboard_read, direct access to personal stores), browser_action and
+// mutating desktop/git calls are 0. `args` may be NULL/empty; the mixed
+// getters default to their read action.
 int agent_tool_is_read_only(const char *name, const char *args) {
     if (!name) return 0;
+    if (tool_args_sensitive(name, args)) return 0;
     if (tool_default_allow(name)) return 1;
     char *act = tool_arg_trimmed_dup(args, "action");
     int ro = 0;
@@ -1969,6 +2000,7 @@ static int tool_read_file(const char *args, char **out) {
         *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
+    if (tool_sensitive_deny(path, out)) return -1;
     int off = agent_arg_int(args, "offset", 1);
     int lim = agent_arg_int(args, "limit", 400);
     if (off < 1) off = 1;
@@ -2093,6 +2125,7 @@ static int tool_list_dir(const char *args, char **out) {
         *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
+    if (tool_sensitive_deny(path, out)) return -1;
 
     KlDirList list;
     char derr[256] = "";
@@ -2143,6 +2176,7 @@ static int tool_find_files(const char *args, char **out) {
         *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
+    if (tool_sensitive_deny(path, out)) return -1;
     int lim = agent_arg_int(args, "limit", 20);
     if (agent_find_files(path, query, lim, out) != 0) {
         if (!*out) *out = strdup("ERROR: find_files failed.");
@@ -2163,6 +2197,7 @@ static int tool_search_text(const char *args, char **out) {
         *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
+    if (tool_sensitive_deny(path, out)) return -1;
     int lim = agent_arg_int(args, "limit", 20);
     if (agent_search_text(path, query, lim, out) != 0) {
         if (!*out) *out = strdup("ERROR: search_text failed.");
@@ -2181,6 +2216,7 @@ static int tool_table_query(const char *args, char **out) {
         *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
+    if (tool_sensitive_deny(path, out)) return -1;
     char *sheet = agent_arg_dup(args, "sheet");
     char *delim = agent_arg_dup(args, "delimiter");
     char *where = agent_arg_dup(args, "where");
@@ -4024,6 +4060,7 @@ static int tool_view_image(const char *args, char **out) {
         *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
+    if (tool_sensitive_deny(path, out)) return -1;
     KlFileInfo st;
     if (kl_file_info(path, &st) != 0 || !st.regular) {
         int e = errno;

@@ -325,6 +325,29 @@ int main(void) {
           "at-rest reader decrypts transparently");
     free(rplain);
 
+    // A plaintext store found with a loose mode is tightened to 0600 on read.
+    char loose[PATH_MAX];
+    snprintf(loose, sizeof loose, "%s/loose.txt", root);
+    const char *lsecret = "loose plaintext marker";
+    int lpermic = kl_write_file_atomic_bytes(loose, lsecret, strlen(lsecret),
+                                             0644, err, sizeof err);
+    char *lplain = NULL;
+    size_t lplen = 0;
+    err[0] = 0;
+    int lrc = kl_atrest_read_file(loose, 1u << 20, 0, &lplain, &lplen, err,
+                                  sizeof err);
+    int lmode = 0;
+    (void)kl_file_mode(loose, &lmode);
+#if defined(_WIN32)
+    int lperm_ok = 1;
+#else
+    int lperm_ok = (lmode & 0777) == 0600;
+#endif
+    check(lpermic == 0 && lrc == 0 && lplen == strlen(lsecret) &&
+              lplain && !memcmp(lplain, lsecret, lplen) && lperm_ok,
+          "at-rest read tightens a loose store file to mode 0600");
+    free(lplain);
+
     int changed = 0;
     err[0] = 0;
     rc = kl_atrest_convert_file(path, 0, 1u << 20, &changed, err,
@@ -400,6 +423,21 @@ int main(void) {
     free(vraw);
     check(ok && fenc && venc,
           "face and voice books save encrypted without names");
+#if !defined(_WIN32)
+    {
+        char pdir[PATH_MAX], fdir[PATH_MAX], vdir[PATH_MAX];
+        snprintf(pdir, sizeof pdir, "%s/persons", root);
+        snprintf(fdir, sizeof fdir, "%s/faces", root);
+        snprintf(vdir, sizeof vdir, "%s/voices", root);
+        int pm = 0, fm = 0, vm = 0;
+        (void)kl_file_mode(pdir, &pm);
+        (void)kl_file_mode(fdir, &fm);
+        (void)kl_file_mode(vdir, &vm);
+        check((pm & 0777) == 0700 && (fm & 0777) == 0700 &&
+                  (vm & 0777) == 0700,
+              "persons, faces and voices directories are created with 0700");
+    }
+#endif
 
     ok = presence_event_add("enter", "Alice", "owner", 1) == 0;
     size_t plen = 0;
@@ -410,6 +448,14 @@ int main(void) {
               !contains(eraw, plen, "Alice"),
           "presence event log saves encrypted");
     free(eraw);
+#if !defined(_WIN32)
+    {
+        int prm = 0;
+        (void)kl_file_mode(prdir, &prm);
+        check((prm & 0777) == 0700,
+              "presence directory is created with mode 0700");
+    }
+#endif
 
     // Without the passphrase the stores cannot be read.
     kl_env_set("KEPLER_ATREST_PASSPHRASE", NULL);

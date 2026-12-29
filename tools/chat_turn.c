@@ -141,9 +141,7 @@ static int approve_tool(Chat *c, const char *name, const char *args,
                         const char *call_id) {
     char digest[TOOL_APPROVAL_DIGEST];
     tool_approval_digest(name, args, digest);
-    int danger = !local_tool(name) || agent_tool_needs_approval(name);
-    if (danger && local_tool(name) && agent_tool_is_read_only(name, args))
-        danger = 0;
+    int danger = !local_tool(name) || !agent_tool_is_read_only(name, args);
     char *res = agent_tool_resource(name, args);
     ToolPolicyEffect def = danger ? TP_ASK : TP_ALLOW;
     ToolPolicyEffect eff = tool_policy_decide(&c->cfg.policy, name, res, def);

@@ -1341,6 +1341,19 @@ int kl_atrest_should_encrypt(const char *path) {
     return kl_atrest_file_is_encrypted(path) == 1;
 }
 
+// Sensitive stores must stay private to the owner. Older builds and fixtures
+// may have created a store with a looser mode; tighten it on first read so a
+// plaintext store never stays group/world readable.
+static void tighten_store_mode(const char *path) {
+#if !defined(_WIN32)
+    int mode = 0;
+    if (path && *path && kl_file_mode(path, &mode) == 0 && (mode & 0077))
+        (void)kl_file_chmod(path, 0600);
+#else
+    (void)path;
+#endif
+}
+
 int kl_atrest_read_file(const char *path, size_t plain_max, int nofollow,
                         char **out, size_t *len, char *err, size_t cap) {
     if (out) *out = NULL;
@@ -1350,6 +1363,7 @@ int kl_atrest_read_file(const char *path, size_t plain_max, int nofollow,
         set_err(err, cap, "file limit too large");
         return -1;
     }
+    tighten_store_mode(path);
     size_t enc_max = KL_ATREST_FILE_MAX(plain_max);
     char *raw = NULL;
     size_t raw_len = 0;
@@ -1407,6 +1421,7 @@ int kl_atrest_convert_file(const char *path, int encrypt, size_t plain_max,
         return -1;
     }
     if (!kl_file_exists(path)) return 0;
+    tighten_store_mode(path);
     size_t enc_max = KL_ATREST_FILE_MAX(plain_max);
     char *raw = NULL;
     size_t raw_len = 0;

@@ -611,7 +611,7 @@ int face_book_save(const FaceBook *b, char *err, size_t cap) {
     char *slash = strrchr(dir, '/');
     if (slash) {
         *slash = 0;
-        if (dir[0]) kl_mkdir_p(dir);
+        if (dir[0]) (void)kl_dir_create_p(dir, 0700, NULL, 0);
     }
     // Advisory lock next to the book so concurrent writers serialize their
     // atomic replacement.

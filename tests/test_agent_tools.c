@@ -4833,8 +4833,14 @@ int main(void) {
               &pres) == 0 && has(pres, "@guest-1"),
               "profile: photo/video evidence saved under active provisional guest");
         free(pres); pres = NULL;
+        char img_path[PATH_MAX];
+        snprintf(img_path, sizeof img_path, "%s/photo.png", dir);
+        {
+            FILE *imf = fopen(img_path, "wb");
+            if (imf) { fputs("PNGDATA", imf); fclose(imf); }
+        }
         char vargs[PATH_MAX + 32];
-        snprintf(vargs, sizeof vargs, "{\"path\":\"%s\"}", vp_path);
+        snprintf(vargs, sizeof vargs, "{\"path\":\"%s\"}", img_path);
         check(agent_tool_run("view_image", vargs, &pres) == 0,
               "profile: viewed image succeeds for active voice speaker");
         free(pres); pres = NULL;
@@ -4848,7 +4854,7 @@ int main(void) {
               "profile: attachment evidence stored in guest profile with media tag");
         free(pres); pres = NULL;
         check(agent_tool_run("memory_recall",
-              "{\"query\":\"staged.json\",\"speaker\":\"guest-1\"}",
+              "{\"query\":\"photo.png\",\"speaker\":\"guest-1\"}",
               &pres) == 0 && has(pres, "profile,media"),
               "profile: viewed image automatically recorded in guest profile");
         free(pres); pres = NULL;
@@ -4863,7 +4869,7 @@ int main(void) {
               "{\"speaker\":\"Иван\"}", &pres) == 0 &&
               has(pres, "Меня зовут Иван") && has(pres, "Москве") &&
               has(pres, "чай") && has(pres, "photo /tmp/ivan.jpg") &&
-              has(pres, "clip.mp4") && has(pres, "staged.json"),
+              has(pres, "clip.mp4") && has(pres, "photo.png"),
               "profile: facts and media migrate to named profile");
         free(pres); pres = NULL;
         check(agent_tool_run("memory_recall",
@@ -4904,6 +4910,7 @@ int main(void) {
         restore_env("KEPLER_PERSONS_FILE", sv_p);
         kl_file_remove(vp_path, NULL, 0);
         kl_file_remove(p_path, NULL, 0);
+        kl_file_remove(img_path, NULL, 0);
         {
             char p_lock[PATH_MAX + 8];
             snprintf(p_lock, sizeof p_lock, "%s.lock", p_path);
@@ -7650,6 +7657,130 @@ int main(void) {
         restore_env("KEPLER_TTS_MANIFEST", sv_tman);
         restore_env("AUDIO_OUT_CMD", sv_out);
         unlink(wavp); unlink(silp); unlink(scriptp);
+    }
+
+    // ---- direct file tools refuse protected personal stores ---------------
+    {
+        char sroot[PATH_MAX], sp_path[PATH_MAX], sf_path[PATH_MAX],
+             sv_path[PATH_MAX], smem[PATH_MAX], spr[PATH_MAX],
+             spass[PATH_MAX], snormal[PATH_MAX];
+        snprintf(sroot, sizeof sroot, "%s/private", dir);
+        snprintf(sp_path, sizeof sp_path, "%s/persons/persons.json", sroot);
+        snprintf(sf_path, sizeof sf_path, "%s/faces/reference.json", sroot);
+        snprintf(sv_path, sizeof sv_path, "%s/voices/reference.json", sroot);
+        snprintf(smem, sizeof smem, "%s/memory", sroot);
+        snprintf(spr, sizeof spr, "%s/presence", sroot);
+        snprintf(spass, sizeof spass, "%s/passphrase.txt", sroot);
+        snprintf(snormal, sizeof snormal, "%s/normal.txt", sroot);
+        char *sv_pp = save_env("KEPLER_PERSONS_FILE");
+        char *sv_fp = save_env("KEPLER_FACE_PROFILE");
+        char *sv_vp = save_env("KEPLER_VOICE_PROFILE");
+        char *sv_md = save_env("KEPLER_MEMORY_DIR");
+        char *sv_pd = save_env("KEPLER_PRESENCE_DIR");
+        char *sv_pf = save_env("KEPLER_ATREST_PASSPHRASE_FILE");
+        kl_env_set("KEPLER_PERSONS_FILE", sp_path);
+        kl_env_set("KEPLER_FACE_PROFILE", sf_path);
+        kl_env_set("KEPLER_VOICE_PROFILE", sv_path);
+        kl_env_set("KEPLER_MEMORY_DIR", smem);
+        kl_env_set("KEPLER_PRESENCE_DIR", spr);
+        kl_env_set("KEPLER_ATREST_PASSPHRASE_FILE", spass);
+        char pdir[PATH_MAX], fdir[PATH_MAX], vdir[PATH_MAX];
+        snprintf(pdir, sizeof pdir, "%s/persons", sroot);
+        snprintf(fdir, sizeof fdir, "%s/faces", sroot);
+        snprintf(vdir, sizeof vdir, "%s/voices", sroot);
+        kl_dir_create_p(pdir, 0700, NULL, 0);
+        kl_dir_create_p(fdir, 0700, NULL, 0);
+        kl_dir_create_p(vdir, 0700, NULL, 0);
+        kl_dir_create_p(smem, 0700, NULL, 0);
+        kl_dir_create_p(spr, 0700, NULL, 0);
+        const char *marker = "PRIVATE_MARKER_XYZ\n";
+        char memf[PATH_MAX], presf[PATH_MAX];
+        snprintf(memf, sizeof memf, "%s/memory.jsonl", smem);
+        snprintf(presf, sizeof presf, "%s/presence.json", spr);
+        const char *secret_paths[7] = { sp_path, sf_path, sv_path, spass,
+                                       memf, presf, NULL };
+        for (int i = 0; secret_paths[i]; i++) {
+            FILE *sf = fopen(secret_paths[i], "wb");
+            if (sf) { fputs(marker, sf); fclose(sf); }
+        }
+        {
+            FILE *nf = fopen(snormal, "wb");
+            if (nf) { fputs("normal public text OK\n", nf); fclose(nf); }
+        }
+
+        char args[PATH_MAX + 64];
+        char *res = NULL;
+        snprintf(args, sizeof args, "{\"path\":\"%s\"}", sp_path);
+        check(agent_tool_run("read_file", args, &res) == -1 && res &&
+                  has(res, "protected personal data store") &&
+                  !has(res, marker),
+              "sensitive: read_file refuses a person store file");
+        free(res); res = NULL;
+        snprintf(args, sizeof args, "{\"path\":\"%s\"}", spass);
+        check(agent_tool_run("read_file", args, &res) == -1 && res &&
+                  has(res, "protected personal data store"),
+              "sensitive: read_file refuses the passphrase file");
+        free(res); res = NULL;
+        snprintf(args, sizeof args, "{\"path\":\"%s\"}", smem);
+        check(agent_tool_run("list_dir", args, &res) == -1 && res &&
+                  has(res, "protected personal data store"),
+              "sensitive: list_dir refuses a sensitive store directory");
+        free(res); res = NULL;
+        snprintf(args, sizeof args, "{\"path\":\"%s\"}", memf);
+        check(agent_tool_run("table_query", args, &res) == -1 && res &&
+                  has(res, "protected personal data store"),
+              "sensitive: table_query refuses a memory store file");
+        free(res); res = NULL;
+        snprintf(args, sizeof args, "{\"path\":\"%s\"}", presf);
+        check(agent_tool_run("view_image", args, &res) == -1 && res &&
+                  has(res, "protected personal data store"),
+              "sensitive: view_image refuses a presence store file");
+        free(res); res = NULL;
+        snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"PRIVATE_MARKER_XYZ\"}", sroot);
+        check(agent_tool_run("search_text", args, &res) == 0 && res &&
+                  !has(res, marker),
+              "sensitive: search_text skips sensitive stores while walking");
+        free(res); res = NULL;
+        snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"normal public\"}", sroot);
+        check(agent_tool_run("search_text", args, &res) == 0 && res &&
+                  has(res, "normal.txt"),
+              "sensitive: search_text still searches non-sensitive files");
+        free(res); res = NULL;
+        snprintf(args, sizeof args, "{\"path\":\"%s\",\"query\":\"persons.json\"}", sroot);
+        check(agent_tool_run("find_files", args, &res) == 0 && res &&
+                  !has(res, "persons/persons.json"),
+              "sensitive: find_files does not enumerate sensitive stores");
+        free(res); res = NULL;
+        snprintf(args, sizeof args, "{\"command\":\"wc -l %s\"}", sp_path);
+        check(agent_tool_run("check_command", args, &res) == -1 && res &&
+                  has(res, "protected personal data store"),
+              "sensitive: check_command refuses a sensitive path argument");
+        free(res); res = NULL;
+        snprintf(args, sizeof args, "{\"path\":\"%s\"}", sp_path);
+        check(!agent_tool_is_read_only("read_file", args),
+              "sensitive: read_file classification is not auto-allowed for stores");
+        free(res); res = NULL;
+        snprintf(args, sizeof args, "{\"command\":\"wc -l %s\"}", sp_path);
+        check(!agent_tool_is_read_only("run_command", args),
+              "sensitive: run_command touching a store is not classified read-only");
+        free(res); res = NULL;
+        check(agent_tool_is_read_only("read_file", "{\"path\":\"note.txt\"}"),
+              "sensitive: ordinary files remain read-only");
+        char nargs[PATH_MAX + 64];
+        snprintf(nargs, sizeof nargs, "{\"path\":\"%s\"}", snormal);
+        check(agent_path_is_sensitive(snormal) == 0 &&
+                  agent_path_reaches_sensitive(sroot) == 1 &&
+                  agent_path_is_sensitive(sp_path) == 1 &&
+                  agent_path_is_sensitive(spass) == 1,
+              "sensitive: path classifier distinguishes stores and ancestors");
+
+        restore_env("KEPLER_PERSONS_FILE", sv_pp);
+        restore_env("KEPLER_FACE_PROFILE", sv_fp);
+        restore_env("KEPLER_VOICE_PROFILE", sv_vp);
+        restore_env("KEPLER_MEMORY_DIR", sv_md);
+        restore_env("KEPLER_PRESENCE_DIR", sv_pd);
+        restore_env("KEPLER_ATREST_PASSPHRASE_FILE", sv_pf);
+        remove_tree(sroot);
     }
 
     restore_env("KEPLER_EDIT_DIR", saved_edit);

@@ -655,7 +655,7 @@ static void *vp_take_file_lock(char *err, size_t cap) {
     char *slash = strrchr(dir, '/');
     if (slash) {
         *slash = 0;
-        if (dir[0]) kl_mkdir_p(dir);
+        if (dir[0]) (void)kl_dir_create_p(dir, 0700, NULL, 0);
     }
     char *lp = kl_asprintf("%s.lock", path);
     if (!lp) {
@@ -1152,7 +1152,7 @@ static int book_save_unlocked(const VoiceBook *b, char *err, size_t cap) {
     char *slash = strrchr(dir, '/');
     if (slash) {
         *slash = 0;
-        if (dir[0]) kl_mkdir_p(dir);
+        if (dir[0]) (void)kl_dir_create_p(dir, 0700, NULL, 0);
     }
     KlBuf o = {0};
     int rc = -1;

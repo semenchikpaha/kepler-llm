@@ -1,3 +1,28 @@
+## 2026-12-29 — §14.11: права хранилищ и защита от read-only инструментов
+
+- Каталоги `persons/`, `faces/`, `voices/`, `KEPLER_PRESENCE_DIR` создаются
+  через `kl_dir_create_p(..., 0700, ...)` вместо `kl_mkdir_p` (0755).
+  Существующие чужие каталоги (например, `/tmp`) не пережимаются.
+- `kl_atrest_read_file`/`kl_atrest_convert_file` на POSIX ужимают
+  найденный plaintext-файл хранилища с ослабленными правами до `0600`
+  (`kl_file_mode` + `kl_file_chmod`); Windows-ветка no-op.
+- `agent_path_is_sensitive`/`agent_path_reaches_sensitive` (в
+  `agent_search.c`, объявлены в `agent_tools_internal.h`): канонические
+  пути persons/faces/voices/memory/граф/presence и
+  `KEPLER_ATREST_PASSPHRASE_FILE` (с учётом env-override и default
+  app-dir; для presence по умолчанию — точные файлы, а не весь app-dir).
+- `read_file`, `list_dir`, `table_query`, `view_image` отказывают на
+  sensitive-путях; `find_files`/`search_text` отказывают на корне
+  хранилища и пропускают sensitive-поддерево при обходе; `agent_check.c`
+  отклоняет аргументы-пути, достигающие хранилища. `agent_tool_is_read_only`
+  возвращает 0 для sensitive-вызовов, `approve_tool` в `tools/chat_turn.c`
+  учитывает per-call read-only для всех локальных инструментов.
+- Тесты: `tests/test_atrest.c` (режимы `0700` каталогов и `0600`
+  loose-файла), `tests/test_agent_tools.c` (отказ/обход sensitive-путей,
+  классификация, обычные файлы по-прежнему доступны). `make test-fast`
+  97/97, строгий `-Werror -fsyntax-only`, `git diff --check`.
+- Документация: `docs/kepler-cli.md`, `PLAN-DRAFT.md §14.13`.
+
 ## 2026-12-29 — at-rest шифрование персональных данных (ChaCha20-Poly1305)
 
 - Новое (2026-12-29, дополнение): парольная фраза подтверждается и в

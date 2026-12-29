@@ -134,6 +134,12 @@ int agent_find_files(const char *path, const char *query, int limit,
                      char **out);
 int agent_search_text(const char *path, const char *query, int limit,
                       char **out);
+// Protected personal stores (persons/faces/voices/memory/graph/presence,
+// passphrase file): direct file tools and read-only commands must not touch
+// them. is_sensitive: path is inside/equals a store; reaches_sensitive: also
+// true for an ancestor directory whose traversal would reach a store.
+int agent_path_is_sensitive(const char *path);
+int agent_path_reaches_sensitive(const char *path);
 
 // Native read-only CSV/TSV query (agent_table.c): streaming ingest with
 // auto delimiter/header, cleanup, where/sort/group aggregates and metrics.
