@@ -685,12 +685,6 @@ static char *fmt_num(double v) {
 
 // Merge sort for rows with an explicit context (no global comparator state,
 // safe when parallel subagents query tables concurrently).
-static int cmp_row_value(char **fields, int idx, double *num, int *num_ok) {
-    const char *s = fields[idx] ? fields[idx] : "";
-    *num_ok = parse_num(s, num);
-    return 0;
-}
-
 static int row_less(char **a, char **b, int col, int desc) {
     double na = 0, nb = 0;
     int oka = parse_num(a[col] ? a[col] : "", &na);
@@ -1047,14 +1041,14 @@ int agent_table_query(const char *path, const char *delimiter, int header,
         return 0;
     }
     if (header < 0) {
-        long pos = ftello(f);
+        long pos = ftell(f);
         long line = t.line;
         Rec probe;
         memset(&probe, 0, sizeof probe);
         int pr = next_record(f, delim, &t.line, &probe);
         int hdr = pr == 1 && header_like(&rec, &probe);
         rec_free(&probe);
-        fseeko(f, pos, SEEK_SET);
+        if (pos >= 0) fseek(f, pos, SEEK_SET);
         clearerr(f);
         t.line = line;
         header = hdr;
