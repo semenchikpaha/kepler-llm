@@ -1565,10 +1565,11 @@ void cui_render_locked(ChatUI *u) {
     u->panel_vis = 0;
     for (int t = 0; t < 3; t++) u->panel_tab_x0[t] = u->panel_tab_x1[t] = 0;
     if (u->panel_open && !u->pal_open) {
-        int nc = u->nshell;
+        int nc = u->panel_tab == 0 ? u->nsub
+               : u->panel_tab == 1 ? u->nshell : 0;
         int maxvis = view_h - 3;
         if (maxvis < 1) maxvis = 1;
-        int vis = u->panel_tab == 1 && nc > 0
+        int vis = (u->panel_tab == 0 || u->panel_tab == 1) && nc > 0
                   ? (nc < maxvis ? nc : maxvis) : 1;
         int height = vis + 3;
         if (height > view_h) { height = view_h; vis = height > 3 ? height - 3 : 1; }
@@ -1603,7 +1604,72 @@ void cui_render_locked(ChatUI *u) {
         o_puts(&o, C_RESET);
 
         int sel = u->panel_sel;
-        if (u->panel_tab == 1 && nc > 0) {
+        if (u->panel_tab == 0 && nc > 0) {
+            if (sel < 0 || sel >= nc) sel = nc - 1;
+            u->panel_sel = sel;
+            int off = sel >= vis ? sel - vis + 1 : 0;
+            for (int i = 0; i < vis; i++) {
+                int idx = off + i;
+                if (idx >= nc) break;
+                int row = top + 2 + i;
+                if (u->panel_map && row >= 1 && row <= h)
+                    u->panel_map[row - 1] = idx;
+                row_begin(&o, row);
+                if (idx == sel) {
+                    o_puts(&o, C_SEL);
+                    o_spaces(&o, w);
+                    o_printf(&o, "\x1b[%d;1H" C_SEL, row);
+                    o_puts(&o, "\xe2\x96\xb6 ");
+                } else {
+                    o_puts(&o, "  ");
+                }
+                const CuiSubagent *s = &u->sub[idx];
+                int st = s->status;
+                const char *glyph = "\xe2\x97\x8f";
+                const char *gc = C_ACCENT;
+                if (st == CUI_SUB_DONE) {
+                    glyph = "\xe2\x9c\x93";
+                    gc = C_GREEN;
+                } else if (st == CUI_SUB_FAILED) {
+                    glyph = "\xe2\x9c\x97";
+                    gc = C_RED;
+                } else if (st == CUI_SUB_CANCELLED ||
+                           st == CUI_SUB_STOPPING) {
+                    glyph = "\xe2\x8a\x98";
+                    gc = C_DIM;
+                }
+                char tag[32];
+                double sec = ((st == CUI_SUB_RUNNING ||
+                               st == CUI_SUB_STOPPING ? kllm_now_ms()
+                                                      : s->t1) - s->t0) / 1000.0;
+                if (sec < 0) sec = 0;
+                if (st == CUI_SUB_DONE)
+                    snprintf(tag, sizeof tag, "done %.1fs", sec);
+                else if (st == CUI_SUB_FAILED)
+                    snprintf(tag, sizeof tag, "failed %.1fs", sec);
+                else if (st == CUI_SUB_CANCELLED)
+                    snprintf(tag, sizeof tag, "cancelled");
+                else if (st == CUI_SUB_STOPPING)
+                    snprintf(tag, sizeof tag, "stopping...");
+                else
+                    snprintf(tag, sizeof tag, "%.1fs", sec);
+                int tc = text_cols(tag, strlen(tag));
+                int avail = w - 6 - tc;
+                if (avail < 4) avail = 4;
+                o_puts(&o, idx == sel ? "\x1b[38;5;231m" : gc);
+                o_puts(&o, glyph);
+                o_puts(&o, " ");
+                o_puts(&o, "\x1b[38;5;231m");
+                if (idx == sel) o_puts(&o, C_BOLD);
+                const char *lbl = s->label ? s->label : "subagent";
+                o_text(&o, lbl, strlen(lbl), avail);
+                if (w > tc + 4) {
+                    o_printf(&o, "\x1b[%d;%dH" C_DIM, row, w - tc);
+                    o_puts(&o, tag);
+                }
+                o_puts(&o, C_RESET);
+            }
+        } else if (u->panel_tab == 1 && nc > 0) {
             if (sel < 0 || sel >= nc) sel = nc - 1;
             u->panel_sel = sel;
             int off = sel >= vis ? sel - vis + 1 : 0;
@@ -1643,8 +1709,7 @@ void cui_render_locked(ChatUI *u) {
             o_puts(&o, C_DIM "  ");
             const char *msg;
             if (u->panel_tab == 0)
-                msg = L(u, "Subagents are planned for plan mode",
-                           "Субагенты запланированы для режима plan");
+                msg = L(u, "No subagents yet", "Субагентов пока нет");
             else if (u->panel_tab == 2)
                 msg = L(u, "No terminals yet", "Терминалов пока нет");
             else
@@ -1654,8 +1719,11 @@ void cui_render_locked(ChatUI *u) {
         }
         row_begin(&o, top + height - 1);
         o_puts(&o, C_DIM);
-        const char *ph = L(u, "  \xe2\x86\x91\xe2\x86\x93 select  enter expand  tab tabs  ctrl+b close",
-                              "  \xe2\x86\x91\xe2\x86\x93 выбор  enter раскрыть  tab вкладки  ctrl+b закрыть");
+        const char *ph = u->panel_tab == 0
+            ? L(u, "  up/down select  enter open  ctrl+d stop  tab tabs  ctrl+b close",
+                "  \xe2\x86\x91\xe2\x86\x93 выбор  enter открыть  ctrl+d стоп  tab вкладки  ctrl+b закрыть")
+            : L(u, "  up/down select  enter expand  tab tabs  ctrl+b close",
+                 "  \xe2\x86\x91\xe2\x86\x93 выбор  enter раскрыть  tab вкладки  ctrl+b закрыть");
         o_text(&o, ph, strlen(ph), w - 2);
         o_puts(&o, C_RESET);
     }

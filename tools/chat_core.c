@@ -6,6 +6,7 @@
 #include "chat.h"
 #include "chat_internal.h"
 #include "agent_tools.h"
+#include "../src/agent_tools_internal.h"
 #include "chat_ui.h"
 #include "oneshot.h"
 #include "remote.h"
@@ -47,7 +48,11 @@ const char *trc(const char *en, const char *ru) {
 
 volatile sig_atomic_t g_intr;
 
-static void on_sigint(int s) { (void)s; g_intr = 1; }
+static void on_sigint(int s) {
+    (void)s;
+    g_intr = 1;
+    agent_queue_cancel_subagent();
+}
 // ---- terminal UI -----------------------------------------------------------
 // tools/chat keeps all screen state in src/chat_ui.c: the transcript is a list
 // of blocks and every redraw paints a whole frame. Nothing prints directly to

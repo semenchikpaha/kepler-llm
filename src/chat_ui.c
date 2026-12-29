@@ -131,6 +131,10 @@ void cui_free(ChatUI *u) {
     if (!u) return;
     cui_vis_text_free(u);
     for (int i = 0; i < u->nshell; i++) free(u->shell[i].cmd);
+    for (int i = 0; i < u->nsub; i++) {
+        free(u->sub[i].label);
+        free(u->sub[i].report);
+    }
     if (u->on) cui_stop(u);
     cui_ot_free(u->ot);
     u->ot = NULL;
@@ -620,6 +624,140 @@ int cui_shell_count(ChatUI *u) {
     return n;
 }
 
+// ---- subagents ------------------------------------------------------------
+
+static void sub_drop_locked(ChatUI *u, int idx) {
+    if (idx < 0 || idx >= u->nsub) return;
+    free(u->sub[idx].label);
+    free(u->sub[idx].report);
+    for (int j = idx + 1; j < u->nsub; j++) u->sub[j - 1] = u->sub[j];
+    u->nsub--;
+    if (u->panel_sel >= u->nsub) u->panel_sel = u->nsub - 1;
+}
+
+int cui_subagent_begin(ChatUI *u, const char *label) {
+    if (!u) return 0;
+    kl_mutex_lock(u->mtx);
+    if (u->nsub >= CUI_MAX_SUBAGENTS) {
+        // Evict the oldest finished run; if every slot is active, drop the
+        // oldest entry so the list stays bounded.
+        int pick = -1;
+        for (int i = 0; i < u->nsub; i++)
+            if (u->sub[i].status != CUI_SUB_RUNNING &&
+                u->sub[i].status != CUI_SUB_STOPPING) { pick = i; break; }
+        sub_drop_locked(u, pick >= 0 ? pick : 0);
+    }
+    int id = ++u->sub_next_id;
+    if (id <= 0) id = u->sub_next_id = 1;
+    CuiSubagent *s = &u->sub[u->nsub];
+    memset(s, 0, sizeof *s);
+    s->id = id;
+    s->label = strdup(label ? label : "subagent");
+    if (!s->label) {
+        kl_mutex_unlock(u->mtx);
+        return 0;
+    }
+    for (char *p = s->label; *p; p++)
+        if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+    s->status = CUI_SUB_RUNNING;
+    s->t0 = kllm_now_ms();
+    u->nsub++;
+    cui_render_locked(u);
+    kl_mutex_unlock(u->mtx);
+    return id;
+}
+
+void cui_subagent_end(ChatUI *u, int id, int ok, const char *report) {
+    if (!u || id <= 0) return;
+    kl_mutex_lock(u->mtx);
+    for (int i = 0; i < u->nsub; i++) {
+        CuiSubagent *s = &u->sub[i];
+        if (s->id != id) continue;
+        free(s->report);
+        s->report = strdup(report ? report : "");
+        s->t1 = kllm_now_ms();
+        if (s->status == CUI_SUB_STOPPING)
+            s->status = CUI_SUB_CANCELLED;
+        else
+            s->status = ok ? CUI_SUB_DONE : CUI_SUB_FAILED;
+        break;
+    }
+    if (!spinner_draws(u)) cui_render_locked(u);
+    kl_mutex_unlock(u->mtx);
+}
+
+int cui_subagent_count(ChatUI *u) {
+    if (!u) return 0;
+    kl_mutex_lock(u->mtx);
+    int n = u->nsub;
+    kl_mutex_unlock(u->mtx);
+    return n;
+}
+
+int cui_subagent_status(ChatUI *u, int id) {
+    if (!u) return -1;
+    kl_mutex_lock(u->mtx);
+    int st = -1;
+    for (int i = 0; i < u->nsub; i++)
+        if (u->sub[i].id == id) { st = u->sub[i].status; break; }
+    kl_mutex_unlock(u->mtx);
+    return st;
+}
+
+// Append the selected subagent's task and report as an expanded card and
+// close the panel. Caller holds u->mtx.
+static void sub_open_report_locked(ChatUI *u, int idx) {
+    if (idx < 0 || idx >= u->nsub) return;
+    CuiSubagent *s = &u->sub[idx];
+    int i = block_new(u, CUI_CARD);
+    if (i >= 0) {
+        Block *b = &u->blk[i];
+        b->card = 1;
+        b->expanded = 1;
+        b->ok = s->status == CUI_SUB_DONE ? 1 : 0;
+        b->head = strdup(s->label ? s->label : "subagent");
+        const char *rep = s->report && *s->report ? s->report
+                          : s->status == CUI_SUB_RUNNING ? "still running..."
+                          : "";
+        block_add(b, rep, strlen(rep));
+        u->cur = -1;
+    }
+    u->panel_open = 0;
+    u->scroll = 0;
+    u->sel_active = 0;
+}
+
+// Caller holds u->mtx. Returns 1 when a row was activated.
+static int panel_activate_locked(ChatUI *u, int row) {
+    if (u->panel_tab == 0) {
+        int n = u->nsub;
+        if (n <= 0) return 0;
+        int idx = row < 0 ? u->panel_sel : row;
+        if (idx < 0 || idx >= n) idx = n - 1;
+        u->panel_sel = idx;
+        sub_open_report_locked(u, idx);
+        return 1;
+    }
+    if (u->panel_tab == 1) {
+        int n = u->nshell;
+        if (row >= 0 && row < n) u->panel_sel = row;
+        u->panel_open = 0;
+        u->scroll = 0;
+        u->sel_active = 0;
+        return 1;
+    }
+    return 0;
+}
+
+int cui_panel_activate(ChatUI *u, int row) {
+    if (!u) return 0;
+    kl_mutex_lock(u->mtx);
+    int ok = panel_activate_locked(u, row);
+    if (ok) cui_render_locked(u);
+    kl_mutex_unlock(u->mtx);
+    return ok;
+}
+
 static int sel_clamp_row(const ChatUI *u, int y, int *row) {
     if (!u || u->vis_n <= 0) return 0;
     int top = u->view_top, h = u->vis_n;
@@ -757,6 +895,7 @@ int cui_panel_key(ChatUI *u, int key) {
         return 0;
     }
     int redraw = 1;
+    int stop_requested = 0;
     switch (key) {
     case CUI_PK_ESC:
         u->panel_open = 0;
@@ -771,8 +910,8 @@ int cui_panel_key(ChatUI *u, int key) {
         break;
     case CUI_PK_UP:
     case CUI_PK_DOWN:
-        if (u->panel_tab == 1) {
-            int nc = u->nshell;
+        if (u->panel_tab == 0 || u->panel_tab == 1) {
+            int nc = u->panel_tab == 0 ? u->nsub : u->nshell;
             if (nc > 0) {
                 int sel = u->panel_sel < 0 ? nc - 1 : u->panel_sel;
                 sel += key == CUI_PK_UP ? -1 : 1;
@@ -783,9 +922,26 @@ int cui_panel_key(ChatUI *u, int key) {
         }
         break;
     case CUI_PK_ENTER:
-        if (u->panel_tab == 1) {
-            u->panel_open = 0;
-            u->scroll = 0;
+        if (u->panel_tab == 0 || u->panel_tab == 1)
+            panel_activate_locked(u, -1);
+        break;
+    case CUI_PK_STOP:
+        if (u->panel_tab == 0 && u->nsub > 0) {
+            int idx = u->panel_sel;
+            if (idx < 0 || idx >= u->nsub ||
+                u->sub[idx].status != CUI_SUB_RUNNING) {
+                idx = -1;
+                for (int i = u->nsub - 1; i >= 0; i--)
+                    if (u->sub[i].status == CUI_SUB_RUNNING) {
+                        idx = i;
+                        break;
+                    }
+            }
+            if (idx >= 0) {
+                u->sub[idx].status = CUI_SUB_STOPPING;
+                u->panel_sel = idx;
+                stop_requested = 1;
+            }
         }
         break;
     default:
@@ -794,6 +950,7 @@ int cui_panel_key(ChatUI *u, int key) {
     }
     if (redraw) cui_render_locked(u);
     kl_mutex_unlock(u->mtx);
+    if (key == CUI_PK_STOP) return stop_requested;
     return 1;
 }
 

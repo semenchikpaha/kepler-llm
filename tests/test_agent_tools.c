@@ -39,6 +39,16 @@ int main(void) {
 
 static int failures = 0;
 
+static void *cancel_subagent_after(void *arg) {
+    int ms = *(int *)arg;
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+    agent_queue_cancel_subagent();
+    return NULL;
+}
+
 static void check(int cond, const char *what) {
     printf("%-62s %s\n", what, cond ? "OK" : "FAIL");
     if (!cond) failures++;
@@ -6124,6 +6134,34 @@ int main(void) {
               has(sres, "\"exit_code\":1") &&
               has(sres, "\"summary\":\"partial\""),
               "subagent: child failure returns failed envelope");
+        free(sres); sres = NULL;
+
+        // Cancellation: a slow child is killed via agent_queue_cancel_subagent
+        // and the tool returns a compact cancelled envelope promptly.
+        char cscript[512];
+        snprintf(cscript, sizeof cscript,
+                 "#!/bin/sh\nsleep 30\nprintf '%%s\\n' "
+                 "'{\"type\":\"response\",\"answer\":\"late\"}'\n");
+        FILE *cf = fopen(sbin, "w");
+        int cf_ok = cf && fputs(cscript, cf) != EOF;
+        if (cf) fclose(cf);
+        chmod(sbin, 0755);
+        check(cf_ok, "subagent: create slow fake chat");
+        int cancel_ms = 250;
+        KlThread *cth = kl_thread_start(cancel_subagent_after, &cancel_ms,
+                                        NULL, 0);
+        check(cth != NULL, "subagent: start cancel timer");
+        time_t c0 = time(NULL);
+        int crc = agent_tool_run("run_subagent",
+                                 "{\"prompt\":\"Slow work\",\"timeout\":20}",
+                                 &sres);
+        time_t elapsed = time(NULL) - c0;
+        if (cth) { kl_thread_join(cth, NULL, 0); kl_thread_free(cth); }
+        check(crc == 0 && sres &&
+              has(sres, "\"status\":\"failed\"") &&
+              has(sres, "\"error\":\"cancelled by user\"") &&
+              elapsed < 10,
+              "subagent: cancellation kills the child and returns cancelled");
         free(sres); sres = NULL;
 
         if (saved_q) kl_env_set("KEPLER_QUEUE_DIR", saved_q);

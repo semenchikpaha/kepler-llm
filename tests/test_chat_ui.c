@@ -37,6 +37,20 @@ static int text_has(const char *text, const char *needle) {
     return text && strstr(text, needle) != NULL;
 }
 
+static char *wrap_all(ChatUI *u) {
+    int n = cui_wrap_headless(u);
+    size_t cap = 1;
+    for (int i = 0; i < n; i++) cap += strlen(cui_visible_row(u, i)) + 1;
+    char *out = calloc(1, cap);
+    if (out) {
+        for (int i = 0; i < n; i++) {
+            if (i) strcat(out, "\n");
+            strcat(out, cui_visible_row(u, i));
+        }
+    }
+    return out;
+}
+
 static int failures = 0;
 
 // Mirror of the caps in src/chat_ui.c. The byte total may exceed the soft cap
@@ -140,6 +154,47 @@ int main(void) {
     check(stxt == NULL && slen == 0, "selection: headless has no transcript text");
     free(stxt);
     cui_select_clear(u);
+
+    // Subagents: the Subagents tab lists runs, Enter opens an expandable
+    // report card, and Ctrl+D marks the active run as stopping/cancelled.
+    u->on = 1;
+    u->headless_render = 1;
+    check(cui_subagent_count(u) == 0, "subagent: list starts empty");
+    int sub1 = cui_subagent_begin(u, "run_subagent(research, \"Find facts\")");
+    check(sub1 > 0 && cui_subagent_count(u) == 1 &&
+          cui_subagent_status(u, sub1) == CUI_SUB_RUNNING,
+          "subagent: begin tracks a running run");
+    cui_panel_toggle(u, 1);
+    cui_panel_tab(u, 0);
+    check(cui_panel_key(u, CUI_PK_DOWN), "subagent: panel selects the row");
+    cui_subagent_end(u, sub1, 1, "Found facts\nsecond line");
+    check(cui_subagent_status(u, sub1) == CUI_SUB_DONE,
+          "subagent: end records done status");
+    check(cui_panel_key(u, CUI_PK_ENTER) && !cui_panel_on(u),
+          "subagent: enter opens report card and closes panel");
+    char *subtxt = wrap_all(u);
+    check(text_has(subtxt, "run_subagent(research, \"Find facts\")") &&
+          text_has(subtxt, "Found facts") && text_has(subtxt, "second line"),
+          "subagent: report card shows label and full report");
+    free(subtxt);
+
+    int sub2 = cui_subagent_begin(u, "run_subagent(camera, \"Look\")");
+    cui_panel_toggle(u, 1);
+    cui_panel_tab(u, 0);
+    check(cui_panel_key(u, CUI_PK_STOP) == 1 &&
+          cui_subagent_status(u, sub2) == CUI_SUB_STOPPING,
+          "subagent: ctrl+d marks the active run as stopping");
+    cui_subagent_end(u, sub2, 0, "{\"status\":\"cancelled\"}");
+    check(cui_subagent_status(u, sub2) == CUI_SUB_CANCELLED,
+          "subagent: stopping run ends as cancelled");
+    check(cui_panel_key(u, CUI_PK_STOP) == 0,
+          "subagent: stop with no active run is not a cancel request");
+    cui_panel_toggle(u, 0);
+
+    for (int i = 0; i < CUI_MAX_SUBAGENTS + 4; i++)
+        cui_subagent_begin(u, "extra");
+    check(cui_subagent_count(u) == CUI_MAX_SUBAGENTS,
+          "subagent: list is capped and evicts old runs");
 
     // Markdown: inline markers are hidden like heading/bullet signs, code
     // spans match equal backtick runs, and only a real fence line toggles a

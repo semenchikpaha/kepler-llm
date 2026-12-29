@@ -28,6 +28,17 @@ typedef struct {
 #define CUI_MAX_BYTES        (2u << 20)
 #define CUI_MAX_BLOCK_BYTES  (1u << 20)
 
+// Recent subagent runs shown in the Ctrl+B Subagents tab. Oldest finished
+// entries are evicted first; the id is stable for begin/end pairing.
+#define CUI_MAX_SUBAGENTS    16
+typedef struct {
+    int id;
+    char *label;
+    char *report;
+    int status;              // CUI_SUB_*
+    double t0, t1;
+} CuiSubagent;
+
 struct ChatUI {
     int on;
     int headless_render;     // tests: wrap the transcript, paint no escape codes
@@ -103,6 +114,10 @@ struct ChatUI {
     // Active shell commands (bottom bar and Shell panel list only these).
     struct { int id; char *cmd; double t0; } shell[16];
     int nshell, shell_next_id;
+
+    // Subagent runs listed on the Subagents panel tab.
+    CuiSubagent sub[CUI_MAX_SUBAGENTS];
+    int nsub, sub_next_id;
 
     // Last rendered transcript rows as plain text, used by mouse selection.
     char **vis_text;

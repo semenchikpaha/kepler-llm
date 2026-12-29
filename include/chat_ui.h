@@ -62,8 +62,18 @@ typedef enum {
     CUI_PK_BACKTAB,
     CUI_PK_UP,
     CUI_PK_DOWN,
-    CUI_PK_ENTER
+    CUI_PK_ENTER,
+    CUI_PK_STOP              // Subagents tab: cancel the selected active run
 } CuiPanelKey;
+
+// Subagent run status (cui_subagent_status).
+enum {
+    CUI_SUB_RUNNING = 0,
+    CUI_SUB_DONE = 1,
+    CUI_SUB_FAILED = 2,
+    CUI_SUB_CANCELLED = 3,
+    CUI_SUB_STOPPING = 4      // cancellation requested, child still finishing
+};
 
 ChatUI *cui_new(void);
 void cui_free(ChatUI *u);
@@ -149,11 +159,24 @@ void  cui_select_end(ChatUI *u, int x, int y);
 void  cui_select_clear(ChatUI *u);
 char *cui_selection_text(ChatUI *u, size_t *len);
 
+// Subagents listed on the Ctrl+B Subagents tab. begin returns a non-zero id;
+// end records the report and final status. Enter or a click on a row appends
+// an expandable report card to the transcript; CUI_PK_STOP (Ctrl+D) marks the
+// selected active run as stopping and returns 1 so the frontend cancels it.
+int  cui_subagent_begin(ChatUI *u, const char *label);
+void cui_subagent_end(ChatUI *u, int id, int ok, const char *report);
+int  cui_subagent_count(ChatUI *u);
+int  cui_subagent_status(ChatUI *u, int id);         // -1 when unknown
+
 // Bottom shell panel (tabs: Subagents / Shell / Terminals).
 int  cui_panel_on(const ChatUI *u);
 void cui_panel_toggle(ChatUI *u, int open);          // open < 0 => toggle
 void cui_panel_tab(ChatUI *u, int tab);
 int  cui_panel_key(ChatUI *u, int key);              // 1 when consumed
+// Activate list row `row` of the active tab (0-based; < 0 = current selection):
+// Subagents opens the report card, Shell closes the panel. Returns 1 when a
+// row was activated.
+int  cui_panel_activate(ChatUI *u, int row);
 int  cui_at_top(ChatUI *u);                          // scrolled to the oldest line
 int  cui_at_bottom(ChatUI *u);                       // at the newest line
 

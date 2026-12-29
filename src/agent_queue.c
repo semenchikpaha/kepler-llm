@@ -160,9 +160,17 @@ static void fmt_delta(long long sec, char *out, size_t cap) {
 // uses argv directly). Safe word characters stay bare, everything else is
 // single-quoted with '\'' for embedded quotes.
 static const volatile sig_atomic_t *g_q_cancel_flag;
+static volatile sig_atomic_t g_subagent_cancel;
 
 void agent_queue_set_cancel_flag(const volatile sig_atomic_t *flag) {
     g_q_cancel_flag = flag;
+}
+
+// Ask a running synchronous subagent (`run_subagent`) to stop. Only the
+// currently running subagent child is terminated; the parent turn continues
+// and receives a compact cancelled task_result envelope.
+void agent_queue_cancel_subagent(void) {
+    g_subagent_cancel = 1;
 }
 
 static char *argv_join(char *const *argv, int argc) {
@@ -1228,7 +1236,8 @@ static int q_exec_impl(char *const *argv, long long timeout_s, int split,
                        long long out_cap, long long err_cap,
                        const char *const *env_set, int *exit_code,
                        char **output, char **stderr_out, char **error,
-                       int *interrupted) {
+                       int *interrupted,
+                       const volatile sig_atomic_t *cancel_flag) {
     *output = NULL;
     if (stderr_out) *stderr_out = NULL;
     *error = NULL;
@@ -1245,7 +1254,10 @@ static int q_exec_impl(char *const *argv, long long timeout_s, int split,
     spec.max_output = oc;
     spec.max_stderr = ec;
     spec.process_group = 1;
-    spec.cancel = g_q_cancel_flag;
+    const volatile sig_atomic_t *cancel = cancel_flag ? cancel_flag
+                                                      : g_q_cancel_flag;
+    if (!cancel) cancel = agent_tools_interrupt_flag();
+    spec.cancel = cancel;
     spec.tail_output = 1;
     spec.sanitize_output = 1;
     spec.capture_stderr = split;
@@ -1312,9 +1324,10 @@ static int q_exec_impl(char *const *argv, long long timeout_s, int split,
 }
 
 static int q_exec(char *const *argv, long long timeout_s, int *exit_code,
-                  char **output, char **error, int *interrupted) {
+                  char **output, char **error, int *interrupted,
+                  const volatile sig_atomic_t *cancel_flag) {
     return q_exec_impl(argv, timeout_s, 0, Q_TAIL_CAP, 0, NULL, exit_code,
-                       output, NULL, error, interrupted);
+                       output, NULL, error, interrupted, cancel_flag);
 }
 
 static char *sanitize_error_text(const char *s) {
@@ -1523,7 +1536,8 @@ static int parse_agent_response(const char *s, int *doc_exit, char **answer,
 // exec/timeout/parse failure.
 static int q_exec_agent(char *const *argv, long long timeout_s,
                         int *exit_code, char **output, char **error,
-                        int *interrupted, AgentResult *result) {
+                        int *interrupted, AgentResult *result,
+                        const volatile sig_atomic_t *cancel_flag) {
     *output = NULL;
     *error = NULL;
     *exit_code = 127;
@@ -1544,7 +1558,7 @@ static int q_exec_agent(char *const *argv, long long timeout_s,
     const char *env_set[] = { env_depth, "KEPLER_SUBAGENT=1", NULL };
     int rc = q_exec_impl(argv, timeout_s, 1, Q_AGENT_CAPTURE, Q_MAX_OUTPUT,
                          env_set, &child_exit, &stdout_tail, &stderr_tail,
-                         &child_err, interrupted);
+                         &child_err, interrupted, cancel_flag);
     if (rc != 0) {
         *error = child_err ? child_err : strdup("ERROR: out of memory.");
         child_err = NULL;
@@ -2622,7 +2636,8 @@ static int queue_run_impl(long long now, int max_tasks, int json,
     }
 
     while (st.ran < max_tasks) {
-        if (g_q_cancel_flag && *g_q_cancel_flag) break;
+        if ((g_q_cancel_flag && *g_q_cancel_flag) ||
+            (only_id > 0 && g_subagent_cancel)) break;
         void *lock = q_lock_store(dir, err);
         if (!lock) goto done;
         TaskList list;
@@ -2717,11 +2732,14 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         int interrupted = 0;
         AgentResult ares;
         memset(&ares, 0, sizeof ares);
+        const volatile sig_atomic_t *run_cancel =
+            only_id > 0 ? (const volatile sig_atomic_t *)&g_subagent_cancel
+                        : NULL;
         int rr = is_agent
                      ? q_exec_agent(argv_run, timeout, &exit_code, &output,
-                                    &error, &interrupted, &ares)
+                                    &error, &interrupted, &ares, run_cancel)
                      : q_exec(argv_run, timeout, &exit_code, &output, &error,
-                              &interrupted);
+                              &interrupted, run_cancel);
         if (rr != 0 || !output || !error) {
             exit_code = 127;
             if (!error) error = strdup("ERROR: out of memory.");
@@ -2785,6 +2803,38 @@ static int queue_run_impl(long long now, int max_tasks, int json,
             agent_result_free(&ares);
             free(output);
             free(error);
+            free(cmd);
+            continue;
+        }
+        if (interrupted && only_id > 0) {
+            // A user-cancelled synchronous subagent is terminal: report it as
+            // cancelled instead of leaving a pending queue task.
+            char *cs = strdup("failed");
+            char *ce = strdup("cancelled by user");
+            char *co = strdup("");
+            if (!cs || !ce || !co) {
+                free(cs); free(ce); free(co);
+                goto run_oom;
+            }
+            set_str(&cur->status, cs);
+            set_str(&cur->error, ce);
+            set_str(&cur->output, co);
+            free(output); output = NULL;
+            free(error); error = NULL;
+            cur->exit_code = 130;
+            cur->due = 0;
+            cur->finished = now;
+            cur->updated = now;
+            st.failed++;
+            if (write_tasks(&list, dir, err) != 0) {
+                tasks_free(&list);
+                kl_file_unlock(lock);
+                free(cmd);
+                goto done;
+            }
+            tasks_free(&list);
+            kl_file_unlock(lock);
+            agent_result_free(&ares);
             free(cmd);
             continue;
         }
@@ -2987,7 +3037,10 @@ int agent_queue_run_subagent(const AgentQueueAgentSpec *spec,
         return -1;
     AgentQueueRunStats st;
     memset(&st, 0, sizeof st);
-    if (queue_run_impl(now, 1, 0, 0, id, &st, NULL, err) != 0) return -1;
+    g_subagent_cancel = 0;
+    int qrc = queue_run_impl(now, 1, 0, 0, id, &st, NULL, err);
+    g_subagent_cancel = 0;
+    if (qrc != 0) return -1;
     char *dir = queue_dir();
     if (!dir)
         return q_err(err, "ERROR: cannot locate queue directory "

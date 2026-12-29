@@ -1,3 +1,29 @@
+## 2026-12-29 — вкладка Subagents: список, отчёт, отмена активного запуска
+
+- `include/chat_ui.h`, `src/chat_ui.c`, `src/chat_ui_internal.h`: состояние
+  субагентов в `ChatUI` (`cui_subagent_begin/end/count/status`, до 16
+  записей, вытесняются старые завершённые). Статусы
+  `running/done/failed/cancelled/stopping`; `id` стабилен для пары begin/end.
+- Вкладка `Subagents` панели `Ctrl+B` показывает роль/задачу, значок
+  статуса и время; `↑↓` выбирает строку, `Enter` или клик открывает
+  раскрываемую карточку с задачей и полным отчётом и закрывает панель,
+  `Ctrl+D` помечает выбранный активный запуск как `stopping` и просит
+  `agent_queue_cancel_subagent()`. Пустая вкладка показывает
+  «No subagents yet».
+- `tools/chat_turn.c` регистрирует `run_subagent` в UI до вызова и
+  завершает запись после него (конверт `failed`/`cancelled` из ребёнка
+  считается неудачей). `src/agent_queue.c`: отдельный флаг отмены
+  синхронного субагента наблюдается `q_exec_impl` через явный параметр
+  `cancel_flag`; `agent_queue_run_subagent()` сбрасывает его на входе/выходе,
+  отменённый дочерний процесс получает `exit_code=130`, а задача остаётся
+  терминальной (`status=failed`, `error=cancelled by user`) вместо
+  `pending`, чтобы не перезапускаться. `Esc`/`Ctrl+C`/`chat_async_cancel()`
+  также выставляют этот флаг.
+- Проверки: `tests/test_chat_ui` (begin/end, статусы, Enter/карточка,
+  Ctrl+D→stopping→cancelled, лимит 16), `tests/test_agent_tools` (медленный
+  ребёнок убивается отменой, конверт с `cancelled by user`), `make test-fast`,
+  строгий `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-29 — камера и микрофон по решению агента, person-подсказка из кадра
 
 - Политика/промпт агентного режима: смотреть (`view_camera`) и слушать

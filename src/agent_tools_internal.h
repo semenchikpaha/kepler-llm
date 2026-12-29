@@ -454,6 +454,9 @@ void *agent_queue_worker_lock(char **err);
 // set, the child group is terminated (SIGTERM then SIGKILL) and the task is
 // left pending with its attempt not consumed. Pass NULL to clear.
 void agent_queue_set_cancel_flag(const volatile sig_atomic_t *flag);
+// Cancel the currently running synchronous subagent (`run_subagent`): its
+// child process group is terminated and its result becomes "cancelled".
+void agent_queue_cancel_subagent(void);
 
 // Read-only snapshot used by the visual planner (tools + `kepler planner`).
 typedef struct {

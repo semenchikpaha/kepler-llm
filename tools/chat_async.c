@@ -6,6 +6,7 @@
 // language/voice toggles and Esc//stop stay responsive meanwhile. Without a
 // TTY (tests, one-shot, piped stdin) the worker is never started.
 #include "chat_internal.h"
+#include "../src/agent_tools_internal.h"
 #include "clocksub.h"
 #include "chat_engine.h"
 #include "config.h"
@@ -518,7 +519,10 @@ void chat_async_cancel(Chat *c) {
     kl_mutex_lock(a->mtx);
     int turning = a->turn;
     kl_mutex_unlock(a->mtx);
-    if (turning) g_intr = 1;
+    if (turning) {
+        g_intr = 1;
+        agent_queue_cancel_subagent();
+    }
 }
 
 void chat_async_request_apply(Chat *c) {

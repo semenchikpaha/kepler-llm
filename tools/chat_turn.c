@@ -76,6 +76,7 @@ int gen_esc_poll(Chat *c) {
         if (g_esc_armed_ms > 0 && now - g_esc_armed_ms <= 1500.0) {
             g_esc_armed_ms = 0;
             g_intr = 1;
+            agent_queue_cancel_subagent();
             return 1;
         }
         g_esc_armed_ms = now;
@@ -854,12 +855,23 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
                         int shell_id = 0;
                         if (is_cmd && !trivial && ui_on())
                             shell_id = cui_shell_begin(g_cui, cmdarg ? cmdarg : "");
+                        int sub_id = 0;
+                        if (!strcmp(name, "run_subagent") && ui_on() &&
+                            local_tool(name))
+                            sub_id = cui_subagent_begin(g_cui, sum ? sum : name);
                         agent_tools_set_journal(c->log ? slog_path(c->log) : NULL);
                         if (local_tool(name))
                             ok = agent_tool_run(name, args, &res) == 0;
                         else
                             ok = mcp_call(c->mcp, name, args, &res) == 0;
                         if (shell_id) cui_shell_end(g_cui, shell_id);
+                        if (sub_id) {
+                            int sub_ok = ok && res &&
+                                !strstr(res, "\"status\":\"failed\"") &&
+                                !strstr(res, "\"status\":\"cancelled\"");
+                            cui_subagent_end(g_cui, sub_id, sub_ok,
+                                             res ? res : "");
+                        }
                         ui_busy_text(NULL);
                         ran = 1;
                         if (tracked) {

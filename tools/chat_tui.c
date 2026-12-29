@@ -5,6 +5,7 @@
 // stays in kepler.h.
 #include "chat_internal.h"
 #include "agent_attach.h"
+#include "../src/agent_tools_internal.h"
 #include "oneshot.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -827,6 +828,7 @@ enum {
     ACT_PANEL_ENTER,
     ACT_PANEL_UP,
     ACT_PANEL_DOWN,
+    ACT_PANEL_STOP,
     ACT_PANEL_CLOSE,
     ACT_INTERRUPT
 };
@@ -901,6 +903,8 @@ static Keymap *prompt_keymap(void) {
                   km_make_key(KM_K_UP, 0));
     km_bind_named(km, panel, ACT_PANEL_DOWN, "panel.down",
                   km_make_key(KM_K_DOWN, 0));
+    km_bind_named(km, panel, ACT_PANEL_STOP, "panel.stop",
+                  km_make_key('d', KM_MOD_CTRL));
     km_bind_named(km, panel, ACT_PANEL_TAB, "panel.right",
                   km_make_key(KM_K_RIGHT, 0));
     km_bind_named(km, panel, ACT_PANEL_BACKTAB, "panel.left",
@@ -1083,8 +1087,7 @@ char *read_message_tty(Chat *c, const char *prompt) {
                 } else if (hit == CUI_HIT_PANEL_TAB) {
                     cui_panel_tab(g_cui, item);
                 } else if (hit == CUI_HIT_PANEL_ROW) {
-                    if (item >= 0) cui_toggle_card(g_cui, item);
-                    cui_panel_toggle(g_cui, 0);
+                    if (ui_on()) cui_panel_activate(g_cui, item);
                     cui_jump_latest(g_cui);
                 } else if (hit == CUI_HIT_PALETTE) {
                     char *cmd = NULL;
@@ -1305,6 +1308,10 @@ char *read_message_tty(Chat *c, const char *prompt) {
                 continue;
             case ACT_PANEL_DOWN:
                 cui_panel_key(g_cui, CUI_PK_DOWN);
+                continue;
+            case ACT_PANEL_STOP:
+                if (ui_on() && cui_panel_key(g_cui, CUI_PK_STOP))
+                    agent_queue_cancel_subagent();
                 continue;
             case ACT_PANEL_CLOSE:
                 cui_panel_key(g_cui, CUI_PK_ESC);
