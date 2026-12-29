@@ -1,4 +1,5 @@
 // agent_graph.c — durable local knowledge graph with provenance.
+#include "kl_crypto.h"
 #include "kl_platform.h"
 #include "kl_json.h"
 #include "kl_util.h"
@@ -228,18 +229,31 @@ static int graph_load(Graph *g, char **err) {
     char *path = graph_path_dup(err);
     if (!path) return -1;
     unsigned long long sz = 0;
-    if (kl_file_size(path, &sz) == 0 && sz > GRAPH_MAX_FILE) {
+    if (kl_file_size(path, &sz) == 0 &&
+        sz > KL_ATREST_FILE_MAX(GRAPH_MAX_FILE)) {
         free(path);
         return g_err(err, "ERROR: knowledge graph file is too large.");
     }
-    FILE *f = fopen(path, "rb");
+    char *buf = NULL;
+    size_t blen = 0;
+    char rerr[200] = "";
+    int rrc = kl_atrest_read_file(path, GRAPH_MAX_FILE, 1, &buf, &blen,
+                                  rerr, sizeof rerr);
     free(path);
-    if (!f) return 0;
-    char *line = NULL;
-    size_t lc = 0;
-    long got;
-    while ((got = kl_file_getline(&line, &lc, f)) >= 0) {
-        if (got == 0) continue;
+    if (rrc == -2) return 0;
+    if (rrc != 0) {
+        if (strstr(rerr, "too large"))
+            return g_err(err, "ERROR: knowledge graph file is too large.");
+        return g_err(err, "ERROR: cannot read knowledge graph: %s",
+                     rerr[0] ? rerr : "read failed");
+    }
+    size_t bpos = 0;
+    while (bpos < blen) {
+        size_t lstart = bpos;
+        while (bpos < blen && buf[bpos] != '\n') bpos++;
+        size_t got = bpos - lstart;
+        if (bpos < blen) bpos++;
+        char *line = buf + lstart;
         while (got > 0 && (line[got - 1] == '\n' || line[got - 1] == '\r'))
             line[--got] = 0;
         if (!got) continue;
@@ -292,8 +306,7 @@ static int graph_load(Graph *g, char **err) {
         }
         g->v[g->n++] = r;
     }
-    free(line);
-    fclose(f);
+    free(buf);
     return 0;
 }
 
@@ -351,13 +364,30 @@ static int graph_save(const Graph *g, char **err) {
         return g_err(err, "ERROR: out of memory.");
     }
     char werr[160] = "";
-    int rc = kl_write_file_atomic_bytes(path, b.p ? b.p : "", b.n, 0600,
-                                        werr, sizeof werr);
+    int rc = kl_atrest_write_file(path, b.p ? b.p : "", b.n, 0600, 0,
+                                  werr, sizeof werr);
     kl_buf_free(&b);
     free(path);
     if (rc != 0)
         return g_err(err, "ERROR: cannot write knowledge graph: %s",
                      werr[0] ? werr : "write failed");
+    return 0;
+}
+
+int agent_graph_convert_atrest(int encrypt, int *changed, char **err) {
+    if (changed) *changed = 0;
+    char *path = graph_path_dup(err);
+    if (!path) return -1;
+    char cerr[256] = "";
+    int c = 0;
+    int rc = kl_atrest_convert_file(path, encrypt, GRAPH_MAX_FILE, &c, cerr,
+                                    sizeof cerr);
+    free(path);
+    if (rc != 0) {
+        return g_err(err, "ERROR: %s", cerr[0] ? cerr
+                                               : "cannot convert knowledge graph.");
+    }
+    if (changed) *changed = c;
     return 0;
 }
 

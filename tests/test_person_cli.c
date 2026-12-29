@@ -40,7 +40,7 @@ static char *run(const char *fmt, ...) {
     vsnprintf(cmd, sizeof cmd, fmt, ap);
     va_end(ap);
     char full[9000];
-    snprintf(full, sizeof full, "%s 2>&1", cmd);
+    snprintf(full, sizeof full, "%s 2>&1 < /dev/null", cmd);
     FILE *p = popen(full, "r");
     if (!p) return NULL;
     char *buf = NULL;
@@ -75,6 +75,29 @@ static const char *out_body(const char *out) {
     if (!out) return "";
     const char *c = strchr(out, ':');
     return c ? c + 1 : out;
+}
+
+static char *read_text(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n < 0) { fclose(f); return NULL; }
+    char *s = malloc((size_t)n + 1);
+    if (!s) { fclose(f); return NULL; }
+    size_t got = fread(s, 1, (size_t)n, f);
+    fclose(f);
+    s[got] = 0;
+    return s;
+}
+
+static void write_text(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
 }
 
 static float *basis(int dim, int idx) {
@@ -241,6 +264,123 @@ int main(void) {
     ok(out && out_rc(out) != 0 && strstr(out_body(out), "confirmed or provisional"),
        "invalid status is rejected");
     free(out);
+
+    // ---- optional at-rest encryption + explicit migration ------------------
+    char mdir[PATH_MAX], prdir[PATH_MAX], memfile[PATH_MAX], vecfile[PATH_MAX],
+         graphfile[PATH_MAX], pfile[PATH_MAX], pefile[PATH_MAX];
+    snprintf(mdir, sizeof mdir, "%s/memory", root);
+    snprintf(prdir, sizeof prdir, "%s/presence", root);
+    snprintf(memfile, sizeof memfile, "%s/memory.jsonl", mdir);
+    snprintf(vecfile, sizeof vecfile, "%s/vectors.jsonl", mdir);
+    snprintf(graphfile, sizeof graphfile, "%s/knowledge-graph.jsonl", mdir);
+    snprintf(pfile, sizeof pfile, "%s/presence.json", prdir);
+    snprintf(pefile, sizeof pefile, "%s/presence-events.json", prdir);
+    kl_dir_create_p(mdir, 0700, NULL, 0);
+    kl_dir_create_p(prdir, 0700, NULL, 0);
+    kl_env_set("KEPLER_MEMORY_DIR", mdir);
+    kl_env_set("KEPLER_PRESENCE_DIR", prdir);
+    kl_env_set("KEPLER_MEMORY_EMBED", "0");
+    kl_env_set("KEPLER_ATREST_PASSPHRASE", NULL);
+    kl_env_set("KEPLER_ATREST_PASSPHRASE_FILE", NULL);
+    out = run("%s memory set enc_key 'secret fact marker'", bin);
+    ok(out && out_rc(out) == 0, "memory fixture with a secret fact is stored");
+    free(out);
+    write_text(vecfile,
+               "{\"scope\":\"global\",\"key\":\"enc_key\",\"speaker\":\"\","
+               "\"sig\":\"0123456789abcdef\",\"dim\":1,\"v\":\"AACAPw==\","
+               "\"marker\":\"vector marker\"}\n");
+    write_text(graphfile,
+               "{\"rec\":\"node\",\"id\":\"n1\",\"type\":\"person\","
+               "\"name\":\"GraphMarker\"}\n");
+    write_text(pfile, "{\"marker\":\"persence marker\"}\n");
+    write_text(pefile, "[{\"marker\":\"event marker\"}]\n");
+
+    out = run("%s person encrypt", bin);
+    ok(out && out_rc(out) != 0 && strstr(out_body(out), "passphrase"),
+       "encrypt without a terminal passphrase fails loudly");
+    free(out);
+    out = run("KEPLER_ATREST_PASSPHRASE=short %s person encrypt", bin);
+    ok(out && out_rc(out) != 0 &&
+       strstr(out_body(out), "at least 8 characters"),
+       "encrypt rejects a short passphrase");
+    free(out);
+
+    out = run("KEPLER_ATREST_PASSPHRASE=cli-pass-123 %s person encrypt --json",
+              bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"action\":\"encrypt\"") &&
+       strstr(out_body(out), "\"changed\":8"),
+       "person encrypt converts all personal stores");
+    free(out);
+
+    const char *files[8] = { pp, fp, vp, memfile, vecfile, graphfile, pfile,
+                             pefile };
+    const char *leaks[8] = { "lives in Tver", "Alice", "Alice",
+                             "secret fact marker", "vector marker",
+                             "GraphMarker", "persence marker",
+                             "event marker" };
+    int all_enc = 1;
+    for (int i = 0; i < 8; i++) {
+        char *t = read_text(files[i]);
+        if (!t || strncmp(t, "KEPLER-ATREST-V1", 16) != 0 ||
+            strstr(t, leaks[i]) != NULL)
+            all_enc = 0;
+        free(t);
+    }
+    ok(all_enc, "every store is an envelope and contains no plaintext markers");
+
+    out = run("%s person list", bin);
+    ok(out && out_rc(out) != 0 &&
+       strstr(out_body(out), "encrypted store needs a passphrase"),
+       "encrypted person store cannot be read without a passphrase");
+    free(out);
+    out = run("KEPLER_ATREST_PASSPHRASE=wrong-pass-xyz %s person list", bin);
+    ok(out && out_rc(out) != 0 &&
+       strstr(out_body(out), "wrong passphrase or corrupted data"),
+       "encrypted person store rejects the wrong passphrase");
+    free(out);
+    out = run("KEPLER_ATREST_PASSPHRASE=cli-pass-123 %s person list --json",
+              bin);
+    ok(out && out_rc(out) == 0 && strstr(out_body(out), "\"name\":\"guest-1\""),
+       "encrypted person store opens with the right passphrase");
+    free(out);
+    out = run("KEPLER_ATREST_PASSPHRASE=cli-pass-123 %s memory list --json",
+              bin);
+    ok(out && out_rc(out) == 0 && strstr(out_body(out), "secret fact marker"),
+       "encrypted memory store opens with the right passphrase");
+    free(out);
+    out = run("KEPLER_ATREST_PASSPHRASE=cli-pass-123 %s memory set enc_key2 "
+              "'second fact marker'", bin);
+    free(out);
+    out = run("KEPLER_ATREST_PASSPHRASE=cli-pass-123 %s memory list --json",
+              bin);
+    ok(out && out_rc(out) == 0 && strstr(out_body(out), "second fact marker"),
+       "writes to an encrypted memory store stay encrypted");
+    free(out);
+    char *mt = read_text(memfile);
+    ok(mt && strncmp(mt, "KEPLER-ATREST-V1", 16) == 0 &&
+       !strstr(mt, "second fact marker"),
+       "updated memory file remains an envelope");
+    free(mt);
+
+    out = run("KEPLER_ATREST_PASSPHRASE=cli-pass-123 %s person decrypt --json",
+              bin);
+    ok(out && out_rc(out) == 0 &&
+       strstr(out_body(out), "\"action\":\"decrypt\"") &&
+       strstr(out_body(out), "\"changed\":8"),
+       "person decrypt restores all personal stores to plaintext");
+    free(out);
+    int all_plain = 1;
+    for (int i = 0; i < 8; i++) {
+        char *t = read_text(files[i]);
+        if (!t || strncmp(t, "KEPLER-ATREST-V1", 16) == 0)
+            all_plain = 0;
+        free(t);
+    }
+    char *pplain = read_text(pp);
+    ok(all_plain && pplain && strstr(pplain, "guest-1") != NULL,
+       "plaintext stores are readable after decryption");
+    free(pplain);
 
     FILE *f = fopen(pp, "wb");
     if (f) { fputs("{bad", f); fclose(f); }

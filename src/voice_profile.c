@@ -2,6 +2,7 @@
 #include "voice_profile.h"
 
 #include "kl_compat.h"
+#include "kl_crypto.h"
 #include "kl_platform.h"
 #include "kl_util.h"
 #include "speaker.h"
@@ -93,27 +94,18 @@ VoiceBook *voice_book_load(char *err, size_t cap) {
         return NULL;
     }
     const char *path = voice_profile_path();
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        if (errno == ENOENT) return b;
-        if (err) snprintf(err, cap, "cannot open %s: %s", path, strerror(errno));
+    char *text = NULL;
+    size_t got = 0;
+    char rerr[256] = "";
+    int rrc = kl_atrest_read_file(path, VP_MAX_FILE, 0, &text, &got, rerr,
+                                  sizeof rerr);
+    if (rrc != 0) {
+        if (rrc == -2) return b;
+        if (err) snprintf(err, cap, "cannot read %s: %s", path,
+                          rerr[0] ? rerr : "read failed");
         voice_book_free(b);
         return NULL;
     }
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); if (err) snprintf(err, cap, "cannot read voice profiles"); voice_book_free(b); return NULL; }
-    long sz = ftell(f);
-    if (sz < 0 || (unsigned long)sz > VP_MAX_FILE) {
-        fclose(f);
-        if (err) snprintf(err, cap, "voice profile file is too large");
-        voice_book_free(b);
-        return NULL;
-    }
-    rewind(f);
-    char *text = malloc((size_t)sz + 1);
-    if (!text) { fclose(f); voice_book_free(b); if (err) snprintf(err, cap, "out of memory"); return NULL; }
-    size_t got = fread(text, 1, (size_t)sz, f);
-    fclose(f);
-    text[got] = 0;
 
     // Minimal parser for the shape we write: {"voices":[{"name":"...",
     // "embedding":[v0,v1,...]},...]}. Unknown keys are skipped.
@@ -1114,24 +1106,23 @@ typedef struct {
     const VoiceBook *b;
 } SaveCtx;
 
-static int write_book_json(FILE *f, void *ctx) {
-    const VoiceBook *b = ctx;
-    if (fputs("{\n  \"version\": 1,\n  \"voices\": [\n", f) == EOF) return -1;
+static int write_book_json(KlBuf *o, const VoiceBook *b) {
+    if (kl_buf_s(o, "{\n  \"version\": 1,\n  \"voices\": [\n")) return -1;
     for (int i = 0; i < b->n; i++) {
         const VpEntry *e = &b->e[i];
-        if (fprintf(f, "    {\"name\": \"%s\", \"role\": \"%s\", ",
-                    e->name, e->role[0] ? e->role : "member") < 0)
+        if (kl_buf_addf(o, "    {\"name\": \"%s\", \"role\": \"%s\", ",
+                        e->name, e->role[0] ? e->role : "member"))
             return -1;
-        if (e->person[0] && fprintf(f, "\"person\": \"%s\", ", e->person) < 0)
+        if (e->person[0] && kl_buf_addf(o, "\"person\": \"%s\", ", e->person))
             return -1;
-        if (fputs("\"embedding\": [", f) == EOF) return -1;
+        if (kl_buf_s(o, "\"embedding\": [")) return -1;
         for (int d = 0; d < e->dim; d++) {
-            if (fprintf(f, "%s%.7g", d ? ", " : "", e->vec[d]) < 0) return -1;
+            if (kl_buf_addf(o, "%s%.7g", d ? ", " : "", e->vec[d]))
+                return -1;
         }
-        if (fprintf(f, "]}%s\n", i + 1 < b->n ? "," : "") < 0) return -1;
+        if (kl_buf_addf(o, "]}%s\n", i + 1 < b->n ? "," : "")) return -1;
     }
-    if (fputs("  ]\n}\n", f) == EOF) return -1;
-    return 0;
+    return kl_buf_s(o, "  ]\n}\n");
 }
 
 int voice_book_save(const VoiceBook *b, char *err, size_t cap) {
@@ -1163,12 +1154,18 @@ static int book_save_unlocked(const VoiceBook *b, char *err, size_t cap) {
         *slash = 0;
         if (dir[0]) kl_mkdir_p(dir);
     }
-    char werr[256] = {0};
-    if (kl_write_file_atomic_mode(path, write_book_json, (void *)b, 0600,
-                                  werr, sizeof werr) != 0) {
-        if (err) snprintf(err, cap, "cannot save %s: %s", path,
-                          werr[0] ? werr : "write failed");
-        return -1;
+    KlBuf o = {0};
+    int rc = -1;
+    if (write_book_json(&o, b) == 0) {
+        char werr[256] = {0};
+        rc = kl_atrest_write_file(path, o.p ? o.p : "", o.n, 0600, 0, werr,
+                                  sizeof werr);
+        if (rc != 0 && err)
+            snprintf(err, cap, "cannot save %s: %s", path,
+                     werr[0] ? werr : "write failed");
+    } else if (err) {
+        snprintf(err, cap, "voice profiles: out of memory");
     }
-    return 0;
+    kl_buf_free(&o);
+    return rc;
 }

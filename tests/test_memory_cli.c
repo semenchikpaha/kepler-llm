@@ -1,6 +1,7 @@
 // test_memory_cli.c — `kepler memory` editing/export/import and core limits.
 #include "../tools/memory_cli.h"
 #include "kl_platform.h"
+#include "kl_crypto.h"
 #include "test_util.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
@@ -969,6 +970,77 @@ int main(void) {
         ok(RUN(l1, 0, NULL, rc, out, err) == 0 && rc == 0 &&
            !strcmp(out, "(memory is empty)\n"),
            "deletion is persisted by the sqlite backend");
+        free(out); free(err);
+        out = err = NULL;
+
+        // At-rest encryption of the optional SQLite backend: rows carry the
+        // ASCII envelope and the database file holds no plaintext.
+        kl_env_set("KEPLER_ATREST_PASSPHRASE", NULL);
+        kl_env_set("KEPLER_ATREST_PASSPHRASE_FILE", NULL);
+        kl_atrest_clear_session();
+        char *e0[] = { "set", "encdb", "encrypted sqlite secret" };
+        ok(RUN(e0, 0, NULL, rc, out, err) == 0 && rc == 0,
+           "sqlite backend stores a plaintext record before encryption");
+        free(out); free(err);
+        out = err = NULL;
+        kl_env_set("KEPLER_ATREST_PASSPHRASE", "sqlite-pass-123");
+        kl_atrest_clear_session();
+        int changed = 0;
+        char *cerr = NULL;
+        int crc = agent_memory_convert_atrest(1, &changed, &cerr);
+        ok(crc == 0 && changed == 1 && !cerr,
+           "plugin memory conversion encrypts the backend stream");
+        free(cerr);
+        cerr = NULL;
+        char dbpath[PATH_MAX];
+        snprintf(dbpath, sizeof dbpath, "%s/memory.sqlite3", sqldir);
+        char *dbraw = NULL;
+        size_t dblen = 0;
+        char rerr[128] = "";
+        int drc = kl_file_read_all(dbpath, 16u << 20, 0, &dbraw, &dblen,
+                                   rerr, sizeof rerr);
+        ok(drc == 0 && dbraw && dblen > 0 && dblen < 16u << 20,
+           "sqlite database file is readable for inspection");
+        int has_magic = 0, has_secret = 0;
+        if (dbraw) {
+            for (size_t i = 0; i + 16 <= dblen; i++) {
+                if (!memcmp(dbraw + i, "KEPLER-ATREST-V1", 16)) has_magic = 1;
+                if (i + 23 <= dblen &&
+                    !memcmp(dbraw + i, "encrypted sqlite secret", 23))
+                    has_secret = 1;
+            }
+        }
+        free(dbraw);
+        ok(has_magic && !has_secret,
+           "sqlite database stores the envelope and no plaintext");
+        char *el3[] = { "list" };
+        ok(RUN(el3, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           has(out, "encrypted sqlite secret"),
+           "encrypted sqlite backend opens with the passphrase");
+        free(out); free(err);
+        out = err = NULL;
+        kl_env_set("KEPLER_ATREST_PASSPHRASE", NULL);
+        kl_atrest_clear_session();
+        char *el4[] = { "list" };
+        ok(RUN(el4, 0, NULL, rc, out, err) == 0 && rc == 1 &&
+           has(err, "encrypted store needs a passphrase"),
+           "encrypted sqlite backend refuses to open without a passphrase");
+        free(out); free(err);
+        out = err = NULL;
+        kl_env_set("KEPLER_ATREST_PASSPHRASE", "sqlite-pass-123");
+        kl_atrest_clear_session();
+        changed = 0;
+        crc = agent_memory_convert_atrest(0, &changed, &cerr);
+        ok(crc == 0 && changed == 1 && !cerr,
+           "plugin memory conversion decrypts the backend stream");
+        free(cerr);
+        cerr = NULL;
+        kl_env_set("KEPLER_ATREST_PASSPHRASE", NULL);
+        kl_atrest_clear_session();
+        char *el5[] = { "list" };
+        ok(RUN(el5, 0, NULL, rc, out, err) == 0 && rc == 0 &&
+           has(out, "encrypted sqlite secret"),
+           "decrypted sqlite backend opens without a passphrase");
         free(out); free(err);
         out = err = NULL;
 

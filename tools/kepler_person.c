@@ -7,11 +7,14 @@
 #define _GNU_SOURCE
 #include "kl_platform.h"
 #include "kl_util.h"
+#include "kl_crypto.h"
 #include "kepler_person.h"
 
 #include "face_profile.h"
 #include "person_store.h"
+#include "presence.h"
 #include "voice_profile.h"
+#include "../src/agent_tools_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -349,9 +352,89 @@ static int alias_cmd(int argc, char **argv, int json) {
     return 0;
 }
 
+static int convert_store_path(const char *path, size_t max, int encrypt,
+                              int *total, char *err, size_t cap) {
+    int c = 0;
+    char e[256] = "";
+    if (kl_atrest_convert_file(path, encrypt, max, &c, e, sizeof e) != 0) {
+        snprintf(err, cap, "%s: %s", path, e[0] ? e : "conversion failed");
+        return -1;
+    }
+    *total += c;
+    return 0;
+}
+
+static int convert_all_stores(int encrypt, int *changed, char *err,
+                              size_t cap) {
+    int total = 0;
+    if (convert_store_path(person_store_path(), 4u << 20, encrypt, &total,
+                           err, cap) != 0 ||
+        convert_store_path(face_profile_path(), 16u << 20, encrypt, &total,
+                           err, cap) != 0 ||
+        convert_store_path(voice_profile_path(), 16u << 20, encrypt, &total,
+                           err, cap) != 0 ||
+        convert_store_path(presence_path(), 1u << 20, encrypt, &total, err,
+                           cap) != 0 ||
+        convert_store_path(presence_events_path(), 1u << 20, encrypt, &total,
+                           err, cap) != 0)
+        return -1;
+    char *e = NULL;
+    int c = 0;
+    if (agent_memory_convert_atrest(encrypt, &c, &e) != 0) {
+        snprintf(err, cap, "%s", e ? e : "memory store conversion failed");
+        free(e);
+        return -1;
+    }
+    free(e);
+    total += c;
+    e = NULL;
+    c = 0;
+    if (agent_graph_convert_atrest(encrypt, &c, &e) != 0) {
+        snprintf(err, cap, "%s", e ? e : "knowledge graph conversion failed");
+        free(e);
+        return -1;
+    }
+    free(e);
+    total += c;
+    if (changed) *changed = total;
+    return 0;
+}
+
+static int atrest_cmd(int argc, char **argv, int json, int encrypt) {
+    (void)argv;
+    const char *name = encrypt ? "encrypt" : "decrypt";
+    if (argc > 1) {
+        fprintf(stderr, "usage: kepler person %s\n", name);
+        return 1;
+    }
+    char err[512] = "";
+    int rc = encrypt ? kl_atrest_prompt_new(err, sizeof err)
+                     : kl_atrest_unlock(err, sizeof err);
+    if (rc != 0) {
+        fprintf(stderr, "kepler person %s: %s\n", name,
+                err[0] ? err : "passphrase required");
+        return 1;
+    }
+    int changed = 0;
+    rc = convert_all_stores(encrypt, &changed, err, sizeof err);
+    kl_atrest_clear_session();
+    if (rc != 0) {
+        fprintf(stderr, "kepler person %s: %s\n", name,
+                err[0] ? err : "conversion failed");
+        return 1;
+    }
+    if (json) {
+        printf("{\"ok\":true,\"action\":\"%s\",\"changed\":%d}\n", name,
+               changed);
+    } else {
+        printf("%sed personal stores (%d files updated)\n", name, changed);
+    }
+    return 0;
+}
+
 static void person_help(FILE *f) {
     fputs(
-        "usage: kepler person [list|show|sync|merge|forget|role|status|note|alias]\n"
+        "usage: kepler person [list|show|sync|merge|forget|role|status|note|alias|encrypt|decrypt]\n"
         "\n"
         "  list                           all person profiles (id, name, role, status)\n"
         "  show NAME|ID                   one profile with aliases and notes\n"
@@ -362,6 +445,8 @@ static void person_help(FILE *f) {
         "  status NAME|ID confirmed|provisional\n"
         "  note NAME|ID TEXT...           set free-form profile notes\n"
         "  alias NAME|ID ALIAS            add an alias for lookups/merges\n"
+        "  encrypt                        encrypt person/face/voice/memory/presence stores\n"
+        "  decrypt                        decrypt the personal stores back to plaintext\n"
         "  help                           this text\n"
         "\n"
         "The store lives in ~/.local/share/kepler/persons/persons.json\n"
@@ -395,6 +480,10 @@ int person_cmd(int argc, char **argv, int json) {
         return note_cmd(argc, argv, json);
     if (!strcmp(sub, "alias"))
         return alias_cmd(argc, argv, json);
+    if (!strcmp(sub, "encrypt"))
+        return atrest_cmd(argc, argv, json, 1);
+    if (!strcmp(sub, "decrypt"))
+        return atrest_cmd(argc, argv, json, 0);
     fprintf(stderr, "kepler person: unknown subcommand '%s'\n\n", sub);
     person_help(stderr);
     return 1;

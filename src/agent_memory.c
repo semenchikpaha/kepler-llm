@@ -9,6 +9,7 @@
 // by entries and size. Search is lexical (case-insensitive ASCII/Cyrillic),
 // ranking key/tag matches above content matches.
 #include "kl_platform.h"
+#include "kl_crypto.h"
 #include "agent_tools_internal.h"
 #include "agent_graph.h"
 #include "kl_json.h"
@@ -490,15 +491,15 @@ static int jsonl_load_data(char **out, size_t *out_len, char **err) {
         free(path);
         return mem_err(err, "ERROR: memory file is not a regular file.");
     }
-    if (fi.size > MEM_MAX_FILE) {
+    if (fi.size > KL_ATREST_FILE_MAX((size_t)MEM_MAX_FILE)) {
         free(path);
         return mem_err(err, "ERROR: memory file is too large (limit %d MiB).",
                        MEM_MAX_FILE / (1024 * 1024));
     }
     char rerr[256] = "";
     size_t size = 0;
-    int rc = kl_file_read_all(path, MEM_MAX_FILE, 1, out, &size,
-                              rerr, sizeof rerr);
+    int rc = kl_atrest_read_file(path, MEM_MAX_FILE, 1, out, &size,
+                                 rerr, sizeof rerr);
     free(path);
     if (rc == -2) return 0;
     if (rc != 0) {
@@ -573,6 +574,25 @@ static int mem_load(MemList *list, char **err) {
         rc = st.kb.load(&st.kb, &data, &len, err);
         if (rc == 0) {
             if (err && *err) { free(*err); *err = NULL; }
+            if (data && len && kl_atrest_is_envelope(data, len)) {
+                const char *loc = st.kb.location
+                                      ? st.kb.location(&st.kb)
+                                      : NULL;
+                char *plain = NULL;
+                size_t plen = 0;
+                char derr[256] = "";
+                if (kl_atrest_decode(loc ? loc : "memory-backend", data, len,
+                                     &plain, &plen, NULL, derr,
+                                     sizeof derr) != 0) {
+                    free(data);
+                    store_close(&st);
+                    return mem_err(err, "ERROR: %s", derr[0] ? derr
+                                                            : "cannot decrypt memory store.");
+                }
+                free(data);
+                data = plain;
+                len = plen;
+            }
             if (len > MEM_MAX_FILE || (len && !data)) {
                 int rc2;
                 if (len > MEM_MAX_FILE)
@@ -642,8 +662,8 @@ static int jsonl_save_data(const char *data, size_t len, char **err) {
     free(dir);
     if (!path) return mem_err(err, "ERROR: out of memory.");
     char werr[256] = "";
-    int rc = kl_write_file_atomic_bytes(path, data, len, 0600, werr,
-                                        sizeof werr);
+    int rc = kl_atrest_write_file(path, data, len, 0600, 0, werr,
+                                  sizeof werr);
     free(path);
     if (rc != 0) {
         if (strstr(werr, "out of memory"))
@@ -673,14 +693,36 @@ static int mem_write(const MemList *list, char **err) {
     }
     int rc;
     if (st.plugin) {
-        rc = st.kb.save(&st.kb, b.p ? b.p : "", b.n, err);
-        if (rc == 0) {
-            if (err && *err) { free(*err); *err = NULL; }
-        } else {
-            if (err && !*err)
-                mem_err(err, "ERROR: memory backend plugin \"%s\" save "
-                             "failed.", st.kb.name);
+        const char *payload = b.p ? b.p : "";
+        size_t payload_len = b.n;
+        char *enc = NULL;
+        size_t enc_len = 0;
+        const char *loc = st.kb.location ? st.kb.location(&st.kb) : NULL;
+        rc = 0;
+        if (kl_atrest_should_encrypt(loc)) {
+            char eerr[256] = "";
+            if (kl_atrest_encrypt(loc, payload, payload_len, &enc, &enc_len,
+                                  eerr, sizeof eerr) != 0) {
+                if (err && !*err)
+                    mem_err(err, "ERROR: %s", eerr[0] ? eerr
+                                                      : "cannot encrypt memory store.");
+                rc = -1;
+            } else {
+                payload = enc;
+                payload_len = enc_len;
+            }
         }
+        if (rc == 0) {
+            rc = st.kb.save(&st.kb, payload, payload_len, err);
+            if (rc == 0) {
+                if (err && *err) { free(*err); *err = NULL; }
+            } else {
+                if (err && !*err)
+                    mem_err(err, "ERROR: memory backend plugin \"%s\" save "
+                                 "failed.", st.kb.name);
+            }
+        }
+        free(enc);
     } else {
         rc = jsonl_save_data(b.p ? b.p : "", b.n, err);
     }
@@ -1096,8 +1138,8 @@ static int vec_load(MemVecList *l, int *exists) {
     char *buf = NULL;
     size_t size = 0;
     char rerr[256] = "";
-    int rc = kl_file_read_all(path, MEM_VEC_MAX_FILE, 1, &buf, &size,
-                              rerr, sizeof rerr);
+    int rc = kl_atrest_read_file(path, MEM_VEC_MAX_FILE, 1, &buf, &size,
+                                 rerr, sizeof rerr);
     free(path);
     if (rc == -2) return 0;
     if (rc != 0) return -1;
@@ -1200,8 +1242,8 @@ static int vec_write(const MemVecList *l) {
     }
     free(dir);
     char werr[256] = "";
-    if (kl_write_file_atomic_bytes(path, b.p, b.n, 0600, werr,
-                                   sizeof werr) != 0) {
+    if (kl_atrest_write_file(path, b.p ? b.p : "", b.n, 0600, 0, werr,
+                             sizeof werr) != 0) {
         free(path);
         kl_buf_free(&b);
         return -1;
@@ -2474,6 +2516,92 @@ int agent_memory_forget_speaker(const char *key_in, const char *scope_in,
 int agent_memory_forget(const char *key_in, const char *scope_in, int all,
                         char **out, char **err) {
     return agent_memory_forget_speaker(key_in, scope_in, NULL, all, out, err);
+}
+
+int agent_memory_convert_atrest(int encrypt, int *changed, char **err) {
+    if (changed) *changed = 0;
+    if (err) *err = NULL;
+    int total = 0;
+    MemStore st;
+    if (store_open(&st, err) != 0) return -1;
+    if (st.plugin) {
+        char *data = NULL;
+        size_t len = 0;
+        int rc = st.kb.load(&st.kb, &data, &len, err);
+        if (rc == 0 && err && *err) { free(*err); *err = NULL; }
+        if (rc != 0) {
+            if (err && !*err)
+                mem_err(err, "ERROR: memory backend plugin \"%s\" load failed.",
+                        st.kb.name);
+            free(data);
+            store_close(&st);
+            return -1;
+        }
+        const char *loc = st.kb.location ? st.kb.location(&st.kb) : NULL;
+        int was = data && len && kl_atrest_is_envelope(data, len);
+        if ((encrypt && !was) || (!encrypt && was)) {
+            char *out = NULL;
+            size_t out_len = 0;
+            char eerr[256] = "";
+            if (encrypt) {
+                rc = kl_atrest_encrypt(loc, data ? data : "", len, &out,
+                                       &out_len, eerr, sizeof eerr);
+            } else {
+                rc = kl_atrest_decode(loc, data, len, &out, &out_len, NULL,
+                                      eerr, sizeof eerr);
+            }
+            if (rc != 0) {
+                if (err) mem_err(err, "ERROR: %s", eerr[0] ? eerr
+                                                           : "memory store conversion failed.");
+            } else {
+                rc = st.kb.save(&st.kb, out ? out : "", out_len, err);
+                if (rc == 0) {
+                    if (err && *err) { free(*err); *err = NULL; }
+                    total++;
+                } else if (err && !*err) {
+                    mem_err(err, "ERROR: memory backend plugin \"%s\" save failed.",
+                            st.kb.name);
+                }
+            }
+            free(out);
+        }
+        free(data);
+        store_close(&st);
+        if (changed) *changed = total;
+        return rc == 0 ? 0 : -1;
+    }
+    store_close(&st);
+    char *dir = mem_dir();
+    if (!dir) {
+        if (err) mem_err(err, "ERROR: cannot locate memory directory "
+                              "(set HOME, XDG_DATA_HOME or KEPLER_MEMORY_DIR).");
+        return -1;
+    }
+    char *membuf = kl_asprintf("%s/memory.jsonl", dir);
+    char *vecbuf = kl_asprintf("%s/vectors.jsonl", dir);
+    free(dir);
+    if (!membuf || !vecbuf) {
+        free(membuf); free(vecbuf);
+        if (err) mem_err(err, "ERROR: out of memory.");
+        return -1;
+    }
+    int crc = 0;
+    char cerr[256] = "";
+    int rc = kl_atrest_convert_file(membuf, encrypt, MEM_MAX_FILE, &crc,
+                                    cerr, sizeof cerr);
+    if (rc == 0) {
+        total += crc;
+        crc = 0;
+        rc = kl_atrest_convert_file(vecbuf, encrypt, MEM_VEC_MAX_FILE, &crc,
+                                    cerr, sizeof cerr);
+        if (rc == 0) total += crc;
+    }
+    free(membuf);
+    free(vecbuf);
+    if (rc != 0 && err) mem_err(err, "ERROR: %s", cerr[0] ? cerr
+                                                           : "memory store conversion failed.");
+    if (changed) *changed = total;
+    return rc == 0 ? 0 : -1;
 }
 
 int agent_memory_path(char **out, char **err) {

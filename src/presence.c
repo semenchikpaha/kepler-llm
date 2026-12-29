@@ -1,6 +1,7 @@
 // presence.c — see include/presence.h.
 #include "presence.h"
 
+#include "kl_crypto.h"
 #include "kl_json.h"
 #include "kl_platform.h"
 #include "kl_util.h"
@@ -48,23 +49,6 @@ const char *presence_events_path(void) {
 }
 
 // ---- JSON helpers ----------------------------------------------------------
-
-static void json_put_str(FILE *f, const char *s) {
-    fputc('"', f);
-    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
-        switch (*p) {
-        case '"': fputs("\\\"", f); break;
-        case '\\': fputs("\\\\", f); break;
-        case '\n': fputs("\\n", f); break;
-        case '\r': fputs("\\r", f); break;
-        case '\t': fputs("\\t", f); break;
-        default:
-            if (*p < 0x20) fprintf(f, "\\u%04x", *p);
-            else fputc(*p, f);
-        }
-    }
-    fputc('"', f);
-}
 
 static int read_num(KlJsonCur v, double *out) {
     kl_json_ws(&v);
@@ -121,8 +105,8 @@ static char *read_whole(const char *path, size_t *len_out, char *err,
     char *text = NULL;
     size_t len = 0;
     char rerr[200] = "";
-    if (kl_file_read_all(path, PRESENCE_FILE_MAX, 0, &text, &len, rerr,
-                         sizeof rerr) != 0) {
+    if (kl_atrest_read_file(path, PRESENCE_FILE_MAX, 0, &text, &len, rerr,
+                            sizeof rerr) != 0) {
         if (err) snprintf(err, cap, "cannot read %s: %s", path,
                           rerr[0] ? rerr : "read failed");
         return NULL;
@@ -247,51 +231,47 @@ static float finite_or_zero(float v) {
     return isfinite(v) ? v : 0.0f;
 }
 
-static int write_snapshot_json(FILE *f, void *ctx) {
-    const PresenceSnapshot *s = ctx;
-    if (fprintf(f, "{\n  \"schema\": %d,\n  \"camera\": {\"active\": %s, "
-                   "\"source\": ", PRESENCE_SCHEMA,
-                s->camera.active ? "true" : "false") < 0)
+static int write_snapshot_json(KlBuf *o, const PresenceSnapshot *s) {
+    if (kl_buf_addf(o, "{\n  \"schema\": %d,\n  \"camera\": {\"active\": %s, "
+                       "\"source\": ", PRESENCE_SCHEMA,
+                    s->camera.active ? "true" : "false") ||
+        kl_json_quote(o, s->camera.source) ||
+        kl_buf_addf(o, ", \"width\": %d, \"height\": %d, \"fps\": %d, "
+                       "\"seq\": %llu, \"updated_ms\": %lld},\n",
+                    s->camera.width, s->camera.height, s->camera.fps,
+                    s->camera.seq, s->camera.updated_ms) ||
+        kl_buf_s(o, "  \"faces\": ["))
         return -1;
-    json_put_str(f, s->camera.source);
-    if (fprintf(f, ", \"width\": %d, \"height\": %d, \"fps\": %d, "
-                   "\"seq\": %llu, \"updated_ms\": %lld},\n",
-                s->camera.width, s->camera.height, s->camera.fps,
-                s->camera.seq, s->camera.updated_ms) < 0)
-        return -1;
-    if (fputs("  \"faces\": [", f) == EOF) return -1;
     for (int i = 0; i < s->nfaces; i++) {
         const PresenceFace *fc = &s->faces[i];
-        if (fputs(i ? ",\n    " : "\n    ", f) == EOF) return -1;
-        if (fprintf(f, "{\"track\": %d, \"known\": %s, \"name\": ",
-                    fc->track, fc->known ? "true" : "false") < 0)
-            return -1;
-        json_put_str(f, fc->known ? fc->name : "");
-        if (fputs(", \"role\": ", f) == EOF) return -1;
-        json_put_str(f, fc->known ? fc->role : "");
-        if (fprintf(f, ", \"score\": %.4f, \"match_score\": %.4f, "
-                       "\"bbox\": [%.1f, %.1f, %.1f, %.1f], "
-                       "\"first_seen_ms\": %lld, \"last_seen_ms\": %lld}",
-                    (double)finite_or_zero(fc->score),
-                    (double)finite_or_zero(fc->match_score),
-                    (double)finite_or_zero(fc->x),
-                    (double)finite_or_zero(fc->y),
-                    (double)finite_or_zero(fc->w),
-                    (double)finite_or_zero(fc->h), fc->first_seen_ms,
-                    fc->last_seen_ms) < 0)
+        if (kl_buf_s(o, i ? ",\n    " : "\n    ") ||
+            kl_buf_addf(o, "{\"track\": %d, \"known\": %s, \"name\": ",
+                        fc->track, fc->known ? "true" : "false") ||
+            kl_json_quote(o, fc->known ? fc->name : "") ||
+            kl_buf_s(o, ", \"role\": ") ||
+            kl_json_quote(o, fc->known ? fc->role : "") ||
+            kl_buf_addf(o, ", \"score\": %.4f, \"match_score\": %.4f, "
+                           "\"bbox\": [%.1f, %.1f, %.1f, %.1f], "
+                           "\"first_seen_ms\": %lld, \"last_seen_ms\": %lld}",
+                        (double)finite_or_zero(fc->score),
+                        (double)finite_or_zero(fc->match_score),
+                        (double)finite_or_zero(fc->x),
+                        (double)finite_or_zero(fc->y),
+                        (double)finite_or_zero(fc->w),
+                        (double)finite_or_zero(fc->h), fc->first_seen_ms,
+                        fc->last_seen_ms))
             return -1;
     }
-    if (fputs(s->nfaces ? "\n  ],\n" : "],\n", f) == EOF) return -1;
-    if (fprintf(f, "  \"voice\": {\"speaking\": %s, \"identified\": %s, "
-                   "\"name\": ", s->voice.speaking ? "true" : "false",
-                s->voice.identified ? "true" : "false") < 0)
-        return -1;
-    json_put_str(f, s->voice.name);
-    if (fputs(", \"role\": ", f) == EOF) return -1;
-    json_put_str(f, s->voice.role);
-    if (fprintf(f, ", \"score\": %.4f, \"updated_ms\": %lld}\n}\n",
-                (double)finite_or_zero(s->voice.score),
-                s->voice.updated_ms) < 0)
+    if (kl_buf_s(o, s->nfaces ? "\n  ],\n" : "],\n") ||
+        kl_buf_addf(o, "  \"voice\": {\"speaking\": %s, \"identified\": %s, "
+                       "\"name\": ", s->voice.speaking ? "true" : "false",
+                    s->voice.identified ? "true" : "false") ||
+        kl_json_quote(o, s->voice.name) ||
+        kl_buf_s(o, ", \"role\": ") ||
+        kl_json_quote(o, s->voice.role) ||
+        kl_buf_addf(o, ", \"score\": %.4f, \"updated_ms\": %lld}\n}\n",
+                    (double)finite_or_zero(s->voice.score),
+                    s->voice.updated_ms))
         return -1;
     return 0;
 }
@@ -314,14 +294,20 @@ static int ensure_dir_locked(const char *dir, const char *lockname,
 
 static int save_snapshot_locked(const PresenceSnapshot *s, char *err,
                                 size_t cap) {
-    char werr[200] = "";
-    if (kl_write_file_atomic_mode(presence_path(), write_snapshot_json,
-                                  (void *)s, 0600, werr, sizeof werr) != 0) {
-        if (err) snprintf(err, cap, "cannot save %s: %s", presence_path(),
-                          werr[0] ? werr : "write failed");
-        return -1;
+    KlBuf o = {0};
+    int rc = -1;
+    if (write_snapshot_json(&o, s) == 0) {
+        char werr[200] = "";
+        rc = kl_atrest_write_file(presence_path(), o.p ? o.p : "", o.n, 0600,
+                                  0, werr, sizeof werr);
+        if (rc != 0 && err)
+            snprintf(err, cap, "cannot save %s: %s", presence_path(),
+                     werr[0] ? werr : "write failed");
+    } else if (err) {
+        snprintf(err, cap, "presence: out of memory");
     }
-    return 0;
+    kl_buf_free(&o);
+    return rc;
 }
 
 int presence_write_camera(const PresenceCamera *cam, const PresenceFace *faces,
@@ -585,8 +571,8 @@ int presence_events_clear(void) {
     if (ensure_dir_locked(dir, "presence-events.lock", &lk, err, sizeof err) != 0)
         return -1;
     char werr[200];
-    int rc = kl_write_file_atomic_bytes(presence_events_path(), "[]\n", 3,
-                                        0600, werr, sizeof werr);
+    int rc = kl_atrest_write_file(presence_events_path(), "[]\n", 3, 0600, 0,
+                                  werr, sizeof werr);
     kl_file_unlock(lk);
     return rc == 0 ? 0 : -1;
 }
@@ -597,24 +583,21 @@ typedef struct {
     int n;
 } EventWriteCtx;
 
-static int write_events(FILE *f, void *ctx) {
-    const EventWriteCtx *w = ctx;
-    if (fputs("[\n", f) == EOF) return -1;
+static int write_events(KlBuf *o, const EventWriteCtx *w) {
+    if (kl_buf_s(o, "[\n")) return -1;
     for (int i = 0; i < w->n; i++) {
         const PresenceEvent *e = &w->ev[i];
-        if (fprintf(f, "  {\"ts_ms\": %lld, \"type\": ", e->ts_ms) < 0)
-            return -1;
-        json_put_str(f, e->type);
-        if (fputs(", \"name\": ", f) == EOF) return -1;
-        json_put_str(f, e->name);
-        if (fputs(", \"role\": ", f) == EOF) return -1;
-        json_put_str(f, e->role);
-        if (fprintf(f, ", \"track\": %d}%s\n", e->track,
-                    i + 1 < w->n ? "," : "") < 0)
+        if (kl_buf_addf(o, "  {\"ts_ms\": %lld, \"type\": ", e->ts_ms) ||
+            kl_json_quote(o, e->type) ||
+            kl_buf_s(o, ", \"name\": ") ||
+            kl_json_quote(o, e->name) ||
+            kl_buf_s(o, ", \"role\": ") ||
+            kl_json_quote(o, e->role) ||
+            kl_buf_addf(o, ", \"track\": %d}%s\n", e->track,
+                        i + 1 < w->n ? "," : ""))
             return -1;
     }
-    if (fputs("]\n", f) == EOF) return -1;
-    return 0;
+    return kl_buf_s(o, "]\n");
 }
 
 int presence_event_add(const char *type, const char *name, const char *role,
@@ -651,9 +634,13 @@ int presence_event_add(const char *type, const char *name, const char *role,
     snprintf(e->role, sizeof e->role, "%s", role ? role : "");
     e->track = track;
     EventWriteCtx w = { ev, n };
+    KlBuf o = {0};
     char werr[200] = "";
-    int rc = kl_write_file_atomic_mode(path, write_events, &w, 0600, werr,
-                                       sizeof werr);
+    int rc = write_events(&o, &w) == 0
+                 ? kl_atrest_write_file(path, o.p ? o.p : "", o.n, 0600, 0,
+                                        werr, sizeof werr)
+                 : -1;
+    kl_buf_free(&o);
     kl_file_unlock(lk);
     return rc == 0 ? 0 : -1;
 }

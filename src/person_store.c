@@ -3,6 +3,7 @@
 
 #include "agent_tools_internal.h"
 #include "face_profile.h"
+#include "kl_crypto.h"
 #include "kl_json.h"
 #include "kl_platform.h"
 #include "kl_util.h"
@@ -346,8 +347,8 @@ PersonBook *person_store_load(char *err, size_t cap) {
     char *text = NULL;
     size_t len = 0;
     char rerr[256] = "";
-    if (kl_file_read_all(path, PERSON_MAX_FILE, 0, &text, &len, rerr,
-                         sizeof rerr) != 0) {
+    if (kl_atrest_read_file(path, PERSON_MAX_FILE, 0, &text, &len, rerr,
+                            sizeof rerr) != 0) {
         if (err) snprintf(err, cap, "cannot read %s: %s", path,
                           rerr[0] ? rerr : "read failed");
         person_store_free(b);
@@ -460,48 +461,27 @@ void person_store_free(PersonBook *b) {
     free(b);
 }
 
-static int json_put_str(FILE *f, const char *s) {
-    if (fputc('"', f) == EOF) return -1;
-    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
-        if (*p == '"' || *p == '\\') {
-            if (fputc('\\', f) == EOF || fputc(*p, f) == EOF) return -1;
-        } else if (*p == '\n') {
-            if (fputs("\\n", f) == EOF) return -1;
-        } else if (*p == '\r') {
-            if (fputs("\\r", f) == EOF) return -1;
-        } else if (*p == '\t') {
-            if (fputs("\\t", f) == EOF) return -1;
-        } else if (*p < 0x20) {
-            if (fprintf(f, "\\u%04x", *p) < 0) return -1;
-        } else if (fputc(*p, f) == EOF) {
-            return -1;
-        }
-    }
-    return fputc('"', f) == EOF ? -1 : 0;
-}
-
-static int write_persons_json(FILE *f, void *ctx) {
-    const PersonBook *b = ctx;
-    if (fputs("{\n  \"version\": 1,\n  \"persons\": [\n", f) == EOF) return -1;
+static int write_persons_json(KlBuf *o, const PersonBook *b) {
+    if (kl_buf_s(o, "{\n  \"version\": 1,\n  \"persons\": [\n")) return -1;
     for (int i = 0; i < b->n; i++) {
         const PersonRecord *r = &b->v[i];
-        if (fputs("    {\"id\": ", f) == EOF || json_put_str(f, r->id) ||
-            fputs(", \"name\": ", f) == EOF || json_put_str(f, r->name) ||
-            fputs(", \"role\": ", f) == EOF || json_put_str(f, r->role) ||
-            fputs(", \"status\": ", f) == EOF || json_put_str(f, r->status) ||
-            fputs(", \"aliases\": [", f) == EOF)
+        if (kl_buf_s(o, "    {\"id\": ") || kl_json_quote(o, r->id) ||
+            kl_buf_s(o, ", \"name\": ") || kl_json_quote(o, r->name) ||
+            kl_buf_s(o, ", \"role\": ") || kl_json_quote(o, r->role) ||
+            kl_buf_s(o, ", \"status\": ") || kl_json_quote(o, r->status) ||
+            kl_buf_s(o, ", \"aliases\": ["))
             return -1;
         for (int a = 0; a < r->nalias; a++) {
-            if (fputs(a ? ", " : "", f) == EOF || json_put_str(f, r->aliases[a]))
+            if (kl_buf_s(o, a ? ", " : "") ||
+                kl_json_quote(o, r->aliases[a]))
                 return -1;
         }
-        if (fputs("], \"notes\": ", f) == EOF || json_put_str(f, r->notes) ||
-            fprintf(f, ", \"first_seen\": %lld, \"last_seen\": %lld}%s\n",
-                    r->first_seen, r->last_seen, i + 1 < b->n ? "," : "") < 0)
+        if (kl_buf_s(o, "], \"notes\": ") || kl_json_quote(o, r->notes) ||
+            kl_buf_addf(o, ", \"first_seen\": %lld, \"last_seen\": %lld}%s\n",
+                        r->first_seen, r->last_seen, i + 1 < b->n ? "," : ""))
             return -1;
     }
-    if (fputs("  ]\n}\n", f) == EOF) return -1;
-    return 0;
+    return kl_buf_s(o, "  ]\n}\n");
 }
 
 int person_store_save(const PersonBook *b, char *err, size_t cap) {
@@ -527,16 +507,21 @@ int person_store_save(const PersonBook *b, char *err, size_t cap) {
                           lerr[0] ? lerr : "lock failed");
         return -1;
     }
-    char werr[256] = "";
-    int rc = kl_write_file_atomic_mode(path, write_persons_json, (void *)b,
-                                       0600, werr, sizeof werr);
-    kl_file_unlock(lk);
-    if (rc != 0) {
-        if (err) snprintf(err, cap, "cannot save %s: %s", path,
-                          werr[0] ? werr : "write failed");
-        return -1;
+    KlBuf o = {0};
+    int rc = -1;
+    if (write_persons_json(&o, b) == 0) {
+        char werr[256] = "";
+        rc = kl_atrest_write_file(path, o.p ? o.p : "", o.n, 0600, 0,
+                                  werr, sizeof werr);
+        if (rc != 0 && err)
+            snprintf(err, cap, "cannot save %s: %s", path,
+                     werr[0] ? werr : "write failed");
+    } else if (err) {
+        snprintf(err, cap, "person store: out of memory");
     }
-    return 0;
+    kl_buf_free(&o);
+    kl_file_unlock(lk);
+    return rc;
 }
 
 // ---- prompt lines ----------------------------------------------------------

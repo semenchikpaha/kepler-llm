@@ -2,6 +2,7 @@
 #include "face_profile.h"
 
 #include "kl_compat.h"
+#include "kl_crypto.h"
 #include "kl_json.h"
 #include "kl_platform.h"
 #include "kl_util.h"
@@ -128,8 +129,8 @@ FaceBook *face_book_load(char *err, size_t cap) {
     char *text = NULL;
     size_t len = 0;
     char rerr[256] = "";
-    if (kl_file_read_all(path, FP_MAX_FILE, 0, &text, &len, rerr,
-                         sizeof rerr) != 0) {
+    if (kl_atrest_read_file(path, FP_MAX_FILE, 0, &text, &len, rerr,
+                            sizeof rerr) != 0) {
         if (err) snprintf(err, cap, "cannot read %s: %s", path,
                           rerr[0] ? rerr : "read failed");
         face_book_free(b);
@@ -575,29 +576,28 @@ int face_book_identify(const FaceBook *b, const float *vec, int dim,
     return face_book_identify_ex(b, vec, dim, threshold, margin, NULL);
 }
 
-static int write_book_json(FILE *f, void *ctx) {
-    const FaceBook *b = ctx;
-    if (fputs("{\n  \"version\": 1,\n  \"model\": \"sface\",\n", f) == EOF)
+static int write_book_json(KlBuf *o, const FaceBook *b) {
+    if (kl_buf_s(o, "{\n  \"version\": 1,\n  \"model\": \"sface\",\n"))
         return -1;
-    if (b->n > 0 && fprintf(f, "  \"dim\": %d,\n", b->e[0].dim) < 0)
+    if (b->n > 0 && kl_buf_addf(o, "  \"dim\": %d,\n", b->e[0].dim))
         return -1;
-    if (fputs("  \"faces\": [\n", f) == EOF) return -1;
+    if (kl_buf_s(o, "  \"faces\": [\n")) return -1;
     for (int i = 0; i < b->n; i++) {
         const FpEntry *e = &b->e[i];
-        if (fprintf(f, "    {\"name\": \"%s\", \"role\": \"%s\", ",
-                    e->name, e->role[0] ? e->role : "member") < 0)
+        if (kl_buf_addf(o, "    {\"name\": \"%s\", \"role\": \"%s\", ",
+                        e->name, e->role[0] ? e->role : "member"))
             return -1;
-        if (e->person[0] && fprintf(f, "\"person\": \"%s\", ", e->person) < 0)
+        if (e->person[0] &&
+            kl_buf_addf(o, "\"person\": \"%s\", ", e->person))
             return -1;
-        if (fputs("\"embedding\": [", f) == EOF) return -1;
+        if (kl_buf_s(o, "\"embedding\": [")) return -1;
         for (int d = 0; d < e->dim; d++) {
-            if (fprintf(f, "%s%.7g", d ? ", " : "", e->vec[d]) < 0)
+            if (kl_buf_addf(o, "%s%.7g", d ? ", " : "", e->vec[d]))
                 return -1;
         }
-        if (fprintf(f, "]}%s\n", i + 1 < b->n ? "," : "") < 0) return -1;
+        if (kl_buf_addf(o, "]}%s\n", i + 1 < b->n ? "," : "")) return -1;
     }
-    if (fputs("  ]\n}\n", f) == EOF) return -1;
-    return 0;
+    return kl_buf_s(o, "  ]\n}\n");
 }
 
 int face_book_save(const FaceBook *b, char *err, size_t cap) {
@@ -624,14 +624,19 @@ int face_book_save(const FaceBook *b, char *err, size_t cap) {
                           lerr[0] ? lerr : "lock failed");
         return -1;
     }
-    char werr[256] = "";
-    int rc = kl_write_file_atomic_mode(path, write_book_json, (void *)b, 0600,
-                                       werr, sizeof werr);
-    kl_file_unlock(lk);
-    if (rc != 0) {
-        if (err) snprintf(err, cap, "cannot save %s: %s", path,
-                          werr[0] ? werr : "write failed");
-        return -1;
+    KlBuf o = {0};
+    int rc = -1;
+    if (write_book_json(&o, b) == 0) {
+        char werr[256] = "";
+        rc = kl_atrest_write_file(path, o.p ? o.p : "", o.n, 0600, 0,
+                                  werr, sizeof werr);
+        if (rc != 0 && err)
+            snprintf(err, cap, "cannot save %s: %s", path,
+                     werr[0] ? werr : "write failed");
+    } else if (err) {
+        snprintf(err, cap, "face profiles: out of memory");
     }
-    return 0;
+    kl_buf_free(&o);
+    kl_file_unlock(lk);
+    return rc;
 }

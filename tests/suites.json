@@ -181,6 +181,9 @@
       "bin": "tests/test_person_cli"
     },
     {
+      "bin": "tests/test_atrest"
+    },
+    {
       "bin": "tests/test_video_capture"
     },
     {

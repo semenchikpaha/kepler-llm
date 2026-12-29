@@ -1,3 +1,31 @@
+## 2026-12-29 — at-rest шифрование персональных данных (ChaCha20-Poly1305)
+
+- `include/kl_crypto.h`, `src/kl_crypto.c` (новый, в `SRC_CORE`): локальные
+  SHA-256/HMAC/PBKDF2-HMAC-SHA256 и ChaCha20-Poly1305 (RFC 8439) без
+  внешних зависимостей; самопроверка по тест-векторам PBKDF2 и RFC 8439.
+  Конверт `KEPLER-ATREST-V1` (kdf/iter/salt/nonce/ct, AAD = заголовок),
+  PBKDF2 210000 итераций, 16-байтовый salt, 12-байтовый nonce на запись,
+  константное сравнение тега, затирание секретов, кэш ключей в процессе.
+- Парольная фраза: `KEPLER_ATREST_PASSPHRASE`,
+  `KEPLER_ATREST_PASSPHRASE_FILE` (`0600`, иначе отказ) или no-echo
+  промпт терминала (POSIX termios / `_getch`, минимум 8 символов); по
+  умолчанию хранилища остаются plaintext, при заданной фразе/уже
+  зашифрованном файле записи перешифровываются, чтение прозрачно.
+- Интеграция: `person_store.c`, `face_profile.c`, `voice_profile.c`,
+  `presence.c`, `agent_memory.c` (`memory.jsonl`, `vectors.jsonl`,
+  SQLite/плагинный поток), `agent_graph.c`; FILE*-сериализаторы переведены
+  на `KlBuf` + атомарную запись через at-rest helpers.
+- CLI: `kepler person encrypt|decrypt [--json]` (миграция всех
+  персональных файлов и плагинного бэкенда памяти), обновлён help.
+- Тесты: `tests/test_atrest.c` (векторы, roundtrip, неверный пароль,
+  tamper/truncate/заголовок/KDF, passphrase-file и права, конвертация,
+  шифрование person/face/voice/presence); `tests/test_person_cli.c`
+  (полная миграция всех 8 файлов, запрет чтения без/с неверной фразой,
+  запись в зашифрованную память, decrypt); `tests/test_memory_cli.c`
+  (SQLite-плагин: конверт в БД без plaintext, чтение/запись/decrypt).
+- Документация: `docs/kepler-cli.md` (команды, формат, модель угроз и
+  ограничения), `PLAN-DRAFT.md §14.11`.
+
 ## 2026-12-29 — §14.10: table_query читает .xlsx нативно (ZIP/Deflate/XML)
 
 - `src/agent_xlsx.c` (новый): встроенный read-only ридер `.xlsx`/`.xlsm` —

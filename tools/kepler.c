@@ -73,7 +73,7 @@ static void help(FILE *f) {
 "  voice  [status|list|check|pull]  native ASR/TTS package and readiness\n"
 "  vision [status|list|check|pull]  perception model packages (YuNet/SFace/person/NanoDet)\n"
 "  face   [list|enroll|identify|forget|role|transfer]  face book (SFace, 0600)\n"
-"  person [list|show|sync|merge|forget|role|status|note|alias]  unified person profiles\n"
+"  person [list|show|sync|merge|forget|role|status|note|alias|encrypt|decrypt]  unified person profiles\n"
 "  info   [model]           memory plan (weights / kv / state / scratch)\n"
 "  benchmark [model]        prefill/decode table at 128/512/2048/4096 tokens\n"
 "  doctor [model]           host/device diagnostics: CPU threads, VRAM, ctx fit, backend\n"

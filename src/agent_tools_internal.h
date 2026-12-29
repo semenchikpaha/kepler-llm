@@ -251,6 +251,8 @@ int agent_memory_recall(const char *query, const char *scope, const char *tag,
 int agent_memory_forget(const char *key, const char *scope, int all,
                         char **out, char **err);
 int agent_memory_path(char **out, char **err);
+int agent_memory_convert_atrest(int encrypt, int *changed, char **err);
+int agent_graph_convert_atrest(int encrypt, int *changed, char **err);
 int agent_memory_export(const char *query, const char *scope, const char *tag,
                         int limit, char **out, char **err);
 int agent_memory_import(const char *json, size_t len, int replace,
