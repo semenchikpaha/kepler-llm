@@ -1267,6 +1267,73 @@ char *chat_voice_listen(int max_ms, const ChatConfig *cfg,
                              failed, NULL, NULL, NULL, NULL, 0, 0);
 }
 
+// ---- at-rest passphrase prompt over the voice channel --------------------
+// The callback is registered only when chat runs with microphone input
+// (hands-free / --mic). It must not recurse: listening runs speaker
+// identification, which may itself try to load an encrypted voice book and
+// ask for the passphrase. A busy guard fails that nested attempt fast so the
+// outer utterance is returned and the store unlocks once.
+static int g_atrest_voice_busy;
+
+static int atrest_voice_ask(KlAtrestVoiceKind kind, const char *prompt,
+                            char *out, size_t cap, void *ctx) {
+    (void)prompt;
+    if (g_atrest_voice_busy) return -1;
+    const ChatConfig *cfg = (const ChatConfig *)ctx;
+    if (!cfg || !out || cap < 2) return -1;
+    int ru = voice_ru(cfg);
+    const char *q;
+    if (kind == KL_ATREST_VOICE_NEW)
+        q = ru ? "Придумайте новую парольную фразу для шифрования данных "
+                 "и произнесите её."
+               : "Say the new passphrase for encrypting local data.";
+    else if (kind == KL_ATREST_VOICE_REPEAT)
+        q = ru ? "Повторите парольную фразу, чтобы подтвердить."
+               : "Repeat the passphrase to confirm.";
+    else
+        q = ru ? "Произнесите парольную фразу для доступа к зашифрованным "
+                 "данным."
+               : "Say the passphrase to unlock encrypted local data.";
+
+    out[0] = 0;
+    g_atrest_voice_busy = 1;
+    chat_log("%s\n", q);
+    chat_speak_wait();
+    if (chat_speak_play(cfg, q) == 0) chat_speak_wait();
+    int failed = 0;
+    char *heard = chat_voice_listen(15000, cfg, NULL, NULL, &failed);
+    g_atrest_voice_busy = 0;
+    if (!heard || failed) {
+        int rc = failed ? -2 : -1;   // -2: mic/ASR unavailable, try terminal
+        if (heard) {
+            memset(heard, 0, strlen(heard));
+            free(heard);
+        }
+        return rc;
+    }
+    size_t hlen = strlen(heard);
+    char *s = heard;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t n = strlen(s);
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
+                 s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = 0;
+    int rc = 0;
+    if (!n || n >= cap) {
+        rc = -1;
+    } else {
+        memcpy(out, s, n + 1);
+    }
+    memset(heard, 0, hlen);
+    free(heard);
+    return rc;
+}
+
+void chat_voice_install_atrest_prompt(const ChatConfig *cfg) {
+    g_atrest_voice_busy = 0;
+    kl_atrest_set_voice_prompt(cfg ? atrest_voice_ask : NULL, (void *)cfg);
+}
+
 char *chat_voice_listen_wake_ex(int max_ms, const ChatConfig *cfg,
                                 int (*stop_poll)(void *), void *ctx,
                                 int *failed, int *wake_missed,

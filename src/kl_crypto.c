@@ -710,8 +710,55 @@ static int read_pass_file(const char *path, char out[AT_PASS_MAX + 1],
 
 static int prompt_tty(const char *prompt, char *out, size_t cap);
 
+static KlAtrestVoicePromptFn g_voice_fn;
+static void *g_voice_ctx;
+
+void kl_atrest_set_voice_prompt(KlAtrestVoicePromptFn fn, void *ctx) {
+    g_voice_fn = fn;
+    g_voice_ctx = ctx;
+}
+
+// Ask for one passphrase on the active interactive channel. A registered
+// voice callback is preferred; return code -2 from it means the audio
+// channel is unavailable and a terminal prompt may still be tried. Any other
+// callback failure aborts instead of falling back.
+static int prompt_secret(KlAtrestVoiceKind kind, const char *tty_prompt,
+                         char out[AT_PASS_MAX + 1], const char *fail_msg,
+                         char *err, size_t cap) {
+    out[0] = 0;
+    if (g_voice_fn) {
+        char buf[AT_PASS_MAX + 1];
+        buf[0] = 0;
+        int vrc = g_voice_fn(kind, tty_prompt, buf, sizeof buf, g_voice_ctx);
+        if (vrc == 0) {
+            size_t n = strlen(buf);
+            if (!n || n > AT_PASS_MAX) {
+                wipe(buf, sizeof buf);
+                set_err(err, cap, "empty passphrase");
+                return -1;
+            }
+            memcpy(out, buf, n + 1);
+            wipe(buf, sizeof buf);
+            return 0;
+        }
+        int unavailable = (vrc == -2);
+        wipe(buf, sizeof buf);
+        if (!unavailable) {
+            set_err(err, cap, "voice passphrase prompt failed or cancelled");
+            return -1;
+        }
+    }
+    if (prompt_tty(tty_prompt, out, AT_PASS_MAX + 1) != 0 || !out[0]) {
+        out[0] = 0;
+        set_err(err, cap, fail_msg);
+        return -1;
+    }
+    return 0;
+}
+
 // Returns 0 on success. Sources: env, passphrase file, session, then (when
-// allow_prompt) a no-echo terminal prompt cached in the session.
+// allow_prompt) an interactive prompt (voice when registered, else no-echo
+// terminal) cached in the session.
 static int resolve_pass(int allow_prompt, int for_new,
                         char out[AT_PASS_MAX + 1], char *err, size_t cap) {
     const char *env = getenv("KEPLER_ATREST_PASSPHRASE");
@@ -753,17 +800,13 @@ static int resolve_pass(int allow_prompt, int for_new,
         return -1;
     }
     char buf[AT_PASS_MAX + 1];
-    if (prompt_tty("Kepler encryption passphrase: ", buf, sizeof buf) != 0) {
-        set_err(err, cap,
-                "encrypted store needs a passphrase: set "
-                "KEPLER_ATREST_PASSPHRASE_FILE (mode 0600) or run on a "
-                "terminal");
+    if (prompt_secret(KL_ATREST_VOICE_UNLOCK,
+                      "Kepler encryption passphrase: ", buf,
+                      "encrypted store needs a passphrase: set "
+                      "KEPLER_ATREST_PASSPHRASE_FILE (mode 0600) or run on a "
+                      "terminal",
+                      err, cap) != 0)
         return -1;
-    }
-    if (!buf[0]) {
-        set_err(err, cap, "empty passphrase");
-        return -1;
-    }
     snprintf(g_session_pass, sizeof g_session_pass, "%s", buf);
     g_session_set = 1;
     memcpy(out, buf, strlen(buf) + 1);
@@ -868,16 +911,19 @@ int kl_atrest_prompt_new(char *err, size_t cap) {
     }
     if (g_session_set) return 0;
     char a[AT_PASS_MAX + 1], b[AT_PASS_MAX + 1];
-    if (prompt_tty("New Kepler encryption passphrase: ", a, sizeof a) != 0) {
-        set_err(err, cap, "cannot read a passphrase (terminal required)");
+    if (prompt_secret(KL_ATREST_VOICE_NEW,
+                      "New Kepler encryption passphrase: ", a,
+                      "cannot read a passphrase (terminal required)",
+                      err, cap) != 0)
         return -1;
-    }
     if (strlen(a) < AT_PASS_MIN) {
         wipe(a, sizeof a);
         set_err(err, cap, "passphrase must be at least 8 characters");
         return -1;
     }
-    if (prompt_tty("Repeat passphrase: ", b, sizeof b) != 0 ||
+    if (prompt_secret(KL_ATREST_VOICE_REPEAT, "Repeat passphrase: ", b,
+                      "cannot read a passphrase (terminal required)",
+                      err, cap) != 0 ||
         strcmp(a, b) != 0) {
         wipe(a, sizeof a);
         wipe(b, sizeof b);

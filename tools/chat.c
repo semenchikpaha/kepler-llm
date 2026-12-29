@@ -552,6 +552,11 @@ int main(int argc, char **argv) {
                         "do not combine it with --mic, -p, --image or --file\n");
         return 1;
     }
+    // Voice sessions ask for at-rest passphrases by speaking/listening, with
+    // the same two-step confirmation for a new passphrase; text-only runs
+    // keep the no-echo terminal prompt.
+    if (!daemon_mode && (c.cfg.hands_free || mic_on))
+        chat_voice_install_atrest_prompt(&c.cfg);
 
     int interactive = daemon_mode ? 0
                     : (session_worker ? 0
@@ -868,6 +873,7 @@ int main(int argc, char **argv) {
     }
 
 done:
+    chat_voice_install_atrest_prompt(NULL);
     chat_speak_shutdown();
     ngram_report(&c);
     chat_tabs_free(&c);

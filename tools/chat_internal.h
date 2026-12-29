@@ -21,6 +21,7 @@
 #include "tool_guard.h"
 #include "session_tabs.h"
 #include "agent_task.h"
+#include "kl_crypto.h"
 #include <limits.h>
 #include <signal.h>
 #include <time.h>
@@ -188,6 +189,9 @@ char *chat_voice_record_stream(int max_ms, const ChatConfig *cfg,
 // unavailable so the caller can stop the listening loop.
 char *chat_voice_listen(int max_ms, const ChatConfig *cfg,
                         int (*stop_poll)(void *), void *ctx, int *failed);
+// Route at-rest passphrase prompts through speak+listen (new passphrases are
+// still asked twice for confirmation). Pass NULL to restore terminal prompts.
+void chat_voice_install_atrest_prompt(const ChatConfig *cfg);
 // Hands-free loop variant with wake-word gating: when cfg->wake_word is set
 // and the stateful streaming ASR package is available, partials gate the turn
 // and the final streaming transcript is returned without a second full pass;

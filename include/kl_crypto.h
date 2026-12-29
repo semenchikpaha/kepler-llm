@@ -3,8 +3,9 @@
 // Encrypted files use a self-describing ASCII envelope ("KEPLER-ATREST-V1")
 // with PBKDF2-HMAC-SHA256 key derivation and ChaCha20-Poly1305 AEAD. The
 // passphrase is never stored on disk; it comes from KEPLER_ATREST_PASSPHRASE,
-// a 0600 KEPLER_ATREST_PASSPHRASE_FILE, or an interactive no-echo terminal
-// prompt. Without the passphrase an encrypted store cannot be read.
+// a 0600 KEPLER_ATREST_PASSPHRASE_FILE, an interactive no-echo terminal
+// prompt, or a registered voice prompt (hands-free chat). Without the
+// passphrase an encrypted store cannot be read.
 #ifndef KLLM_KL_CRYPTO_H
 #define KLLM_KL_CRYPTO_H
 
@@ -25,15 +26,35 @@ int kl_atrest_is_envelope(const void *data, size_t len);
 // 1 when a passphrase was supplied explicitly via environment/file.
 int kl_atrest_explicit_configured(void);
 
+// Optional audio/voice channel for interactive passphrase prompts (e.g.
+// hands-free chat). The callback speaks/asks `prompt`, records the user's
+// spoken answer and returns it in `out` without a trailing newline.
+// Return 0 on success, -2 when the audio channel is unavailable (the library
+// may fall back to a terminal prompt), or any other non-zero value to abort.
+typedef enum {
+    KL_ATREST_VOICE_UNLOCK = 0,  // existing store: ask once for the passphrase
+    KL_ATREST_VOICE_NEW = 1,     // new passphrase: first utterance
+    KL_ATREST_VOICE_REPEAT = 2   // new passphrase: confirmation utterance
+} KlAtrestVoiceKind;
+
+typedef int (*KlAtrestVoicePromptFn)(KlAtrestVoiceKind kind,
+                                     const char *prompt,
+                                     char *out, size_t cap, void *ctx);
+
+// Install (or clear with fn == NULL) the process-wide voice prompt callback.
+// When set, passphrase prompts use it before a terminal; confirmation of a
+// new passphrase is required on whichever channel is used.
+void kl_atrest_set_voice_prompt(KlAtrestVoicePromptFn fn, void *ctx);
+
 // Prepare a new passphrase for encryption: use KEPLER_ATREST_PASSPHRASE /
-// KEPLER_ATREST_PASSPHRASE_FILE when present, otherwise prompt twice on a
-// terminal (minimum 8 bytes) and keep it in this thread for the process.
-// Returns 0 or -1 with err filled.
+// KEPLER_ATREST_PASSPHRASE_FILE when present, otherwise prompt twice on the
+// registered voice channel or a terminal (minimum 8 bytes) and keep it in
+// this thread for the process. Returns 0 or -1 with err filled.
 int kl_atrest_prompt_new(char *err, size_t cap);
 
 // Unlock an existing encrypted store: use an explicit env/file passphrase or
-// prompt once on a terminal, and keep it in this thread for the process.
-// Returns 0 or -1 with err filled.
+// prompt once on the registered voice channel / a terminal, and keep it in
+// this thread for the process. Returns 0 or -1 with err filled.
 int kl_atrest_unlock(char *err, size_t cap);
 
 // Wipe the in-process passphrase and derived-key cache (tests, CLI exit).

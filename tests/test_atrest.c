@@ -48,6 +48,30 @@ static float *basis(int dim, int idx) {
     return v;
 }
 
+typedef struct {
+    const char *first;
+    const char *second;
+    const char *unlock;
+    int calls;
+    KlAtrestVoiceKind kinds[4];
+} VoiceMock;
+
+static int voice_mock(KlAtrestVoiceKind kind, const char *prompt,
+                      char *out, size_t cap, void *ctx) {
+    VoiceMock *m = (VoiceMock *)ctx;
+    (void)prompt;
+    if (m->calls < 4) m->kinds[m->calls] = kind;
+    const char *ans = kind == KL_ATREST_VOICE_NEW ? m->first
+                    : kind == KL_ATREST_VOICE_REPEAT ? m->second
+                    : m->unlock;
+    m->calls++;
+    if (!ans) return -2;
+    size_t n = strlen(ans);
+    if (!n || n >= cap) return -1;
+    memcpy(out, ans, n + 1);
+    return 0;
+}
+
 int main(void) {
     char *root = test_mkdtemp("atrest");
     if (!root) {
@@ -199,6 +223,78 @@ int main(void) {
     if (prc == 0) chmod(passfile, 0600);
 #endif
     kl_env_set("KEPLER_ATREST_PASSPHRASE_FILE", NULL);
+
+    // ---- audio/voice passphrase prompt: new passphrase is confirmed --------
+    kl_atrest_clear_session();
+    VoiceMock vm;
+    memset(&vm, 0, sizeof vm);
+    vm.first = "spoken passphrase one";
+    vm.second = "spoken passphrase two";
+    kl_atrest_set_voice_prompt(voice_mock, &vm);
+    err[0] = 0;
+    rc = kl_atrest_prompt_new(err, sizeof err);
+    check(rc != 0 && vm.calls == 2 &&
+              vm.kinds[0] == KL_ATREST_VOICE_NEW &&
+              vm.kinds[1] == KL_ATREST_VOICE_REPEAT &&
+              strstr(err, "do not match") != NULL,
+          "voice new passphrase requires matching confirmation");
+    env = NULL;
+    elen = 0;
+    err[0] = 0;
+    rc = kl_atrest_encrypt("/nonexistent/sample.enc", msg, strlen(msg), &env,
+                           &elen, err, sizeof err);
+    check(rc != 0 && !env,
+          "failed voice confirmation leaves no session passphrase");
+    free(env);
+
+    memset(&vm, 0, sizeof vm);
+    vm.first = "spoken passphrase one";
+    vm.second = "spoken passphrase one";
+    err[0] = 0;
+    rc = kl_atrest_prompt_new(err, sizeof err);
+    check(rc == 0 && vm.calls == 2 &&
+              vm.kinds[0] == KL_ATREST_VOICE_NEW &&
+              vm.kinds[1] == KL_ATREST_VOICE_REPEAT,
+          "voice new passphrase is accepted after confirmation");
+    env = NULL;
+    elen = 0;
+    err[0] = 0;
+    rc = kl_atrest_encrypt("/nonexistent/sample.enc", msg, strlen(msg), &env,
+                           &elen, err, sizeof err);
+    check(rc == 0 && env && kl_atrest_is_envelope(env, elen),
+          "voice-confirmed passphrase encrypts data");
+
+    kl_atrest_clear_session();
+    memset(&vm, 0, sizeof vm);
+    vm.unlock = "spoken passphrase one";
+    err[0] = 0;
+    rc = kl_atrest_unlock(err, sizeof err);
+    check(rc == 0 && vm.calls == 1 &&
+              vm.kinds[0] == KL_ATREST_VOICE_UNLOCK,
+          "voice unlock prompt asks once");
+    dec = NULL;
+    dlen = 0;
+    was = -1;
+    err[0] = 0;
+    rc = env ? kl_atrest_decode("/nonexistent/sample.enc", env, elen, &dec,
+                                &dlen, &was, err, sizeof err)
+             : -1;
+    check(rc == 0 && was == 1 && dlen == strlen(msg) &&
+              !memcmp(dec, msg, dlen),
+          "passphrase spoken in voice mode decrypts the envelope");
+    free(dec);
+    free(env);
+
+    kl_env_set("KEPLER_ATREST_PASSPHRASE", "env-passphrase-123");
+    kl_atrest_clear_session();
+    memset(&vm, 0, sizeof vm);
+    err[0] = 0;
+    rc = kl_atrest_prompt_new(err, sizeof err);
+    check(rc == 0 && vm.calls == 0,
+          "explicit env passphrase skips the voice prompt");
+    kl_env_set("KEPLER_ATREST_PASSPHRASE", NULL);
+    kl_atrest_clear_session();
+    kl_atrest_set_voice_prompt(NULL, NULL);
 
     // ---- file conversion and transparent store writes ----------------------
     char path[PATH_MAX];
