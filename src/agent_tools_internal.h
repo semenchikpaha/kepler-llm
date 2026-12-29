@@ -135,6 +135,13 @@ int agent_find_files(const char *path, const char *query, int limit,
 int agent_search_text(const char *path, const char *query, int limit,
                       char **out);
 
+// Native read-only CSV/TSV query (agent_table.c): streaming ingest with
+// auto delimiter/header, cleanup, where/sort/group aggregates and metrics.
+int agent_table_query(const char *path, const char *delimiter, int header,
+                      const char *where_expr, const char *sort_col, int desc,
+                      const char *group_by, const char *agg, int limit,
+                      int offset, char **out);
+
 // Read-only web fetch, search and readable-text extraction (agent_web.c).
 int agent_web_canonical_url(const char *in, char **out);
 int agent_web_canonical_query(const char *in, char **out);

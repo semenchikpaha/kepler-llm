@@ -1061,10 +1061,10 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 56 && plan.n == 24, "tools: agent has 56, plan has 24");
+    check(all.n == 57 && plan.n == 25, "tools: agent has 57, plan has 25");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "list_devices", "find_files",
-        "search_text",
+        "search_text", "table_query",
         "fetch_url", "web_search", "read_page", "memory_recall",
         "memory_extract", "session_search", "session_read", "graph_query",
         "schedule_list", "queue_list", "change_log", "check_command",
@@ -1149,6 +1149,7 @@ int main(void) {
           !agent_tool_needs_approval("list_dir") &&
           !agent_tool_needs_approval("find_files") &&
           !agent_tool_needs_approval("search_text") &&
+          !agent_tool_needs_approval("table_query") &&
           !agent_tool_needs_approval("fetch_url") &&
           !agent_tool_needs_approval("web_search") &&
           !agent_tool_needs_approval("active_window") &&
@@ -1452,6 +1453,96 @@ int main(void) {
     check(agent_tool_run("search_text", args, &res) == -1 &&
           has(res, "not a directory"),
           "search_text: a file path is not a directory");
+    free(res); res = NULL;
+
+    char csv[600], dirty[600], textcsv[600], tsv[600];
+    snprintf(csv, sizeof csv, "%s/sales.csv", dir);
+    snprintf(dirty, sizeof dirty, "%s/dirty.csv", dir);
+    snprintf(textcsv, sizeof textcsv, "%s/text.csv", dir);
+    snprintf(tsv, sizeof tsv, "%s/data.tsv", dir);
+    f = fopen(csv, "wb");
+    fputs("name,dept,amount\n Alice ,sales,10\nBob,it,20\n"
+          "Carol,sales,30\nDave,it,40\n", f);
+    fclose(f);
+    f = fopen(dirty, "wb");
+    fputs("name;amount\nA;10\nB;abc\nC;30;extra\n", f);
+    fclose(f);
+    f = fopen(textcsv, "wb");
+    fputs("Alice,Paris\nBob,London\n", f);
+    fclose(f);
+    f = fopen(tsv, "wb");
+    fputs("a\t1\nb\t2\n", f);
+    fclose(f);
+
+    snprintf(args, sizeof args,
+             "{\"path\":\"%s\",\"where\":\"dept = sales\",\"sort\":\"amount\","
+             "\"desc\":true}", csv);
+    check(agent_tool_run("table_query", args, &res) == 0 &&
+          has(res, "\"columns\":[\"name\",\"dept\",\"amount\"]") &&
+          has(res, "\"rows\":[[\"Carol\",\"sales\",\"30\"],"
+                   "[\"Alice\",\"sales\",\"10\"]]") &&
+          has(res, "\"total_rows\":4") && has(res, "\"matched\":2") &&
+          has(res, "\"parse_errors\":0") && has(res, "\"cells_per_sec\":") &&
+          has(res, "\"delimiter\":\",\""),
+          "table_query: auto header/delimiter, where, sort desc, trim");
+    free(res); res = NULL;
+    snprintf(args, sizeof args,
+             "{\"path\":\"%s\",\"group_by\":\"dept\",\"agg\":\"sum:amount\","
+             "\"sort\":\"sum(amount)\",\"desc\":true}", csv);
+    check(agent_tool_run("table_query", args, &res) == 0 &&
+          has(res, "\"columns\":[\"dept\",\"sum(amount)\"]") &&
+          has(res, "\"rows\":[[\"it\",\"60\"],[\"sales\",\"40\"]]") &&
+          has(res, "\"groups\":2"),
+          "table_query: group-by sum aggregate");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"limit\":2,\"offset\":1}", csv);
+    check(agent_tool_run("table_query", args, &res) == 0 &&
+          has(res, "\"rows\":[[\"Bob\",\"it\",\"20\"],"
+                   "[\"Carol\",\"sales\",\"30\"]]") &&
+          has(res, "\"has_more\":true") && has(res, "\"offset\":1"),
+          "table_query: streaming offset/limit and has_more");
+    free(res); res = NULL;
+    snprintf(args, sizeof args,
+             "{\"path\":\"%s\",\"group_by\":\"name\",\"agg\":\"sum:amount\"}",
+             dirty);
+    check(agent_tool_run("table_query", args, &res) == 0 &&
+          has(res, "\"delimiter\":\";\"") && has(res, "\"parse_errors\":1") &&
+          has(res, "\"invalid_cells\":1") && has(res, "[\"A\",\"10\"]") &&
+          has(res, "[\"B\",\"0\"]") && has(res, "[\"C\",\"30\"]"),
+          "table_query: dirty rows kept, errors counted, invalid cells empty");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\"}", textcsv);
+    check(agent_tool_run("table_query", args, &res) == 0 &&
+          has(res, "\"columns\":[\"c1\",\"c2\"]") &&
+          has(res, "[\"Alice\",\"Paris\"]"),
+          "table_query: all-text table defaults to no header");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"header\":true}", textcsv);
+    check(agent_tool_run("table_query", args, &res) == 0 &&
+          has(res, "\"columns\":[\"Alice\",\"Paris\"]") &&
+          has(res, "\"rows\":[[\"Bob\",\"London\"]]"),
+          "table_query: explicit header overrides auto detection");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"where\":\"c1 = b\"}", tsv);
+    check(agent_tool_run("table_query", args, &res) == 0 &&
+          has(res, "\"delimiter\":\"\\t\"") &&
+          has(res, "\"rows\":[[\"b\",\"2\"]]"),
+          "table_query: .tsv uses tab delimiter");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"where\":\"nope = 1\"}", csv);
+    check(agent_tool_run("table_query", args, &res) == -1 &&
+          has(res, "unknown column"),
+          "table_query: unknown where column is an error");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"limit\":999}", csv);
+    check(agent_tool_run("table_query", args, &res) == -1 &&
+          has(res, "between 1 and 500"),
+          "table_query: limit is bounded");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\"}", missing);
+    check(agent_tool_run("table_query", args, &res) == -1 &&
+          has(res, "cannot open"),
+          "table_query: missing file is an error");
     free(res); res = NULL;
 
     char created[512];

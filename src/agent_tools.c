@@ -190,13 +190,13 @@ static const ChatTool g_agent[] = {
       "View image (PNG/JPEG/BMP/WebP/GIF) with vision.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}" },
     { "view_camera",
-      "Capture fresh camera frame(s) for vision (needs approval; temporary, not saved). Optional device or room alias from list_devices; frames 1-4 for a burst, interval_ms between frames.",
+      "Capture camera frames for vision (needs approval; ephemeral). device/room alias, frames 1-4, interval_ms.",
       "{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\"},\"room\":{\"type\":\"string\"},\"frames\":{\"type\":\"integer\"},\"interval_ms\":{\"type\":\"integer\"}}}" },
     { "list_devices",
-      "List configured device aliases by kind and room (cameras, microphones, speakers, sensors, switches); sources, paths and URLs are never exposed.",
+      "List cameras/microphones/speakers/sensors/switches by kind/room; sources hidden.",
       "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\"},\"room\":{\"type\":\"string\"}}}" },
     { "listen_mic",
-      "Listen to a microphone alias for 1-15 seconds (default = system microphone), trim silence, run local ASR and return the transcript; raw audio is discarded (needs approval).",
+      "Record 1-15s from microphone alias (default system), local ASR transcript; audio discarded (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\"},\"seconds\":{\"type\":\"integer\"}}}" },
     { "speak",
       "Speak text aloud through a speaker alias (default = system output) with local TTS (needs approval).",
@@ -207,6 +207,9 @@ static const ChatTool g_agent[] = {
     { "search_text",
       "Search text files for substring; returns path:line: text.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}" },
+    { "table_query",
+      "CSV/TSV filter/sort/group with metrics.",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"delimiter\":{\"type\":\"string\"},\"header\":{\"type\":\"boolean\"},\"where\":{\"type\":\"string\"},\"sort\":{\"type\":\"string\"},\"desc\":{\"type\":\"boolean\"},\"group_by\":{\"type\":\"string\"},\"agg\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"}},\"required\":[\"path\"]}" },
     { "fetch_url",
       "Fetch http(s) URL as text (read-only); offline reads cache. Use after web_search for live facts.",
       "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"max_chars\":{\"type\":\"integer\"},\"offline\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}" },
@@ -220,7 +223,7 @@ static const ChatTool g_agent[] = {
       "Control Chromium tab: navigate/reload/back/forward/click/fill (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"tab\":{\"type\":\"integer\"},\"action\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"action\"]}" },
     { "memory_save",
-      "Save durable memory; same scope+key keeps history. Optional speaker scopes the entry to that person (defaults to the active voice speaker). For a person's profile use tags \"profile\" (and \"media\" for photo/video/file evidence, with the path in content) (needs approval).",
+      "Save durable memory; same scope+key keeps history. Optional speaker scopes entry (default active speaker). Profile: tags \"profile\" (and \"media\" for evidence with path in content) (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\"},\"speaker\":{\"type\":\"string\"},\"ttl\":{\"type\":\"integer\"}},\"required\":[\"key\",\"content\"]}" },
     { "memory_recall",
       "Search/list durable memory; omit query to list. With an active voice speaker returns their entries plus shared global ones.",
@@ -362,7 +365,7 @@ static const ChatTool g_agent[] = {
 static int tool_read_only(const char *name) {
     static const char *const names[] = {
         "read_file", "list_dir", "view_image", "list_devices", "find_files",
-        "search_text",
+        "search_text", "table_query",
         "fetch_url", "web_search", "read_page", "memory_recall",
         "memory_extract", "session_search", "session_read", "graph_query",
         "schedule_list", "queue_list", "check_command", "calculate", "system_info",
@@ -586,6 +589,10 @@ char *agent_tool_summary(const char *name, const char *args) {
         if (agent_arg_str(args, "path", path, sizeof path) == 0)
             return kl_asprintf("list_dir(%s)", path);
         return strdup("list_dir(.)");
+    } else if (!strcmp(name, "table_query")) {
+        char path[512];
+        if (agent_arg_str(args, "path", path, sizeof path) == 0)
+            return kl_asprintf("table_query(%s)", path);
     } else if (!strcmp(name, "find_files") || !strcmp(name, "search_text")) {
         char path[512] = ".", query[256] = "";
         if (agent_arg_str(args, "path", path, sizeof path) != 0 || !path[0])
@@ -1403,7 +1410,7 @@ char *agent_tool_resource(const char *name, const char *args) {
     }
     if (!strcmp(name, "read_file") || !strcmp(name, "write_file") ||
         !strcmp(name, "write_doc") || !strcmp(name, "write_report") ||
-        !strcmp(name, "view_image")) {
+        !strcmp(name, "table_query") || !strcmp(name, "view_image")) {
         if (agent_arg_str(args, "path", raw, sizeof raw) == 0 && raw[0]) {
             char path[PATH_MAX];
             if (agent_tool_expand_path(raw, path, sizeof path) == 0)
@@ -2159,6 +2166,44 @@ static int tool_search_text(const char *args, char **out) {
     int lim = agent_arg_int(args, "limit", 20);
     if (agent_search_text(path, query, lim, out) != 0) {
         if (!*out) *out = strdup("ERROR: search_text failed.");
+        return -1;
+    }
+    return 0;
+}
+
+static int tool_table_query(const char *args, char **out) {
+    char raw[PATH_MAX], path[PATH_MAX];
+    if (agent_arg_str(args, "path", raw, sizeof raw) || !raw[0]) {
+        *out = strdup("ERROR: table_query needs a non-empty \"path\".");
+        return -1;
+    }
+    if (agent_tool_expand_path(raw, path, sizeof path) != 0) {
+        *out = kl_asprintf("ERROR: path too long: %s", raw);
+        return -1;
+    }
+    char *delim = agent_arg_dup(args, "delimiter");
+    char *where = agent_arg_dup(args, "where");
+    char *sort = agent_arg_dup(args, "sort");
+    char *group = agent_arg_dup(args, "group_by");
+    char *agg = agent_arg_dup(args, "agg");
+    int desc = tool_arg_bool(args, "desc", 0);
+    int header = tool_arg_bool(args, "header", -1); // -1 = auto
+    int limit = agent_arg_int(args, "limit", 100);
+    int offset = agent_arg_int(args, "offset", 0);
+    int rc = agent_table_query(path,
+                               delim && *delim ? delim : NULL, header,
+                               where && *where ? where : NULL,
+                               sort && *sort ? sort : NULL, desc,
+                               group && *group ? group : NULL,
+                               agg && *agg ? agg : NULL,
+                               limit, offset, out);
+    free(delim);
+    free(where);
+    free(sort);
+    free(group);
+    free(agg);
+    if (rc != 0) {
+        if (!*out) *out = strdup("ERROR: table_query failed.");
         return -1;
     }
     return 0;
@@ -3498,7 +3543,7 @@ typedef struct {
 } SubagentRole;
 
 static const char *const subagent_research_tools[] = {
-    "read_file", "list_dir", "find_files", "search_text", "view_image",
+    "read_file", "list_dir", "find_files", "search_text", "table_query", "view_image",
     "fetch_url", "web_search", "read_page", "memory_recall",
     "memory_extract", "session_search", "session_read", "graph_query",
     "list_devices", "calculate", "system_info", "check_command", "list_processes",
@@ -3506,7 +3551,7 @@ static const char *const subagent_research_tools[] = {
     "queue_list",
 };
 static const char *const subagent_files_tools[] = {
-    "read_file", "list_dir", "find_files", "search_text", "view_image",
+    "read_file", "list_dir", "find_files", "search_text", "table_query", "view_image",
     "write_file", "edit_file", "undo_edit", "write_doc", "write_report",
     "fetch_url", "web_search", "read_page", "memory_recall", "memory_save",
     "session_search", "session_read", "graph_query", "change_log", "calculate",
@@ -3514,12 +3559,12 @@ static const char *const subagent_files_tools[] = {
 };
 static const char *const subagent_camera_tools[] = {
     "view_camera", "view_image", "list_devices", "read_file", "list_dir",
-    "find_files", "search_text", "memory_recall", "session_search",
+    "find_files", "search_text", "table_query", "memory_recall", "session_search",
     "session_read", "graph_query", "calculate", "system_info",
 };
 static const char *const subagent_devices_tools[] = {
     "list_devices", "view_camera", "view_image", "listen_mic", "speak",
-    "read_file", "list_dir", "find_files", "search_text", "memory_recall",
+    "read_file", "list_dir", "find_files", "search_text", "table_query", "memory_recall",
     "memory_save", "session_search", "session_read", "graph_query",
     "schedule_list", "calculate", "system_info",
 };
@@ -4265,6 +4310,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "speak")) return agent_tool_speak(args, out);
     if (!strcmp(name, "find_files")) return tool_find_files(args, out);
     if (!strcmp(name, "search_text")) return tool_search_text(args, out);
+    if (!strcmp(name, "table_query")) return tool_table_query(args, out);
     if (!strcmp(name, "fetch_url")) return tool_fetch_url(args, out);
     if (!strcmp(name, "web_search")) return tool_web_search(args, out);
     if (!strcmp(name, "read_page")) return tool_read_page(args, out);
@@ -4314,7 +4360,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "mouse")) return tool_mouse(args, out);
     *out = kl_asprintf("ERROR: unknown tool \"%s\". Available: read_file, list_dir, "
                        "view_image, view_camera, list_devices, listen_mic, speak, "
-                       "find_files, search_text, fetch_url, web_search, read_page, "
+                       "find_files, search_text, table_query, fetch_url, web_search, read_page, "
                        "memory_save, memory_recall, memory_extract, memory_forget, "
                        "enroll_speaker, transfer_owner, "
                        "session_search, session_read, graph_query, graph_link, "

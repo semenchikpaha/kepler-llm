@@ -553,8 +553,8 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `view_camera`, `list_devices`, `listen_mic`, `speak`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `graph_query`, `graph_link`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `run_subagent`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
-| `plan` | `read_file`, `list_dir`, `view_image`, `list_devices`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `graph_query`, `schedule_list`, `queue_list`, `check_command`, `change_log`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `view_camera`, `list_devices`, `listen_mic`, `speak`, `find_files`, `search_text`, `table_query`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `graph_query`, `graph_link`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `run_subagent`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
+| `plan` | `read_file`, `list_dir`, `view_image`, `list_devices`, `find_files`, `search_text`, `table_query`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `graph_query`, `schedule_list`, `queue_list`, `check_command`, `change_log`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Промпт режимов `agent`/`plan` короткий и на английском: инструменты
   перечисляются компактными строками `name(param,opt?:type): описание`
@@ -690,7 +690,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `clipboard_read`), `browser_action` и неизвестные/MCP-инструменты просят
   подтверждение. `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
-  `fetch_url`, `web_search`, `memory_recall`, `memory_extract`, `session_search`,
+  `table_query`, `fetch_url`, `web_search`, `memory_recall`, `memory_extract`, `session_search`,
   `session_read`, `graph_query`, `schedule_list`, `queue_list`,
   `active_window`, `list_windows`, `system_info`, `list_processes`,
   `calculate`, `check_command` (только разрешённые read-only проверки) и
@@ -724,6 +724,28 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `.git` пропускаются, симлинки-каталоги не обходятся, псевдофайловые системы
   `proc`/`sys`/`dev`/`run` под `/` пропускаются, глубина ограничена 16,
   обход — 50000 записей и 2000 совпадений.
+- `table_query` (без подтверждения, только чтение) — нативный разбор
+  CSV/TSV одним проходом без Python/zip/офисных пакетов: разделитель
+  определяется по первому ряду (`,`/`;`/tab/`|`), для `.tsv`/`.tab` —
+  tab, либо задаётся `delimiter`; заголовок автоопределяется (первая
+  строка — непустые уникальные нечисловые имена, во второй есть число),
+  `header:true/false` переопределяет. Ячейки обрезаются по пробелам,
+  кавычки и `""`/переносы внутри поддерживаются; строки с лишними/недостающими
+  полями и незакрытыми кавычками не выбрасываются, а считаются в
+  `parse_errors`/`errors` (до 5 сообщений), нечисловые значения при
+  `agg` — в `invalid_cells`. `where` — условия через `&&`/`and`
+  (`= == != < <= > >= contains startswith endswith`; числа сравниваются
+  численно, строки без учёта регистра ASCII/кириллицы), `sort` +
+  `desc`, `group_by` + `agg` (`count`, `sum:col`, `avg:col`, `min:col`,
+  `max:col`), `limit` 1–500 (по умолчанию 100), `offset`. Без
+  сортировки/группировки строки читаются потоково; с ними — до 100000
+  строк/32 МиБ (флаг `partial`). Файл до 64 МиБ, до 256 колонок, ячейка
+  до 4096 байт. Ответ — компактный JSON: `file`, `format`, `delimiter`,
+  `columns`, `rows`, `total_rows`, `matched`, `returned`, `offset`,
+  `groups`, `parse_errors`, `invalid_cells`, `elapsed_ms`, `cells_per_sec`,
+  `partial`/`has_more`, `errors`. Сценарий: отчёт/таблица в CSV → фильтр/
+  агрегат в движке (`table_query`) → при необходимости `write_doc` в
+  `.xlsx`/`.docx`/`.pdf`.
 - `fetch_url` (без подтверждения, только чтение) загружает http:// или
   https:// страницу через установленный `curl` (argv без shell) и возвращает
   `title`, `url`, `content-type`, разделитель `---` и читаемый текст. HTML
@@ -1178,7 +1200,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `memory_recall` — к запросу, иначе `scope:<scope>`/`*`, для
   `enroll_speaker`/`transfer_owner` — к `voice:<name>`/`voice:owner`, для
   `memory_extract` — к нормализованному тексту,
-  для `write_file`/`write_doc`/`write_report`/`edit_file`/`read_file`/`change_log` —
+  для `write_file`/`write_doc`/`write_report`/`edit_file`/`read_file`/`table_query`/`change_log` —
   к пути, для `undo_edit` — к пути или `*` (последняя правка), для
   `run_command` — к командной строке. Побеждает последнее правило.
   `deny` не обходится `--auto`/`--allow-tools`.

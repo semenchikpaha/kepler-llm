@@ -1,3 +1,30 @@
+## 2026-12-29 — §14.10: нативный потоковый table_query для CSV/TSV
+
+- `src/agent_table.c` (новый): read-only запрос к CSV/TSV без внешних
+  конвертеров — потоковый разбор с кавычками, `""`, переносами и
+  автоопределением разделителя (`,`/`;`/tab/`|`, `.tsv`/`.tab` → tab) и
+  заголовка (эвристика + явный `header`), очистка пробелов, `where`
+  (`= == != < <= > >= contains startswith endswith`, `&&`/`and`, числа
+  численно, кириллица без учёта регистра), `sort`/`desc`, `group_by` +
+  `agg` (`count`/`sum`/`avg`/`min`/`max`), `limit`/`offset`, компактный
+  JSON с `columns`/`rows`, `parse_errors`/`errors` (грязные строки не
+  выбрасываются), `invalid_cells`, `elapsed_ms`, `cells_per_sec`,
+  `partial`/`has_more`. Лимиты: 64 МиБ файла, 256 колонок, 4096 байт
+  ячейки, 100000 строк/32 МиБ для сортировки/группировки; без них скан
+  потоковый. Сортировка/группировка — собственный merge sort без
+  глобального состояния.
+- `src/agent_tools.c`: инструмент `table_query` (57 у агента, 25 у plan),
+  read-only (без подтверждения), summary `table_query(path)`, ресурс
+  политики — путь; добавлен в allowlists субагентов research/files/
+  camera/devices. `Makefile`: `src/agent_table.o` в `AGENT_OBJ`.
+- Тесты `tests/test_agent_tools.c`: авто-заголовок/разделитель, фильтр,
+  сортировка, group-by sum, потоковый offset/limit + `has_more`, грязные
+  строки/нечисловые ячейки, все-текстовая таблица и явный `header`,
+  `.tsv`, ошибки unknown column/limit/missing file.
+- `docs/kepler-cli.md`: описание `table_query` и сценария CSV → движок →
+  `write_doc` (xlsx/docx/pdf). `PLAN-DRAFT.md §14.10`: отмечен как
+  частично реализованный (CSV/TSV; потоковый xlsx — кандидат далее).
+
 ## 2026-12-29 — параллельные субагенты: до 4 одновременно, отмена всех, мок на двух агентов
 
 - `src/agent_queue.c`: вместо одиночного `g_subagent_cancel` — 4 слота
