@@ -953,7 +953,8 @@ static int header_like(const Rec *a, const Rec *b) {
     return 1;
 }
 
-int agent_table_query(const char *path, const char *delimiter, int header,
+int agent_table_query(const char *path, const char *sheet,
+                      const char *delimiter, int header,
                       const char *where_expr, const char *sort_col, int desc,
                       const char *group_by, const char *agg, int limit,
                       int offset, char **out) {
@@ -968,13 +969,19 @@ int agent_table_query(const char *path, const char *delimiter, int header,
         *out = strdup("ERROR: table_query \"offset\" must be non-negative.");
         return -1;
     }
-    int delim = ',';
     size_t plen = strlen(path);
-    if (plen >= 4 && (!strcasecmp(path + plen - 4, ".tsv") ||
-                      !strcasecmp(path + plen - 4, ".tab")))
-        delim = '\t';
-    else
-        delim = detect_delimiter(path);
+    int is_xlsx = plen >= 5 && (!strcasecmp(path + plen - 5, ".xlsx") ||
+                                !strcasecmp(path + plen - 5, ".xlsm"));
+    const char *fmt = is_xlsx ? "xlsx" : "csv";
+    int delim = ',';
+    if (!is_xlsx) {
+        if (plen >= 4 && (!strcasecmp(path + plen - 4, ".tsv") ||
+                          !strcasecmp(path + plen - 4, ".tab")))
+            delim = '\t';
+        else
+            delim = detect_delimiter(path);
+        fmt = delim == '\t' ? "tsv" : "csv";
+    }
     if (delimiter && *delimiter) {
         if (!strcmp(delimiter, "tab") || !strcmp(delimiter, "\\t"))
             delim = '\t';
@@ -987,23 +994,56 @@ int agent_table_query(const char *path, const char *delimiter, int header,
         }
     }
 
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        *out = table_build_error("cannot open %s: %s", path, strerror(errno));
-        return -1;
-    }
-    if (fseek(f, 0, SEEK_END) == 0) {
-        long sz = ftell(f);
-        rewind(f);
-        if (sz > (long)TABLE_MAX_FILE_BYTES) {
-            fclose(f);
-            *out = table_build_error("table is too large (%ld bytes, limit %llu MiB).",
-                                     sz, (unsigned long long)(TABLE_MAX_FILE_BYTES /
-                                                               (1024ULL * 1024ULL)));
+    FILE *f = NULL;
+    if (is_xlsx) {
+        char *csv = NULL, *xerr = NULL;
+        size_t csvlen = 0;
+        if (agent_xlsx_sheet_csv(path, sheet, &csv, &csvlen, NULL, &xerr) != 0) {
+            *out = xerr ? xerr : strdup("ERROR: cannot read xlsx workbook.");
+            free(csv);
             return -1;
         }
+        if (csvlen > TABLE_MAX_FILE_BYTES) {
+            free(csv);
+            *out = table_build_error("xlsx sheet is too large (%zu bytes, limit %llu MiB).",
+                                     csvlen,
+                                     (unsigned long long)(TABLE_MAX_FILE_BYTES /
+                                                           (1024ULL * 1024ULL)));
+            return -1;
+        }
+        f = tmpfile();
+        if (!f) {
+            free(csv);
+            *out = strdup("ERROR: cannot create temporary file for xlsx.");
+            return -1;
+        }
+        if (csvlen && fwrite(csv, 1, csvlen, f) != csvlen) {
+            free(csv);
+            fclose(f);
+            *out = strdup("ERROR: cannot buffer xlsx sheet.");
+            return -1;
+        }
+        rewind(f);
+        free(csv);
     } else {
-        clearerr(f);
+        f = fopen(path, "rb");
+        if (!f) {
+            *out = table_build_error("cannot open %s: %s", path, strerror(errno));
+            return -1;
+        }
+        if (fseek(f, 0, SEEK_END) == 0) {
+            long sz = ftell(f);
+            rewind(f);
+            if (sz > (long)TABLE_MAX_FILE_BYTES) {
+                fclose(f);
+                *out = table_build_error("table is too large (%ld bytes, limit %llu MiB).",
+                                         sz, (unsigned long long)(TABLE_MAX_FILE_BYTES /
+                                                                   (1024ULL * 1024ULL)));
+                return -1;
+            }
+        } else {
+            clearerr(f);
+        }
     }
 
     TableCtx t;
@@ -1028,8 +1068,7 @@ int agent_table_query(const char *path, const char *delimiter, int header,
         KlBuf b = {0};
         kl_buf_s(&b, "{\"file\":");
         kl_json_quote(&b, path);
-        kl_buf_addf(&b, ",\"format\":\"%s\",\"delimiter\":",
-                    delim == '\t' ? "tsv" : "csv");
+        kl_buf_addf(&b, ",\"format\":\"%s\",\"delimiter\":", fmt);
         char ds[2] = { (char)delim, 0 };
         kl_json_quote(&b, ds);
         kl_buf_s(&b, ",\"columns\":[],\"rows\":[],\"total_rows\":0,"
@@ -1594,8 +1633,7 @@ int agent_table_query(const char *path, const char *delimiter, int header,
     KlBuf b = {0};
     kl_buf_s(&b, "{\"file\":");
     kl_json_quote(&b, path);
-    kl_buf_addf(&b, ",\"format\":\"%s\",\"delimiter\":",
-                delim == '\t' ? "tsv" : "csv");
+    kl_buf_addf(&b, ",\"format\":\"%s\",\"delimiter\":", fmt);
     char ds[2] = { (char)delim, 0 };
     kl_json_quote(&b, ds);
     kl_buf_s(&b, ",\"columns\":");

@@ -1,3 +1,26 @@
+## 2026-12-29 — §14.10: table_query читает .xlsx нативно (ZIP/Deflate/XML)
+
+- `src/agent_xlsx.c` (новый): встроенный read-only ридер `.xlsx`/`.xlsm` —
+  ZIP (central directory, local headers, CRC32, stored и Deflate, ZIP64
+  отклоняется), выбор листа по `sheet` или первого листа через
+  `workbook.xml` + `relations`, `sharedStrings.xml` (включая rich-text
+  `<r><t>` и сущности), inline-строки, числа/boolean, ячейки по ссылкам
+  `r="B3"`; результат — CSV для общего конвейера `table_query`. Лимиты:
+  64 МиБ архив/запись, 200000 строк, 256 колонок.
+- `src/agent_pdf_read.c`: `zlib_inflate` стал общим `agent_zlib_inflate`
+  (сообщения об ошибках уточнены до zlib/Deflate), используется и PDF,
+  и xlsx.
+- `src/agent_table.c`: `.xlsx`/`.xlsm` распознаются по расширению,
+  CSV-результат буферизуется через `tmpfile()`; `format:"xlsx"`;
+  добавлен параметр `sheet`; `src/agent_tools_internal.h` и
+  `src/agent_tools.c` (schema + вызов) обновлены.
+- `Makefile`: `src/agent_xlsx.o` в `AGENT_OBJ`.
+- Тесты `tests/test_agent_tools.c`: xlsx из `write_doc` (фильтр/сортировка,
+  group-by, выбор листа и список листов при ошибке), отдельный Deflate-
+  архив с `sharedStrings`, rich-text, `&amp;` и кириллицей; битый `.xlsx`.
+- `docs/kepler-cli.md` и `PLAN-DRAFT.md §14.10`: xlsx-срез отмечен
+  реализованным; очередь тяжёлых ingest-запросов остаётся кандидатом.
+
 ## 2026-12-29 — §14.10: нативный потоковый table_query для CSV/TSV
 
 - `src/agent_table.c` (новый): read-only запрос к CSV/TSV без внешних

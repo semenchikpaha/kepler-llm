@@ -137,10 +137,23 @@ int agent_search_text(const char *path, const char *query, int limit,
 
 // Native read-only CSV/TSV query (agent_table.c): streaming ingest with
 // auto delimiter/header, cleanup, where/sort/group aggregates and metrics.
-int agent_table_query(const char *path, const char *delimiter, int header,
+int agent_table_query(const char *path, const char *sheet,
+                      const char *delimiter, int header,
                       const char *where_expr, const char *sort_col, int desc,
                       const char *group_by, const char *agg, int limit,
                       int offset, char **out);
+
+// Shared native zlib/Deflate decoder (agent_pdf_read.c), also used by xlsx
+// ingest. Returns 0 on success; err is set to a concrete message on failure.
+int agent_zlib_inflate(const unsigned char *src, size_t n,
+                       unsigned char **out, size_t *outn, char **err);
+
+// Native .xlsx reader (agent_xlsx.c): first worksheet or named sheet to CSV
+// rows, with shared/inline strings and XML entity decoding. Returns 0 and
+// malloc'd csv/sheet name on success.
+int agent_xlsx_sheet_csv(const char *path, const char *want_sheet,
+                         char **csv_out, size_t *len_out,
+                         char **sheet_out, char **err);
 
 // Read-only web fetch, search and readable-text extraction (agent_web.c).
 int agent_web_canonical_url(const char *in, char **out);

@@ -262,6 +262,113 @@ static int zip_lookup(const unsigned char *z, size_t n, const char *want,
     return found;
 }
 
+static void tle16(unsigned char *p, uint16_t v) {
+    p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+}
+
+static void tle32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
+}
+
+static uint32_t adler32_test(const unsigned char *p, size_t n);
+
+// Wrap `data` in a zlib stream with a single stored Deflate block.
+static unsigned char *test_zlib_store(const char *data, size_t *outn) {
+    size_t n = strlen(data);
+    if (n > 65535) return NULL;
+    unsigned char *z = malloc(n + 11);
+    if (!z) return NULL;
+    z[0] = 0x78; z[1] = 0x01;
+    z[2] = 0x01; // BFINAL=1, BTYPE=00 (stored)
+    tle16(z + 3, (uint16_t)n);
+    tle16(z + 5, (uint16_t)~n);
+    memcpy(z + 7, data, n);
+    uint32_t a = adler32_test((const unsigned char *)data, n);
+    z[7 + n] = (unsigned char)(a >> 24);
+    z[8 + n] = (unsigned char)(a >> 16);
+    z[9 + n] = (unsigned char)(a >> 8);
+    z[10 + n] = (unsigned char)a;
+    *outn = n + 11;
+    return z;
+}
+
+// Build a ZIP archive whose entries are all Deflate-compressed (method 8).
+static unsigned char *test_zip_deflate(const char **names, const char **datas,
+                                       int count, size_t *outn) {
+    size_t cap = 4096, n = 0;
+    unsigned char *buf = malloc(cap);
+    if (!buf) return NULL;
+    uint32_t *offs = calloc((size_t)count, sizeof(uint32_t));
+    uint32_t *crcs = calloc((size_t)count, sizeof(uint32_t));
+    uint32_t *cszs = calloc((size_t)count, sizeof(uint32_t));
+    uint32_t *uszs = calloc((size_t)count, sizeof(uint32_t));
+    if (!offs || !crcs || !cszs || !uszs) goto fail;
+    for (int i = 0; i < count; i++) {
+        size_t zn = 0;
+        unsigned char *z = test_zlib_store(datas[i], &zn);
+        if (!z) goto fail;
+        size_t nl = strlen(names[i]);
+        size_t need = n + 30 + nl + zn + 46 + nl + 22 + 4096;
+        if (need > cap) {
+            while (cap < need) cap *= 2;
+            unsigned char *nb = realloc(buf, cap);
+            if (!nb) { free(z); goto fail; }
+            buf = nb;
+        }
+        offs[i] = (uint32_t)n;
+        crcs[i] = test_crc32((const unsigned char *)datas[i], strlen(datas[i]));
+        cszs[i] = (uint32_t)zn;
+        uszs[i] = (uint32_t)strlen(datas[i]);
+        unsigned char *p = buf + n;
+        memset(p, 0, 30);
+        tle32(p, 0x04034b50u);
+        tle16(p + 4, 20);
+        tle16(p + 8, 8);
+        tle32(p + 14, crcs[i]);
+        tle32(p + 18, cszs[i]);
+        tle32(p + 22, uszs[i]);
+        tle16(p + 26, (uint16_t)nl);
+        memcpy(p + 30, names[i], nl);
+        memcpy(p + 30 + nl, z, zn);
+        free(z);
+        n += 30 + nl + zn;
+    }
+    uint32_t cdoff = (uint32_t)n;
+    for (int i = 0; i < count; i++) {
+        size_t nl = strlen(names[i]);
+        unsigned char *p = buf + n;
+        memset(p, 0, 46);
+        tle32(p, 0x02014b50u);
+        tle16(p + 4, 20);
+        tle16(p + 6, 20);
+        tle16(p + 10, 8);
+        tle32(p + 16, crcs[i]);
+        tle32(p + 20, cszs[i]);
+        tle32(p + 24, uszs[i]);
+        tle16(p + 28, (uint16_t)nl);
+        tle32(p + 42, offs[i]);
+        memcpy(p + 46, names[i], nl);
+        n += 46 + nl;
+    }
+    uint32_t cdsize = (uint32_t)n - cdoff;
+    unsigned char *e = buf + n;
+    memset(e, 0, 22);
+    tle32(e, 0x06054b50u);
+    tle16(e + 8, (uint16_t)count);
+    tle16(e + 10, (uint16_t)count);
+    tle32(e + 12, cdsize);
+    tle32(e + 16, cdoff);
+    n += 22;
+    free(offs); free(crcs); free(cszs); free(uszs);
+    *outn = n;
+    return buf;
+fail:
+    free(offs); free(crcs); free(cszs); free(uszs);
+    free(buf);
+    return NULL;
+}
+
 static int mem_has(const void *hay, size_t n, const void *needle, size_t m) {
     if (m == 0) return 1;
     if (!hay || n < m) return 0;
@@ -1544,6 +1651,95 @@ int main(void) {
           has(res, "cannot open"),
           "table_query: missing file is an error");
     free(res); res = NULL;
+
+    char xlsx[600];
+    snprintf(xlsx, sizeof xlsx, "%s/query.xlsx", dir);
+    check(doc_tool(xlsx, NULL, "Отчёт", "name,dept,amount\nAlice,sales,10\n"
+                                  "Bob,it,20\nCarol,sales,30\n", &res) == 0,
+          "table_query: xlsx fixture created");
+    free(res); res = NULL;
+    snprintf(args, sizeof args,
+             "{\"path\":\"%s\",\"where\":\"dept = sales\",\"sort\":\"amount\","
+             "\"desc\":true}", xlsx);
+    check(agent_tool_run("table_query", args, &res) == 0 &&
+          has(res, "\"format\":\"xlsx\"") &&
+          has(res, "\"columns\":[\"name\",\"dept\",\"amount\"]") &&
+          has(res, "\"rows\":[[\"Carol\",\"sales\",\"30\"],"
+                   "[\"Alice\",\"sales\",\"10\"]]") &&
+          has(res, "\"total_rows\":3") && has(res, "\"matched\":2"),
+          "table_query: reads xlsx worksheet, filters and sorts");
+    free(res); res = NULL;
+    snprintf(args, sizeof args,
+             "{\"path\":\"%s\",\"group_by\":\"dept\",\"agg\":\"sum:amount\"}",
+             xlsx);
+    check(agent_tool_run("table_query", args, &res) == 0 &&
+          has(res, "\"groups\":2") && has(res, "\"rows\":[\"sales\",\"40\"]") == 0 &&
+          has(res, "\"sum(amount)\""),
+          "table_query: xlsx group-by aggregate");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"sheet\":\"Nope\"}", xlsx);
+    check(agent_tool_run("table_query", args, &res) == -1 &&
+          has(res, "not found") && has(res, "Отчёт"),
+          "table_query: missing xlsx sheet lists available sheets");
+    free(res); res = NULL;
+    snprintf(args, sizeof args, "{\"path\":\"%s\",\"sheet\":\"Отчёт\"}", xlsx);
+    check(agent_tool_run("table_query", args, &res) == 0 &&
+          has(res, "\"total_rows\":3"),
+          "table_query: explicitly named xlsx sheet");
+    free(res); res = NULL;
+    unlink(xlsx);
+
+    // Deflate-compressed .xlsx with shared strings, rich text and XML entities.
+    const char *znames[] = {
+        "xl/workbook.xml",
+        "xl/_rels/workbook.xml.rels",
+        "xl/sharedStrings.xml",
+        "xl/worksheets/sheet1.xml"
+    };
+    const char *zdatas[] = {
+        "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+        "<sheets><sheet name=\"\xD0\x94\xD0\xB0\xD0\xBD\xD0\xBD\xD1\x8B\xD0\xB5\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>",
+        "<?xml version=\"1.0\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+        "<si><t>name</t></si><si><t>city</t></si>"
+        "<si><t>Alice &amp; Bob</t></si>"
+        "<si><r><t>\xD0\x9C\xD0\xBE\xD1\x81</t></r><r><t>\xD0\xBA\xD0\xB2\xD0\xB0</t></r></si>"
+        "<si><t>Bob</t></si><si><t>Paris</t></si></sst>",
+        "<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+        "<sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row>"
+        "<row r=\"2\"><c r=\"A2\" t=\"s\"><v>2</v></c><c r=\"B2\" t=\"s\"><v>3</v></c></row>"
+        "<row r=\"3\"><c r=\"A3\" t=\"s\"><v>4</v></c><c r=\"B3\" t=\"s\"><v>5</v></c></row>"
+        "</sheetData></worksheet>"
+    };
+    size_t zxn = 0;
+    unsigned char *zx = test_zip_deflate(znames, zdatas, 4, &zxn);
+    char zxlsx[600];
+    snprintf(zxlsx, sizeof zxlsx, "%s/shared.xlsx", dir);
+    FILE *zf = zx ? fopen(zxlsx, "wb") : NULL;
+    if (zf) { fwrite(zx, 1, zxn, zf); fclose(zf); }
+    free(zx);
+    snprintf(args, sizeof args,
+             "{\"path\":\"%s\",\"sheet\":\"\xD0\x94\xD0\xB0\xD0\xBD\xD0\xBD\xD1\x8B\xD0\xB5\","
+             "\"header\":true,\"where\":\"city = \xD0\x9C\xD0\xBE\xD1\x81\xD0\xBA\xD0\xB2\xD0\xB0\"}", zxlsx);
+    check(agent_tool_run("table_query", args, &res) == 0 &&
+          has(res, "\"columns\":[\"name\",\"city\"]") &&
+          has(res, "\"rows\":[[\"Alice & Bob\",\"\xD0\x9C\xD0\xBE\xD1\x81\xD0\xBA\xD0\xB2\xD0\xB0\"]") &&
+          has(res, "\"total_rows\":2") && has(res, "\"matched\":1"),
+          "table_query: deflated xlsx shared strings, rich text and entities");
+    free(res); res = NULL;
+    unlink(zxlsx);
+
+    char badx[600];
+    snprintf(badx, sizeof badx, "%s/bad.xlsx", dir);
+    write_test_file(badx, "not a zip at all");
+    snprintf(args, sizeof args, "{\"path\":\"%s\"}", badx);
+    check(agent_tool_run("table_query", args, &res) == -1 &&
+          has(res, "ZIP/xlsx"),
+          "table_query: malformed xlsx reports a ZIP error");
+    free(res); res = NULL;
+    unlink(badx);
 
     char created[512];
     snprintf(created, sizeof created, "%s/created.txt", dir);

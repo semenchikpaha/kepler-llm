@@ -208,8 +208,8 @@ static const ChatTool g_agent[] = {
       "Search text files for substring; returns path:line: text.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}" },
     { "table_query",
-      "CSV/TSV filter/sort/group with metrics.",
-      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"delimiter\":{\"type\":\"string\"},\"header\":{\"type\":\"boolean\"},\"where\":{\"type\":\"string\"},\"sort\":{\"type\":\"string\"},\"desc\":{\"type\":\"boolean\"},\"group_by\":{\"type\":\"string\"},\"agg\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"}},\"required\":[\"path\"]}" },
+      "CSV/TSV/XLSX filter/sort/group with metrics.",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"sheet\":{\"type\":\"string\"},\"delimiter\":{\"type\":\"string\"},\"header\":{\"type\":\"boolean\"},\"where\":{\"type\":\"string\"},\"sort\":{\"type\":\"string\"},\"desc\":{\"type\":\"boolean\"},\"group_by\":{\"type\":\"string\"},\"agg\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"}},\"required\":[\"path\"]}" },
     { "fetch_url",
       "Fetch http(s) URL as text (read-only); offline reads cache. Use after web_search for live facts.",
       "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"max_chars\":{\"type\":\"integer\"},\"offline\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}" },
@@ -2181,6 +2181,7 @@ static int tool_table_query(const char *args, char **out) {
         *out = kl_asprintf("ERROR: path too long: %s", raw);
         return -1;
     }
+    char *sheet = agent_arg_dup(args, "sheet");
     char *delim = agent_arg_dup(args, "delimiter");
     char *where = agent_arg_dup(args, "where");
     char *sort = agent_arg_dup(args, "sort");
@@ -2191,12 +2192,14 @@ static int tool_table_query(const char *args, char **out) {
     int limit = agent_arg_int(args, "limit", 100);
     int offset = agent_arg_int(args, "offset", 0);
     int rc = agent_table_query(path,
+                               sheet && *sheet ? sheet : NULL,
                                delim && *delim ? delim : NULL, header,
                                where && *where ? where : NULL,
                                sort && *sort ? sort : NULL, desc,
                                group && *group ? group : NULL,
                                agg && *agg ? agg : NULL,
                                limit, offset, out);
+    free(sheet);
     free(delim);
     free(where);
     free(sort);

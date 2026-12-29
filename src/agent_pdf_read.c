@@ -265,19 +265,19 @@ static int def_codes(BitR *b, const Huff *lit, const Huff *dist, OutBuf *o) {
     }
 }
 
-static int zlib_inflate(const unsigned char *src, size_t n,
-                        unsigned char **out, size_t *outn, char **err) {
+int agent_zlib_inflate(const unsigned char *src, size_t n,
+                       unsigned char **out, size_t *outn, char **err) {
     if (n < 2) {
-        set_err(err, "ERROR: truncated FlateDecode header in PDF.");
+        set_err(err, "ERROR: truncated zlib/Deflate header.");
         return -1;
     }
     unsigned cmf = src[0], flg = src[1];
     if ((cmf & 0x0F) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flg) % 31 != 0) {
-        set_err(err, "ERROR: invalid zlib header in PDF FlateDecode stream.");
+        set_err(err, "ERROR: invalid zlib/Deflate header.");
         return -1;
     }
     if (flg & 0x20) {
-        set_err(err, "ERROR: PDF FlateDecode stream uses a preset dictionary, which is unsupported.");
+        set_err(err, "ERROR: zlib stream uses an unsupported preset dictionary.");
         return -1;
     }
     BitR br = { src + 2, src + n, 0, 0 };
@@ -323,7 +323,7 @@ static int zlib_inflate(const unsigned char *src, size_t n,
     return 0;
 bad:
     free(o.p);
-    set_err(err, "ERROR: malformed FlateDecode stream in PDF.");
+    set_err(err, "ERROR: malformed Deflate/zlib stream.");
     return -1;
 }
 
@@ -1039,7 +1039,7 @@ static int pdf_decode_stream(Pdf *p, const PdfObj *o, unsigned char **out,
         size_t nextlen = 0;
         int rc = -1;
         if (!strcmp(filters[i], "FlateDecode") || !strcmp(filters[i], "Fl")) {
-            rc = zlib_inflate(cur, curlen, &next, &nextlen, err);
+            rc = agent_zlib_inflate(cur, curlen, &next, &nextlen, err);
         } else if (!strcmp(filters[i], "ASCIIHexDecode") ||
                    !strcmp(filters[i], "AHx")) {
             rc = ascii_hex_decode(cur, curlen, &next, &nextlen, err);
