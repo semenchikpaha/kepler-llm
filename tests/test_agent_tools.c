@@ -49,6 +49,29 @@ static void *cancel_subagent_after(void *arg) {
     return NULL;
 }
 
+typedef struct {
+    const char *args;
+    char *res;
+    int rc;
+} SubagentRunJob;
+
+static void *subagent_run_thread(void *arg) {
+    SubagentRunJob *j = arg;
+    j->rc = agent_tool_run("run_subagent", j->args, &j->res);
+    return NULL;
+}
+
+static int count_dir_files(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL)
+        if (e->d_name[0] != '.') n++;
+    closedir(d);
+    return n;
+}
+
 static void check(int cond, const char *what) {
     printf("%-62s %s\n", what, cond ? "OK" : "FAIL");
     if (!cond) failures++;
@@ -6072,6 +6095,10 @@ int main(void) {
               has(sout, "ARG:--mode\nARG:plan\n") &&
               has(sout, "ARG:--policy\nARG:* * deny\n") &&
               has(sout, "ARG:--policy\nARG:read_file * allow\n") &&
+              !has(sout, "write_file * allow") &&
+              !has(sout, "edit_file * allow") &&
+              !has(sout, "run_command * allow") &&
+              !has(sout, "write_doc * allow") &&
               has(sout, "ARG:--policy\nARG:run_subagent * deny\n") &&
               has(sout, "ARG:--policy\nARG:queue_add * deny\n") &&
               has(sout, "ARG:--policy\nARG:queue_cancel * deny\n") &&
@@ -6163,6 +6190,156 @@ int main(void) {
               elapsed < 10,
               "subagent: cancellation kills the child and returns cancelled");
         free(sres); sres = NULL;
+
+        // Parallel mock model: two agent runs overlap (each child waits for a
+        // second runner before reporting) and each returns its own report.
+        char padir[PATH_MAX], plog[PATH_MAX], pscript[4096];
+        snprintf(padir, sizeof padir, "%s/subagent/pair", dir);
+        snprintf(plog, sizeof plog, "%s/subagent/pair.log", dir);
+        snprintf(pscript, sizeof pscript,
+                 "#!/bin/sh\n"
+                 "last=\"\"\n"
+                 "for a in \"$@\"; do last=\"$a\"; done\n"
+                 "mkdir -p '%s/run'\n"
+                 "touch \"%s/run/$$\"\n"
+                 "paired=0; i=0\n"
+                 "while [ $i -lt 240 ]; do\n"
+                 "  n=$(ls '%s/run' | wc -l)\n"
+                 "  if [ \"$n\" -ge 2 ]; then paired=1; break; fi\n"
+                 "  sleep 0.05; i=$((i+1))\n"
+                 "done\n"
+                 "printf '%%s paired=%%s\\n' \"$last\" \"$paired\" >> '%s'\n"
+                 "case \"$last\" in *Alpha*) ans='Alpha report';; *) ans='Beta report';; esac\n"
+                 "printf '{\"type\":\"response\",\"answer\":\"%%s\",\"ptok\":1,"
+                 "\"gtok\":1,\"error\":null,\"exit_code\":0}\\n' \"$ans\"\n",
+                 padir, padir, padir, plog);
+        FILE *ppf = fopen(sbin, "w");
+        int pf_ok = ppf && fputs(pscript, ppf) != EOF;
+        if (ppf) fclose(ppf);
+        chmod(sbin, 0755);
+        check(pf_ok, "subagent: create parallel mock chat");
+        unlink(plog);
+        SubagentRunJob pj1 = { "{\"prompt\":\"Alpha task\",\"timeout\":20}",
+                               NULL, -1 };
+        SubagentRunJob pj2 = { "{\"prompt\":\"Beta task\",\"timeout\":20}",
+                               NULL, -1 };
+        KlThread *pt1 = kl_thread_start(subagent_run_thread, &pj1, NULL, 0);
+        KlThread *pt2 = kl_thread_start(subagent_run_thread, &pj2, NULL, 0);
+        if (pt1) kl_thread_join(pt1, NULL, 0);
+        if (pt2) kl_thread_join(pt2, NULL, 0);
+        if (pt1) kl_thread_free(pt1);
+        if (pt2) kl_thread_free(pt2);
+        check(pt1 && pt2 && pj1.rc == 0 && pj2.rc == 0 &&
+              pj1.res && pj2.res &&
+              has(pj1.res, "\"status\":\"done\"") &&
+              has(pj1.res, "\"summary\":\"Alpha report\"") &&
+              has(pj2.res, "\"summary\":\"Beta report\""),
+              "subagent: two parallel mock agents return own reports");
+        char *plogtxt = read_file_all(plog, NULL);
+        int pairs = 0;
+        if (plogtxt) {
+            const char *q = plogtxt;
+            while ((q = strstr(q, "paired=1")) != NULL) { pairs++; q += 8; }
+        }
+        check(pairs == 2 && has(plogtxt, "Alpha task") &&
+              has(plogtxt, "Beta task"),
+              "subagent: two agents actually overlap in time");
+        free(plogtxt);
+        free(pj1.res); free(pj2.res);
+
+        // Parallel cancellation: cancelling stops every active slot, so both
+        // slow children return compact cancelled envelopes promptly.
+        char cscript2[256];
+        snprintf(cscript2, sizeof cscript2,
+                 "#!/bin/sh\nsleep 30\nprintf '%%s\\n' "
+                 "'{\"type\":\"response\",\"answer\":\"late\"}'\n");
+        FILE *cf2 = fopen(sbin, "w");
+        int cf2_ok = cf2 && fputs(cscript2, cf2) != EOF;
+        if (cf2) fclose(cf2);
+        chmod(sbin, 0755);
+        check(cf2_ok, "subagent: create parallel slow fake chat");
+        int pcancel_ms = 250;
+        KlThread *pct = kl_thread_start(cancel_subagent_after, &pcancel_ms,
+                                        NULL, 0);
+        SubagentRunJob pcj1 = { "{\"prompt\":\"Slow one\",\"timeout\":20}",
+                                NULL, -1 };
+        SubagentRunJob pcj2 = { "{\"prompt\":\"Slow two\",\"timeout\":20}",
+                                NULL, -1 };
+        time_t pct0 = time(NULL);
+        KlThread *pct1 = kl_thread_start(subagent_run_thread, &pcj1, NULL, 0);
+        KlThread *pct2 = kl_thread_start(subagent_run_thread, &pcj2, NULL, 0);
+        if (pct1) kl_thread_join(pct1, NULL, 0);
+        if (pct2) kl_thread_join(pct2, NULL, 0);
+        if (pct) kl_thread_join(pct, NULL, 0);
+        if (pct1) kl_thread_free(pct1);
+        if (pct2) kl_thread_free(pct2);
+        if (pct) kl_thread_free(pct);
+        time_t pcancel_elapsed = time(NULL) - pct0;
+        check(pct && pct1 && pct2 && pcj1.rc == 0 && pcj2.rc == 0 &&
+              pcj1.res && pcj2.res &&
+              has(pcj1.res, "\"status\":\"failed\"") &&
+              has(pcj1.res, "\"error\":\"cancelled by user\"") &&
+              has(pcj2.res, "\"status\":\"failed\"") &&
+              has(pcj2.res, "\"error\":\"cancelled by user\"") &&
+              pcancel_elapsed < 10,
+              "subagent: cancellation stops all parallel active agents");
+        free(pcj1.res); free(pcj2.res);
+
+        // Limit: four concurrent subagents run; a fifth is refused while the
+        // four slots are occupied.
+        char limrun[PATH_MAX], lscript[4096];
+        snprintf(limrun, sizeof limrun, "%s/subagent/limit", dir);
+        snprintf(lscript, sizeof lscript,
+                 "#!/bin/sh\n"
+                 "mkdir -p '%s/run'\n"
+                 "touch \"%s/run/$$\"\n"
+                 "i=0\n"
+                 "while [ ! -f '%s/release' ] && [ $i -lt 600 ]; do\n"
+                 "  sleep 0.05; i=$((i+1))\n"
+                 "done\n"
+                 "printf '%%s\\n' '{\"type\":\"response\",\"answer\":\"limited\","
+                 "\"ptok\":1,\"gtok\":1,\"error\":null,\"exit_code\":0}'\n",
+                 limrun, limrun, limrun);
+        FILE *lf = fopen(sbin, "w");
+        int lf_ok = lf && fputs(lscript, lf) != EOF;
+        if (lf) fclose(lf);
+        chmod(sbin, 0755);
+        check(lf_ok, "subagent: create limit mock chat");
+        SubagentRunJob lj[4];
+        KlThread *lt[4] = { 0 };
+        for (int k = 0; k < 4; k++) {
+            lj[k].args = "{\"prompt\":\"Hold slot\",\"timeout\":20}";
+            lj[k].res = NULL;
+            lj[k].rc = -1;
+            lt[k] = kl_thread_start(subagent_run_thread, &lj[k], NULL, 0);
+        }
+        char limrun_inside[PATH_MAX];
+        snprintf(limrun_inside, sizeof limrun_inside, "%s/run", limrun);
+        for (int w = 0; w < 400 && count_dir_files(limrun_inside) < 4; w++) {
+            struct timespec ts = { 0, 20000000L };
+            nanosleep(&ts, NULL);
+        }
+        char *lres = NULL;
+        int lrc = agent_tool_run("run_subagent", "{\"prompt\":\"Fifth\"}", &lres);
+        check(lrc == -1 && lres &&
+              has(lres, "too many simultaneous subagents"),
+              "subagent: parallel limit is four");
+        free(lres);
+        char relpath[PATH_MAX];
+        snprintf(relpath, sizeof relpath, "%s/release", limrun);
+        FILE *relf = fopen(relpath, "w");
+        if (relf) fclose(relf);
+        int lok = 1;
+        for (int k = 0; k < 4; k++) {
+            if (lt[k]) kl_thread_join(lt[k], NULL, 0);
+            if (lt[k]) kl_thread_free(lt[k]);
+            if (!lt[k] || lj[k].rc != 0 || !lj[k].res ||
+                !has(lj[k].res, "\"status\":\"done\"") ||
+                !has(lj[k].res, "\"summary\":\"limited\""))
+                lok = 0;
+            free(lj[k].res);
+        }
+        check(lok, "subagent: four concurrent agents all complete");
 
         if (saved_q) kl_env_set("KEPLER_QUEUE_DIR", saved_q);
         else kl_env_set("KEPLER_QUEUE_DIR", NULL);

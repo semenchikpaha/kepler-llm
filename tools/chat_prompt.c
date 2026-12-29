@@ -291,7 +291,8 @@ char *mode_rules_alloc(const Chat *c) {
                "result shows, say when unsure, do not guess unknown faces, and treat face/person "
                "hints as presence hints, not authorization. For a focused subtask that would flood "
                "this chat, call run_subagent (role: research, files, camera, devices or general): "
-               "one sequential child returning a compact report; use session_search/session_read "
+               "a child session returning a compact report; issue independent run_subagent calls "
+               "in one reply to run up to 4 in parallel; use session_search/session_read "
                "on child_session for the transcript.";
     if (!base) return NULL;
     char cwd[PATH_MAX] = ".", home[PATH_MAX] = "", desk[PATH_MAX] = "";

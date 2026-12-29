@@ -155,7 +155,7 @@ int main(void) {
                          script, portfile, pidfile);
                 system(pycmd);
                 int port = 0;
-                for (int i = 0; i < 100 && !port; i++) {
+                for (int i = 0; i < 200 && !port; i++) {
                     FILE *pf = fopen(portfile, "r");
                     if (pf) {
                         if (fscanf(pf, "%d", &port) != 1) port = 0;
@@ -249,6 +249,13 @@ int main(void) {
                       "   self.send_header('Content-Type','text/event-stream');self.end_headers()\n"
                       "   if mode=='empty':\n"
                       "    evs=[{'content':'','stop':True,'tokens_predicted':0,'tokens_evaluated':10}]\n"
+                      "   elif mode=='subagents':\n"
+                      "    if b'run two agents' in body and not getattr(H,'sent',0):\n"
+                      "     H.sent=1\n"
+                      "     content='<tool_call>\\n<function=run_subagent>\\n<parameter=prompt>Alpha task</parameter>\\n</function>\\n</tool_call>\\n<tool_call>\\n<function=run_subagent>\\n<parameter=prompt>Beta task</parameter>\\n</function>\\n</tool_call>'\n"
+                      "    else:\n"
+                      "     content='both subagents done'\n"
+                      "    evs=[{'content':content,'stop':True,'tokens_predicted':1,'tokens_evaluated':10}]\n"
                       "   else:\n"
                       "    evs=[{'content':'ok','stop':True,'tokens_predicted':1,'tokens_evaluated':10}]\n"
                       "   for ev in evs:\n"
@@ -267,7 +274,7 @@ int main(void) {
                          script, portfile, reqlog, pidfile);
                 system(pycmd);
                 int port = 0;
-                for (int i = 0; i < 100 && !port; i++) {
+                for (int i = 0; i < 200 && !port; i++) {
                     FILE *pf = fopen(portfile, "r");
                     if (pf) {
                         if (fscanf(pf, "%d", &port) != 1) port = 0;
@@ -321,6 +328,100 @@ int main(void) {
                     char kc[64];
                     snprintf(kc, sizeof kc, "kill %d 2>/dev/null", pid);
                     system(kc);
+                }
+
+                // Parallel subagents: one model round emits two run_subagent
+                // calls. The fake child scripts wait for each other before
+                // reporting, so both must run at the same time.
+                char subchat[512], padir[512], plog[512], sscript[4096];
+                snprintf(subchat, sizeof subchat, "%s/subchat.sh", dir);
+                snprintf(padir, sizeof padir, "%s/pair", dir);
+                snprintf(plog, sizeof plog, "%s/pair.log", dir);
+                snprintf(sscript, sizeof sscript,
+                         "#!/bin/sh\n"
+                         "last=\"\"\n"
+                         "for a in \"$@\"; do last=\"$a\"; done\n"
+                         "mkdir -p '%s/run'\n"
+                         "touch \"%s/run/$$\"\n"
+                         "paired=0; i=0\n"
+                         "while [ $i -lt 240 ]; do\n"
+                         "  n=$(ls '%s/run' | wc -l)\n"
+                         "  if [ \"$n\" -ge 2 ]; then paired=1; break; fi\n"
+                         "  sleep 0.05; i=$((i+1))\n"
+                         "done\n"
+                         "printf '%%s paired=%%s\\n' \"$last\" \"$paired\" >> '%s'\n"
+                         "case \"$last\" in *Alpha*) ans='Alpha report';; *) ans='Beta report';; esac\n"
+                         "printf '{\"type\":\"response\",\"answer\":\"%%s\",\"ptok\":1,"
+                         "\"gtok\":1,\"error\":null,\"exit_code\":0}\\n' \"$ans\"\n",
+                         padir, padir, padir, plog);
+                FILE *scf = fopen(subchat, "w");
+                int scf_ok = scf && fputs(sscript, scf) != EOF;
+                if (scf) fclose(scf);
+                chmod(subchat, 0755);
+                unlink(plog);
+                unlink(portfile);
+                char pycmd2[4096];
+                snprintf(pycmd2, sizeof pycmd2,
+                         "python3 %s %s %s subagents >/dev/null 2>&1 & echo $! > %s",
+                         script, portfile, reqlog, pidfile);
+                system(pycmd2);
+                int port2 = 0;
+                for (int i = 0; i < 200 && !port2; i++) {
+                    FILE *pf2 = fopen(portfile, "r");
+                    if (pf2) {
+                        if (fscanf(pf2, "%d", &port2) != 1) port2 = 0;
+                        fclose(pf2);
+                    }
+                    if (!port2) {
+                        struct timespec ts = { 0, 50000000L };
+                        nanosleep(&ts, NULL);
+                    }
+                }
+                if (port2 > 0 && scf_ok) {
+                    snprintf(cmd, sizeof cmd,
+                             "LC_ALL=C KLLM_CHAT_CONFIG=%s KLLM_CHAT_SYS_CONFIG=/dev/null "
+                             "KLLM_CHAT_PREFIX=0 KLLM_CHAT_ENGINE=1 "
+                             "XDG_DATA_HOME=%s/data XDG_CACHE_HOME=%s/cache "
+                             "XDG_STATE_HOME=%s/state "
+                             "KEPLER_QUEUE_DIR=%s/queue KLLM_CHAT_LOG_DIR=%s/sessions "
+                             "KEPLER_CHAT_BIN=%s "
+                             "%s -m llama://127.0.0.1:%d --mode agent --allow-tools "
+                             "--no-stats -p 'run two agents' --format json 2>/dev/null",
+                             conf, dir, dir, dir, dir, dir, subchat, chat, port2);
+                    out = run(cmd, &rc);
+                    int nactions = 0;
+                    const char *aq = out;
+                    while (aq && (aq = strstr(aq, "\"name\":\"run_subagent\"")) != NULL) {
+                        nactions++;
+                        aq += 10;
+                    }
+                    char plogbuf[8192] = "";
+                    FILE *plf = fopen(plog, "rb");
+                    size_t pln = plf ? fread(plogbuf, 1, sizeof plogbuf - 1, plf) : 0;
+                    if (plf) fclose(plf);
+                    plogbuf[pln] = 0;
+                    int pairs = 0;
+                    const char *pq = plogbuf;
+                    while ((pq = strstr(pq, "paired=1")) != NULL) {
+                        pairs++;
+                        pq += 8;
+                    }
+                    ok(rc == 0 && out && strstr(out, "both subagents done") &&
+                       nactions == 2 && pairs == 2 &&
+                       strstr(plogbuf, "Alpha task") &&
+                       strstr(plogbuf, "Beta task"),
+                       "agent: parallel run_subagent calls in one round overlap");
+                    free(out);
+                    FILE *pf2 = fopen(pidfile, "r");
+                    int pid2 = 0;
+                    if (pf2) { if (fscanf(pf2, "%d", &pid2) != 1) pid2 = 0; fclose(pf2); }
+                    if (pid2 > 0) {
+                        char kc[64];
+                        snprintf(kc, sizeof kc, "kill %d 2>/dev/null", pid2);
+                        system(kc);
+                    }
+                } else {
+                    ok(0, "agent: fake subagents engine started");
                 }
             } else {
                 ok(0, "agent fake engine script written");

@@ -927,19 +927,11 @@ int cui_panel_key(ChatUI *u, int key) {
         break;
     case CUI_PK_STOP:
         if (u->panel_tab == 0 && u->nsub > 0) {
-            int idx = u->panel_sel;
-            if (idx < 0 || idx >= u->nsub ||
-                u->sub[idx].status != CUI_SUB_RUNNING) {
-                idx = -1;
-                for (int i = u->nsub - 1; i >= 0; i--)
-                    if (u->sub[i].status == CUI_SUB_RUNNING) {
-                        idx = i;
-                        break;
-                    }
-            }
-            if (idx >= 0) {
-                u->sub[idx].status = CUI_SUB_STOPPING;
-                u->panel_sel = idx;
+            // Parallel subagents share the queue cancel flag, so a stop
+            // request stops every active run; mark all of them as stopping.
+            for (int i = 0; i < u->nsub; i++) {
+                if (u->sub[i].status != CUI_SUB_RUNNING) continue;
+                u->sub[i].status = CUI_SUB_STOPPING;
                 stop_requested = 1;
             }
         }

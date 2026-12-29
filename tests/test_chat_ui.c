@@ -187,6 +187,14 @@ int main(void) {
     cui_subagent_end(u, sub2, 0, "{\"status\":\"cancelled\"}");
     check(cui_subagent_status(u, sub2) == CUI_SUB_CANCELLED,
           "subagent: stopping run ends as cancelled");
+    int sub3 = cui_subagent_begin(u, "run_subagent(research, \"A\")");
+    int sub4 = cui_subagent_begin(u, "run_subagent(files, \"B\")");
+    check(cui_panel_key(u, CUI_PK_STOP) == 1 &&
+          cui_subagent_status(u, sub3) == CUI_SUB_STOPPING &&
+          cui_subagent_status(u, sub4) == CUI_SUB_STOPPING,
+          "subagent: ctrl+d marks all active parallel runs as stopping");
+    cui_subagent_end(u, sub3, 0, "{\"status\":\"failed\"}");
+    cui_subagent_end(u, sub4, 0, "{\"status\":\"failed\"}");
     check(cui_panel_key(u, CUI_PK_STOP) == 0,
           "subagent: stop with no active run is not a cancel request");
     cui_panel_toggle(u, 0);

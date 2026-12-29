@@ -481,6 +481,90 @@ static void task_end(Chat *c, AgentTask *t, AgentTaskState st,
     task_persist(c, t);
 }
 
+// ---- parallel subagents ----------------------------------------------------
+// Multiple `run_subagent` calls in one model round run concurrently: the tool
+// itself is synchronous and writes its result into `res`, so only that call is
+// offloaded to a worker thread while the turn loop prepares the next call.
+// At most MAX_PARALLEL_SUBAGENTS run at once; older jobs are joined before a
+// fifth launch, keeping the turn loop itself single-threaded.
+#define MAX_PARALLEL_SUBAGENTS 4
+
+typedef struct {
+    int used;
+    const char *args;
+    char *sum;
+    char *res;
+    int ok;
+    int sub_id;
+    int tracked;
+    int slot;
+    char call_id[64];
+    char ledger_id[96];
+    char tool_dig[TOOL_APPROVAL_DIGEST];
+    KlThread *th;
+} SubagentJob;
+
+static void *subagent_job_thread(void *arg) {
+    SubagentJob *j = arg;
+    j->ok = agent_tool_run("run_subagent", j->args, &j->res) == 0;
+    return NULL;
+}
+
+static void subagent_job_finish(Chat *c, HeadlessTurn *out, AgentTask *task,
+                                SubagentJob *j, char **results) {
+    if (!j || !j->used) return;
+    if (j->th) {
+        (void)kl_thread_join(j->th, NULL, 0);
+        kl_thread_free(j->th);
+        j->th = NULL;
+    }
+    char *res = j->res;
+    if (!res) res = strdup("ERROR: tool returned no result.");
+    int ok = j->ok;
+    if (j->sub_id) {
+        int sub_ok = ok && res &&
+            !strstr(res, "\"status\":\"failed\"") &&
+            !strstr(res, "\"status\":\"cancelled\"");
+        cui_subagent_end(g_cui, j->sub_id, sub_ok, res ? res : "");
+    }
+    const char *name = "run_subagent";
+    const char *args = j->args ? j->args : "";
+    if (j->tracked && task) {
+        int uncertain = g_intr ? 1 : 0;
+        if (uncertain)
+            agent_task_call_uncertain(task, j->ledger_id, name, j->tool_dig);
+        else
+            agent_task_call_finish(task, j->ledger_id, ok);
+        task_persist(c, task);
+    }
+    if (agent_tool_is_audited(name) || !local_tool(name)) {
+        char *resource = agent_tool_resource(name, args);
+        agent_edit_record_audit_detail(name, j->sum ? j->sum : name,
+                                       resource ? resource : "",
+                                       j->call_id, ok, NULL);
+        free(resource);
+    }
+    tool_guard_finish(c->guard, name, args, res, ok);
+    if (ok) {
+        ui_tool_line("\xe2\x9c\x93 ok");
+    } else {
+        char one[160];
+        size_t n = 0;
+        const char *e = res ? res : "";
+        while (e[n] && n + 1 < sizeof one && e[n] != '\n') { one[n] = e[n]; n++; }
+        one[n] = 0;
+        ui_tool_line("\xe2\x9c\x97 %s", one[0] ? one : "failed");
+    }
+    if (out)
+        headless_add_action(out, name, j->sum ? j->sum : name, ok,
+                            (long long)time(NULL));
+    results[j->slot] = res;
+    free(j->sum);
+    j->sum = NULL;
+    j->res = NULL;
+    j->used = 0;
+}
+
 static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
     int headless = out != NULL;
     c->parked = 0;
@@ -746,15 +830,17 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
         char **results = calloc(slots, sizeof *results);
         char **rnames = calloc(slots, sizeof *rnames);
         ChatMsg *tmsgs = calloc(slots, sizeof *tmsgs);
+        SubagentJob *jobs = calloc(tc.n ? (size_t)tc.n : 1, sizeof *jobs);
         int nres = 0;
-        if (!results || !rnames || !tmsgs) {
-            free(results); free(rnames); free(tmsgs); chat_tool_calls_free(&tc);
+        if (!results || !rnames || !tmsgs || !jobs) {
+            free(results); free(rnames); free(tmsgs); free(jobs);
+            chat_tool_calls_free(&tc);
             chat_log("[out of memory]\n");
             headless_fail(out, "out of memory");
             task_failed = 1;
             break;
         }
-        int loop_stop = 0, parked_abort = 0;
+        int loop_stop = 0, parked_abort = 0, active_jobs = 0;
         for (int i = 0; i < tc.n; i++) {
             const char *name = tc.v[i].name ? tc.v[i].name : "";
             const char *args = tc.v[i].args ? tc.v[i].args : "";
@@ -768,7 +854,7 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
             char *sum = agent_tool_summary(name, args);
             int ti = tool_index(c, name);
             char *res = NULL;
-            int ok = 0, ran = 0;
+            int ok = 0, ran = 0, sub_deferred = 0;
             const char *cached = NULL;
             int cached_ok = 0;
             char *gnote = NULL;
@@ -852,47 +938,89 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
                                  trc("running", "выполняю"), sum ? sum : name);
                         busy[utf8_floor(busy, sizeof busy - 1)] = 0;
                         ui_busy_text(busy);
-                        int shell_id = 0;
-                        if (is_cmd && !trivial && ui_on())
-                            shell_id = cui_shell_begin(g_cui, cmdarg ? cmdarg : "");
-                        int sub_id = 0;
-                        if (!strcmp(name, "run_subagent") && ui_on() &&
-                            local_tool(name))
-                            sub_id = cui_subagent_begin(g_cui, sum ? sum : name);
-                        agent_tools_set_journal(c->log ? slog_path(c->log) : NULL);
-                        if (local_tool(name))
-                            ok = agent_tool_run(name, args, &res) == 0;
-                        else
-                            ok = mcp_call(c->mcp, name, args, &res) == 0;
-                        if (shell_id) cui_shell_end(g_cui, shell_id);
-                        if (sub_id) {
-                            int sub_ok = ok && res &&
-                                !strstr(res, "\"status\":\"failed\"") &&
-                                !strstr(res, "\"status\":\"cancelled\"");
-                            cui_subagent_end(g_cui, sub_id, sub_ok,
-                                             res ? res : "");
-                        }
-                        ui_busy_text(NULL);
-                        ran = 1;
-                        if (tracked) {
-                            int uncertain = g_intr ? 1 : 0;
-#if !defined(_WIN32)
-                            if (!strcmp(name, "run_command")) {
-                                AgentShellInfo si;
-                                if (agent_shell_last_info(&si) == 0 &&
-                                    (si.timed_out || si.cancelled))
-                                    uncertain = 1;
+                        if (!strcmp(name, "run_subagent") && local_tool(name)) {
+                            // Offload the synchronous subagent call so other
+                            // run_subagent calls in this round overlap. If the
+                            // pool is full, join the oldest job first.
+                            if (active_jobs >= MAX_PARALLEL_SUBAGENTS) {
+                                for (int k = 0; k < tc.n; k++) {
+                                    if (!jobs[k].used) continue;
+                                    subagent_job_finish(c, out, task, &jobs[k],
+                                                        results);
+                                    active_jobs--;
+                                    break;
+                                }
                             }
-#endif
-                            if (uncertain)
-                                agent_task_call_uncertain(task, ledger_id, name,
-                                                          tool_dig);
+                            SubagentJob *j = &jobs[i];
+                            memset(j, 0, sizeof *j);
+                            j->used = 1;
+                            j->args = args;
+                            j->sum = sum;
+                            sum = NULL;
+                            j->slot = nres;
+                            snprintf(j->call_id, sizeof j->call_id, "%s",
+                                     call_id);
+                            snprintf(j->ledger_id, sizeof j->ledger_id, "%s",
+                                     ledger_id);
+                            memcpy(j->tool_dig, tool_dig, sizeof j->tool_dig);
+                            j->tracked = tracked;
+                            agent_tools_set_journal(c->log ? slog_path(c->log)
+                                                           : NULL);
+                            if (ui_on())
+                                j->sub_id = cui_subagent_begin(
+                                    g_cui, j->sum ? j->sum : name);
+                            char terr[128] = "";
+                            j->th = kl_thread_start(subagent_job_thread, j,
+                                                    terr, sizeof terr);
+                            if (!j->th) {
+                                // Thread creation failed: fall back to a
+                                // synchronous call so the tool still runs.
+                                j->ok = agent_tool_run("run_subagent", j->args,
+                                                       &j->res) == 0;
+                            }
+                            rnames[nres] = strdup(name);
+                            results[nres++] = NULL;
+                            active_jobs++;
+                            sub_deferred = 1;
+                        } else {
+                            int shell_id = 0;
+                            if (is_cmd && !trivial && ui_on())
+                                shell_id = cui_shell_begin(g_cui,
+                                                           cmdarg ? cmdarg : "");
+                            agent_tools_set_journal(c->log ? slog_path(c->log)
+                                                           : NULL);
+                            if (local_tool(name))
+                                ok = agent_tool_run(name, args, &res) == 0;
                             else
-                                agent_task_call_finish(task, ledger_id, ok);
-                            task_persist(c, task);
+                                ok = mcp_call(c->mcp, name, args, &res) == 0;
+                            if (shell_id) cui_shell_end(g_cui, shell_id);
+                            ui_busy_text(NULL);
+                            ran = 1;
+                            if (tracked) {
+                                int uncertain = g_intr ? 1 : 0;
+#if !defined(_WIN32)
+                                if (!strcmp(name, "run_command")) {
+                                    AgentShellInfo si;
+                                    if (agent_shell_last_info(&si) == 0 &&
+                                        (si.timed_out || si.cancelled))
+                                        uncertain = 1;
+                                }
+#endif
+                                if (uncertain)
+                                    agent_task_call_uncertain(task, ledger_id,
+                                                              name, tool_dig);
+                                else
+                                    agent_task_call_finish(task, ledger_id, ok);
+                                task_persist(c, task);
+                            }
                         }
                     }
                 }
+            }
+            if (sub_deferred) {
+                free(gnote);
+                free(cmdarg);
+                continue;
             }
             if (!res) res = strdup("ERROR: tool returned no result.");
             if (ran && (agent_tool_is_audited(name) || !local_tool(name))) {
@@ -953,6 +1081,15 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
             rnames[nres] = strdup(name);
             results[nres++] = res;
         }
+        if (active_jobs > 0) {
+            for (int i = 0; i < tc.n; i++) {
+                if (!jobs[i].used) continue;
+                subagent_job_finish(c, out, task, &jobs[i], results);
+                active_jobs--;
+            }
+            ui_busy_text(NULL);
+        }
+        free(jobs);
         chat_tool_calls_free(&tc);
 
         if (parked_abort) {

@@ -160,17 +160,52 @@ static void fmt_delta(long long sec, char *out, size_t cap) {
 // uses argv directly). Safe word characters stay bare, everything else is
 // single-quoted with '\'' for embedded quotes.
 static const volatile sig_atomic_t *g_q_cancel_flag;
-static volatile sig_atomic_t g_subagent_cancel;
+
+// Up to Q_SUBAGENT_SLOTS synchronous subagents (`run_subagent`) may execute at
+// once. Each active run owns a cancel slot; cancellation sets every slot so
+// signal/UI paths stay async-signal-safe.
+#define Q_SUBAGENT_SLOTS 4
+static volatile sig_atomic_t g_sub_used[Q_SUBAGENT_SLOTS];
+static volatile sig_atomic_t g_sub_cancel[Q_SUBAGENT_SLOTS];
+static KlMutex *g_sub_mtx;
+static int g_sub_mtx_once;
+
+static void sub_mtx_init(void) { g_sub_mtx = kl_mutex_new(); }
+
+static int subagent_slot_acquire(void) {
+    kl_once(&g_sub_mtx_once, sub_mtx_init);
+    if (!g_sub_mtx) return -1;
+    kl_mutex_lock(g_sub_mtx);
+    int slot = -1;
+    for (int i = 0; i < Q_SUBAGENT_SLOTS; i++) {
+        if (!g_sub_used[i]) {
+            g_sub_used[i] = 1;
+            g_sub_cancel[i] = 0;
+            slot = i;
+            break;
+        }
+    }
+    kl_mutex_unlock(g_sub_mtx);
+    return slot;
+}
+
+static void subagent_slot_release(int slot) {
+    if (slot < 0 || slot >= Q_SUBAGENT_SLOTS) return;
+    kl_mutex_lock(g_sub_mtx);
+    g_sub_cancel[slot] = 0;
+    g_sub_used[slot] = 0;
+    kl_mutex_unlock(g_sub_mtx);
+}
 
 void agent_queue_set_cancel_flag(const volatile sig_atomic_t *flag) {
     g_q_cancel_flag = flag;
 }
 
-// Ask a running synchronous subagent (`run_subagent`) to stop. Only the
-// currently running subagent child is terminated; the parent turn continues
-// and receives a compact cancelled task_result envelope.
+// Ask all running synchronous subagents (`run_subagent`) to stop. Each active
+// child process group is terminated; the parent turn continues and receives
+// compact cancelled task_result envelopes.
 void agent_queue_cancel_subagent(void) {
-    g_subagent_cancel = 1;
+    for (int i = 0; i < Q_SUBAGENT_SLOTS; i++) g_sub_cancel[i] = 1;
 }
 
 static char *argv_join(char *const *argv, int argc) {
@@ -1200,6 +1235,25 @@ static int load_tasks(const char *dir, TaskList *l, char **err) {
 static void set_str(char **dst, char *src) {
     free(*dst);
     *dst = src;
+}
+
+// Turn a synchronous subagent task into a terminal cancelled record.
+static int task_mark_cancelled(QueueTask *t, long long now) {
+    char *cs = strdup("failed");
+    char *ce = strdup("cancelled by user");
+    char *co = strdup("");
+    if (!cs || !ce || !co) {
+        free(cs); free(ce); free(co);
+        return -1;
+    }
+    set_str(&t->status, cs);
+    set_str(&t->error, ce);
+    set_str(&t->output, co);
+    t->exit_code = 130;
+    t->due = 0;
+    t->finished = now;
+    t->updated = now;
+    return 0;
 }
 
 static QueueTask *find_task(TaskList *l, long long id) {
@@ -2544,6 +2598,7 @@ static int scan_next_due(const char *dir, long long *next_out, char **err) {
 
 static int queue_run_impl(long long now, int max_tasks, int json,
                           int held_lock, long long only_id,
+                          const volatile sig_atomic_t *task_cancel,
                           AgentQueueRunStats *stats,
                           char **out, char **err) {
     if (stats) memset(stats, 0, sizeof *stats);
@@ -2637,7 +2692,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
 
     while (st.ran < max_tasks) {
         if ((g_q_cancel_flag && *g_q_cancel_flag) ||
-            (only_id > 0 && g_subagent_cancel)) break;
+            (only_id > 0 && task_cancel && *task_cancel)) break;
         void *lock = q_lock_store(dir, err);
         if (!lock) goto done;
         TaskList list;
@@ -2733,8 +2788,7 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         AgentResult ares;
         memset(&ares, 0, sizeof ares);
         const volatile sig_atomic_t *run_cancel =
-            only_id > 0 ? (const volatile sig_atomic_t *)&g_subagent_cancel
-                        : NULL;
+            only_id > 0 ? task_cancel : NULL;
         int rr = is_agent
                      ? q_exec_agent(argv_run, timeout, &exit_code, &output,
                                     &error, &interrupted, &ares, run_cancel)
@@ -2809,22 +2863,9 @@ static int queue_run_impl(long long now, int max_tasks, int json,
         if (interrupted && only_id > 0) {
             // A user-cancelled synchronous subagent is terminal: report it as
             // cancelled instead of leaving a pending queue task.
-            char *cs = strdup("failed");
-            char *ce = strdup("cancelled by user");
-            char *co = strdup("");
-            if (!cs || !ce || !co) {
-                free(cs); free(ce); free(co);
-                goto run_oom;
-            }
-            set_str(&cur->status, cs);
-            set_str(&cur->error, ce);
-            set_str(&cur->output, co);
             free(output); output = NULL;
             free(error); error = NULL;
-            cur->exit_code = 130;
-            cur->due = 0;
-            cur->finished = now;
-            cur->updated = now;
+            if (task_mark_cancelled(cur, now) != 0) goto run_oom;
             st.failed++;
             if (write_tasks(&list, dir, err) != 0) {
                 tasks_free(&list);
@@ -3010,12 +3051,12 @@ done:
 
 int agent_queue_run(long long now, int max_tasks, int json,
                     AgentQueueRunStats *stats, char **out, char **err) {
-    return queue_run_impl(now, max_tasks, json, 0, 0, stats, out, err);
+    return queue_run_impl(now, max_tasks, json, 0, 0, NULL, stats, out, err);
 }
 
 int agent_queue_run_locked(long long now, int max_tasks, int json,
                            AgentQueueRunStats *stats, char **out, char **err) {
-    return queue_run_impl(now, max_tasks, json, 1, 0, stats, out, err);
+    return queue_run_impl(now, max_tasks, json, 1, 0, NULL, stats, out, err);
 }
 
 int agent_queue_run_subagent(const AgentQueueAgentSpec *spec,
@@ -3027,40 +3068,64 @@ int agent_queue_run_subagent(const AgentQueueAgentSpec *spec,
     if (err) *err = NULL;
     if (now <= 0)
         return q_err(err, "ERROR: invalid current time.");
+    int slot = subagent_slot_acquire();
+    if (slot < 0)
+        return q_err(err, "ERROR: too many simultaneous subagents (limit %d).",
+                     Q_SUBAGENT_SLOTS);
     QueueTask t;
-    if (agent_task_from_spec(spec, &t, err) != 0) return -1;
+    if (agent_task_from_spec(spec, &t, err) != 0) {
+        subagent_slot_release(slot);
+        return -1;
+    }
     // One attempt only: a synchronous subagent reports its failure to the
     // caller instead of silently retrying in the background.
     long long id = 0;
     if (queue_insert_task_ex(&t, now, 1, timeout, now, 1, &id, 0, NULL,
-                             err) != 0)
+                             err) != 0) {
+        subagent_slot_release(slot);
         return -1;
+    }
     AgentQueueRunStats st;
     memset(&st, 0, sizeof st);
-    g_subagent_cancel = 0;
-    int qrc = queue_run_impl(now, 1, 0, 0, id, &st, NULL, err);
-    g_subagent_cancel = 0;
-    if (qrc != 0) return -1;
+    const volatile sig_atomic_t *task_cancel = &g_sub_cancel[slot];
+    int qrc = queue_run_impl(now, 1, 0, 0, id, task_cancel, &st, NULL, err);
+    if (qrc != 0) {
+        subagent_slot_release(slot);
+        return -1;
+    }
     char *dir = queue_dir();
-    if (!dir)
+    if (!dir) {
+        subagent_slot_release(slot);
         return q_err(err, "ERROR: cannot locate queue directory "
                           "(set HOME, XDG_DATA_HOME or KEPLER_QUEUE_DIR).");
+    }
     char *json = NULL;
     void *lock = q_lock_store(dir, err);
     if (!lock) {
+        subagent_slot_release(slot);
         free(dir);
         return -1;
     }
     TaskList list;
     if (load_tasks(dir, &list, err) != 0) {
         kl_file_unlock(lock);
+        subagent_slot_release(slot);
         free(dir);
         return -1;
     }
     QueueTask *cur = find_task(&list, id);
+    if (cur && status_is(cur->status, "running") && *task_cancel) {
+        // Cancelled before the child started: make the task terminal so the
+        // result envelope reports cancellation instead of leaving it running.
+        if (task_mark_cancelled(cur, now) == 0) {
+            (void)write_tasks(&list, dir, NULL);
+            st.failed++;
+        }
+    }
     if (cur) json = task_result_json(cur);
     tasks_free(&list);
     kl_file_unlock(lock);
+    subagent_slot_release(slot);
     free(dir);
     if (!json)
         return q_err(err, "ERROR: subagent result is unavailable.");

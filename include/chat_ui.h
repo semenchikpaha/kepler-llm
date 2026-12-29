@@ -161,8 +161,8 @@ char *cui_selection_text(ChatUI *u, size_t *len);
 
 // Subagents listed on the Ctrl+B Subagents tab. begin returns a non-zero id;
 // end records the report and final status. Enter or a click on a row appends
-// an expandable report card to the transcript; CUI_PK_STOP (Ctrl+D) marks the
-// selected active run as stopping and returns 1 so the frontend cancels it.
+// an expandable report card to the transcript; CUI_PK_STOP (Ctrl+D) marks
+// every active run as stopping and returns 1 so the frontend cancels them.
 int  cui_subagent_begin(ChatUI *u, const char *label);
 void cui_subagent_end(ChatUI *u, int id, int ok, const char *report);
 int  cui_subagent_count(ChatUI *u);
