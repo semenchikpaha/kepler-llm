@@ -77,6 +77,7 @@ def build_specs(words):
                     words("PLANNER_SERVE_OBJ") + words("QUEUE_CLI_OBJ") +
                     words("CHATD_CLI_OBJ") +
                     ["tools/schedule_speak.c", "src/agent_memory.c",
+                     "src/agent_graph.c", "src/person_store.c",
                      "src/agent_schedule.c", "src/agent_queue.c",
                      "src/agent_planner.c", "src/agent_web.c",
                      "src/agent_interrupt.c", "src/agent_desktop_dir.c",
@@ -100,7 +101,8 @@ def build_specs(words):
     specs = {
         "kepler": dedupe(["tools/kepler.c", "tools/kepler_runs.c",
                           "tools/kepler_pull.c", "tools/kepler_voice.c",
-                          "tools/kepler_vision.c", "tools/kepler_face.c"] +
+                          "tools/kepler_vision.c", "tools/kepler_face.c",
+                          "tools/kepler_person.c"] +
                          kepler_extra + core),
         "chat": dedupe(words("MINGW_CHAT_SRCS") + model + core + chat_extra),
         "serve": dedupe(words("MINGW_SERVE_SRCS") + model + core +

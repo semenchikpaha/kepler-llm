@@ -441,7 +441,7 @@ static void test_tools(const char *dir, const char *pa, const char *pb) {
 static void test_metadata(const char *root) {
     char dir[512], path[640];
     snprintf(dir, sizeof dir, "%s/meta", root);
-    mkdir(dir, 0700);
+    { char derr[128]; kl_dir_create_p(dir, 0700, derr, sizeof derr); }
     snprintf(path, sizeof path, "%s/chat-20261223-140000-9.jsonl", dir);
     FILE *f = fopen(path, "w");
     if (!f) { check(0, "metadata fixture opens"); return; }
