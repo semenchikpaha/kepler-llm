@@ -11,6 +11,8 @@
 #include "kl_util.h"
 #include "presence.h"
 #include "person_store.h"
+#include "agent_graph.h"
+#include "mcp.h"
 #include "vision_find.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -571,6 +573,53 @@ static void turn_voice_note(const Chat *c, char *out, size_t cap) {
         snprintf(out, cap, "[Voice input.%s", tail);
 }
 
+static void note_clip_append(KlBuf *b, const char *title, const char *body,
+                             int max_bytes) {
+    if (!body || !*body) return;
+    size_t used = b->n;
+    if (kl_buf_addf(b, "%s\n", title) != 0) return;
+    size_t n = strlen(body);
+    int room = max_bytes - (int)(b->n - used) - 2;
+    if (room < 32) room = 32;
+    if (n > (size_t)room)
+        n = (size_t)kl_utf8_floor(body, (size_t)room);
+    if (kl_buf_add(b, body, n) != 0) return;
+    if (b->n == 0 || b->p[b->n - 1] != '\n') kl_buf_c(b, '\n');
+}
+
+// Turn-local notes from the knowledge graph and auto-recalled engram facts.
+// Kept in the user message (never the system prefix) and skipped during
+// journal replay so stored snapshots stay byte-identical.
+static char *turn_memory_note(Chat *c, const char *user) {
+    if (!c || c->raw || c->no_engram_auto) return NULL;
+    const char *speaker = (c->speaker_voice && c->speaker_identified &&
+                           c->speaker_name[0]) ? c->speaker_name : NULL;
+    KlBuf b = {0};
+    char *g = agent_graph_prompt_card(user, speaker, 700);
+    if (g && *g) {
+        note_clip_append(&b, "[Knowledge graph (relevant facts)]:", g, 760);
+    }
+    free(g);
+#if !defined(_WIN32) || defined(_WIN32)
+    if (c->mcp) {
+        char *e = NULL;
+        if (mcp_engram_recall(c->mcp, user ? user : "", 4, &e) == 0 &&
+            e && *e) {
+            char proj[128] = "";
+            mcp_engram_project(proj, sizeof proj);
+            char title[256];
+            snprintf(title, sizeof title,
+                     "[Engram recall (external memory, project %s)]:",
+                     proj[0] ? proj : "general");
+            note_clip_append(&b, title, e, 1200);
+        }
+        free(e);
+    }
+#endif
+    if (!b.n) { kl_buf_free(&b); return NULL; }
+    return b.p;
+}
+
 char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
     char *rules = mode_rules_alloc(c);
     size_t cap = strlen(user) + (c->sys ? strlen(c->sys) : 0) +
@@ -593,15 +642,18 @@ char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
     turn_speaker_note(c, snote, sizeof snote);
     turn_presence_note(c, pnote, sizeof pnote);
     turn_voice_note(c, vnote, sizeof vnote);
+    char *mnote = turn_memory_note(c, user);
     size_t ulen = strlen(user), tlen = strlen(tnote),
-           slen = strlen(snote), plen = strlen(pnote), vlen = strlen(vnote);
-    char *aug = malloc(ulen + tlen + slen + plen + vlen + 1);
-    if (!aug) { free(rules); free(out); return NULL; }
+           slen = strlen(snote), plen = strlen(pnote), vlen = strlen(vnote),
+           mlen = mnote ? strlen(mnote) : 0;
+    char *aug = malloc(ulen + tlen + slen + plen + vlen + mlen + 1);
+    if (!aug) { free(mnote); free(rules); free(out); return NULL; }
     memcpy(aug, tnote, tlen);
     memcpy(aug + tlen, snote, slen);
     memcpy(aug + tlen + slen, pnote, plen);
     memcpy(aug + tlen + slen + plen, vnote, vlen);
-    memcpy(aug + tlen + slen + plen + vlen, user, ulen + 1);
+    if (mnote) memcpy(aug + tlen + slen + plen + vlen, mnote, mlen);
+    memcpy(aug + tlen + slen + plen + vlen + mlen, user, ulen + 1);
     const char *u = aug;
     if (first) {
         ChatMsg msgs[2]; int nm = 0;
@@ -627,7 +679,7 @@ char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
         msgs[nm++] = (ChatMsg){ "user", u };
         ChatMode m = c->cmode ? c->cmode : CHAT_MODE_QWEN;
         if (chat_prompt_mode(msgs, nm, c->tools, c->ntools, m, chat_think_arg(c), out, cap) < 0) {
-            free(sysbuf); free(out); free(rules); free(aug); return NULL;
+            free(sysbuf); free(out); free(rules); free(aug); free(mnote); return NULL;
         }
         free(sysbuf);
         c->mode_dirty = 0;
@@ -638,7 +690,7 @@ char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
         const char *rb = rules ? rules : "You are in chat mode, with no tools.";
         size_t nn = strlen(rb) + 160;
         char *note = malloc(nn);
-        if (!note) { free(rules); free(out); free(aug); return NULL; }
+        if (!note) { free(rules); free(out); free(aug); free(mnote); return NULL; }
         snprintf(note, nn,
                  "%s The user switched to %s mode. Continue the same conversation.",
                  rb, mode_name(c->mode));
@@ -649,24 +701,25 @@ char *make_turn_prompt_at(Chat *c, const char *user, int first, time_t when) {
         if (chat_prompt_mode(msgs, 2, c->tools, c->ntools,
                              c->cmode ? c->cmode : CHAT_MODE_QWEN,
                              chat_think_arg(c), out, cap) < 0) {
-            free(note); free(rules); free(out); free(aug); return NULL;
+            free(note); free(rules); free(out); free(aug); free(mnote); return NULL;
         }
         free(note);
         size_t n = strlen(out);
-        if (n + 2 > cap) { free(rules); free(out); free(aug); return NULL; }
+        if (n + 2 > cap) { free(rules); free(out); free(aug); free(mnote); return NULL; }
         memmove(out + 1, out, n + 1);
         out[0] = '\n';
         c->mode_dirty = 0;
     } else {
         ChatMsg m = { "user", u };
         if (chat_prompt_mode(&m, 1, NULL, 0, c->cmode ? c->cmode : CHAT_MODE_QWEN,
-                             chat_think_arg(c), out, cap) < 0) { free(rules); free(out); free(aug); return NULL; }
+                             chat_think_arg(c), out, cap) < 0) { free(rules); free(out); free(aug); free(mnote); return NULL; }
         size_t n = strlen(out);
-        if (n + 2 > cap) { free(rules); free(out); free(aug); return NULL; }
+        if (n + 2 > cap) { free(rules); free(out); free(aug); free(mnote); return NULL; }
         memmove(out + 1, out, n + 1);
         out[0] = '\n';
     }
     free(aug);
+    free(mnote);
     free(rules);
     return out;
 }

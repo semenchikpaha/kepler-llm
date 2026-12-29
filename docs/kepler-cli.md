@@ -549,14 +549,14 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `view_camera`, `list_devices`, `listen_mic`, `speak`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `run_subagent`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
-| `plan` | `read_file`, `list_dir`, `view_image`, `list_devices`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `schedule_list`, `queue_list`, `check_command`, `change_log`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `view_camera`, `list_devices`, `listen_mic`, `speak`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `graph_query`, `graph_link`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `run_subagent`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
+| `plan` | `read_file`, `list_dir`, `view_image`, `list_devices`, `find_files`, `search_text`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `graph_query`, `schedule_list`, `queue_list`, `check_command`, `change_log`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Промпт режимов `agent`/`plan` короткий и на английском: инструменты
   перечисляются компактными строками `name(param,opt?:type): описание`
   вместо повторения JSON-схем в каждом запросе (полные схемы остаются в
   `ChatTool` для Gemma и OpenAI-совместимого API/облачного шлюза); блок
-  всех 54 инструментов агента занимает ~1.3k токенов и помещается в ctx
+  всех 56 инструментов агента занимает ~2k токенов и помещается в ctx
   4k вместе с историей и ответом. В начало каждого не-raw пользовательского
   хода подставляется `[Local time: HH:MM, Weekday, YYYY-MM-DD. ...]`, чтобы
   модель отвечала на вопросы о времени/дате без вызова инструментов.
@@ -657,7 +657,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   а также `read_page`, `browser_action`, `memory_save`/`memory_forget`,
   `enroll_speaker`/`transfer_owner`,
   `schedule_add`/`schedule_cancel`, `queue_add`/`queue_cancel`,
-  `run_subagent` (`open`,
+  `run_subagent`, `graph_link` (`open`,
   `volume`, `player`, `brightness`, `notify`, `kill_process`, `window`,
   `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
   спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
@@ -670,7 +670,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   подтверждение. `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
   `fetch_url`, `web_search`, `memory_recall`, `memory_extract`, `session_search`,
-  `session_read`, `schedule_list`, `queue_list`,
+  `session_read`, `graph_query`, `schedule_list`, `queue_list`,
   `active_window`, `list_windows`, `system_info`, `list_processes`,
   `calculate`, `check_command` (только разрешённые read-only проверки) и
   `change_log` читают и разрешены без вопроса, как и `screenshot`. Ресурс политики для
@@ -1040,15 +1040,18 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `$KEPLER_MEMORY_DIR/vectors.jsonl` (0600, base64 float32, подпись
   scope+key по тексту и endpoint/модели/префиксам), добавляет семантические
   попадания с косинусом не ниже `KEPLER_EMBED_MIN_SIM` (по умолчанию 0.75) и
-  помечает их `; sim 0.XX`; лексические попадания всегда выше
-  семантических, а при равной базе семантика усиливает лексическое
-  попадание. `KEPLER_EMBED_MODEL` задаёт поле `model`, `KEPLER_EMBED_API_KEY`
+  помечает их `; sim 0.XX`; выдача объединяется Reciprocal Rank Fusion
+  (лексический и семантический ранги, `1/(60+rank)`), при равенстве
+  приоритет у лексического совпадения, а дубликаты с одинаковым
+  одинаковым текстом схлопываются (остаётся лучший по рангу). `KEPLER_EMBED_MODEL` задаёт поле `model`, `KEPLER_EMBED_API_KEY`
   — bearer-токен (передаётся через приватный файл заголовка, не в argv),
   `KEPLER_EMBED_PREFIXES=auto|1|0` включает префиксы `query: `/`passage: `
   (авто — для моделей e5). Любая ошибка curl/HTTP/разбора, таймаут или
   повреждённый кеш молча откатывают recall к лексике; `save`/`forget`/
   `import` инвалидируют изменённые записи и чистят удалённые. Экспорт и
-  импорт снимка кеш не включают. Детерминированное автоизвлечение фактов:
+  импорт снимка кеш не включают. `memory_save` синхронизирует запись в
+  граф знаний как fact-узел с рёбрами `about` (человек) и `source`
+  (память), а `memory_forget` каскадно удаляет узел и его рёбра. Детерминированное автоизвлечение фактов:
   `memory_extract` (без подтверждения, доступен в `plan`) разбирает текст на
   предложения без модели и предлагает кандидатов для явных просьб
   «запомни…»/«remember…»/«не забудь…» (ключ `fact-<fnv64>`, теги `auto`) и
@@ -1080,6 +1083,28 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   записи плагина возвращаются конкретным сообщением; код плагина исполняется
   в процессе kepler, поэтому указывать можно только доверенные локальные
   библиотеки.
+- `graph_query`/`graph_link` — локальный граф знаний с провенансом
+  (`$KEPLER_MEMORY_DIR/knowledge-graph.jsonl`, иначе XDG/HOME как у памяти;
+  `0600` в каталоге `0700`, атомарная запись, JSONL без SQLite). Узлы типов
+  `person`, `device`, `room`, `place`, `event`, `task`, `thing`, `fact`,
+  `source`; id вида `<type>:<slug>`, имена и id ищутся без учёта регистра.
+  Рёбра задаются `from -rel-> to` и хранят провенанс: `source`, `ts`,
+  `confidence` (0..1), `note`. `graph_query` (read-only, доступен в `plan`,
+  без подтверждения) фильтрует по `query` (все слова в узле/ребре и его
+  провенансе), `type`, `entity` (узел или инцидентные рёбра), `rel`,
+  `limit` 1..100 (по умолчанию 20); выдаёт `[node]`/`[edge]` с
+  `source/conf/ts/note`. `graph_link` (с подтверждением) по умолчанию
+  создаёт/обновляет связь (`from`, `to`, `rel`, необязательные
+  `from_type`/`to_type`, `source`, `confidence`, `note`; отсутствующие узлы
+  создаются, повтор идемпотентен), а при `action=forget` удаляет сущность
+  (`entity`) со всеми инцидентными рёбрами или рёбра по фильтрам
+  `from`/`to`/`rel`. Реестр устройств (`KEPLER_DEVICES`/`KEPLER_CAMERAS`/
+  `KEPLER_VIDEO_SRC`) лениво зеркалируется в узлы `device`/`room` и рёбра
+  `in_room` (только alias/kind/room/caps, без source URL). Сводка политики —
+  `graph:<entity|query>` / `graph:<from>-><to>`. В пользовательское
+  сообщение хода (не в системный префикс) подмешивается компактная выжимка
+  релевантных узлов/рёбер и окружения активного говорящего (до ~700 байт),
+  а не весь граф.
 - `screenshot` поддерживает `target=active` (активное окно; при отсутствии
   оконного бэкенда честно отдаёт снимок всего экрана с пометкой) и `url`
   (headless-браузер). `open` открывает URL/файл/каталог приложением по
@@ -1205,13 +1230,18 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   трогается). `/save` собирает полный текст диалога из журнала.
 - `session_search` ищет по JSONL-журналам только на чтение (без SQLite и
   боковых индексов): слова ASCII/кириллицы без учёта регистра, общий
-  префикс/основа, ранжирование BM25, фильтры `role`/`since`/`until`,
-  `scope=current` (по умолчанию) или `all`, либо `session=<id|path>`.
-  Пустой запрос выдаёт новые записи; результат содержит `session`,
-  `record`, `role`, `time`, `ts`, `score` и сниппет. `session_read` читает
-  полный текст по `session`+`record` или `offset`/`limit`. Оба инструмента
-  read-only, доступны в `plan` и не требуют подтверждения; битый хвост
-  журнала не читается и не обрезается.
+  префикс/основа, ранжирование BM25, фильтры `role`/`person`/`tool`/
+  `since`/`until`, `scope=current` (по умолчанию) или `all` (главный чат и
+  дочерние сессии), либо `session=<id|path>`; `limit` и `offset` листают
+  выдачу. Записи журнала могут необязательно хранить `person` (имя
+  распознанного говорящего) и `tool` (имя инструмента у tool-записи);
+  старые журналы читаются совместимо. Пустой запрос выдаёт новые записи;
+  результат содержит `session`, `record`, `role`, `person`, `tool`, `time`,
+  `ts`, `score` и сниппет; после компакта находятся оригиналы всех
+  сегментов. `session_read` читает полный текст по `session`+`record` или
+  `offset`/`limit` и показывает `person`/`tool`. Оба инструмента read-only,
+  доступны в `plan` и не требуют подтверждения; битый хвост журнала не
+  читается и не обрезается.
 - Общий кэш системного блока для новых сессий —
   `$XDG_CACHE_HOME/kepler/prefix/pfx-<hash>.kv`: ключ — модель, ctx и текст
   system+tools (компактный системный блок агента — ~1.1k токенов); на 0.8B
@@ -1908,6 +1938,17 @@ ast     http://127.0.0.1:8338/mcp
 - `/mcp` — статус, `/mcp tools`, `/mcp reload`, `/mcp on|off`; зависший или
   упавший сервер не роняет чат (ошибка/таймаут вызова). Если `engram` есть в
   `PATH`, чат один раз предложит `/mcp add engram`.
+- Автоматический engram recall: если среди MCP-инструментов есть
+  `engram_context` (или запасной `engram_search`), каждый обычный ход
+  запрашивает у engram релевантные факты по тексту пользователя (лимит 4) и
+  добавляет их компактной карточкой в пользовательское сообщение, а не в
+  системный префикс (кэш префикса остаётся байтовым). Проект берётся из
+  `KEPLER_ENGRAM_PROJECT`, затем `KEPLER_PROJECT`, затем имя текущего
+  каталога (иначе `general`); факты engram помечены как внешняя память и не
+  смешиваются с локальной `memory_recall`. `KEPLER_ENGRAM_AUTO=0` отключает
+  авто-вызовы. Во время `/resume` и прогрева системного префикса
+  авто-подмешивание выключено, чтобы снапшоты и воспроизведение журнала не
+  зависели от сети; упавший/пустой ответ engram молча пропускается.
 
 ## Настройки чата
 

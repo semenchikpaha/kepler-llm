@@ -2,6 +2,7 @@
 // This is frontend code: it links into tools/chat and its test, not libkepler.
 #include "kl_platform.h"
 #include "agent_tools.h"
+#include "agent_graph.h"
 #include "agent_tools_internal.h"
 #include "agent_shell.h"
 #include "calc.h"
@@ -237,11 +238,17 @@ static const ChatTool g_agent[] = {
       "Suggest memory candidates from text (does not save; show to user).",
       "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"tags\":{\"type\":\"string\"}},\"required\":[\"text\"]}" },
     { "session_search",
-      "Search/list past chat journal records (BM25; scope current/all).",
-      "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"since\":{\"type\":\"integer\"},\"until\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"snippet_chars\":{\"type\":\"integer\"}}}" },
+      "Search/list past chat journal records (BM25; scope current/all) including compacted originals; filter by session, role, person, tool and time; paginate with offset.",
+      "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"session\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"person\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"since\":{\"type\":\"integer\"},\"until\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"snippet_chars\":{\"type\":\"integer\"}}}" },
     { "session_read",
       "Read full journal records by session and record or offset/limit.",
       "{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\"},\"record\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}}}" },
+    { "graph_query",
+      "Graph search; read-only.",
+      "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"entity\":{\"type\":\"string\"},\"rel\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}" },
+    { "graph_link",
+      "Graph link/forget; approval.",
+      "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"},\"rel\":{\"type\":\"string\"},\"from_type\":{\"type\":\"string\"},\"to_type\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"confidence\":{\"type\":\"number\"},\"note\":{\"type\":\"string\"},\"entity\":{\"type\":\"string\"}}}" },
     { "schedule_add",
       "Schedule reminder: one trigger in/at/cron/watch/web/event, repeat every; in/at with every; optional speaker targets it at that enrolled person (default active speaker; use \"all\" for everyone); needs approval.",
       "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"in\":{\"type\":\"integer\"},\"at\":{\"type\":\"integer\"},\"every\":{\"type\":\"integer\"},\"cron\":{\"type\":\"string\"},\"watch\":{\"type\":\"string\"},\"web\":{\"type\":\"string\"},\"event\":{\"type\":\"string\"},\"speaker\":{\"type\":\"string\"}},\"required\":[\"message\"]}" },
@@ -357,7 +364,7 @@ static int tool_read_only(const char *name) {
         "read_file", "list_dir", "view_image", "list_devices", "find_files",
         "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "memory_extract", "session_search", "session_read",
+        "memory_extract", "session_search", "session_read", "graph_query",
         "schedule_list", "queue_list", "check_command", "calculate", "system_info",
         "list_processes", "list_windows", "active_window",
         "clipboard_read", "change_log",
@@ -709,6 +716,44 @@ char *agent_tool_summary(const char *name, const char *args) {
         if (tool_arg_ll(args, "record", &record) == 0 && record >= 0)
             return kl_asprintf("session_read(record %lld)", record);
         return strdup("session_read(range)");
+    } else if (!strcmp(name, "graph_query")) {
+        char *query = tool_arg_trimmed_dup(args, "query");
+        char *entity = tool_arg_trimmed_dup(args, "entity");
+        char *r;
+        if (query && *query) {
+            for (char *p = query; *p; p++)
+                if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+            char shown[80];
+            snprintf(shown, sizeof shown, "%.65s%s", query,
+                     strlen(query) > 65 ? "..." : "");
+            r = kl_asprintf("graph_query(\"%s\")", shown);
+        } else if (entity && *entity) {
+            r = kl_asprintf("graph_query(entity %s)", entity);
+        } else {
+            r = strdup("graph_query(all)");
+        }
+        free(query); free(entity);
+        return r;
+    } else if (!strcmp(name, "graph_link")) {
+        char *action = tool_arg_trimmed_dup(args, "action");
+        if (action && !strcmp(action, "forget")) {
+            char *entity = tool_arg_trimmed_dup(args, "entity");
+            char *from = tool_arg_trimmed_dup(args, "from");
+            char *r = kl_asprintf("graph_link(forget, %s)",
+                                  entity && *entity ? entity :
+                                  (from && *from ? from : "*"));
+            free(entity); free(from); free(action);
+            return r;
+        }
+        char *from = tool_arg_trimmed_dup(args, "from");
+        char *rel = tool_arg_trimmed_dup(args, "rel");
+        char *to = tool_arg_trimmed_dup(args, "to");
+        char *r = kl_asprintf("graph_link(%s -%s-> %s)",
+                              from && *from ? from : "?",
+                              rel && *rel ? rel : "?",
+                              to && *to ? to : "?");
+        free(from); free(rel); free(to); free(action);
+        return r;
     } else if (!strcmp(name, "schedule_add")) {
         char *title = tool_arg_trimmed_dup(args, "title");
         if (!title || !*title) {
@@ -1220,6 +1265,28 @@ char *agent_tool_resource(const char *name, const char *args) {
         return r;
     }
     if (!strcmp(name, "transfer_owner")) return strdup("voice:owner");
+    if (!strcmp(name, "graph_query")) {
+        char *entity = tool_arg_trimmed_dup(args, "entity");
+        char *query = tool_arg_trimmed_dup(args, "query");
+        char *r;
+        if (entity && *entity) r = kl_asprintf("graph:%s", entity);
+        else if (query && *query) r = kl_asprintf("graph:%s", query);
+        else r = strdup("graph");
+        free(entity); free(query);
+        return r;
+    }
+    if (!strcmp(name, "graph_link")) {
+        char *from = tool_arg_trimmed_dup(args, "from");
+        char *to = tool_arg_trimmed_dup(args, "to");
+        char *r;
+        if (from && *from)
+            r = to && *to ? kl_asprintf("graph:%s->%s", from, to)
+                          : kl_asprintf("graph:%s", from);
+        else
+            r = strdup("graph");
+        free(from); free(to);
+        return r;
+    }
     if (!strcmp(name, "view_camera")) {
         char *room = agent_arg_dup(args, "room");
         if (!room) room = agent_arg_dup(args, "camera");
@@ -2701,12 +2768,17 @@ static int tool_session_search(const char *args, char **out) {
     char *scope = tool_arg_trimmed_dup(args, "scope");
     char *session = tool_arg_trimmed_dup(args, "session");
     char *role = tool_arg_trimmed_dup(args, "role");
+    char *person = tool_arg_trimmed_dup(args, "person");
+    char *tool = tool_arg_trimmed_dup(args, "tool");
     if (scope && !*scope) { free(scope); scope = NULL; }
     if (session && !*session) { free(session); session = NULL; }
     if (role && !*role) { free(role); role = NULL; }
+    if (person && !*person) { free(person); person = NULL; }
+    if (tool && !*tool) { free(tool); tool = NULL; }
 
-    long long since = 0, until = 0, limit = 10, snippet = 160;
+    long long since = 0, until = 0, limit = 10, snippet = 160, offv = 0;
     int hs = tool_arg_ll(args, "since", &since);
+    int hoff = tool_arg_ll(args, "offset", &offv);
     int hu = tool_arg_ll(args, "until", &until);
     int hl = tool_arg_ll(args, "limit", &limit);
     int hsc = tool_arg_ll(args, "snippet_chars", &snippet);
@@ -2726,6 +2798,11 @@ static int tool_session_search(const char *args, char **out) {
                       "100.");
         goto done;
     }
+    if (hoff == -1 || (hoff == 0 && (offv < 0 || offv > INT_MAX))) {
+        *out = strdup("ERROR: session_search \"offset\" must be a "
+                      "non-negative integer.");
+        goto done;
+    }
     if (hsc == -1 || (hsc == 0 && (snippet < 20 || snippet > 500))) {
         *out = strdup("ERROR: session_search \"snippet_chars\" must be "
                       "between 20 and 500.");
@@ -2738,11 +2815,14 @@ static int tool_session_search(const char *args, char **out) {
     q.query = query ? query : "";
     q.session = session;
     q.role = role;
+    q.person = person;
+    q.tool = tool;
     q.scope = scope;
     q.current = current;
     q.since = hs == 0 ? since : 0;
     q.until = hu == 0 ? until : 0;
     q.limit = hl == 0 ? (int)limit : SESSION_SEARCH_DEFAULT_LIMIT;
+    q.offset = hoff == 0 ? (int)offv : 0;
     q.snippet_chars = hsc == 0 ? (int)snippet : 160;
 
     char *err = NULL;
@@ -2769,12 +2849,16 @@ static int tool_session_search(const char *args, char **out) {
         session_fmt_time(hits[i].ts, tb, sizeof tb);
         if (i > 0) bad |= kl_buf_c(&b, '\n');
         bad |= kl_buf_addf(&b,
-                           "%d. session=%s record=%d role=%s time=%s ts=%lld "
-                           "score=%.3f\n   %s\n",
-                           i + 1,
+                           "%d. session=%s record=%d role=%s",
+                           q.offset + i + 1,
                            hits[i].session_id ? hits[i].session_id : "",
                            hits[i].record,
-                           hits[i].role ? hits[i].role : "",
+                           hits[i].role ? hits[i].role : "");
+        if (hits[i].person && hits[i].person[0])
+            bad |= kl_buf_addf(&b, " person=%s", hits[i].person);
+        if (hits[i].tool && hits[i].tool[0])
+            bad |= kl_buf_addf(&b, " tool=%s", hits[i].tool);
+        bad |= kl_buf_addf(&b, " time=%s ts=%lld score=%.3f\n   %s\n",
                            tb, hits[i].ts, hits[i].score,
                            hits[i].snippet ? hits[i].snippet : "");
     }
@@ -2792,6 +2876,8 @@ done:
     free(scope);
     free(session);
     free(role);
+    free(person);
+    free(tool);
     return rc;
 }
 
@@ -2854,10 +2940,14 @@ static int tool_session_read(const char *args, char **out) {
     for (int i = 0; i < n && !bad; i++) {
         char tb[40];
         session_fmt_time(recs[i].ts, tb, sizeof tb);
-        bad |= kl_buf_addf(&b, "\n--- record=%d role=%s time=%s ts=%lld ---\n"
-                               "%s\n",
+        bad |= kl_buf_addf(&b, "\n--- record=%d role=%s",
                            recs[i].record,
-                           recs[i].role ? recs[i].role : "",
+                           recs[i].role ? recs[i].role : "");
+        if (recs[i].person && recs[i].person[0])
+            bad |= kl_buf_addf(&b, " person=%s", recs[i].person);
+        if (recs[i].tool && recs[i].tool[0])
+            bad |= kl_buf_addf(&b, " tool=%s", recs[i].tool);
+        bad |= kl_buf_addf(&b, " time=%s ts=%lld ---\n%s\n",
                            tb, recs[i].ts,
                            recs[i].text ? recs[i].text : "");
     }
@@ -2873,6 +2963,68 @@ static int tool_session_read(const char *args, char **out) {
 done:
     free(session);
     return rc;
+}
+
+static int tool_graph_query(const char *args, char **out) {
+    char *query = agent_arg_dup(args, "query");
+    char *type = tool_arg_trimmed_dup(args, "type");
+    char *entity = tool_arg_trimmed_dup(args, "entity");
+    char *rel = tool_arg_trimmed_dup(args, "rel");
+    long long limit = 20;
+    int hl = tool_arg_ll(args, "limit", &limit);
+    if (hl == -1 || (hl == 0 && (limit < 1 || limit > 100))) {
+        free(query); free(type); free(entity); free(rel);
+        *out = strdup("ERROR: graph_query \"limit\" must be between 1 and 100.");
+        return -1;
+    }
+    char *err = NULL;
+    int rc = agent_graph_query(query, type, entity, rel,
+                               hl == 0 ? (int)limit : 0, out, &err);
+    free(query); free(type); free(entity); free(rel);
+    if (rc != 0) {
+        *out = err ? err : strdup("ERROR: graph_query failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
+}
+
+static int tool_graph_link(const char *args, char **out) {
+    char *action = tool_arg_trimmed_dup(args, "action");
+    char *rel = tool_arg_trimmed_dup(args, "rel");
+    char *from = tool_arg_trimmed_dup(args, "from");
+    char *to = tool_arg_trimmed_dup(args, "to");
+    char *err = NULL;
+    int rc = -1;
+    if (action && !strcmp(action, "forget")) {
+        char *entity = tool_arg_trimmed_dup(args, "entity");
+        rc = agent_graph_forget(entity, from, to, rel, out, &err);
+        free(entity);
+    } else {
+        char *from_type = tool_arg_trimmed_dup(args, "from_type");
+        char *to_type = tool_arg_trimmed_dup(args, "to_type");
+        char *source = tool_arg_trimmed_dup(args, "source");
+        char *note = tool_arg_trimmed_dup(args, "note");
+        char *conf_s = agent_arg_dup(args, "confidence");
+        double conf = 1.0;
+        if (conf_s && *conf_s) {
+            char *end = NULL;
+            double v = strtod(conf_s, &end);
+            if (end != conf_s && (!end || !*end) && v >= 0.0 && v <= 1.0)
+                conf = v;
+        }
+        rc = agent_graph_link(from, to, rel, from_type, to_type,
+                              source && *source ? source : "user", conf,
+                              note, out, &err);
+        free(from_type); free(to_type); free(source); free(note); free(conf_s);
+    }
+    free(action); free(rel); free(from); free(to);
+    if (rc != 0) {
+        *out = err ? err : strdup("ERROR: graph_link failed.");
+        return -1;
+    }
+    free(err);
+    return 0;
 }
 
 static int tool_schedule_add(const char *args, char **out) {
@@ -3348,8 +3500,8 @@ typedef struct {
 static const char *const subagent_research_tools[] = {
     "read_file", "list_dir", "find_files", "search_text", "view_image",
     "fetch_url", "web_search", "read_page", "memory_recall",
-    "memory_extract", "session_search", "session_read", "list_devices",
-    "calculate", "system_info", "check_command", "list_processes",
+    "memory_extract", "session_search", "session_read", "graph_query",
+    "list_devices", "calculate", "system_info", "check_command", "list_processes",
     "list_windows", "active_window", "change_log", "schedule_list",
     "queue_list",
 };
@@ -3357,19 +3509,19 @@ static const char *const subagent_files_tools[] = {
     "read_file", "list_dir", "find_files", "search_text", "view_image",
     "write_file", "edit_file", "undo_edit", "write_doc", "write_report",
     "fetch_url", "web_search", "read_page", "memory_recall", "memory_save",
-    "session_search", "session_read", "change_log", "calculate",
+    "session_search", "session_read", "graph_query", "change_log", "calculate",
     "system_info", "check_command",
 };
 static const char *const subagent_camera_tools[] = {
     "view_camera", "view_image", "list_devices", "read_file", "list_dir",
     "find_files", "search_text", "memory_recall", "session_search",
-    "session_read", "calculate", "system_info",
+    "session_read", "graph_query", "calculate", "system_info",
 };
 static const char *const subagent_devices_tools[] = {
     "list_devices", "view_camera", "view_image", "listen_mic", "speak",
     "read_file", "list_dir", "find_files", "search_text", "memory_recall",
-    "memory_save", "session_search", "session_read", "schedule_list",
-    "calculate", "system_info",
+    "memory_save", "session_search", "session_read", "graph_query",
+    "schedule_list", "calculate", "system_info",
 };
 
 static const SubagentRole g_subagent_roles[] = {
@@ -4125,6 +4277,8 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "transfer_owner")) return tool_transfer_owner(args, out);
     if (!strcmp(name, "session_search")) return tool_session_search(args, out);
     if (!strcmp(name, "session_read")) return tool_session_read(args, out);
+    if (!strcmp(name, "graph_query")) return tool_graph_query(args, out);
+    if (!strcmp(name, "graph_link")) return tool_graph_link(args, out);
     if (!strcmp(name, "schedule_add")) return tool_schedule_add(args, out);
     if (!strcmp(name, "schedule_list")) return tool_schedule_list(args, out);
     if (!strcmp(name, "schedule_cancel")) return tool_schedule_cancel(args, out);
@@ -4163,7 +4317,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
                        "find_files, search_text, fetch_url, web_search, read_page, "
                        "memory_save, memory_recall, memory_extract, memory_forget, "
                        "enroll_speaker, transfer_owner, "
-                       "session_search, session_read, "
+                       "session_search, session_read, graph_query, graph_link, "
                        "schedule_add, schedule_list, schedule_cancel, "
                        "queue_add, queue_list, queue_cancel, run_subagent, "
                        "write_file, write_doc, write_report, edit_file, "

@@ -44,6 +44,27 @@ static int visit(void *ctx, const char *role, const char *text) {
     return 0;
 }
 
+typedef struct {
+    int n;
+    char person[64], tool[64];
+    char role[32], text[128];
+} ExWalk;
+
+static int visit_ex(void *ctx, int index, const char *role, const char *text,
+                    long long ts, long long off, const char *person,
+                    const char *tool) {
+    (void)index; (void)ts; (void)off;
+    ExWalk *w = ctx;
+    if (w->n == 0) {
+        snprintf(w->person, sizeof w->person, "%s", person ? person : "");
+        snprintf(w->tool, sizeof w->tool, "%s", tool ? tool : "");
+    }
+    snprintf(w->role, sizeof w->role, "%s", role);
+    snprintf(w->text, sizeof w->text, "%s", text);
+    w->n++;
+    return 0;
+}
+
 int main(void) {
     char *td = test_mkdtemp("kllm-slog");
     if (!td) { perror("temp dir"); return 1; }
@@ -272,6 +293,54 @@ int main(void) {
               pf && !strcmp(pf, "u0"),
               "peek skips service markers in count and first text");
         free(pf);
+    }
+
+
+    // Optional metadata (person/tool) is written only when non-empty and is
+    // visible through the extended scan and offset reader.
+    {
+        char mpath[640];
+        snprintf(mpath, sizeof mpath, "%s/meta.jsonl", dir);
+        SessionLog *lm = slog_open_path_create(mpath);
+        int ok = lm &&
+                 slog_append_meta(lm, "user", "from Alice", "alice", NULL) == 0 &&
+                 slog_append_meta(lm, "tool", "ran tool", NULL, "search_text") == 0 &&
+                 slog_append(lm, "assistant", "plain") == 0;
+        check(ok && lm && slog_count(lm) == 3, "metadata records append");
+        if (lm) {
+            ExWalk w;
+            memset(&w, 0, sizeof w);
+            int scanned = slog_scan_file_ex(mpath, visit_ex, &w);
+            check(scanned == 0 && w.n == 3 &&
+                  !strcmp(w.person, "alice") && !w.tool[0],
+                  "extended scan reads person metadata");
+            char *role = NULL, *text = NULL, *person = NULL, *tool = NULL;
+            long long ts = 0;
+            int r0 = slog_read_offset_ex(mpath, 0, &role, &text, &ts,
+                                         &person, &tool);
+            int ok0 = r0 == 0 && role && !strcmp(role, "user") &&
+                      text && !strcmp(text, "from Alice") &&
+                      person && !strcmp(person, "alice") &&
+                      tool && !tool[0];
+            free(role); free(text); free(person); free(tool);
+            role = text = person = tool = NULL;
+            FILE *mf = fopen(mpath, "rb");
+            long long off2 = -1;
+            if (mf) {
+                char line[2048];
+                if (fgets(line, sizeof line, mf)) off2 = ftell(mf);
+                fclose(mf);
+            }
+            int r1 = slog_read_offset_ex(mpath, off2, &role, &text, &ts,
+                                         &person, &tool);
+            int ok1 = r1 == 0 && role && !strcmp(role, "tool") &&
+                      tool && !strcmp(tool, "search_text") &&
+                      person && !person[0];
+            free(role); free(text); free(person); free(tool);
+            check(ok0, "extended read returns person metadata");
+            check(ok1, "extended read returns tool metadata");
+            slog_close(lm);
+        }
     }
 
     char mp[PATH_MAX];

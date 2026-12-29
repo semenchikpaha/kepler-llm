@@ -10,6 +10,7 @@
 // ranking key/tag matches above content matches.
 #include "kl_platform.h"
 #include "agent_tools_internal.h"
+#include "agent_graph.h"
 #include "kl_json.h"
 #include "kl_util.h"
 #include "memory_backend.h"
@@ -1613,6 +1614,17 @@ int agent_memory_save_speaker(const char *key_in, const char *content_in,
         list_free(&list);
         return -1;
     }
+    {
+        int chg = idx >= 0 ? idx : list.n - 1;
+        if (chg >= 0 && chg < list.n) {
+            char *gerr = NULL;
+            (void)agent_graph_memory_save(list.v[chg].scope, list.v[chg].key,
+                                          list.v[chg].content,
+                                          list.v[chg].tags,
+                                          list.v[chg].speaker, &gerr);
+            free(gerr);
+        }
+    }
     int chg_idx = idx >= 0 ? idx : list.n - 1;
     if (chg_idx >= 0 && chg_idx < list.n)
         vec_sync(&list, list.v[chg_idx].scope, list.v[chg_idx].key,
@@ -1823,12 +1835,16 @@ typedef struct {
     MemEntry *e;
     long long score;
     double sim;
+    double rrf;
     int lex;
     int sem;
+    int lex_rank;
+    int sem_rank;
 } MemHit;
 
 static int hit_cmp(const void *a, const void *b) {
     const MemHit *x = a, *y = b;
+    if (x->rrf != y->rrf) return x->rrf > y->rrf ? -1 : 1;
     if (x->lex != y->lex) return x->lex > y->lex ? -1 : 1;
     if (x->score != y->score) return x->score > y->score ? -1 : 1;
     if (x->sim != y->sim) return x->sim > y->sim ? -1 : 1;
@@ -1839,6 +1855,45 @@ static int hit_cmp(const void *a, const void *b) {
     int c = strcmp(x->e->scope, y->e->scope);
     if (c) return c;
     return strcmp(x->e->key, y->e->key);
+}
+
+static int hit_rank_cmp(const void *a, const void *b) {
+    const MemHit *const *x = a;
+    const MemHit *const *y = b;
+    if ((*x)->score != (*y)->score) return (*x)->score > (*y)->score ? -1 : 1;
+    if ((*x)->e->updated != (*y)->e->updated)
+        return (*x)->e->updated > (*y)->e->updated ? -1 : 1;
+    if ((*x)->e->version != (*y)->e->version)
+        return (*x)->e->version > (*y)->e->version ? -1 : 1;
+    int c = strcmp((*x)->e->scope, (*y)->e->scope);
+    if (c) return c;
+    return strcmp((*x)->e->key, (*y)->e->key);
+}
+
+// Assign lexical ranks 1..N by descending lexical score (ties broken by
+// recency, version and key) for reciprocal rank fusion.
+static void hits_rank_lexical(MemHit *hits, int nhits) {
+    MemHit **ord = nhits > 0 ? malloc(sizeof *ord * (size_t)nhits) : NULL;
+    if (!ord) return;
+    int n = 0;
+    for (int i = 0; i < nhits; i++)
+        if (hits[i].lex) ord[n++] = &hits[i];
+    if (n > 1) qsort(ord, (size_t)n, sizeof *ord, hit_rank_cmp);
+    for (int i = 0; i < n; i++) ord[i]->lex_rank = i + 1;
+    free(ord);
+}
+
+typedef struct {
+    MemHit *hit;
+    double sim;
+} SemRank;
+
+static int sem_rank_cmp(const void *a, const void *b) {
+    const SemRank *x = a, *y = b;
+    if (x->sim != y->sim) return x->sim > y->sim ? -1 : 1;
+    int c = strcmp(x->hit->e->scope, y->hit->e->scope);
+    if (c) return c;
+    return strcmp(x->hit->e->key, y->hit->e->key);
 }
 
 static int entry_filter_ok(const MemEntry *e, const char *scope_filter,
@@ -1968,33 +2023,40 @@ static void mem_semantic_augment(const MemList *list, const char *query,
         free(dims);
     }
     if (qvec && qdim > 0) {
-        for (int slot = 0; slot < ne; slot++) {
-            const MemEntry *e = &list->v[eidx[slot]];
-            int ci = veclist_find(&cache, e->scope, e->key, e->speaker);
-            if (ci < 0 || strcmp(cache.v[ci].sig, esig[slot]) != 0 ||
-                cache.v[ci].dim != qdim)
-                continue;
-            double sim = vec_cosine(qvec, cache.v[ci].vec, qdim);
-            if (sim < cfg.min_sim) continue;
-            int found = -1;
-            for (int h = 0; h < *nhits_io; h++)
-                if (hits[h].e == e) {
-                    found = h;
-                    break;
+        SemRank *sr = malloc(sizeof *sr * (size_t)(ne > 0 ? ne : 1));
+        int nsr = 0;
+        if (sr) {
+            for (int slot = 0; slot < ne; slot++) {
+                const MemEntry *e = &list->v[eidx[slot]];
+                int ci = veclist_find(&cache, e->scope, e->key, e->speaker);
+                if (ci < 0 || strcmp(cache.v[ci].sig, esig[slot]) != 0 ||
+                    cache.v[ci].dim != qdim)
+                    continue;
+                double sim = vec_cosine(qvec, cache.v[ci].vec, qdim);
+                if (sim < cfg.min_sim) continue;
+                int found = -1;
+                for (int h = 0; h < *nhits_io; h++)
+                    if (hits[h].e == e) { found = h; break; }
+                if (found < 0) {
+                    if (*nhits_io >= max_hits) continue;
+                    MemHit *h = &hits[*nhits_io];
+                    memset(h, 0, sizeof *h);
+                    h->e = (MemEntry *)e;
+                    h->sim = -1;
+                    found = (*nhits_io)++;
                 }
-            long long bonus = (long long)(MEM_SEM_BONUS * sim);
-            if (found >= 0) {
-                hits[found].score += bonus;
-                hits[found].sim = sim;
-                hits[found].sem = 1;
-            } else if (*nhits_io < max_hits) {
-                MemHit *h = &hits[(*nhits_io)++];
-                h->e = (MemEntry *)e;
-                h->score = bonus;
-                h->sim = sim;
-                h->lex = 0;
-                h->sem = 1;
+                sr[nsr].hit = &hits[found];
+                sr[nsr].sim = sim;
+                nsr++;
             }
+            if (nsr > 1)
+                qsort(sr, (size_t)nsr, sizeof *sr, sem_rank_cmp);
+            for (int i = 0; i < nsr; i++) {
+                sr[i].hit->sem = 1;
+                sr[i].hit->sim = sr[i].sim;
+                if (sr[i].hit->sem_rank == 0) sr[i].hit->sem_rank = i + 1;
+            }
+            free(sr);
         }
     }
     if (cache_changed) vec_write(&cache);
@@ -2097,21 +2159,41 @@ static int mem_select(const MemList *list, const char *query_in,
             goto done;
         }
         if (m) {
+            memset(&hits[nhits], 0, sizeof hits[nhits]);
             hits[nhits].e = &list->v[i];
             hits[nhits].score = score;
             hits[nhits].sim = -1;
             hits[nhits].lex = 1;
-            hits[nhits].sem = 0;
             nhits++;
         }
     }
+    hits_rank_lexical(hits, nhits);
     if (hybrid && query[0] && list->n > 0)
         mem_semantic_augment(list, query, scope[0] ? scope : NULL,
                              tag_f ? tag_f : NULL,
                              speaker, include_global,
                              hits, &nhits, list->n);
+    for (int i = 0; i < nhits; i++) {
+        double rrf = 0.0;
+        if (hits[i].lex_rank > 0) rrf += 1.0 / (60.0 + hits[i].lex_rank);
+        if (hits[i].sem_rank > 0) rrf += 1.0 / (60.0 + hits[i].sem_rank);
+        hits[i].rrf = rrf;
+    }
     if (nhits > 1) qsort(hits, (size_t)nhits, sizeof *hits, hit_cmp);
     if (nhits > 0) {
+        // Deduplicate near-identical content across keys/scopes: keep the
+        // best-ranked entry for each normalized content body.
+        int uniq = 0;
+        for (int i = 0; i < nhits; i++) {
+            const char *ci = hits[i].e->content ? hits[i].e->content : "";
+            int dup = 0;
+            for (int j = 0; j < i; j++) {
+                const char *cj = hits[j].e->content ? hits[j].e->content : "";
+                if (!strcmp(ci, cj)) { dup = 1; break; }
+            }
+            if (!dup) hits[uniq++] = hits[i];
+        }
+        nhits = uniq;
         sel = malloc(sizeof *sel * (size_t)nhits);
         if (!sel) {
             mem_err(err, "ERROR: out of memory.");
@@ -2294,6 +2376,8 @@ int agent_memory_forget_speaker(const char *key_in, const char *scope_in,
                 strcmp(list.v[i].speaker ? list.v[i].speaker : "", speaker))
                 match = 0;
             if (match) {
+                (void)agent_graph_memory_forget(list.v[i].scope, list.v[i].key,
+                                                list.v[i].speaker);
                 entry_free(&list.v[i]);
                 removed++;
             } else {
@@ -2360,6 +2444,8 @@ int agent_memory_forget_speaker(const char *key_in, const char *scope_in,
         free(key); free(scope); free(speaker);
         return mem_err(err, "ERROR: out of memory.");
     }
+    (void)agent_graph_memory_forget(list.v[idx].scope, list.v[idx].key,
+                                    list.v[idx].speaker);
     entry_free(&list.v[idx]);
     if (idx + 1 < list.n)
         memmove(&list.v[idx], &list.v[idx + 1],

@@ -1,3 +1,42 @@
+## 2026-12-29 — граф знаний, гибридная память RRF, engram auto-recall, поиск по всем сессиям
+
+- Граф знаний: `include/agent_graph.h` + `src/agent_graph.c` —
+  JSONL-хранилище `$KEPLER_MEMORY_DIR/knowledge-graph.jsonl` (`0600` в
+  каталоге `0700`, атомарная запись). Узлы `person`/`device`/`room`/
+  `place`/`event`/`task`/`thing`/`fact`/`source`, рёбра с провенансом
+  (`source`, `ts`, `confidence`, `note`). Новые инструменты `graph_query`
+  (read-only, в `plan`, без подтверждения) и `graph_link` (link/forget,
+  подтверждение): фильтры query/type/entity/rel/limit, `action=forget`
+  удаляет сущность с инцидентными рёбрами или рёбра по фильтрам.
+  `memory_save` синхронизирует fact-узел с рёбрами `about`+`source`,
+  `memory_forget` каскадно удаляет узел и рёбра. Реестр устройств
+  (`KEPLER_DEVICES`/`KEPLER_CAMERAS`/`KEPLER_VIDEO_SRC`) лениво
+  зеркалируется в `device`/`room` и `in_room` без source URL. В
+  пользовательское сообщение хода подмешивается компактная выжимка
+  релевантных узлов/рёбер и окружения говорящего (до ~700 байт).
+- Гибридная память: `memory_recall` объединяет лексический и семантический
+  ранги через Reciprocal Rank Fusion (`1/(60+rank)`), при равенстве выше
+  лексика, дубликаты с одинаковым текстом схлопываются. Кэш векторов
+  по-прежнему ленивый и инвалидируется только по изменённым записям;
+  `memory_save` embeddings не вызывает.
+- Engram: `mcp_engram_project` (`KEPLER_ENGRAM_PROJECT` →
+  `KEPLER_PROJECT` → basename cwd → `general`) и `mcp_engram_recall`
+  автоматически запрашивают `engram_context` (fallback `engram_search`) по
+  ходу и добавляют fact-карточку в user-note отдельно от локальной памяти;
+  `KEPLER_ENGRAM_AUTO=0` выключает, `/resume` и прогрев префикса не
+  вызывают сеть.
+- Журнал и поиск: необязательные поля `person`/`tool` в JSONL-записях
+  (`slog_append_meta`, `slog_scan_file_ex`, `slog_read_offset_ex`);
+  `session_search`/`session_read` фильтруют по `person`/`tool`, печатают
+  метаданные, поддерживают `offset`; `scope=all` покрывает главный чат и
+  дочерние сессии, оригиналы всех сегментов после компакта доступны.
+- Инструментов агента 56, в `plan` 24 (обновлены счётчики и облачный
+  шлюз: read/shell + 56). Тесты расширены: метаданные журнала
+  (`test_session_log`), фильтры/offset поиска (`test_session_search`),
+  граф/провенанс/устройства/дедупликация (`test_agent_tools`), engram
+  auto-recall и fallback (`test_mcp` + `tests/fake_engram_server.py`);
+  `make test-fast` — 96/96.
+
 ## 2026-12-28 — единый person store: лицо, голос, память, presence
 
 - `include/person_store.h` + `src/person_store.c`: общий профиль человека

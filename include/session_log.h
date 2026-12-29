@@ -97,11 +97,18 @@ int slog_meta_write(const char *journal, const char *model, int ctx,
 // Append one message. Returns 0 on success; a failed journal is closed so the
 // caller can disable paging instead of retrying forever.
 int slog_append(SessionLog *l, const char *role, const char *text);
+// Same, with optional record metadata (person id/name and tool name). Empty or
+// NULL values omit the field; older readers ignore unknown fields.
+int slog_append_meta(SessionLog *l, const char *role, const char *text,
+                     const char *person, const char *tool);
 // Append one record to a journal path from another process (queue tasks write
 // compact task_result records into the parent journal). Creates the file and
 // parent directories when missing, writes one complete line with O_APPEND and
 // does not rebuild an in-memory index. Returns 0 on success.
 int slog_append_path(const char *path, const char *role, const char *text);
+int slog_append_path_meta(const char *path, const char *role,
+                          const char *text, const char *person,
+                          const char *tool);
 
 // Record index of the visible message `back` visible messages before the
 // newest visible record in `l` (0 = newest). Internal service markers are
@@ -128,9 +135,19 @@ typedef int (*SlogScanVisit)(void *ctx, int index, const char *role,
                              const char *text, long long ts, long long off);
 int slog_scan_file(const char *path, SlogScanVisit fn, void *ctx);
 
+// Extended scan callback with optional person/tool metadata (empty string when
+// the record predates or has no metadata).
+typedef int (*SlogScanVisitEx)(void *ctx, int index, const char *role,
+                               const char *text, long long ts, long long off,
+                               const char *person, const char *tool);
+int slog_scan_file_ex(const char *path, SlogScanVisitEx fn, void *ctx);
+
 // Read one record at a known byte offset (read-only; no truncation).
 int slog_read_offset(const char *path, long long off, char **role,
                      char **text, long long *ts);
+int slog_read_offset_ex(const char *path, long long off, char **role,
+                        char **text, long long *ts, char **person,
+                        char **tool);
 
 // Escape a string as JSON (without the surrounding quotes). Used to write the
 // journal and to export it as one JSON document.

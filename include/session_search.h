@@ -21,6 +21,8 @@ typedef struct {
     char *session_path;    // full path as resolved (for reading)
     int record;            // 0-based record index in that journal
     char *role;
+    char *person;          // record person metadata ("" when absent)
+    char *tool;            // tool name for tool records ("" when absent)
     long long ts;          // Unix timestamp, 0 for older journals
     double score;          // BM25 score; 0 for empty-query recent listing
     char *snippet;         // matching text window, never NULL on success
@@ -30,12 +32,15 @@ typedef struct {
     const char *query;     // terms; empty/NULL lists newest records
     const char *session;   // id, "current", or path to one journal
     const char *role;      // optional role filter (user/assistant/tool/...)
+    const char *person;    // optional person metadata filter
+    const char *tool;      // optional tool metadata filter
     const char *scope;     // "current" (default) or "all"
     const char *current;   // current journal path for scope=current
     const char *dir;       // session directory override (NULL = default)
     long long since;       // inclusive lower timestamp bound, 0 = none
     long long until;       // inclusive upper timestamp bound, 0 = none
     int limit;             // 0 = default 10, capped at 100
+    int offset;            // skip the first N ranked hits (pagination)
     int snippet_chars;     // 0 = default 160, clamped to 20..500
 } SessionSearchQuery;
 
@@ -50,6 +55,8 @@ typedef struct {
     int record;            // 0-based record index
     char *role;
     char *text;
+    char *person;          // record person metadata ("" when absent)
+    char *tool;            // tool name for tool records ("" when absent)
     long long ts;
 } SessionRecord;
 

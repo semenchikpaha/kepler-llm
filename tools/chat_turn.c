@@ -743,10 +743,11 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
 
         size_t slots = (size_t)tc.n + 1;
         char **results = calloc(slots, sizeof *results);
+        char **rnames = calloc(slots, sizeof *rnames);
         ChatMsg *tmsgs = calloc(slots, sizeof *tmsgs);
         int nres = 0;
-        if (!results || !tmsgs) {
-            free(results); free(tmsgs); chat_tool_calls_free(&tc);
+        if (!results || !rnames || !tmsgs) {
+            free(results); free(rnames); free(tmsgs); chat_tool_calls_free(&tc);
             chat_log("[out of memory]\n");
             headless_fail(out, "out of memory");
             task_failed = 1;
@@ -937,19 +938,20 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
                                     (long long)time(NULL));
             free(cmdarg);
             free(sum);
+            rnames[nres] = strdup(name);
             results[nres++] = res;
         }
         chat_tool_calls_free(&tc);
 
         if (parked_abort) {
-            for (int k = 0; k < nres; k++) free(results[k]);
-            free(results); free(tmsgs);
+            for (int k = 0; k < nres; k++) { free(results[k]); free(rnames[k]); }
+            free(results); free(rnames); free(tmsgs);
             break;
         }
 
         if (loop_stop) {
-            for (int i = 0; i < nres; i++) free(results[i]);
-            free(results); free(tmsgs);
+            for (int i = 0; i < nres; i++) { free(results[i]); free(rnames[i]); }
+            free(results); free(rnames); free(tmsgs);
             const char *stopmsg = trc(
                 "Could not complete the action: the model kept repeating the same "
                 "tool call without progress.",
@@ -987,7 +989,10 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
             // history and journal keep only a text placeholder: the temp
             // frame is deleted at the end of the turn.
             char *stored = agent_camera_scrub_markers(results[i]);
-            hist_push(c, "tool", stored ? stored : results[i]);
+            const char *tperson = (c->speaker_voice && c->speaker_identified &&
+                                   c->speaker_name[0]) ? c->speaker_name : NULL;
+            hist_push_meta(c, "tool", stored ? stored : results[i], tperson,
+                           rnames[i]);
             free(stored);
             tmsgs[i].role = "tool";
             tmsgs[i].content = results[i];
@@ -995,8 +1000,8 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
 
         free(pre);
         pre = make_tool_prompt(c, tmsgs, nres);
-        for (int i = 0; i < nres; i++) free(results[i]);
-        free(results); free(tmsgs);
+        for (int i = 0; i < nres; i++) { free(results[i]); free(rnames[i]); }
+        free(results); free(rnames); free(tmsgs);
         if (!pre) {
             chat_log("[tool response too long]\n");
             headless_fail(out, "tool response too long");

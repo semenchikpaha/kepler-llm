@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 
 static int failures = 0;
 
@@ -437,6 +438,151 @@ static void test_tools(const char *dir, const char *pa, const char *pb) {
     else kl_env_set("KLLM_CHAT_LOG_DIR", NULL);
 }
 
+static void test_metadata(const char *root) {
+    char dir[512], path[640];
+    snprintf(dir, sizeof dir, "%s/meta", root);
+    mkdir(dir, 0700);
+    snprintf(path, sizeof path, "%s/chat-20261223-140000-9.jsonl", dir);
+    FILE *f = fopen(path, "w");
+    if (!f) { check(0, "metadata fixture opens"); return; }
+    fputs("{\"role\":\"user\",\"content\":\"alpha from Alice\","
+          "\"ts\":10,\"person\":\"alice\"}\n", f);
+    fputs("{\"role\":\"tool\",\"content\":\"alpha tool result\","
+          "\"ts\":11,\"tool\":\"search_text\"}\n", f);
+    fputs("{\"role\":\"assistant\",\"content\":\"alpha plain\","
+          "\"ts\":12}\n", f);
+    fclose(f);
+
+    SessionSearchHit *hits = NULL;
+    int n = 0;
+    char *err = NULL;
+    SessionSearchQuery q;
+    memset(&q, 0, sizeof q);
+    q.query = "alpha";
+    q.scope = "all";
+    q.dir = dir;
+    q.limit = 10;
+    int rc = session_search_run(&q, &hits, &n, &err);
+    int meta_ok = rc == 0 && n == 3;
+    int saw_person = 0, saw_tool = 0;
+    for (int i = 0; meta_ok && i < n; i++) {
+        if (hits[i].person && !strcmp(hits[i].person, "alice")) saw_person = 1;
+        if (hits[i].tool && !strcmp(hits[i].tool, "search_text")) saw_tool = 1;
+        if (!hits[i].person || !hits[i].tool) meta_ok = 0;
+    }
+    check(meta_ok && saw_person && saw_tool,
+          "search hits carry person and tool metadata");
+    session_search_hits_free(hits, n);
+    hits = NULL;
+    free(err);
+    err = NULL;
+
+    memset(&q, 0, sizeof q);
+    q.query = "alpha";
+    q.scope = "all";
+    q.dir = dir;
+    q.person = "ALICE";
+    q.limit = 10;
+    rc = session_search_run(&q, &hits, &n, &err);
+    check(rc == 0 && n == 1 && hits[0].record == 0 && hits[0].person &&
+          !strcmp(hits[0].person, "alice"),
+          "person filter folds case and selects that speaker");
+    session_search_hits_free(hits, n);
+    hits = NULL;
+    free(err);
+    err = NULL;
+
+    memset(&q, 0, sizeof q);
+    q.query = "alpha";
+    q.scope = "all";
+    q.dir = dir;
+    q.tool = "search_text";
+    q.limit = 10;
+    rc = session_search_run(&q, &hits, &n, &err);
+    check(rc == 0 && n == 1 && hits[0].record == 1 && hits[0].tool &&
+          !strcmp(hits[0].tool, "search_text"),
+          "tool filter selects that tool record");
+    session_search_hits_free(hits, n);
+    hits = NULL;
+    free(err);
+    err = NULL;
+
+    int recs_seen[3] = { -1, -1, -1 };
+    for (int page = 0; page < 3; page++) {
+        memset(&q, 0, sizeof q);
+        q.query = "alpha";
+        q.scope = "all";
+        q.dir = dir;
+        q.limit = 1;
+        q.offset = page;
+        rc = session_search_run(&q, &hits, &n, &err);
+        if (rc == 0 && n == 1) recs_seen[page] = hits[0].record;
+        session_search_hits_free(hits, n);
+        hits = NULL;
+        free(err);
+        err = NULL;
+    }
+    check(recs_seen[0] >= 0 && recs_seen[1] >= 0 && recs_seen[2] >= 0 &&
+          recs_seen[0] != recs_seen[1] && recs_seen[1] != recs_seen[2] &&
+          recs_seen[0] != recs_seen[2],
+          "offset pages through disjoint search hits");
+    memset(&q, 0, sizeof q);
+    q.query = "alpha";
+    q.scope = "all";
+    q.dir = dir;
+    q.limit = 1;
+    q.offset = 99;
+    rc = session_search_run(&q, &hits, &n, &err);
+    check(rc == 0 && n == 0, "offset past the end returns no hits");
+    session_search_hits_free(hits, n);
+    hits = NULL;
+    free(err);
+    err = NULL;
+
+    SessionRecord *recs = NULL;
+    int nr = 0, total = 0;
+    rc = session_read_records("chat-20261223-140000-9", NULL, dir, -1, 0, 10,
+                              &recs, &nr, &total, &err);
+    check(rc == 0 && nr == 3 && total == 3 &&
+          recs[0].person && !strcmp(recs[0].person, "alice") &&
+          recs[1].tool && !strcmp(recs[1].tool, "search_text") &&
+          recs[2].person && !recs[2].person[0] &&
+          recs[2].tool && !recs[2].tool[0],
+          "record reads expose person and tool metadata");
+    session_read_records_free(recs, nr);
+    free(err);
+
+    char *old = getenv("KLLM_CHAT_LOG_DIR");
+    char oldbuf[1024];
+    oldbuf[0] = 0;
+    if (old) snprintf(oldbuf, sizeof oldbuf, "%s", old);
+    kl_env_set("KLLM_CHAT_LOG_DIR", dir);
+    agent_tools_set_journal(path);
+    char *out = NULL;
+    rc = agent_tool_run("session_search",
+                        "{\"query\":\"alpha\",\"person\":\"alice\"}",
+                        &out);
+    check(rc == 0 && has(out, "person=alice") && !has(out, "record=1"),
+          "session_search tool filters by person and prints metadata");
+    free(out);
+    out = NULL;
+    rc = agent_tool_run("session_search",
+                        "{\"query\":\"alpha\",\"tool\":\"search_text\"}",
+                        &out);
+    check(rc == 0 && has(out, "tool=search_text") && has(out, "record=1"),
+          "session_search tool filters by tool and prints metadata");
+    free(out);
+    out = NULL;
+    rc = agent_tool_run("session_read", "{\"record\":0}", &out);
+    check(rc == 0 && has(out, "person=alice"),
+          "session_read tool prints person metadata");
+    free(out);
+    out = NULL;
+    agent_tools_set_journal(NULL);
+    if (oldbuf[0]) kl_env_set("KLLM_CHAT_LOG_DIR", oldbuf);
+    else kl_env_set("KLLM_CHAT_LOG_DIR", NULL);
+}
+
 static void test_scan_api(const char *pa) {
     SessionSearchHit *hits = NULL;
     int n = 0;
@@ -462,6 +608,7 @@ int main(void) {
     test_search(td, pa, pb, pc);
     test_tools(td, pa, pb);
     test_scan_api(pa);
+    test_metadata(td);
     if (test_rmtree(td) != 0) { /* best effort */ }
     free(td);
     printf("%d failure(s)\n", failures);

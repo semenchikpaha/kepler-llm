@@ -248,13 +248,14 @@ void journal_service_mark(Chat *c, const char *role) {
     chat_unlock();
 }
 
-void hist_push(Chat *c, const char *role, const char *text) {
+void hist_push_meta(Chat *c, const char *role, const char *text,
+                    const char *person, const char *tool) {
     chat_lock();
     hist_add(c, role, text);
     // The live window follows new messages; a page somebody scrolled back to
     // stays where it is until the next turn calls history_live().
     if (c->log) {
-        if (slog_append(c->log, role, text) == 0) {
+        if (slog_append_meta(c->log, role, text, person, tool) == 0) {
             if (!c->paged) c->view_end = slog_count(c->log);
         } else {
             slog_close(c->log);
@@ -263,6 +264,12 @@ void hist_push(Chat *c, const char *role, const char *text) {
         }
     }
     chat_unlock();
+}
+
+void hist_push(Chat *c, const char *role, const char *text) {
+    const char *person = (c && c->speaker_voice && c->speaker_identified &&
+                          c->speaker_name[0]) ? c->speaker_name : NULL;
+    hist_push_meta(c, role, text, person, NULL);
 }
 
 // Newest real answer: the last assistant turn that is not a tool call. Tool

@@ -531,8 +531,8 @@ void snapshot_forget(Chat *c) {
 // the seams differently (a lone newline after <|im_end|> may merge or not), so
 // the KV snapshot would never match a multi-turn journal. Mirror the per-turn
 // pieces here; the model sees the same text, in the same chunking.
-static int resume_ids_chunked(Chat *c, const ResumeMsg *m, int keep,
-                              int *ids, int cap) {
+static int resume_ids_chunked_inner(Chat *c, const ResumeMsg *m, int keep,
+                                    int *ids, int cap) {
     if (!m || keep <= 0 || !ids || cap <= 0) return -1;
     if (!m[0].role || strcmp(m[0].role, "user")) return -1;  // window seam
     c->mode_dirty = 0;
@@ -580,11 +580,20 @@ static int resume_ids_chunked(Chat *c, const ResumeMsg *m, int keep,
     return k;
 }
 
+static int resume_ids_chunked(Chat *c, const ResumeMsg *m, int keep,
+                              int *ids, int cap) {
+    int old = c->no_engram_auto;
+    c->no_engram_auto = 1;
+    int rc = resume_ids_chunked_inner(c, m, keep, ids, cap);
+    c->no_engram_auto = old;
+    return rc;
+}
+
 // Rebuild the exact transcript text a remote session has sent so far: first
 // turn prompt, assistant reply, <|im_end|>, then "\n" + next turn prompt, ...
 // This mirrors how remote_generate appends to r->hist, without the chat-level
 // rendering differences of a single whole-transcript render.
-static char *resume_remote_text(Chat *c, const ResumeMsg *m, int keep) {
+static char *resume_remote_text_inner(Chat *c, const ResumeMsg *m, int keep) {
     if (!m || keep <= 0) return NULL;
     if (!m[0].role || strcmp(m[0].role, "user")) return NULL;  // window seam
     KlBuf b = {0};
@@ -621,6 +630,14 @@ static char *resume_remote_text(Chat *c, const ResumeMsg *m, int keep) {
         if (is_asst && kl_buf_s(&b, "<|im_end|>")) { kl_buf_free(&b); return NULL; }
     }
     return b.p ? b.p : strdup("");
+}
+
+static char *resume_remote_text(Chat *c, const ResumeMsg *m, int keep) {
+    int old = c->no_engram_auto;
+    c->no_engram_auto = 1;
+    char *rc = resume_remote_text_inner(c, m, keep);
+    c->no_engram_auto = old;
+    return rc;
 }
 
 // The server returns HTTP 404 (file gone) or 409 (model/ctx/tokens mismatch)

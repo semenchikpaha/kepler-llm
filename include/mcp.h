@@ -61,6 +61,18 @@ int mcp_owns(const McpSet *set, const char *exposed_name);
 // is returned. Missing/!ok server is an error, not a crash.
 int mcp_call(McpSet *set, const char *exposed_name, const char *args, char **out);
 
+// Resolve the current project name for automatic engram recall:
+// KEPLER_ENGRAM_PROJECT, then KEPLER_PROJECT, then basename of cwd
+// ("general" when none). Returns 0 on success.
+int mcp_engram_project(char *out, size_t cap);
+
+// Best-effort automatic memory recall from the configured engram server for
+// the current turn. Uses engram_context (falling back to engram_search),
+// passes the project and query, and returns a malloc'd text in *out. Returns
+// -1 when disabled (KEPLER_ENGRAM_AUTO=0), no engram tool is configured, or
+// the call fails. Never starts a server.
+int mcp_engram_recall(McpSet *set, const char *query, int limit, char **out);
+
 // Is a command named `prog` on PATH? Used by the engram offer.
 int mcp_have_program(const char *prog);
 

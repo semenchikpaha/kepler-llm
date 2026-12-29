@@ -10,6 +10,7 @@ int main(void) {
 #else
 // test_agent_tools — argument parsing and the local tools, no model needed.
 #include "agent_tools.h"
+#include "agent_graph.h"
 #include "../src/agent_tools_internal.h"
 #include "audio_capture.h"
 #include "voice_profile.h"
@@ -983,12 +984,12 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 54 && plan.n == 23, "tools: agent has 54, plan has 23");
+    check(all.n == 56 && plan.n == 24, "tools: agent has 56, plan has 24");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "list_devices", "find_files",
         "search_text",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "memory_extract", "session_search", "session_read",
+        "memory_extract", "session_search", "session_read", "graph_query",
         "schedule_list", "queue_list", "change_log", "check_command",
         "calculate", "system_info",
         "list_processes", "list_windows", "active_window", "clipboard_read"
@@ -1018,7 +1019,7 @@ int main(void) {
                           "mouse", "memory_save", "memory_forget",
                           "schedule_add", "schedule_cancel",
                           "queue_add", "queue_cancel", "run_subagent",
-                          "browser_action",
+                          "browser_action", "graph_link",
                           "enroll_speaker", "transfer_owner" };
     int mut_ok = 1;
     for (size_t i = 0; i < sizeof mut / sizeof mut[0]; i++)
@@ -4934,6 +4935,159 @@ int main(void) {
         }
     }
 
+
+    // ---- knowledge graph, provenance and memory sync -----------------------
+    {
+        char groot[] = "/tmp/kepler-graph-XXXXXX";
+        char *gr = mkdtemp(groot);
+        check(gr != NULL, "graph: create temporary directory");
+        if (gr) {
+            char *sv_mem = save_env("KEPLER_MEMORY_DIR");
+            char *sv_embed = save_env("KEPLER_MEMORY_EMBED");
+            char *sv_dev = save_env("KEPLER_DEVICES");
+            char *sv_cams = save_env("KEPLER_CAMERAS");
+            kl_env_set("KEPLER_MEMORY_DIR", gr);
+            kl_env_set("KEPLER_MEMORY_EMBED", "0");
+            kl_env_set("KEPLER_DEVICES",
+                       "cam1=camera:http://secret-source/cam|room=hall|caps=view\n"
+                       "light1=switch:http://secret-source/light|room=hall\n");
+            kl_env_set("KEPLER_CAMERAS", NULL);
+
+            check(!agent_tool_needs_approval("graph_query") &&
+                  agent_tool_needs_approval("graph_link"),
+                  "graph: query is read-only and link needs approval");
+
+            char *gout = NULL;
+            check(agent_tool_run("graph_link",
+                  "{\"from\":\"Alice\",\"from_type\":\"person\","
+                  "\"to\":\"Kitchen\",\"to_type\":\"room\","
+                  "\"rel\":\"prefers\",\"source\":\"chat\","
+                  "\"confidence\":0.9,\"note\":\"likes warm light\"}",
+                  &gout) == 0 &&
+                  has(gout, "person:alice") && has(gout, "room:kitchen") &&
+                  has(gout, "source=chat") && has(gout, "conf=0.90"),
+                  "graph: link creates typed nodes and a provenance edge");
+            free(gout); gout = NULL;
+
+            check(agent_tool_run("graph_link",
+                  "{\"from\":\"Alice\",\"from_type\":\"person\","
+                  "\"to\":\"Kitchen\",\"to_type\":\"room\","
+                  "\"rel\":\"prefers\",\"source\":\"chat\","
+                  "\"confidence\":0.9,\"note\":\"likes warm light\"}",
+                  &gout) == 0 && has(gout, "already exists"),
+                  "graph: duplicate link is idempotent");
+            free(gout); gout = NULL;
+
+            check(agent_tool_run("graph_query",
+                  "{\"query\":\"warm light\"}", &gout) == 0 &&
+                  has(gout, "[edge]") && has(gout, "-prefers->") &&
+                  has(gout, "source=chat") && has(gout, "conf=0.90") &&
+                  has(gout, "note: likes warm light") &&
+                  !has(gout, "secret-source"),
+                  "graph: query returns the edge with provenance and note");
+            free(gout); gout = NULL;
+
+            check(agent_tool_run("graph_query",
+                  "{\"entity\":\"Alice\",\"rel\":\"prefers\"}",
+                  &gout) == 0 && has(gout, "person:alice"),
+                  "graph: query filters by connected entity and relation");
+            free(gout); gout = NULL;
+
+            check(agent_tool_run("graph_query",
+                  "{\"query\":\"cam1\"}", &gout) == 0 &&
+                  has(gout, "device:cam1") && has(gout, "kind=camera") &&
+                  has(gout, "in_room") && has(gout, "room:hall") &&
+                  !has(gout, "secret-source"),
+                  "graph: device registry lazily syncs device/room edges");
+            free(gout); gout = NULL;
+
+            check(agent_tool_run("graph_query",
+                  "{\"limit\":0}", &gout) == -1 && has(gout, "limit"),
+                  "graph: query rejects an out-of-range limit");
+            free(gout); gout = NULL;
+
+            struct stat gst;
+            char gpath[PATH_MAX];
+            snprintf(gpath, sizeof gpath, "%s/knowledge-graph.jsonl", gr);
+            check(stat(gpath, &gst) == 0 && S_ISREG(gst.st_mode) &&
+                  (gst.st_mode & 0777) == 0600 &&
+                  stat(gr, &gst) == 0 && (gst.st_mode & 0777) == 0700,
+                  "graph: store is 0600 JSONL in a 0700 directory");
+
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"tea\",\"content\":\"Alice likes green tea\","
+                  "\"speaker\":\"Alice\"}", &gout) == 0,
+                  "graph: memory_save writes a fact entry");
+            free(gout); gout = NULL;
+
+            check(agent_tool_run("graph_query", "{\"query\":\"tea\"}",
+                  &gout) == 0 && has(gout, "fact:global/tea@alice") &&
+                  has(gout, "about") && has(gout, "person:alice") &&
+                  has(gout, "source") && has(gout, "source=memory"),
+                  "graph: memory_save syncs fact node with about/source edges");
+            free(gout); gout = NULL;
+
+            char *card = agent_graph_prompt_card("green tea", "Alice", 700);
+            check(card && has(card, "green tea") && has(card, "Alice"),
+                  "graph: prompt card carries relevant facts and speaker");
+            free(card);
+
+            check(agent_tool_run("memory_forget",
+                  "{\"key\":\"tea\",\"speaker\":\"Alice\"}", &gout) == 0 &&
+                  has(gout, "forgot"),
+                  "graph: memory_forget removes the memory entry");
+            free(gout); gout = NULL;
+            check(agent_tool_run("graph_query", "{\"query\":\"tea\"}",
+                  &gout) == 0 && !has(gout, "fact:global/tea@alice") &&
+                  !has(gout, "about"),
+                  "graph: memory_forget cascades to fact node and edges");
+            free(gout); gout = NULL;
+
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"dup1\",\"content\":\"Zebra уникальная фраза\"}",
+                  &gout) == 0,
+                  "memory: save first duplicate content entry");
+            free(gout); gout = NULL;
+            check(agent_tool_run("memory_save",
+                  "{\"key\":\"dup2\",\"content\":\"Zebra уникальная фраза\"}",
+                  &gout) == 0,
+                  "memory: save second duplicate content entry");
+            free(gout); gout = NULL;
+            check(agent_tool_run("memory_recall", "{\"query\":\"zebra\"}",
+                  &gout) == 0 &&
+                  (has(gout, "dup1") + has(gout, "dup2") == 1),
+                  "memory: recall deduplicates identical content");
+            free(gout); gout = NULL;
+            check(agent_tool_run("memory_forget", "{\"all\":true}", &gout) == 0,
+                  "memory: clear dedup fixtures");
+            free(gout); gout = NULL;
+
+            check(agent_tool_run("graph_link",
+                  "{\"action\":\"forget\",\"entity\":\"Kitchen\"}",
+                  &gout) == 0 && has(gout, "forgot"),
+                  "graph: forget removes an entity and incident edges");
+            free(gout); gout = NULL;
+            check(agent_tool_run("graph_query", "{\"query\":\"kitchen\"}",
+                  &gout) == 0 && !has(gout, "room:kitchen"),
+                  "graph: forgotten entity is no longer queryable");
+            free(gout); gout = NULL;
+
+            char *sum = agent_tool_summary("graph_link",
+                  "{\"from\":\"Alice\",\"rel\":\"prefers\",\"to\":\"Kitchen\"}");
+            char *res = agent_tool_resource("graph_query", "{\"entity\":\"Alice\"}");
+            check(sum && has(sum, "graph_link(") && has(sum, "Alice") &&
+                  has(sum, "prefers") &&
+                  res && has(res, "graph:Alice"),
+                  "graph: summary and resource identify graph actions");
+            free(sum); free(res);
+
+            restore_env("KEPLER_MEMORY_DIR", sv_mem);
+            restore_env("KEPLER_MEMORY_EMBED", sv_embed);
+            restore_env("KEPLER_DEVICES", sv_dev);
+            restore_env("KEPLER_CAMERAS", sv_cams);
+            remove_tree(gr);
+        }
+    }
 
     // ---- scheduled local reminders ----------------------------------------
     {

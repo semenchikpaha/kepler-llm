@@ -1,6 +1,7 @@
 // session_log.c — append-only JSON Lines journal for one chat session.
 #include "kl_platform.h"
 #include "session_log.h"
+#include "kl_json.h"
 #include "kl_util.h"
 
 #include <errno.h>
@@ -18,6 +19,8 @@ struct SessionLog {
     int broken;
 };
 
+static int parse_line_ex(const char *line, char **role, char **text,
+                         long long *ts, char **person, char **tool);
 static int parse_line(const char *line, char **role, char **text,
                       long long *ts);
 
@@ -302,7 +305,26 @@ int slog_peek(const char *path, int *count, char **first_text) {
     return 0;
 }
 
-int slog_append_path(const char *path, const char *role, const char *text) {
+static int record_build(KlBuf *b, const char *role, const char *text,
+                        long long ts, const char *person, const char *tool) {
+    if (kl_buf_s(b, "{\"role\":") != 0 || kl_json_quote(b, role) != 0 ||
+        kl_buf_s(b, ",\"content\":") != 0 || kl_json_quote(b, text) != 0 ||
+        kl_buf_addf(b, ",\"ts\":%lld", ts) != 0)
+        return -1;
+    if (person && *person) {
+        if (kl_buf_s(b, ",\"person\":") != 0 || kl_json_quote(b, person) != 0)
+            return -1;
+    }
+    if (tool && *tool) {
+        if (kl_buf_s(b, ",\"tool\":") != 0 || kl_json_quote(b, tool) != 0)
+            return -1;
+    }
+    return kl_buf_s(b, "}\n");
+}
+
+int slog_append_path_meta(const char *path, const char *role,
+                          const char *text, const char *person,
+                          const char *tool) {
     if (!path || !*path) return -1;
     const char *slash = strrchr(path, '/');
     if (slash && slash != path) {
@@ -315,10 +337,7 @@ int slog_append_path(const char *path, const char *role, const char *text) {
     }
     KlBuf b = {0};
     int rc = -1;
-    if (kl_buf_s(&b, "{\"role\":") != 0 || kl_json_quote(&b, role) != 0 ||
-        kl_buf_s(&b, ",\"content\":") != 0 ||
-        kl_json_quote(&b, text) != 0 ||
-        kl_buf_addf(&b, ",\"ts\":%lld}\n", (long long)time(NULL)) != 0)
+    if (record_build(&b, role, text, (long long)time(NULL), person, tool) != 0)
         goto done;
     char oerr[128] = "";
     FILE *af = kl_file_open_append(path, 0600, 1, oerr, sizeof oerr);
@@ -329,6 +348,10 @@ int slog_append_path(const char *path, const char *role, const char *text) {
 done:
     kl_buf_free(&b);
     return rc;
+}
+
+int slog_append_path(const char *path, const char *role, const char *text) {
+    return slog_append_path_meta(path, role, text, NULL, NULL);
 }
 
 // Another process (the main chat is shared by the text REPL and chatd) may
@@ -364,7 +387,8 @@ static int refresh_tail(SessionLog *l) {
     return 0;
 }
 
-int slog_append(SessionLog *l, const char *role, const char *text) {
+int slog_append_meta(SessionLog *l, const char *role, const char *text,
+                     const char *person, const char *tool) {
     if (!l || l->broken || !l->fp) return -1;
     if (refresh_tail(l) != 0) {
         l->broken = 1;
@@ -375,10 +399,7 @@ int slog_append(SessionLog *l, const char *role, const char *text) {
     if (l->end < 0 || l->end > LONG_MAX) { l->broken = 1; return -1; }
     long long at = l->end;
     KlBuf b = {0};
-    if (kl_buf_s(&b, "{\"role\":") != 0 || kl_json_quote(&b, role) != 0 ||
-        kl_buf_s(&b, ",\"content\":") != 0 ||
-        kl_json_quote(&b, text) != 0 ||
-        kl_buf_addf(&b, ",\"ts\":%lld}\n", (long long)time(NULL)) != 0) {
+    if (record_build(&b, role, text, (long long)time(NULL), person, tool) != 0) {
         kl_buf_free(&b);
         return -1;
     }
@@ -424,6 +445,10 @@ int slog_append(SessionLog *l, const char *role, const char *text) {
     l->off[l->n++] = (long)at;
     l->end += len;
     return 0;
+}
+
+int slog_append(SessionLog *l, const char *role, const char *text) {
+    return slog_append_meta(l, role, text, NULL, NULL);
 }
 
 // Decode the escapes our writer produces (and the usual JSON set). `out` has
@@ -674,68 +699,73 @@ int slog_last_role_record(const char *journal, const char *role) {
     return last;
 }
 
-// Parse one line of our own format:
-//   {"role":"...","content":"..."}
-static int parse_line(const char *line, char **role, char **text,
-                      long long *ts) {
-    const char *p = line;
+// Parse one line of our format:
+//   {"role":"...","content":"...","ts":N[,"person":"..."][,"tool":"..."]}
+// Optional metadata fields are accepted in any order after content. Older
+// journals without them still parse; person/tool are returned as "" when
+// requested.
+static int parse_line_ex(const char *line, char **role, char **text,
+                         long long *ts, char **person, char **tool) {
+    if (role) *role = NULL;
+    if (text) *text = NULL;
     if (ts) *ts = 0;
-    while (*p == ' ' || *p == '\t') p++;
-    if (strncmp(p, "{\"role\":\"", 9) != 0) return -1;
-    p += 9;
-    const char *re = p;
-    while (*re && *re != '"') re += (*re == '\\' && re[1]) ? 2 : 1;
-    if (!*re || strncmp(re, "\",\"content\":\"", 13) != 0) return -1;
-    const char *ce = re + 13;
-    const char *te = ce;
+    if (person) *person = NULL;
+    if (tool) *tool = NULL;
+    if (!line) return -1;
+    KlJsonCur obj = { line, line + strlen(line) };
+    KlJsonCur v;
+    char *r = NULL, *t = NULL, *pp = NULL, *tl = NULL;
+    if (!kl_json_member(obj, "role", &v) || !(r = kl_json_str(&v)) ||
+        !kl_json_member(obj, "content", &v) || !(t = kl_json_str(&v)))
+        goto bad;
     long long stamp = 0;
-    for (;;) {
-        if (!*te) return -1;
-        if (*te == '\\' && te[1]) { te += 2; continue; }
-        if (*te == '"' && (te[1] == '}' || te[1] == ',')) {
-            const char *q = te + 1;
-            if (*q == ',') {
-                if (strncmp(q, ",\"ts\":", 6) != 0) return -1;
-                q += 6;
-                while (*q == ' ' || *q == '\t') q++;
-                int any = 0;
-                long long v = 0;
-                while (*q >= '0' && *q <= '9') {
-                    if (v < 1000000000000LL) v = v * 10 + (*q - '0');
-                    any = 1;
-                    q++;
-                }
-                if (!any) return -1;
-                stamp = v;
-            }
-            if (*q != '}') return -1;
-            q++;
-            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-            if (!*q) break;
-        }
-        te++;
+    if (kl_json_member(obj, "ts", &v)) {
+        stamp = kl_json_ll(v);
+        if (stamp < 0) goto bad;
     }
-    size_t rn = (size_t)(re - p), tn = (size_t)(te - ce);
-    char *r = malloc(rn + 1), *t = malloc(tn + 1);
-    if (!r || !t) { free(r); free(t); return -1; }
-    json_unescape(p, re, r);
-    json_unescape(ce, te, t);
-    *role = r;
-    *text = t;
+    if (kl_json_member(obj, "person", &v)) {
+        if (!(pp = kl_json_str(&v))) goto bad;
+    } else {
+        pp = strdup("");
+        if (!pp) goto bad;
+    }
+    if (kl_json_member(obj, "tool", &v)) {
+        if (!(tl = kl_json_str(&v))) goto bad;
+    } else {
+        tl = strdup("");
+        if (!tl) goto bad;
+    }
+    if (role) *role = r; else free(r);
+    if (text) *text = t; else free(t);
     if (ts) *ts = stamp;
+    if (person) *person = pp; else free(pp);
+    if (tool) *tool = tl; else free(tl);
     return 0;
+bad:
+    free(r); free(t); free(pp); free(tl);
+    return -1;
 }
 
-static int read_at(FILE *f, long off, char **role, char **text,
-                   long long *ts) {
+static int parse_line(const char *line, char **role, char **text,
+                      long long *ts) {
+    return parse_line_ex(line, role, text, ts, NULL, NULL);
+}
+
+static int read_at_ex(FILE *f, long off, char **role, char **text,
+                      long long *ts, char **person, char **tool) {
     char *line = NULL;
     size_t cap = 0;
     if (kl_file_seek(f, off, SEEK_SET) != 0) return -1;
     long got = kl_file_getline(&line, &cap, f);
     if (got < 0) { free(line); return -1; }
-    int rc = parse_line(line, role, text, ts);
+    int rc = parse_line_ex(line, role, text, ts, person, tool);
     free(line);
     return rc;
+}
+
+static int read_at(FILE *f, long off, char **role, char **text,
+                   long long *ts) {
+    return read_at_ex(f, off, role, text, ts, NULL, NULL);
 }
 
 int slog_visible_back(const SessionLog *l, int back) {
@@ -806,7 +836,7 @@ int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx) {
     return rc;
 }
 
-int slog_scan_file(const char *path, SlogScanVisit fn, void *ctx) {
+int slog_scan_file_ex(const char *path, SlogScanVisitEx fn, void *ctx) {
     if (!path || !*path || !fn) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
@@ -820,6 +850,39 @@ int slog_scan_file(const char *path, SlogScanVisit fn, void *ctx) {
         if (got < 0) break;
         if (got == 0) continue;
         if (line[got - 1] != '\n') break;   // torn final line: not a record
+        char *role = NULL, *text = NULL, *person = NULL, *tool = NULL;
+        long long ts = 0;
+        int ok = parse_line_ex(line, &role, &text, &ts, &person, &tool) == 0;
+        int stop = 0;
+        if (ok)
+            stop = fn(ctx, idx, role, text, ts, (long long)at,
+                      person ? person : "", tool ? tool : "");
+        free(role);
+        free(text);
+        free(person);
+        free(tool);
+        idx++;
+        if (stop) break;
+    }
+    free(line);
+    fclose(f);
+    return rc;
+}
+
+int slog_scan_file(const char *path, SlogScanVisit fn, void *ctx) {
+    if (!path || !*path || !fn) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    char *line = NULL;
+    size_t lc = 0;
+    int idx = 0, rc = 0;
+    for (;;) {
+        long long at = kl_file_tell(f);
+        if (at < 0 || at > LONG_MAX) { rc = -1; break; }
+        long got = kl_file_getline(&line, &lc, f);
+        if (got < 0) break;
+        if (got == 0) continue;
+        if (line[got - 1] != '\n') break;
         char *role = NULL, *text = NULL;
         long long ts = 0;
         int ok = parse_line(line, &role, &text, &ts) == 0;
@@ -835,15 +898,23 @@ int slog_scan_file(const char *path, SlogScanVisit fn, void *ctx) {
     return rc;
 }
 
-int slog_read_offset(const char *path, long long off, char **role,
-                     char **text, long long *ts) {
+int slog_read_offset_ex(const char *path, long long off, char **role,
+                        char **text, long long *ts, char **person,
+                        char **tool) {
     if (role) *role = NULL;
     if (text) *text = NULL;
     if (ts) *ts = 0;
+    if (person) *person = NULL;
+    if (tool) *tool = NULL;
     if (!path || !*path || off < 0 || off > LONG_MAX) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    int rc = read_at(f, (long)off, role, text, ts);
+    int rc = read_at_ex(f, (long)off, role, text, ts, person, tool);
     fclose(f);
     return rc;
+}
+
+int slog_read_offset(const char *path, long long off, char **role,
+                     char **text, long long *ts) {
+    return slog_read_offset_ex(path, off, role, text, ts, NULL, NULL);
 }

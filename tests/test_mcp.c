@@ -47,6 +47,22 @@ static void server_script(char *out, size_t cap, const char *argv0) {
     snprintf(out, cap, "tests/fake_mcp_server.py");
 }
 
+// Path to a sibling helper script next to the fake MCP server.
+static void sibling_script(char *out, size_t cap, const char *argv0,
+                           const char *name) {
+    char dir[1024];
+    if (argv0 && strchr(argv0, '/')) {
+        snprintf(dir, sizeof dir, "%s", argv0);
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = 0;
+            snprintf(out, cap, "%s/%s", dir, name);
+            if (kl_file_readable(out)) return;
+        }
+    }
+    snprintf(out, cap, "tests/%s", name);
+}
+
 static int read_small(const char *path, char *out, size_t cap) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
@@ -211,6 +227,122 @@ int main(int argc, char **argv) {
     check(mcp_add_engram(engram) == 0 && mcp_conf_has(engram, "engram") &&
           count_lines(engram) == 2,
           "add: a missing final newline is not glued");
+
+    // ---- automatic engram recall ------------------------------------------
+    {
+        char escript[1024], elog[1200], econf[1400], ecmd[1800];
+        sibling_script(escript, sizeof escript, argv[0],
+                       "fake_engram_server.py");
+        snprintf(elog, sizeof elog, "%s/engram-calls.log", dir);
+        snprintf(econf, sizeof econf, "%s/engram-auto.conf", dir);
+        unlink(elog);
+
+        kl_env_set("KEPLER_ENGRAM_AUTO", NULL);
+        kl_env_set("KEPLER_ENGRAM_PROJECT", "demo-proj");
+        kl_env_set("KEPLER_PROJECT", NULL);
+        snprintf(ecmd, sizeof ecmd, "engram python3 '%s' '%s'\n",
+                 escript, elog);
+        write_file(econf, ecmd);
+        err = NULL;
+        set = mcp_open(econf, &err);
+        check(set && mcp_server_ok(set, 0), "engram: fake server starts");
+        check(set && mcp_owns(set, "engram_context") &&
+              mcp_owns(set, "engram_search"),
+              "engram: tool names are not double-prefixed");
+        char proj[256] = "";
+        check(mcp_engram_project(proj, sizeof proj) == 0 &&
+              !strcmp(proj, "demo-proj"),
+              "engram: project comes from KEPLER_ENGRAM_PROJECT");
+
+        char *rec = NULL;
+        int erc = mcp_engram_recall(set, "favorite editor", 3, &rec);
+        check(erc == 0 && rec && strstr(rec, "ENGRAM FACTS") &&
+              strstr(rec, "favorite editor") &&
+              strstr(rec, "prefers dark mode"),
+              "engram: auto recall returns the context card");
+        free(rec);
+
+        char *ldata = NULL;
+        long llen = 0;
+        FILE *lf = fopen(elog, "rb");
+        if (lf) {
+            fseek(lf, 0, SEEK_END);
+            llen = ftell(lf);
+            fseek(lf, 0, SEEK_SET);
+            if (llen >= 0) {
+                ldata = malloc((size_t)llen + 1);
+                if (ldata) {
+                    size_t got = fread(ldata, 1, (size_t)llen, lf);
+                    ldata[got] = 0;
+                }
+            }
+            fclose(lf);
+        }
+        check(ldata && strstr(ldata, "\"name\": \"engram_context\"") &&
+              strstr(ldata, "\"project\": \"demo-proj\"") &&
+              strstr(ldata, "\"query\": \"favorite editor\"") &&
+              strstr(ldata, "\"limit\": 3"),
+              "engram: recall passes project, query and limit");
+        free(ldata);
+        ldata = NULL;
+
+        rec = NULL;
+        check(mcp_engram_recall(set, "nothing important", 3, &rec) == -1 &&
+              rec == NULL,
+              "engram: empty context answer is filtered out");
+        free(rec);
+
+        kl_env_set("KEPLER_ENGRAM_AUTO", "0");
+        rec = NULL;
+        check(mcp_engram_recall(set, "should not call", 3, &rec) == -1 &&
+              rec == NULL && count_lines(elog) == 2,
+              "engram: KEPLER_ENGRAM_AUTO=0 disables recall");
+        kl_env_set("KEPLER_ENGRAM_AUTO", NULL);
+
+        kl_env_set("KEPLER_ENGRAM_PROJECT", NULL);
+        kl_env_set("KEPLER_PROJECT", "fallback-proj");
+        check(mcp_engram_project(proj, sizeof proj) == 0 &&
+              !strcmp(proj, "fallback-proj"),
+              "engram: project falls back to KEPLER_PROJECT");
+        kl_env_set("KEPLER_PROJECT", NULL);
+        check(mcp_engram_project(proj, sizeof proj) == 0 && proj[0],
+              "engram: project falls back to the working directory name");
+        mcp_close(set);
+        free(err);
+
+        // Without engram_context the helper falls back to engram_search.
+        unlink(elog);
+        snprintf(ecmd, sizeof ecmd, "engram python3 '%s' '%s' --search-only\n",
+                 escript, elog);
+        write_file(econf, ecmd);
+        err = NULL;
+        set = mcp_open(econf, &err);
+        check(set && mcp_owns(set, "engram_search") &&
+              !mcp_owns(set, "engram_context"),
+              "engram: search-only server starts");
+        rec = NULL;
+        check(mcp_engram_recall(set, "old decision", 2, &rec) == 0 &&
+              rec && strstr(rec, "SEARCH FALLBACK") &&
+              strstr(rec, "old decision"),
+              "engram: recall falls back to engram_search");
+        free(rec);
+        mcp_close(set);
+        free(err);
+
+        // A server without engram tools is simply not queried.
+        rec = NULL;
+        err = NULL;
+        set = mcp_open(conf, &err);
+        check(set && mcp_engram_recall(set, "anything", 2, &rec) == -1,
+              "engram: server without engram tools is skipped");
+        free(rec);
+        mcp_close(set);
+        free(err);
+
+        kl_env_set("KEPLER_ENGRAM_PROJECT", NULL);
+        kl_env_set("KEPLER_PROJECT", NULL);
+        kl_env_set("KEPLER_ENGRAM_AUTO", NULL);
+    }
 
     // ---- Streamable HTTP ---------------------------------------------------
     char portfile[1200], httpconf[1200], httpbad[1200], dlog[1200];

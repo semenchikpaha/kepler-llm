@@ -638,7 +638,7 @@ int main(void) {
            !strstr(body, "Read a UTF-8 text file"),
            "cloud agent prompt: compact English tool signatures, no verbose schemas");
         ok(body &&
-           count_substr(body, "{\"type\":\"function\",\"function\":{\"name\":\"") == 56 &&
+           count_substr(body, "{\"type\":\"function\",\"function\":{\"name\":\"") == 58 &&
            strstr(body, "\"name\":\"read_file\"") &&
            strstr(body, "\"name\":\"queue_add\"") &&
            strstr(body, "\"name\":\"run_subagent\"") &&
@@ -648,7 +648,7 @@ int main(void) {
            strstr(body, "\"name\":\"list_devices\"") &&
            strstr(body, "\"name\":\"listen_mic\"") &&
            strstr(body, "\"name\":\"speak\""),
-           "cloud agent prompt: gateway declares read/shell plus all 54 compact tools");
+           "cloud agent prompt: gateway declares read/shell plus read/shell plus all 56 compact tools");
         free(body);
     }
 

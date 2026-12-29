@@ -135,6 +135,7 @@ typedef struct {
     int speaker_identified;
     int speaker_owner_exists;
     int speaker_provisional;   // voice-only guest-N profile, not yet named
+    int no_engram_auto;        // replay/resume: avoid injecting live MCP recall
 
     // Hands-free voice context of the current turn (tools/chat_voice_loop.c):
     // voice_turn marks microphone input, voice_wake_heard records an explicit
@@ -496,6 +497,8 @@ void save_chat(Chat *c, const char *path);
 
 void install_sigwinch(void);
 void hist_push(Chat *c, const char *role, const char *text);
+void hist_push_meta(Chat *c, const char *role, const char *text,
+                    const char *person, const char *tool);
 void update_found_cb(void *ctx, const char *latest);
 
 

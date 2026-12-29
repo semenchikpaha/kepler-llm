@@ -330,9 +330,24 @@ static int resolve_journal(const char *session, const char *current,
 
 // ---- search ----------------------------------------------------------------
 
+static char *fold_copy(const char *s, size_t len);
+
+static int ss_filter_eq(const char *have, const char *want) {
+    if (!want || !*want) return 1;
+    if (!have || !*have) return 0;
+    size_t hn = strlen(have), wn = strlen(want);
+    char *hf = fold_copy(have, hn);
+    char *wf = fold_copy(want, wn);
+    int ok = hf && wf && !strcmp(hf, wf);
+    free(hf); free(wf);
+    return ok;
+}
+
 typedef struct {
     const QueryTerms *qt;
     const char *role_filter;
+    const char *person_filter;
+    const char *tool_filter;
     long long since, until;
     long long n;
     long long df[SS_MAX_TERMS];
@@ -373,28 +388,35 @@ static void hit_free_fields(SessionSearchHit *h) {
     free(h->session_id);
     free(h->session_path);
     free(h->role);
+    free(h->person);
+    free(h->tool);
     free(h->snippet);
     memset(h, 0, sizeof *h);
 }
 
 static int record_selected(const SearchCtx *cx, const char *role,
-                           long long ts) {
+                           long long ts, const char *person,
+                           const char *tool) {
     if (slog_is_internal_role(role)) return 0;
-    if (cx->role_filter && *cx->role_filter &&
-        strcasecmp(role ? role : "", cx->role_filter) != 0)
-        return 0;
+    if (!ss_filter_eq(role ? role : "", cx->role_filter)) return 0;
+    if (!ss_filter_eq(person ? person : "", cx->person_filter)) return 0;
+    if (!ss_filter_eq(tool ? tool : "", cx->tool_filter)) return 0;
     if (cx->since > 0 && ts < cx->since) return 0;
     if (cx->until > 0 && ts > cx->until) return 0;
     return 1;
 }
 
 static int build_hit(const SearchCtx *cx, int record, const char *role,
-                     long long ts, double score, SessionSearchHit *h) {
+                     long long ts, double score, const char *person,
+                     const char *tool, SessionSearchHit *h) {
     memset(h, 0, sizeof *h);
     h->session_id = strdup(cx->cur_id);
     h->session_path = strdup(cx->cur_path);
     h->role = strdup(role ? role : "");
-    if (!h->session_id || !h->session_path || !h->role) {
+    h->person = strdup(person ? person : "");
+    h->tool = strdup(tool ? tool : "");
+    if (!h->session_id || !h->session_path || !h->role || !h->person ||
+        !h->tool) {
         hit_free_fields(h);
         return -1;
     }
@@ -434,11 +456,12 @@ static void consider_hit(SearchCtx *cx, SessionSearchHit *h, long long off,
 }
 
 static int scan_pass1(void *vctx, int index, const char *role,
-                      const char *text, long long ts, long long off) {
+                      const char *text, long long ts, long long off,
+                      const char *person, const char *tool) {
     SearchCtx *cx = vctx;
     (void)index;
     (void)off;
-    if (!record_selected(cx, role, ts)) return 0;
+    if (!record_selected(cx, role, ts, person, tool)) return 0;
     cx->n++;
     if (cx->qt->n == 0) return 0;
     int tf[SS_MAX_TERMS];
@@ -454,13 +477,14 @@ static int scan_pass1(void *vctx, int index, const char *role,
 }
 
 static int scan_recent(void *vctx, int index, const char *role,
-                       const char *text, long long ts, long long off) {
+                       const char *text, long long ts, long long off,
+                       const char *person, const char *tool) {
     SearchCtx *cx = vctx;
     (void)text;
-    if (!record_selected(cx, role, ts)) return 0;
+    if (!record_selected(cx, role, ts, person, tool)) return 0;
     cx->n++;
     SessionSearchHit h;
-    if (build_hit(cx, index, role, ts, 0.0, &h) != 0) {
+    if (build_hit(cx, index, role, ts, 0.0, person, tool, &h) != 0) {
         cx->oom = 1;
         return 1;
     }
@@ -469,9 +493,10 @@ static int scan_recent(void *vctx, int index, const char *role,
 }
 
 static int scan_pass2(void *vctx, int index, const char *role,
-                      const char *text, long long ts, long long off) {
+                      const char *text, long long ts, long long off,
+                      const char *person, const char *tool) {
     SearchCtx *cx = vctx;
-    if (!record_selected(cx, role, ts)) return 0;
+    if (!record_selected(cx, role, ts, person, tool)) return 0;
     int tf[SS_MAX_TERMS];
     int doclen = 0;
     unsigned mask = 0;
@@ -488,7 +513,7 @@ static int scan_pass2(void *vctx, int index, const char *role,
                  (f + 1.2 * (1.0 - 0.75 + 0.75 * dl / avg));
     }
     SessionSearchHit h;
-    if (build_hit(cx, index, role, ts, score, &h) != 0) {
+    if (build_hit(cx, index, role, ts, score, person, tool, &h) != 0) {
         cx->oom = 1;
         return 1;
     }
@@ -496,14 +521,14 @@ static int scan_pass2(void *vctx, int index, const char *role,
     return 0;
 }
 
-static int scan_paths(SearchCtx *cx, const PathList *pl, SlogScanVisit fn,
+static int scan_paths(SearchCtx *cx, const PathList *pl, SlogScanVisitEx fn,
                       char **err) {
     for (int i = 0; i < pl->n; i++) {
         char id[512];
         id_from_path(pl->v[i], id, sizeof id);
         cx->cur_path = pl->v[i];
         snprintf(cx->cur_id, sizeof cx->cur_id, "%s", id);
-        if (slog_scan_file(pl->v[i], fn, cx) != 0)
+        if (slog_scan_file_ex(pl->v[i], fn, cx) != 0)
             return ss_err(err, "ERROR: cannot read session journal: %s.",
                           pl->v[i]);
         if (cx->oom) return ss_err(err, "ERROR: out of memory.");
@@ -731,15 +756,24 @@ int session_search_run(const SessionSearchQuery *q_in,
         return -1;
     }
 
+    if (q.offset < 0) {
+        pl_free(&pl);
+        return ss_err(err, "ERROR: offset must be non-negative.");
+    }
+    if (q.offset > 1000) q.offset = 1000;
+    int want = q.limit + q.offset;
+
     SearchCtx cx;
     memset(&cx, 0, sizeof cx);
     cx.qt = &qt;
     cx.role_filter = q.role;
+    cx.person_filter = q.person;
+    cx.tool_filter = q.tool;
     cx.since = q.since;
     cx.until = q.until;
-    cx.limit = q.limit;
-    cx.hits = calloc((size_t)q.limit, sizeof *cx.hits);
-    cx.offs = calloc((size_t)q.limit, sizeof *cx.offs);
+    cx.limit = want;
+    cx.hits = calloc((size_t)want, sizeof *cx.hits);
+    cx.offs = calloc((size_t)want, sizeof *cx.offs);
     if (!cx.hits || !cx.offs) {
         free(cx.hits);
         free(cx.offs);
@@ -750,7 +784,6 @@ int session_search_run(const SessionSearchQuery *q_in,
     int rc = 0;
     if (qt.n == 0) {
         rc = scan_paths(&cx, &pl, scan_recent, err);
-        if (rc == 0) rc = fill_snippets(&cx, q.snippet_chars, err);
     } else {
         rc = scan_paths(&cx, &pl, scan_pass1, err);
         if (rc == 0 && cx.n > 0 && cx.all_matches > 0) {
@@ -761,10 +794,23 @@ int session_search_run(const SessionSearchQuery *q_in,
                 cx.idf[i] = log(num / den + 1.0);
             }
             rc = scan_paths(&cx, &pl, scan_pass2, err);
-            if (rc == 0) rc = fill_snippets(&cx, q.snippet_chars, err);
         }
     }
     pl_free(&pl);
+    if (rc == 0) {
+        if (q.offset > 0) {
+            int drop = q.offset < cx.nhits ? q.offset : cx.nhits;
+            for (int i = 0; i < drop; i++) hit_free_fields(&cx.hits[i]);
+            for (int i = drop; i < cx.nhits; i++) {
+                cx.hits[i - drop] = cx.hits[i];
+                cx.offs[i - drop] = cx.offs[i];
+            }
+            cx.nhits -= drop;
+            if (cx.nhits > q.limit) cx.nhits = q.limit;
+        }
+        if (cx.nhits > 0)
+            rc = fill_snippets(&cx, q.snippet_chars, err);
+    }
     if (rc != 0) {
         for (int i = 0; i < cx.nhits; i++) hit_free_fields(&cx.hits[i]);
         free(cx.hits);
@@ -799,7 +845,8 @@ typedef struct {
 } ReadCtx;
 
 static int read_ctx_add(ReadCtx *rc, int record, const char *role,
-                        const char *text, long long ts) {
+                        const char *text, long long ts, const char *person,
+                        const char *tool) {
     if (rc->n == rc->cap) {
         int nc = rc->cap ? rc->cap * 2 : 16;
         SessionRecord *nv = realloc(rc->v, sizeof *nv * (size_t)nc);
@@ -812,10 +859,14 @@ static int read_ctx_add(ReadCtx *rc, int record, const char *role,
     r->record = record;
     r->role = strdup(role ? role : "");
     r->text = strdup(text ? text : "");
+    r->person = strdup(person ? person : "");
+    r->tool = strdup(tool ? tool : "");
     r->ts = ts;
-    if (!r->role || !r->text) {
+    if (!r->role || !r->text || !r->person || !r->tool) {
         free(r->role);
         free(r->text);
+        free(r->person);
+        free(r->tool);
         memset(r, 0, sizeof *r);
         rc->oom = 1;
         return -1;
@@ -825,7 +876,8 @@ static int read_ctx_add(ReadCtx *rc, int record, const char *role,
 }
 
 static int read_cb(void *vctx, int index, const char *role,
-                   const char *text, long long ts, long long off) {
+                   const char *text, long long ts, long long off,
+                   const char *person, const char *tool) {
     ReadCtx *rc = vctx;
     (void)off;
     rc->total = index + 1;
@@ -836,7 +888,7 @@ static int read_cb(void *vctx, int index, const char *role,
     else
         want = index >= rc->offset && index - rc->offset < rc->limit;
     if (!want) return 0;
-    if (read_ctx_add(rc, index, role, text, ts) != 0) return 1;
+    if (read_ctx_add(rc, index, role, text, ts, person, tool) != 0) return 1;
     return 0;
 }
 
@@ -871,7 +923,7 @@ int session_read_records(const char *session, const char *current,
     rc.record = record;
     rc.offset = offset;
     rc.limit = limit;
-    if (slog_scan_file(path, read_cb, &rc) != 0) {
+    if (slog_scan_file_ex(path, read_cb, &rc) != 0) {
         free(rc.v);
         return ss_err(err, "ERROR: cannot read session journal: %s.", path);
     }
@@ -894,6 +946,8 @@ void session_read_records_free(SessionRecord *records, int nrecords) {
     for (int i = 0; i < nrecords; i++) {
         free(records[i].role);
         free(records[i].text);
+        free(records[i].person);
+        free(records[i].tool);
     }
     free(records);
 }

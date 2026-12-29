@@ -490,6 +490,83 @@ int mcp_call(McpSet *set, const char *name, const char *args, char **out) {
     return is_err ? -1 : 0;
 }
 
+// ---- automatic engram recall ----------------------------------------------
+
+int mcp_engram_project(char *out, size_t cap) {
+    if (!out || !cap) return -1;
+    const char *p = getenv("KEPLER_ENGRAM_PROJECT");
+    if (!p || !*p) p = getenv("KEPLER_PROJECT");
+    if (p && *p) {
+        snprintf(out, cap, "%s", p);
+        return 0;
+    }
+    char cwd[2048];
+    if (kl_platform_cwd(cwd, sizeof cwd) == 0) {
+        char *base = strrchr(cwd, '/');
+#if defined(_WIN32)
+        char *bs = strrchr(cwd, '\\');
+        if (!base || (bs && bs > base)) base = bs;
+#endif
+        const char *name = base ? base + 1 : cwd;
+        if (*name) {
+            snprintf(out, cap, "%s", name);
+            return 0;
+        }
+    }
+    snprintf(out, cap, "general");
+    return 0;
+}
+
+int mcp_engram_recall(McpSet *set, const char *query, int limit, char **out) {
+    if (out) *out = NULL;
+    if (!out || !set || !query) return -1;
+    const char *auto_env = getenv("KEPLER_ENGRAM_AUTO");
+    if (auto_env && !strcmp(auto_env, "0")) return -1;
+    if (limit <= 0) limit = 5;
+    if (limit > 20) limit = 20;
+    const char *tool = NULL;
+    if (mcp_owns(set, "engram_context")) tool = "engram_context";
+    else if (mcp_owns(set, "engram_search")) tool = "engram_search";
+    else return -1;
+    char project[256];
+    mcp_engram_project(project, sizeof project);
+    size_t qn = strlen(query);
+    if (qn > 500) qn = 500;
+    char *q = malloc(qn + 1);
+    if (!q) return -1;
+    memcpy(q, query, qn);
+    q[qn] = 0;
+    KlBuf args = {0};
+    int bad = kl_buf_s(&args, "{\"project\":") != 0;
+    bad |= kl_json_quote(&args, project) != 0;
+    bad |= kl_buf_s(&args, ",\"query\":") != 0;
+    bad |= kl_json_quote(&args, q) != 0;
+    bad |= kl_buf_addf(&args, ",\"limit\":%d}", limit) != 0;
+    free(q);
+    if (bad) { kl_buf_free(&args); return -1; }
+    char *res = NULL;
+    int rc = mcp_call(set, tool, args.p ? args.p : "{}", &res);
+    kl_buf_free(&args);
+    if (rc != 0 || !res) {
+        free(res);
+        return -1;
+    }
+    // Trim surrounding whitespace; skip empty/negative answers.
+    char *p = res;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    size_t n = strlen(p);
+    while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == '\t' ||
+                     p[n - 1] == '\r' || p[n - 1] == '\n'))
+        p[--n] = 0;
+    if (!*p || !strncmp(p, "(no ", 4) || !strncmp(p, "(engram", 7)) {
+        free(res);
+        return -1;
+    }
+    *out = strdup(p);
+    free(res);
+    return *out ? 0 : -1;
+}
+
 // ---- detection -------------------------------------------------------------
 
 int mcp_have_program(const char *prog) {

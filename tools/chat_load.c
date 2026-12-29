@@ -46,7 +46,10 @@ static void remote_warm_prefix(Chat *c, const char *url) {
     if (strncmp(url, "llama://", 8) != 0) return;
     const char *colon = strrchr(url, ':');
     if (!colon || atoi(colon + 1) <= 0) return;
+    int old_no_engram = c->no_engram_auto;
+    c->no_engram_auto = 1;
     char *prompt = make_turn_prompt(c, "hi", 1);
+    c->no_engram_auto = old_no_engram;
     if (!prompt) return;
 
     char rerr[256] = "";
