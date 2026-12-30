@@ -202,6 +202,12 @@
       "bin": "tests/test_sensor_model"
     },
     {
+      "bin": "tests/test_sensor_ingest"
+    },
+    {
+      "bin": "tests/test_sensor_cli"
+    },
+    {
       "bin": "tests/test_video_capture"
     },
     {

@@ -2013,6 +2013,37 @@
 - Проверки: `make test-fast` 103/103, строгий `-Werror -fsyntax-only`,
   `git diff --check`.
 
+## 2026-12-31 — живой событийный вход daemon и реальные hooks deliberator
+
+- `sensor_ingest` (`include/sensor_ingest.h`): `sensor_ingest_process`
+  прогоняет `SensorEvent` через sentinel с опциональным модель-советником,
+  затем при эскалации через deliberator с моделью, presence и hooks,
+  возвращая `SensorIngestOutcome`. Inbox `<sensors>/inbox` — приватный
+  каталог `0700` с атомарными plaintext-файлами `0600` (спул, удаляются
+  сразу после обработки); `sensor_ingest_submit` пишет событие,
+  `sensor_ingest_drain` обрабатывает файлы в детерминированном порядке,
+  считает и удаляет битые JSON, отдаёт до 16 outcomes.
+- `kepler sensor` (`tools/sensor_cli.c`): `list`, `add`, `remove`, `link`,
+  `mute`, `emit`, `events`, `path` с `--json`. `kepler daemon --sensors`
+  на каждом тике вызывает `schedule_daemon_sensors_tick_ex`: drain inbox →
+  модель/hooks → sink эскалаций в stdout (JSON `sensor_escalation` или
+  строка) → purge и консолидация эпизодов.
+- Реальные hooks (`tools/sensor_hooks.c`): `speak` через
+  `SchedSpeakQueue` (очередь создаётся и без `--speak` при `--sensors`),
+  `capture_mic` через `audio_capture_open/read/close` в фоновом потоке,
+  `notify` через `notify-send`/`KEPLER_NOTIFY_CMD` на Linux и Win32
+  Shell_NotifyIcon на Windows; звонок и сообщение пока идут через
+  notifier с адресатом в тексте (телефония — позже).
+- Link-списки: `src/sensor_ingest.c` в `SRC_CORE`,
+  `tools/sensor_cli.c`/`tools/sensor_hooks.c` в `SCHEDULE_CLI_OBJ`,
+  `src/audio_capture.c` в `tools/kepler`, MinGW и MSVC (авто из Makefile).
+- Тесты: `tests/test_sensor_ingest` (детерминированная эскалация safety,
+  маршрутизация по presence к ближайшему динамику/микрофону, drop/mute,
+  inbox drain+битый JSON, dedup, daemon tick+sink) и
+  `tests/test_sensor_cli` (команды реестра/inbox). Проверки:
+  `make test-fast` 105/105, строгий `-Werror -fsyntax-only`,
+  `git diff --check`.
+
 ## Как ведётся журнал
 
 - Каждое логическое изменение — один коммит с префиксом

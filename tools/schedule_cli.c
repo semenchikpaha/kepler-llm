@@ -12,6 +12,9 @@
 #include "perception_worker.h"
 #include "episode_consolidate.h"
 #include "fast_memory.h"
+#include "sensor_hooks.h"
+#include "sensor_ingest.h"
+#include "sensor_model.h"
 #include "sensor_policy.h"
 #include "sensor_registry.h"
 
@@ -889,8 +892,13 @@ static void daemon_sleep(long long seconds) {
     }
 }
 
-int schedule_daemon_sensors_tick(long long now_ms, char **err) {
+int schedule_daemon_sensors_tick_ex(long long now_ms, SchedSpeakQueue *speakq,
+                                    const SensorModel *model,
+                                    const DeliberatorHooks *hooks, void *hooks_ctx,
+                                    DaemonSensorSinkFn sink, void *sink_ctx,
+                                    SensorIngestBatch *batch, char **err) {
     if (err) *err = NULL;
+    if (batch) memset(batch, 0, sizeof *batch);
     if (now_ms <= 0) now_ms = kl_real_ms();
     int purged = 0;
     char e[256] = "";
@@ -909,12 +917,83 @@ int schedule_daemon_sensors_tick(long long now_ms, char **err) {
         if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "sensor registry load failed");
         return -1;
     }
+
+    SensorModel local_model;
+    if (!model) {
+        sensor_model_init(&local_model);
+        model = &local_model;
+    }
+    SensorHooksCtx hctx;
+    DeliberatorHooks real_hooks;
+    const DeliberatorHooks *use_hooks = hooks;
+    void *use_ctx = hooks_ctx;
+    if (!use_hooks) {
+        sensor_hooks_init(&real_hooks, &hctx, speakq);
+        use_hooks = &real_hooks;
+        use_ctx = &hctx;
+    }
+    SensorIngestOutcome outcomes[16];
+    memset(outcomes, 0, sizeof outcomes);
+    SensorIngestBatch b;
+    memset(&b, 0, sizeof b);
+    if (sensor_ingest_drain(&reg, &pcfg, now_ms, model, use_hooks, use_ctx,
+                            outcomes, 16, &b, e, sizeof e) < 0) {
+        if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "sensor inbox drain failed");
+        return -1;
+    }
+    if (sink) {
+        for (int i = 0; i < 16; i++)
+            if (outcomes[i].escalated) sink(&outcomes[i], sink_ctx);
+    }
     EpisodeReport rep;
     if (episode_consolidate(&reg, &pcfg.episodes, now_ms, &rep, e, sizeof e) != 0) {
         if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "episode consolidation failed");
         return -1;
     }
+    if (batch) *batch = b;
     return 0;
+}
+
+int schedule_daemon_sensors_tick(long long now_ms, char **err) {
+    return schedule_daemon_sensors_tick_ex(now_ms, NULL, NULL, NULL, NULL, NULL,
+                                           NULL, NULL, err);
+}
+
+typedef struct {
+    int json;
+} DaemonSensorSinkCtx;
+
+static void daemon_sensor_sink(const SensorIngestOutcome *o, void *ctx) {
+    if (!o) return;
+    int json = ctx ? ((DaemonSensorSinkCtx *)ctx)->json : 0;
+    kl_mutex_lock(g_print_mu);
+    if (json) {
+        fputs("{\"format\":\"kepler-schedule-daemon\",\"version\":1,"
+              "\"event\":\"sensor_escalation\",\"category\":", stdout);
+        json_string(stdout, o->escalation.category);
+        printf(",\"severity\":%d,\"escalation_id\":", o->escalation.severity);
+        json_string(stdout, o->escalation.escalation_id);
+        printf(",\"notify\":%d,\"model_used\":%d,\"message\":",
+               o->decision.notify ? 1 : 0, o->model_used ? 1 : 0);
+        json_string(stdout, o->decision.message);
+        printf(",\"spoken\":%d,\"mic_started\":%d,\"messages\":%d,"
+               "\"calls\":%d,\"hook_failures\":%d}\n",
+               o->deliberator.spoken, o->deliberator.mic_started,
+               o->deliberator.messages, o->deliberator.calls,
+               o->deliberator.failures);
+    } else {
+        printf("sensor escalation: %s (spoken=%d mic=%d msg=%d call=%d failed=%d)\n",
+               o->decision.message[0] ? o->decision.message : o->escalation.reason,
+               o->deliberator.spoken, o->deliberator.mic_started,
+               o->deliberator.messages, o->deliberator.calls,
+               o->deliberator.failures);
+    }
+    if (o->deliberator.failures > 0)
+        fprintf(stderr, "kepler daemon: sensor hooks: %s\n",
+                o->deliberator.error[0] ? o->deliberator.error : "action failed");
+    fflush(stdout);
+    fflush(stderr);
+    kl_mutex_unlock(g_print_mu);
 }
 
 static int daemon_usage_error(const char *msg, const char *arg) {
@@ -1023,10 +1102,12 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
                   "chat and speaker-targeted reminders. The video source is\n"
                   "SOURCE (synthetic, v4l2[:DEV], dshow:NAME or ffmpeg:INPUT),\n"
                   "else KEPLER_VIDEO_SRC, else /dev/video0 if readable, else synthetic; no raw frame is saved.\n"
-                  "--sensors runs the daemon-owned sensor maintenance tick:\n"
-                  "purges expired fast/episodic events and consolidates old\n"
-                  "events into compact long-term memory episodes using the\n"
-                  "validated policy in sensors/policy.json.\n", stdout);
+                  "--sensors drains detector events from <sensors>/inbox\n"
+                  "(kepler sensor emit) through sentinel -> deliberator using\n"
+                  "the validated sensors/policy.json and real TTS/microphone/\n"
+                  "desktop-notification hooks, then purges expired\n"
+                  "fast/episodic events and consolidates old ones into compact\n"
+                  "long-term memory episodes.\n", stdout);
             return 0;
         } else if (!strcmp(a, "--interval") || !strcmp(a, "-i")) {
             if (++i >= argc) return daemon_usage_error("--interval needs a value", NULL);
@@ -1074,7 +1155,7 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
         return 1;
     }
     SchedSpeakQueue *speakq = NULL;
-    if (speak) {
+    if (speak || sensors) {
         speakq = schedule_speak_queue_new(16);
         if (!speakq) {
             cli_err("cannot start the speech queue");
@@ -1220,11 +1301,14 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
         }
         if (sensors && !g_sched_stop) {
             char *serr = NULL;
-            if (schedule_daemon_sensors_tick(kl_real_ms(), &serr) != 0) {
+            DaemonSensorSinkCtx sctx = { json };
+            if (schedule_daemon_sensors_tick_ex(kl_real_ms(), speakq, NULL,
+                                                NULL, NULL, daemon_sensor_sink,
+                                                &sctx, NULL, &serr) != 0) {
                 sched_sync();
                 kl_mutex_lock(g_print_mu);
                 fprintf(stderr, "kepler daemon: sensors: %s\n",
-                        serr ? serr : "maintenance tick failed");
+                        serr ? serr : "sensor tick failed");
                 fflush(stderr);
                 kl_mutex_unlock(g_print_mu);
             }

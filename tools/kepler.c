@@ -30,6 +30,7 @@
 #include "sessions_cli.h"
 #include "memory_cli.h"
 #include "schedule_cli.h"
+#include "sensor_cli.h"
 #include "queue_cli.h"
 #include "chatd_cli.h"
 #include "debug_cli.h"
@@ -87,7 +88,8 @@ static void help(FILE *f) {
 "  memory list|search|set|forget|export|import|path  local agent memory\n"
 "  schedule list|add|cancel|run|log|next|path  local reminders\n"
 "  queue list|add|show|cancel|clear|run|path  persistent task queue\n"
-"  daemon [--interval SEC] [--speak] [--camera]  serve reminders/queue (+ vision) in the foreground\n"
+"  daemon [--interval SEC] [--speak] [--camera] [--sensors]  serve reminders/queue (+ vision/sensors)\n"
+"  sensor [list|add|remove|link|mute|emit|events|path]  sensor registry + detector event inbox\n"
 "  chatd  start|stop|restart|status|ask|speak|voice  persistent voice daemon\n"
 "  ask    TEXT...            one prompt through the running chatd service\n"
 "  planner [--month YYYY-MM] [--out FILE] [--open]  visual HTML dashboard\n"
@@ -673,6 +675,8 @@ int main(int argc, char **argv) {
         return queue_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "daemon"))
         return schedule_daemon_cmd(argc - 2, argv + 2, g_json);
+    if (!strcmp(cmd, "sensor") || !strcmp(cmd, "sensors"))
+        return sensor_cmd(argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "chatd"))
         return chatd_cli_cmd(&c, argc - 2, argv + 2, g_json);
     if (!strcmp(cmd, "ask"))

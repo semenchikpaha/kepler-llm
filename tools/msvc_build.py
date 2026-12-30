@@ -82,6 +82,7 @@ def build_specs(words):
                      "src/agent_schedule.c", "src/agent_queue.c",
                      "src/agent_planner.c", "src/agent_web.c",
                      "src/agent_interrupt.c", "src/agent_desktop_dir.c",
+                     "src/audio_capture.c",
                      "tools/chat_engine.c", "src/audio_output.c",
                      "src/vision.c", "src/vision_image.c", "src/vision_gpu.c",
                      "src/vision_gemma4.c", "src/vision_gemma4_gpu.c"] +

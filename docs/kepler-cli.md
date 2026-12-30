@@ -51,6 +51,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler schedule list|add|cancel|run|log|next|path
 ./tools/kepler queue list|add|show|cancel|clear|run|path
 ./tools/kepler daemon [--interval DURATION] [--speak] [--camera [--camera-source SOURCE]] [--sensors]
+./tools/kepler sensor list|add|remove|link|mute|emit|events|path
 ./tools/kepler chatd start|stop|restart|status|ping|ask|speak|voice
 ./tools/kepler ask TEXT...           # то же, что `chatd ask`
 ./tools/kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]
@@ -463,12 +464,26 @@ deliberator): реестр датчиков с зонами и графом со
   `answer` (обёртка ```json допускается). Без env-переменных поведение
   полностью детерминированное.
 
-Слой библиотечный; `kepler daemon --sensors` периодически выполняет
-`sensor-maintenance` тик: чистит истёкшие fast-события и консолидирует
-старые эпизоды в долгую память по политике из `sensors/policy.json`.
-Интеграция живых детекторов и реальных TTS/микрофона/уведомлений в hooks
-deliberator, а также перенос владения журналом/состоянием чата в общий
-`kepler daemon` — следующие срезы.
+Слой библиотечный, с живым событийным входом в демоне.
+`kepler sensor <list|add|remove|link|mute|emit|events|path>` управляет
+реестром датчиков, графом зон, kill-switch и отправкой событий детекторов;
+`emit <id|alias> <modality> <type> [--confidence F] [--detail TEXT]` пишет
+`SensorEvent` в приватный inbox `<sensors>/inbox` (`0700`/`0600`, атомарно,
+plaintext-спул, удаляется сразу после обработки). `kepler daemon --sensors`
+на каждом тике забирает inbox (`sensor_ingest_drain`) и прогоняет каждое
+событие через `sentinel_evaluate_with_model` → `deliberator_execute_with_model`
+с реальными hooks: `speak` — фоновая очередь нативного TTS
+(`SchedSpeakQueue`, дефолтный выход и `title "Kepler"`), `capture_mic` —
+фоновый захват микрофона (`audio_capture_open`, 16 кГц, длительность из
+`mic_capture_sec`), `notify` — desktop-уведомление (`notify-send` или
+`KEPLER_NOTIFY_CMD` на Linux, Win32 Shell_NotifyIcon на Windows; звонок и
+сообщение идут через тот же notifier с указанием адресата в тексте, пока
+нет телефонии). Битые файлы inbox считаются и удаляются, чтобы один
+сломанный детектор не блокировал очередь. Эскалации выводятся в stdout
+демона (человекочитаемо или JSON-событием `sensor_escalation`). После
+inbox тик чистит истёкшие fast-события и консолидирует старые эпизоды в
+долгую память по политике из `sensors/policy.json`. Перенос владения
+журналом/состоянием чата в общий `kepler daemon` — следующий срез.
 
 `kepler daemon` при старте один раз разблокирует at-rest хранилища
 (`queue.jsonl`, `schedule.jsonl`, `history.jsonl`, а также sensors/fast/
