@@ -19,6 +19,12 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
                            const PerceptionBackend *camera_backend);
 int schedule_daemon_cmd(int argc, char **argv, int json);
 
+// One daemon-owned sensor maintenance tick (`kepler daemon --sensors`):
+// purge expired fast events and consolidate old ones into long-term memory
+// episodes. Exposed for tests and future detector threads. Returns 0 on
+// success, -1 with *err set (must be freed) on store errors.
+int schedule_daemon_sensors_tick(long long now_ms, char **err);
+
 // `kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]`;
 // self-contained HTML dashboard of reminders, triggers, queue and history.
 int planner_cmd(int argc, char **argv, int json);

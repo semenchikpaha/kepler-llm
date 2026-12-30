@@ -227,6 +227,9 @@ typedef struct {
 int agent_memory_save(const char *key, const char *content, const char *scope,
                       const char *tags, long long ttl, char **out,
                       char **err);
+// 1 when a non-expired entry with this scope+key exists, 0 when absent, -1 on
+// store error (err filled). Used by episode consolidation to stay idempotent.
+int agent_memory_has(const char *key, const char *scope, char **err);
 // Speaker-scoped variants: `speaker` is an optional voice identity (NULL/empty
 // stores a shared entry). Recall with a speaker returns that person's entries
 // plus, when include_global is set, unscoped entries in the global scope.

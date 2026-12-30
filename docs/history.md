@@ -1938,6 +1938,26 @@
 - Проверки: `make test-fast` 100/100, строгий `-Werror -fsyntax-only`,
   `git diff --check`.
 
+## 2026-12-30 — консолидация эпизодов и daemon --sensors
+
+- `episode_consolidate`: старые события fast-памяти (старше
+  `min_age_sec`) группируются по зоне и категории sentinel, события ближе
+  `window_sec` сливаются в эпизод и пишутся в долгую память
+  (`agent_memory`, scope `sensors`, ключ `ep-<hash>`) с alias датчиков,
+  типами, уверенностью, интервалом и очищенными деталями. Повторный
+  запуск идемпотентен через новый `agent_memory_has`; fast-память
+  сохраняется до своего TTL/кольца.
+- `kepler daemon --sensors`: daemon-owned maintenance tick
+  (`schedule_daemon_sensors_tick`) чистит истёкшие fast-события и
+  консолидирует старые эпизоды; `daemon_unlock_atrest` учитывает
+  sensors/fast/memory stores; `--sensors` отражён в help/JSON-баннере.
+- `sentinel_category_of`/`sentinel_severity_of` — общая классификация
+  типов для sentinel и консолидации.
+- Тесты: `tests/test_episode_consolidate`, обновлён
+  `tests/test_schedule_cli` (daemon tick + идемпотентность). Проверки:
+  `make test-fast` 101/101, строгий `-Werror -fsyntax-only`,
+  `git diff --check`.
+
 ## Как ведётся журнал
 
 - Каждое логическое изменение — один коммит с префиксом

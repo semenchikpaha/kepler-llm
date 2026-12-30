@@ -193,6 +193,9 @@
       "bin": "tests/test_deliberator"
     },
     {
+      "bin": "tests/test_episode_consolidate"
+    },
+    {
       "bin": "tests/test_video_capture"
     },
     {

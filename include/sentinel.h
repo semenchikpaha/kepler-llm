@@ -67,6 +67,13 @@ typedef struct {
 
 void sentinel_policy_default(SentinelPolicy *p);
 
+// Shared deterministic type classification (used by the sentinel and by
+// episode consolidation of fast memory). Returns a stable category token
+// ("noise", "motion", "person", "door", "sound_anomaly", "intrusion",
+// "water", "fall", "smoke", "fire", "observation") and severity 0/1/2.
+const char *sentinel_category_of(const char *type);
+int sentinel_severity_of(const char *type);
+
 // Evaluate one candidate event. `now` is candidate->wall_ms when present (and
 // >0), otherwise the wall clock — deterministic simulators set wall_ms.
 // Returns 0 on completed evaluation (including DROP), -1 on invalid arguments

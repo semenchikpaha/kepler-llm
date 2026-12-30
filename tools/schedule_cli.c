@@ -10,6 +10,9 @@
 #include "kl_crypto.h"
 #include "kl_util.h"
 #include "perception_worker.h"
+#include "episode_consolidate.h"
+#include "fast_memory.h"
+#include "sensor_registry.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -885,11 +888,36 @@ static void daemon_sleep(long long seconds) {
     }
 }
 
+int schedule_daemon_sensors_tick(long long now_ms, char **err) {
+    if (err) *err = NULL;
+    if (now_ms <= 0) now_ms = kl_real_ms();
+    int purged = 0;
+    char e[256] = "";
+    if (fast_memory_purge(now_ms, &purged, e, sizeof e) != 0) {
+        if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "fast memory purge failed");
+        return -1;
+    }
+    SensorRegistry reg;
+    memset(&reg, 0, sizeof reg);
+    if (sensors_load(&reg, e, sizeof e) != 0) {
+        if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "sensor registry load failed");
+        return -1;
+    }
+    EpisodePolicy pol;
+    episode_policy_default(&pol);
+    EpisodeReport rep;
+    if (episode_consolidate(&reg, &pol, now_ms, &rep, e, sizeof e) != 0) {
+        if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "episode consolidation failed");
+        return -1;
+    }
+    return 0;
+}
+
 static int daemon_usage_error(const char *msg, const char *arg) {
     if (arg) cli_err("%s: %s", msg, arg);
     else cli_err("%s", msg);
     fputs("usage: kepler daemon [--interval DURATION] [--speak] "
-          "[--camera [--camera-source SOURCE]] [--json]\n", stderr);
+          "[--camera [--camera-source SOURCE]] [--sensors] [--json]\n", stderr);
     return 1;
 }
 
@@ -924,6 +952,16 @@ static int daemon_unlock_atrest(const char *sched_path, char **err) {
             }
         }
     }
+    if (!need && kl_atrest_file_is_encrypted(sensors_path()) == 1) need = 1;
+    if (!need && kl_atrest_file_is_encrypted(fast_memory_path()) == 1) need = 1;
+    if (!need) {
+        char *mpath = NULL, *merr = NULL;
+        if (agent_memory_path(&mpath, &merr) == 0 && mpath &&
+            kl_atrest_file_is_encrypted(mpath) == 1)
+            need = 1;
+        free(mpath);
+        free(merr);
+    }
     if (!need) return 0;
     char e[256] = "";
     if (kl_atrest_unlock(e, sizeof e) != 0) {
@@ -940,12 +978,14 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
     long long interval = 30;
     int speak = env_flag_on("KEPLER_SCHEDULE_SPEAK");
     int camera = 0;
+    int sensors = 0;
     const char *camera_source_opt = NULL;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--json")) json = 1;
         else if (!strcmp(a, "--speak")) speak = 1;
         else if (!strcmp(a, "--camera")) camera = 1;
+        else if (!strcmp(a, "--sensors")) sensors = 1;
         else if (!strcmp(a, "--camera-source")) {
             if (++i >= argc)
                 return daemon_usage_error("--camera-source needs a value", NULL);
@@ -955,7 +995,7 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
             camera = 1;
         } else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
             fputs("usage: kepler daemon [--interval DURATION] [--speak] "
-                  "[--camera [--camera-source SOURCE]] [--json]\n"
+                  "[--camera [--camera-source SOURCE]] [--sensors] [--json]\n"
                   "\n"
                   "Runs due reminders and queued tasks in a foreground loop\n"
                   "(default interval 30s, min 1s, max 24h). Queued tasks run\n"
@@ -973,7 +1013,11 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
                   "1 fps) that owns the camera and publishes presence.json for\n"
                   "chat and speaker-targeted reminders. The video source is\n"
                   "SOURCE (synthetic, v4l2[:DEV], dshow:NAME or ffmpeg:INPUT),\n"
-                  "else KEPLER_VIDEO_SRC, else synthetic; no raw frame is saved.\n", stdout);
+                  "else KEPLER_VIDEO_SRC, else synthetic; no raw frame is saved.\n"
+                  "--sensors runs the daemon-owned sensor maintenance tick:\n"
+                  "purges expired fast/episodic events and consolidates events\n"
+                  "older than one hour into compact long-term memory episodes\n"
+                  "(scope \"sensors\").\n", stdout);
             return 0;
         } else if (!strcmp(a, "--interval") || !strcmp(a, "-i")) {
             if (++i >= argc) return daemon_usage_error("--interval needs a value", NULL);
@@ -1081,11 +1125,13 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
             fputs(",\"camera\":true,\"camera_source\":", stdout);
             json_string(stdout, camera_source);
         }
+        if (sensors) fputs(",\"sensors\":true", stdout);
         fputs("}\n", stdout);
     } else {
         printf("schedule daemon: watching %s every %llds (pid %ld)",
                path ? path : "?", interval, pid);
         if (camera_worker) printf("; camera %s", camera_source);
+        if (sensors) printf("; sensors on");
         fputs("; Ctrl-C to stop\n", stdout);
     }
     fflush(stdout);
@@ -1162,6 +1208,18 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
         if (qrc) {
             rc = 1;
             break;
+        }
+        if (sensors && !g_sched_stop) {
+            char *serr = NULL;
+            if (schedule_daemon_sensors_tick(kl_real_ms(), &serr) != 0) {
+                sched_sync();
+                kl_mutex_lock(g_print_mu);
+                fprintf(stderr, "kepler daemon: sensors: %s\n",
+                        serr ? serr : "maintenance tick failed");
+                fflush(stderr);
+                kl_mutex_unlock(g_print_mu);
+            }
+            free(serr);
         }
         if (!g_sched_stop) {
             sd_notify_send("WATCHDOG=1", NULL, 0);

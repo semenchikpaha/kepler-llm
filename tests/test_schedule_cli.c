@@ -17,7 +17,11 @@ int main(void) {
 #include "../include/tts.h"
 #include "../src/agent_tools_internal.h"
 #include "kl_util.h"
+#include "kl_crypto.h"
 #include "presence.h"
+#include "fast_memory.h"
+#include "sensor_event.h"
+#include "sensor_registry.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -3677,6 +3681,61 @@ int main(void) {
         if (old_pres) kl_env_set("KEPLER_PRESENCE_DIR", old_pres);
         else kl_env_set("KEPLER_PRESENCE_DIR", NULL);
         free(old_pres);
+    }
+
+    {   // daemon sensor tick: purge/consolidate old fast events to memory
+        const char *oe_s = getenv("KEPLER_SENSORS_DIR");
+        const char *oe_f = getenv("KEPLER_FAST_MEMORY_DIR");
+        const char *oe_m = getenv("KEPLER_MEMORY_DIR");
+        char *sv_s = oe_s ? strdup(oe_s) : NULL;
+        char *sv_f = oe_f ? strdup(oe_f) : NULL;
+        char *sv_m = oe_m ? strdup(oe_m) : NULL;
+        char sd[PATH_MAX], fd[PATH_MAX], md[PATH_MAX];
+        snprintf(sd, sizeof sd, "%s/sensd", dir);
+        snprintf(fd, sizeof fd, "%s/fastd", dir);
+        snprintf(md, sizeof md, "%s/memd", dir);
+        kl_env_set("KEPLER_SENSORS_DIR", sd);
+        kl_env_set("KEPLER_FAST_MEMORY_DIR", fd);
+        kl_env_set("KEPLER_MEMORY_DIR", md);
+        kl_env_set("KEPLER_ATREST_PASSPHRASE", NULL);
+        kl_atrest_clear_session();
+        SensorInfo si = {0};
+        snprintf(si.kind, sizeof si.kind, "water");
+        snprintf(si.alias, sizeof si.alias, "kitchen-water");
+        snprintf(si.zone, sizeof si.zone, "kitchen");
+        SensorRegistry sreg;
+        memset(&sreg, 0, sizeof sreg);
+        char serr_save[128] = "";
+        int saved = sensor_add(&sreg, &si, serr_save, sizeof serr_save) == 0 &&
+                    sensors_save(&sreg, serr_save, sizeof serr_save) == 0;
+        SensorEvent ev;
+        memset(&ev, 0, sizeof ev);
+        sensor_event_init(&ev, &si, "contact", "water_leak", 0.9f);
+        ev.wall_ms = 1700000000000LL;
+        ev.mono_ms = ev.wall_ms;
+        snprintf(ev.detail, sizeof ev.detail, "kitchen flood");
+        char ferr[128] = "";
+        int added = saved && fast_memory_add_at(&ev, 86400, ev.wall_ms, ferr,
+                                                sizeof ferr) == 0;
+        char *serr = NULL;
+        long long ticknow = ev.wall_ms + 3LL * 3600 * 1000;
+        int trc = added ? schedule_daemon_sensors_tick(ticknow, &serr) : -1;
+        char *mlist = NULL, *merr = NULL;
+        int mr = trc == 0 ? agent_memory_recall("", "sensors", NULL, 10, 0,
+                                                &mlist, &merr) : -1;
+        ok(trc == 0 && !serr && mr == 0 && mlist &&
+           has(mlist, "kitchen-water") && has(mlist, "kitchen flood"),
+           "daemon sensors tick consolidates old fast events to memory");
+        ok(trc == 0 && agent_memory_has("ep-missing", "sensors", NULL) == 0,
+           "daemon sensors tick is idempotent via memory keys");
+        free(mlist); free(merr); free(serr);
+        if (sv_s) kl_env_set("KEPLER_SENSORS_DIR", sv_s);
+        else kl_env_set("KEPLER_SENSORS_DIR", NULL);
+        if (sv_f) kl_env_set("KEPLER_FAST_MEMORY_DIR", sv_f);
+        else kl_env_set("KEPLER_FAST_MEMORY_DIR", NULL);
+        if (sv_m) kl_env_set("KEPLER_MEMORY_DIR", sv_m);
+        else kl_env_set("KEPLER_MEMORY_DIR", NULL);
+        free(sv_s); free(sv_f); free(sv_m);
     }
 
     if (old_path) { kl_env_set("PATH", old_path); free(old_path); }

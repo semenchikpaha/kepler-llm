@@ -58,6 +58,14 @@ static SentinelClass sentinel_classify(const char *type) {
                            "observation recorded"};
 }
 
+const char *sentinel_category_of(const char *type) {
+    return sentinel_classify(type).category;
+}
+
+int sentinel_severity_of(const char *type) {
+    return sentinel_classify(type).severity;
+}
+
 void sentinel_policy_default(SentinelPolicy *p) {
     if (!p) return;
     p->min_confidence = 0.35f;

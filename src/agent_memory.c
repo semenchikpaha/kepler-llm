@@ -1694,6 +1694,37 @@ int agent_memory_save(const char *key_in, const char *content_in,
                                      NULL, ttl, out, err);
 }
 
+int agent_memory_has(const char *key_in, const char *scope_in, char **err) {
+    if (err) *err = NULL;
+    char *key = dup_trimmed(key_in ? key_in : "");
+    char *scope = NULL;
+    if (!key) {
+        mem_err(err, "ERROR: out of memory.");
+        return -1;
+    }
+    if (scope_in && *scope_in) scope = dup_trimmed(scope_in);
+    if (!scope || !*scope) {
+        free(scope);
+        scope = strdup("global");
+    }
+    if (!scope) {
+        free(key);
+        mem_err(err, "ERROR: out of memory.");
+        return -1;
+    }
+    MemList list;
+    if (mem_load(&list, err) != 0) {
+        free(key);
+        free(scope);
+        return -1;
+    }
+    int found = mem_find(&list, scope, key, "") >= 0 ? 1 : 0;
+    list_free(&list);
+    free(key);
+    free(scope);
+    return found;
+}
+
 // Rename every memory entry of one speaker to another (used when a
 // provisional voice guest is promoted to a real name). Entries that would
 // collide with an existing scope+key of the target speaker are dropped so the

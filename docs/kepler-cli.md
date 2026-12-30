@@ -50,7 +50,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler memory list|search|suggest|set|forget|export|import|path
 ./tools/kepler schedule list|add|cancel|run|log|next|path
 ./tools/kepler queue list|add|show|cancel|clear|run|path
-./tools/kepler daemon [--interval DURATION] [--speak] [--camera [--camera-source SOURCE]]
+./tools/kepler daemon [--interval DURATION] [--speak] [--camera [--camera-source SOURCE]] [--sensors]
 ./tools/kepler chatd start|stop|restart|status|ping|ask|speak|voice
 ./tools/kepler ask TEXT...           # то же, что `chatd ask`
 ./tools/kepler planner [--month YYYY-MM] [--out FILE] [--open] [--json]
@@ -402,13 +402,25 @@ deliberator): реестр датчиков с зонами и графом со
   ошибки в `DeliberatorReport`; `deliberator_escalation_note()` даёт
   source-подписанный текст окна для промпта большой модели.
 
-Слой пока библиотечный: его API используется тестами и следующими
-срезами (интеграция sentinel/deliberator и реестра в `kepler daemon`,
-подключение реальных TTS/микрофона/уведомлений к hooks), отдельной
-CLI-команды и подключения к живому демону в этом срезе ещё нет.
+- **Консолидация эпизодов** (`episode_consolidate.h`): старые события
+  fast-памяти (старше `min_age_sec`, по умолчанию 1 ч) группируются по
+  зоне и категории sentinel, события ближе `window_sec` (по умолчанию
+  300 с) сливаются в эпизод и сохраняются компактной записью в долгую
+  память (`agent_memory`, scope `sensors`, ключ `ep-<hash>`). В записи —
+  зона, категория, severity, число событий, интервал времени и строки с
+  alias датчика, типом, уверенностью и деталью; управляющие символы
+  очищаются. Повторные запуски идемпотентны (`agent_memory_has`),
+  fast-память не очищается раньше своего TTL/кольца.
+
+Слой библиотечный; `kepler daemon --sensors` периодически выполняет
+`sensor-maintenance` тик: чистит истёкшие fast-события и консолидирует
+старые эпизоды в долгую память. Интеграция живых детекторов и реальных
+TTS/микрофона/уведомлений в hooks deliberator, а также перенос владения
+журналом/состоянием чата в общий `kepler daemon` — следующие срезы.
 
 `kepler daemon` при старте один раз разблокирует at-rest хранилища
-(`queue.jsonl`, `schedule.jsonl`, `history.jsonl`): парольная фраза
+(`queue.jsonl`, `schedule.jsonl`, `history.jsonl`, а также sensors/fast/
+memory при активном at-rest): парольная фраза
 берётся из `KEPLER_ATREST_PASSPHRASE`/`KEPLER_ATREST_PASSPHRASE_FILE`
 (например, systemd `LoadCredential` с файлом `0600`) и остаётся в памяти
 процесса; если зашифрованное хранилище есть, а фразы нет или она неверна,
@@ -1622,7 +1634,7 @@ kepler schedule run [--speak] [--json]       # разово обработать
 kepler schedule log [--limit N] [--json]     # журнал срабатываний
 kepler schedule next [--json]                # ближайший due (0 — пусто)
 kepler schedule path [--json]                # путь к schedule.jsonl
-kepler daemon [--interval DURATION] [--speak] [--camera [--camera-source SOURCE]] [--json]
+kepler daemon [--interval DURATION] [--speak] [--camera [--camera-source SOURCE]] [--sensors] [--json]
                                                       # foreground-цикл доставки/зрения
 ```
 
