@@ -26,6 +26,31 @@ def signature(path):
     raise SystemExit(f"unsupported main signature in {path}: {params}")
 
 
+FAKE_CHAT_C = r'''static int fake_chat_run(int argc, char **argv) {
+    const char *mode = getenv("KEPLER_FAKE_CHAT_MODE");
+    if (!mode || !*mode) return -1;
+    if (!strcmp(mode, "fail")) return 7;
+    if (!strcmp(mode, "badjson")) { fputs("not json\n", stdout); return 0; }
+    const char *af = getenv("FAKE_ARGS_FILE");
+    if (af && *af) {
+        FILE *f = fopen(af, "wb");
+        if (f) {
+            for (int i = 1; i < argc; i++) fprintf(f, "%s\n", argv[i]);
+            fclose(f);
+        }
+    }
+    if (!strcmp(mode, "sentinel")) {
+        fputs("{\"type\":\"response\",\"answer\":\"{\\\"action\\\":\\\"record\\\",\\\"reason\\\":\\\"routine motion\\\"}\",\"exit_code\":0,\"error\":null}\n", stdout);
+        return 0;
+    }
+    if (!strcmp(mode, "deliberator")) {
+        fputs("{\"type\":\"response\",\"answer\":\"{\\\"notify\\\":false,\\\"message\\\":\\\"Probably a dropped pan, no action needed.\\\"}\",\"exit_code\":0,\"error\":null}\n", stdout);
+        return 0;
+    }
+    return 2;
+}'''
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: gen_suite.py OUTPUT.c")
@@ -63,6 +88,8 @@ def main():
         lines.append("}")
     lines += [
         "",
+        *FAKE_CHAT_C.splitlines(),
+        "",
         "typedef struct { const char *name; int (*run)(int, char **); } TestEntry;",
         "static const TestEntry tests[] = {",
     ]
@@ -84,6 +111,10 @@ def main():
         '    if (argc >= 2 && !strcmp(argv[1], "--list")) {',
         "        for (size_t i = 0; i < n_tests; i++) puts(tests[i].name);",
         "        return 0;",
+        "    }",
+        '    if (argc >= 2 && !strcmp(argv[1], "--mode")) {',
+        "        int frc = fake_chat_run(argc, argv);",
+        "        if (frc >= 0) return frc;",
         "    }",
         "    const char *base = strrchr(argv[0], '/');",
         "    const char *bs = strrchr(argv[0], '\\\\');",
@@ -119,7 +150,7 @@ def main():
         "    fflush(NULL);",
         "    pid_t pid = fork();",
         "    if (pid < 0) {",
-        '        perror("fork");',
+        "        perror(\"fork\");",
         "        free(fake);",
         "        return 2;",
         "    }",

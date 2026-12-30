@@ -23,20 +23,6 @@ static void check(int ok, const char *what) {
     if (!ok) fails++;
 }
 
-static int put_text(const char *path, const char *text) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
-    size_t n = strlen(text);
-    int ok = fwrite(text, 1, n, f) == n;
-    if (fclose(f) != 0) ok = 0;
-    return ok ? 0 : -1;
-}
-
-static int make_script(const char *path, const char *body) {
-    if (put_text(path, body) != 0) return -1;
-    return chmod(path, 0755);
-}
-
 static char *read_text(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -169,6 +155,7 @@ int main(void) {
     kl_env_set("KEPLER_SENTINEL_MODEL_TIMEOUT", NULL);
     kl_env_set("KEPLER_DELIBERATOR_MODEL_TIMEOUT", NULL);
     kl_env_set("KEPLER_CHAT_BIN", NULL);
+    kl_env_set("KEPLER_FAKE_CHAT_MODE", NULL);
     kl_atrest_clear_session();
 
     char err[256] = "";
@@ -395,35 +382,18 @@ int main(void) {
               !model.deliberator_configured,
           "env config: none/off values leave deterministic mode");
 
-    char args_sentinel[1200], args_delib[1200];
-    char s_ok[1200], d_ok[1200], failbin[1200], badjson[1200];
+    char args_sentinel[1200], args_delib[1200], self[1200];
     snprintf(args_sentinel, sizeof args_sentinel, "%s/args-sentinel.txt", root);
     snprintf(args_delib, sizeof args_delib, "%s/args-delib.txt", root);
-    snprintf(s_ok, sizeof s_ok, "%s/fake-sentinel.sh", root);
-    snprintf(d_ok, sizeof d_ok, "%s/fake-delib.sh", root);
-    snprintf(failbin, sizeof failbin, "%s/fake-fail.sh", root);
-    snprintf(badjson, sizeof badjson, "%s/fake-bad.sh", root);
-    check(make_script(s_ok,
-        "#!/bin/sh\n"
-        "printf '%s\\n' \"$@\" > \"$FAKE_ARGS_FILE\"\n"
-        "printf '%s\\n' '{\"type\":\"response\",\"answer\":"
-        "\"{\\\"action\\\":\\\"record\\\",\\\"reason\\\":\\\"routine motion\\\"}\","
-        "\"exit_code\":0,\"error\":null}'\n") == 0 &&
-          make_script(d_ok,
-        "#!/bin/sh\n"
-        "printf '%s\\n' \"$@\" > \"$FAKE_ARGS_FILE\"\n"
-        "printf '%s\\n' '{\"type\":\"response\",\"answer\":"
-        "\"{\\\"notify\\\":false,\\\"message\\\":"
-        "\\\"Probably a dropped pan, no action needed.\\\"}\","
-        "\"exit_code\":0,\"error\":null}'\n") == 0 &&
-          make_script(failbin, "#!/bin/sh\nexit 7\n") == 0 &&
-          make_script(badjson, "#!/bin/sh\nprintf 'not json\\n'\n") == 0,
-          "create fake chat scripts for adapter tests");
+    self[0] = 0;
+    check(kl_platform_self_exe(self, sizeof self) == 0 && self[0],
+          "resolve test binary for mock chat");
 
     kl_env_set("KEPLER_SENSOR_MODEL", "ignored-shared");
     kl_env_set("KEPLER_SENTINEL_MODEL", "sentinel-small");
     kl_env_set("KEPLER_DELIBERATOR_MODEL", "large-deliberator");
-    kl_env_set("KEPLER_CHAT_BIN", s_ok);
+    kl_env_set("KEPLER_CHAT_BIN", self);
+    kl_env_set("KEPLER_FAKE_CHAT_MODE", "sentinel");
     kl_env_set("FAKE_ARGS_FILE", args_sentinel);
     check(sensor_model_init(&model) == 2, "init adapter with fake chat");
     SensorEvent motion5;
@@ -444,7 +414,7 @@ int main(void) {
           "adapter passes model, JSON format and event source to chat");
     free(args);
 
-    kl_env_set("KEPLER_CHAT_BIN", d_ok);
+    kl_env_set("KEPLER_FAKE_CHAT_MODE", "deliberator");
     kl_env_set("FAKE_ARGS_FILE", args_delib);
     check(sensor_model_init(&model) == 2, "re-init adapter for deliberator");
     check(deliberator_decide_with_model(&reg, &se, NULL, t0 + 360000, &dpol,
@@ -459,7 +429,7 @@ int main(void) {
           "adapter sends deliberator model and escalation note");
     free(args);
 
-    kl_env_set("KEPLER_CHAT_BIN", failbin);
+    kl_env_set("KEPLER_FAKE_CHAT_MODE", "fail");
     check(sensor_model_init(&model) == 2, "re-init adapter with failing chat");
     SensorEvent motion6;
     make_event(&reg, i_kc, "video", "motion", 0.85f, t0 + 540000,
@@ -476,7 +446,7 @@ int main(void) {
               strstr(dec.message, "[critical] water"),
           "adapter deliberator failure falls back deterministically");
 
-    kl_env_set("KEPLER_CHAT_BIN", badjson);
+    kl_env_set("KEPLER_FAKE_CHAT_MODE", "badjson");
     check(sensor_model_init(&model) == 2, "re-init adapter with bad JSON chat");
     SensorEvent motion7;
     make_event(&reg, i_kc, "video", "motion", 0.85f, t0 + 600000,

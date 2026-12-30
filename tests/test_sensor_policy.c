@@ -116,9 +116,14 @@ int main(void) {
     check(sensor_policy_save(&cfg, err, sizeof err) == 0,
           "custom policy saves");
     struct stat st;
+#if defined(_WIN32)
+    check(stat(sensor_policy_path(), &st) == 0,
+          "policy file exists (mode is platform-defined on Windows)");
+#else
     check(stat(sensor_policy_path(), &st) == 0 &&
               (st.st_mode & 0777) == 0600,
           "policy file is created with mode 0600");
+#endif
     check(sensor_policy_load(&loaded, err, sizeof err) == 0 &&
               loaded.sentinel.min_confidence > 0.59f &&
               loaded.sentinel.dedup_window_sec == 9 &&

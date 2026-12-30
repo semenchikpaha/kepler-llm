@@ -77,6 +77,7 @@ def build_specs(words):
                     words("PLANNER_SERVE_OBJ") + words("QUEUE_CLI_OBJ") +
                     words("CHATD_CLI_OBJ") +
                     ["tools/schedule_speak.c", "src/agent_memory.c",
+                     "src/episode_consolidate.c", "src/sensor_policy.c",
                      "src/agent_graph.c", "src/person_store.c",
                      "src/agent_schedule.c", "src/agent_queue.c",
                      "src/agent_planner.c", "src/agent_web.c",
