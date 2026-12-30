@@ -504,9 +504,32 @@ static void parse_cfg(void) {
 // Load libcuda and the driver entry points. Idempotent; a failed load is not
 // retried (the driver is either there or not). Device queries (enumeration,
 // name, SM) use this path too, so they work before a context exists.
+// Keep the driver's JIT cubin cache in the app's XDG cache directory. The
+// legacy ~/.nv/ComputeCache is not reliably written by old drivers (470),
+// which made every engine restart recompile all PTX kernels (~100 s). The
+// driver validates entries by PTX hash, GPU and driver version, so a stale
+// entry is ignored automatically; an explicit CUDA_CACHE_PATH/DISABLE wins.
+static void gpu_configure_jit_cache(void) {
+    const char *cur = getenv("CUDA_CACHE_PATH");
+    if (cur && *cur) return;
+    const char *dis = getenv("CUDA_CACHE_DISABLE");
+    if (dis && *dis && strcmp(dis, "0") != 0) return;
+    char base[768];
+    if (kl_platform_app_dir(KLLM_APPDIR_CACHE, "kepler", base, sizeof base) != 0 ||
+        !base[0])
+        return;
+    char path[900];
+    int n = snprintf(path, sizeof path, "%s/cuda-jit", base);
+    if (n <= 0 || (size_t)n >= sizeof path) return;
+    kl_dir_create_p(path, 0700, NULL, 0);
+    kl_env_set("CUDA_CACHE_PATH", path);
+    if (!getenv("CUDA_CACHE_MAXSIZE")) kl_env_set("CUDA_CACHE_MAXSIZE", "536870912");
+}
+
 static int load_driver(void) {
     if (g_driver_loaded) return culib ? 0 : -1;
     g_driver_loaded = 1;
+    gpu_configure_jit_cache();
 #if defined(_WIN32)
     const char *cuda_lib = "nvcuda.dll";
 #else
