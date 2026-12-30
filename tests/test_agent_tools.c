@@ -1168,7 +1168,7 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 58 && plan.n == 26, "tools: agent has 58, plan has 26");
+    check(all.n == 60 && plan.n == 27, "tools: agent has 60, plan has 27");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "list_devices", "find_files",
         "search_text", "table_query",
@@ -1177,7 +1177,8 @@ int main(void) {
         "graph_query",
         "schedule_list", "queue_list", "change_log", "check_command",
         "calculate", "system_info",
-        "list_processes", "list_windows", "active_window", "clipboard_read"
+        "list_processes", "list_windows", "active_window", "clipboard_read",
+        "sensor_policy_get"
     };
     int ro_ok = plan.n == (int)(sizeof ro_names / sizeof ro_names[0]);
     for (int i = 0; ro_ok && i < plan.n; i++) {
@@ -1205,7 +1206,8 @@ int main(void) {
                           "schedule_add", "schedule_cancel",
                           "queue_add", "queue_cancel", "run_subagent",
                           "browser_action", "graph_link",
-                          "enroll_speaker", "transfer_owner" };
+                          "enroll_speaker", "transfer_owner",
+                          "sensor_policy_set" };
     int mut_ok = 1;
     for (size_t i = 0; i < sizeof mut / sizeof mut[0]; i++)
         for (int j = 0; j < plan.n; j++)

@@ -12,6 +12,7 @@
 #include "perception_worker.h"
 #include "episode_consolidate.h"
 #include "fast_memory.h"
+#include "sensor_policy.h"
 #include "sensor_registry.h"
 
 #include <ctype.h>
@@ -897,16 +898,19 @@ int schedule_daemon_sensors_tick(long long now_ms, char **err) {
         if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "fast memory purge failed");
         return -1;
     }
+    SensorPolicyConfig pcfg;
+    if (sensor_policy_load(&pcfg, e, sizeof e) != 0) {
+        if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "sensor policy load failed");
+        return -1;
+    }
     SensorRegistry reg;
     memset(&reg, 0, sizeof reg);
     if (sensors_load(&reg, e, sizeof e) != 0) {
         if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "sensor registry load failed");
         return -1;
     }
-    EpisodePolicy pol;
-    episode_policy_default(&pol);
     EpisodeReport rep;
-    if (episode_consolidate(&reg, &pol, now_ms, &rep, e, sizeof e) != 0) {
+    if (episode_consolidate(&reg, &pcfg.episodes, now_ms, &rep, e, sizeof e) != 0) {
         if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "episode consolidation failed");
         return -1;
     }
@@ -954,6 +958,8 @@ static int daemon_unlock_atrest(const char *sched_path, char **err) {
     }
     if (!need && kl_atrest_file_is_encrypted(sensors_path()) == 1) need = 1;
     if (!need && kl_atrest_file_is_encrypted(fast_memory_path()) == 1) need = 1;
+    if (!need && kl_atrest_file_is_encrypted(sensor_policy_path()) == 1)
+        need = 1;
     if (!need) {
         char *mpath = NULL, *merr = NULL;
         if (agent_memory_path(&mpath, &merr) == 0 && mpath &&
@@ -1015,9 +1021,9 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
                   "SOURCE (synthetic, v4l2[:DEV], dshow:NAME or ffmpeg:INPUT),\n"
                   "else KEPLER_VIDEO_SRC, else synthetic; no raw frame is saved.\n"
                   "--sensors runs the daemon-owned sensor maintenance tick:\n"
-                  "purges expired fast/episodic events and consolidates events\n"
-                  "older than one hour into compact long-term memory episodes\n"
-                  "(scope \"sensors\").\n", stdout);
+                  "purges expired fast/episodic events and consolidates old\n"
+                  "events into compact long-term memory episodes using the\n"
+                  "validated policy in sensors/policy.json.\n", stdout);
             return 0;
         } else if (!strcmp(a, "--interval") || !strcmp(a, "-i")) {
             if (++i >= argc) return daemon_usage_error("--interval needs a value", NULL);

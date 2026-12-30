@@ -1,3 +1,35 @@
+## 2026-12-30 — §15.9 срез 5: валидируемая политика датчиков и «руки» модели
+
+- Добавлен `sensor_policy` (`include/sensor_policy.h`, `src/sensor_policy.c`):
+  единый `sensors/policy.json` внутри `KEPLER_SENSORS_DIR` под
+  `kl_atrest_*` (0600, lock, атомарная запись), schema 1 и секции
+  `sentinel`/`deliberator`/`episodes`. Отсутствие файла — дефолты;
+  битый JSON, неизвестная schema, NUL/управляющие символы, выход за
+  диапазоны и неверная фраза — явные ошибки.
+- Sentinel получил таблицу категорий (`SentinelCategoryDef`) и
+  override-действия по категориям (маска+массив): `smoke`, `fire`,
+  `water`, `fall`, `intrusion` — safety-critical, понизить ниже
+  `escalate` нельзя ни через файл, ни через инструмент;
+  `sound_anomaly`/`door`/`person`/`motion`/`observation`/`noise`
+  переопределяются на `drop`/`record`/`escalate` и применяются в
+  `sentinel_evaluate`.
+- Agent-инструменты: `sensor_policy_get` (read-only, в `tool_read_only`)
+  и `sensor_policy_set` (требует подтверждения) — плоские
+  структурированные поля с атомарной валидацией до сохранения,
+  `category_actions`/`clear_category_actions`/`reset`; неизвестные
+  ключи/значения, недопустимое понижение или пустой запрос отклоняются
+  без изменения файла. Число инструментов агента 60 (plan 27),
+  облачный промпт 62 функции с gateway-парой.
+- `kepler daemon --sensors` загружает `policy.json` для консолидации
+  эпизодов, at-rest unlock проверяет `policy.json`; `kepler person
+  encrypt|decrypt` конвертирует 13-е хранилище.
+- Тесты: `tests/test_sensor_policy` (дефолты, roundtrip, границы,
+  safety-инварианты, override в sentinel, at-rest/wrong pass, get/set,
+  approval и отказы без записи); обновлены `test_agent_tools`,
+  `test_chatd`, `test_person_cli` (13 хранилищ), порог компактного промпта
+  `test_chat` — 60 строк ниже 9 КБ. `make test-fast`, строгий
+  `-Werror -fsyntax-only`, `git diff --check`.
+
 ## 2026-12-30 — §14.17: at-rest для хранилищ демона и трёхуровневая схема
 
 - Хранилища `kepler daemon` (`queue/queue.jsonl`, `schedule/schedule.jsonl`,

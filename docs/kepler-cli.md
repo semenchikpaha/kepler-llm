@@ -314,7 +314,8 @@ kepler person decrypt --json    # расшифровать обратно в pla
 `tabs.state`), хранилища демона `queue/queue.jsonl`,
 `schedule/schedule.jsonl` и `schedule/history.jsonl` (каталоги
 переопределяются `KEPLER_QUEUE_DIR`/`KEPLER_SCHEDULE_DIR`), а также
-реестр датчиков `sensors/sensors.json` (`KEPLER_SENSORS_DIR`) и
+реестр датчиков `sensors/sensors.json` и валидируемую политику
+`sensors/policy.json` (`KEPLER_SENSORS_DIR`) и
 fast/episodic-память `fast-memory/events.json` (`KEPLER_FAST_MEMORY_DIR`).
 При отсутствии
 парольной фразы режим остаётся plaintext
@@ -330,7 +331,8 @@ fast/episodic-память `fast-memory/events.json` (`KEPLER_FAST_MEMORY_DIR`).
 Базовый слой для трёхуровневой обработки (детекторы → sentinel →
 deliberator): реестр датчиков с зонами и графом соседства, единый конверт
 наблюдения/события и ограниченная по времени/размеру быстрая память.
-Хранилища: `~/.local/share/kepler/sensors/sensors.json` (каталог
+Хранилища: `~/.local/share/kepler/sensors/sensors.json` и
+`~/.local/share/kepler/sensors/policy.json` (каталог
 переопределяется `KEPLER_SENSORS_DIR`) и
 `~/.local/share/kepler/fast-memory/events.json` (`KEPLER_FAST_MEMORY_DIR`),
 права `0700`/`0600`; оба файла прозрачно шифруются at-rest при активной
@@ -412,11 +414,34 @@ deliberator): реестр датчиков с зонами и графом со
   очищаются. Повторные запуски идемпотентны (`agent_memory_has`),
   fast-память не очищается раньше своего TTL/кольца.
 
+- **Политика датчиков** (`sensor_policy.h`): единый валидируемый JSON
+  `sensors/policy.json` (schema 1) описывает `sentinel`
+  (`min_confidence`, `dedup_window_sec`, `neighbor_window_sec`,
+  `fast_ttl_sec`, `category_actions`), `deliberator` (`owner_name`,
+  `contact_target`, `mic_capture_sec`, `user_confidence`,
+  `require_owner_match`) и `episodes` (`window_sec`, `min_age_sec`,
+  `scope`). Отсутствующий файл даёт дефолты; повреждённый/неизвестная
+  schema/неверная фраза дают явную ошибку. Запись — только после строгой
+  проверки диапазонов, enum, строк (без управляющих символов) и
+  архитектурных инвариантов: категории `smoke`/`fire`/`water`/`fall`/
+  `intrusion` нельзя понизить ниже `escalate`; остальные
+  (`sound_anomaly`, `door`, `person`, `motion`, `observation`, `noise`)
+  можно переопределить на `drop`/`record`/`escalate`. Файл пишется
+  атомарно под lock, права `0600`, прозрачно шифруется at-rest и входит
+  в `kepler person encrypt|decrypt` и sensitive-контроль агента.
+  Инструменты модели: `sensor_policy_get` (read-only) возвращает
+  эффективную политику; `sensor_policy_set` (с подтверждением) принимает
+  плоские структурированные поля (пороги, строки, `category_actions`
+  вида `cat=action,...`, `clear_category_actions`, `reset`
+  section/all), отвергает неизвестные ключи/значения/недопустимые
+  понижения и при любой ошибке не меняет файл.
+
 Слой библиотечный; `kepler daemon --sensors` периодически выполняет
 `sensor-maintenance` тик: чистит истёкшие fast-события и консолидирует
-старые эпизоды в долгую память. Интеграция живых детекторов и реальных
-TTS/микрофона/уведомлений в hooks deliberator, а также перенос владения
-журналом/состоянием чата в общий `kepler daemon` — следующие срезы.
+старые эпизоды в долгую память по политике из `sensors/policy.json`.
+Интеграция живых детекторов и реальных TTS/микрофона/уведомлений в hooks
+deliberator, а также перенос владения журналом/состоянием чата в общий
+`kepler daemon` — следующие срезы.
 
 `kepler daemon` при старте один раз разблокирует at-rest хранилища
 (`queue.jsonl`, `schedule.jsonl`, `history.jsonl`, а также sensors/fast/
@@ -752,7 +777,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   перечисляются компактными строками `name(param,opt?:type): описание`
   вместо повторения JSON-схем в каждом запросе (полные схемы остаются в
   `ChatTool` для Gemma и OpenAI-совместимого API/облачного шлюза); блок
-  всех 58 инструментов агента занимает ~2k токенов и помещается в ctx
+  всех 60 инструментов агента занимает ~2k токенов и помещается в ctx
   4k вместе с историей и ответом. В начало каждого не-raw пользовательского
   хода подставляется `[Local time: HH:MM, Weekday, YYYY-MM-DD. ...]`, чтобы
   модель отвечала на вопросы о времени/дате без вызова инструментов.
@@ -870,7 +895,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   а также `read_page`, `browser_action`, `memory_save`/`memory_forget`,
   `enroll_speaker`/`transfer_owner`,
   `schedule_add`/`schedule_cancel`, `queue_add`/`queue_cancel`,
-  `run_subagent`, `graph_link` (`open`,
+  `sensor_policy_set`, `run_subagent`, `graph_link` (`open`,
   `volume`, `player`, `brightness`, `notify`, `kill_process`, `window`,
   `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse`)
   спрашивают подтверждение (Enter/`н`/`y` — один раз, `т`/`n` — отказ,
@@ -885,8 +910,9 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `table_query`, `fetch_url`, `web_search`, `memory_recall`, `person_lookup`, `memory_extract`, `session_search`,
   `session_read`, `graph_query`, `schedule_list`, `queue_list`,
   `active_window`, `list_windows`, `system_info`, `list_processes`,
-  `calculate`, `check_command` (только разрешённые read-only проверки) и
-  `change_log` читают и разрешены без вопроса, как и `screenshot`. Ресурс политики для
+  `calculate`, `check_command` (только разрешённые read-only проверки),
+  `sensor_policy_get` и `change_log` читают и разрешены без вопроса, как и
+  `screenshot`. Ресурс политики для
   `fetch_url` — URL, для
   `web_search` — канонизированный запрос, для `read_page` — `tab:<N>`,
   для `browser_action` — `tab:<N>:<action>`, для

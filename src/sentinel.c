@@ -9,65 +9,155 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-    const char *category;
-    int severity;
-    SentinelAction action;
-    const char *reason;
-} SentinelClass;
+static const SentinelCategoryDef k_categories[SENTINEL_CATEGORY_COUNT] = {
+    {"noise", 0, SENTINEL_DROP, 0, "ordinary noise"},
+    {"smoke", 2, SENTINEL_ESCALATE, 1, "smoke/gas requires verification"},
+    {"fire", 2, SENTINEL_ESCALATE, 1, "fire requires verification"},
+    {"water", 2, SENTINEL_ESCALATE, 1, "water/leak requires verification"},
+    {"fall", 2, SENTINEL_ESCALATE, 1, "fall requires verification"},
+    {"intrusion", 1, SENTINEL_ESCALATE, 1, "possible intrusion"},
+    {"sound_anomaly", 1, SENTINEL_ESCALATE, 0, "unusual sound"},
+    {"door", 1, SENTINEL_RECORD, 0, "door/contact event"},
+    {"person", 0, SENTINEL_RECORD, 0, "person observed"},
+    {"motion", 0, SENTINEL_RECORD, 0, "motion observed"},
+    {"observation", 0, SENTINEL_RECORD, 0, "observation recorded"},
+};
 
-static SentinelClass sentinel_classify(const char *type) {
+static const SentinelCategoryDef *sentinel_classify(const char *type) {
     if (!type) type = "";
     if (kl_ci_contains(type, "noise") || kl_ci_contains(type, "silence") ||
         kl_ci_contains(type, "normal"))
-        return (SentinelClass){"noise", 0, SENTINEL_DROP, "ordinary noise"};
+        return &k_categories[0];
     if (kl_ci_contains(type, "smoke") || kl_ci_contains(type, "gas"))
-        return (SentinelClass){"smoke", 2, SENTINEL_ESCALATE,
-                               "smoke/gas requires verification"};
+        return &k_categories[1];
     if (kl_ci_contains(type, "fire") || kl_ci_contains(type, "flame"))
-        return (SentinelClass){"fire", 2, SENTINEL_ESCALATE,
-                               "fire requires verification"};
+        return &k_categories[2];
     if (kl_ci_contains(type, "water") || kl_ci_contains(type, "leak") ||
         kl_ci_contains(type, "flood"))
-        return (SentinelClass){"water", 2, SENTINEL_ESCALATE,
-                               "water/leak requires verification"};
+        return &k_categories[3];
     if (kl_ci_contains(type, "fall"))
-        return (SentinelClass){"fall", 2, SENTINEL_ESCALATE,
-                               "fall requires verification"};
+        return &k_categories[4];
     if (kl_ci_contains(type, "forced") || kl_ci_contains(type, "break") ||
         kl_ci_contains(type, "intruder") || kl_ci_contains(type, "stranger") ||
         kl_ci_contains(type, "unknown_person"))
-        return (SentinelClass){"intrusion", 1, SENTINEL_ESCALATE,
-                               "possible intrusion"};
+        return &k_categories[5];
     if (kl_ci_contains(type, "glass") || kl_ci_contains(type, "sound") ||
         kl_ci_contains(type, "cry") || kl_ci_contains(type, "scream") ||
         kl_ci_contains(type, "bang") || kl_ci_contains(type, "gun") ||
         kl_ci_contains(type, "alarm") || kl_ci_contains(type, "anomaly"))
-        return (SentinelClass){"sound_anomaly", 1, SENTINEL_ESCALATE,
-                               "unusual sound"};
+        return &k_categories[6];
     if (kl_ci_contains(type, "door") || kl_ci_contains(type, "window") ||
         kl_ci_contains(type, "contact"))
-        return (SentinelClass){"door", 1, SENTINEL_RECORD, "door/contact event"};
+        return &k_categories[7];
     if (kl_ci_contains(type, "person") || kl_ci_contains(type, "face") ||
         kl_ci_contains(type, "presence"))
-        return (SentinelClass){"person", 0, SENTINEL_RECORD, "person observed"};
+        return &k_categories[8];
     if (kl_ci_contains(type, "motion") || kl_ci_contains(type, "move") ||
         kl_ci_contains(type, "tick"))
-        return (SentinelClass){"motion", 0, SENTINEL_RECORD, "motion observed"};
-    return (SentinelClass){"observation", 0, SENTINEL_RECORD,
-                           "observation recorded"};
+        return &k_categories[9];
+    return &k_categories[10];
+}
+
+int sentinel_category_count(void) { return SENTINEL_CATEGORY_COUNT; }
+
+const SentinelCategoryDef *sentinel_category_def(int idx) {
+    if (idx < 0 || idx >= SENTINEL_CATEGORY_COUNT) return NULL;
+    return &k_categories[idx];
+}
+
+int sentinel_category_index(const char *name) {
+    if (!name) return -1;
+    for (int i = 0; i < SENTINEL_CATEGORY_COUNT; i++)
+        if (!strcasecmp(k_categories[i].name, name)) return i;
+    return -1;
+}
+
+const char *sentinel_action_name(SentinelAction a) {
+    switch (a) {
+    case SENTINEL_DROP: return "drop";
+    case SENTINEL_RECORD: return "record";
+    case SENTINEL_ESCALATE: return "escalate";
+    default: return "unknown";
+    }
+}
+
+int sentinel_action_from_name(const char *name, SentinelAction *out) {
+    if (!name || !*name) return -1;
+    SentinelAction a;
+    if (!strcasecmp(name, "drop") || !strcasecmp(name, "ignore")) {
+        a = SENTINEL_DROP;
+    } else if (!strcasecmp(name, "record") || !strcasecmp(name, "log")) {
+        a = SENTINEL_RECORD;
+    } else if (!strcasecmp(name, "escalate") ||
+               !strcasecmp(name, "alert")) {
+        a = SENTINEL_ESCALATE;
+    } else {
+        return -1;
+    }
+    if (out) *out = a;
+    return 0;
+}
+
+SentinelAction sentinel_policy_action_for(const SentinelPolicy *p,
+                                          const char *category) {
+    int idx = sentinel_category_index(category);
+    if (idx < 0) return SENTINEL_RECORD;
+    if (p && (p->override_mask & (1u << idx))) {
+        SentinelAction a = p->override_action[idx];
+        if (a == SENTINEL_DROP || a == SENTINEL_RECORD ||
+            a == SENTINEL_ESCALATE)
+            return a;
+    }
+    return k_categories[idx].action;
+}
+
+int sentinel_policy_set_override(SentinelPolicy *p, const char *category,
+                                 SentinelAction action, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!p) return -1;
+    int idx = sentinel_category_index(category);
+    if (idx < 0) {
+        if (err) snprintf(err, cap, "unknown category %s",
+                          category ? category : "");
+        return -1;
+    }
+    if (action != SENTINEL_DROP && action != SENTINEL_RECORD &&
+        action != SENTINEL_ESCALATE) {
+        if (err) snprintf(err, cap, "invalid action for category %s",
+                          k_categories[idx].name);
+        return -1;
+    }
+    if (k_categories[idx].safety_critical && action != SENTINEL_ESCALATE) {
+        if (err)
+            snprintf(err, cap,
+                     "safety-critical category %s cannot be set to %s",
+                     k_categories[idx].name, sentinel_action_name(action));
+        return -1;
+    }
+    p->override_action[idx] = action;
+    p->override_mask |= (1u << idx);
+    return 0;
+}
+
+int sentinel_policy_clear_override(SentinelPolicy *p, const char *category) {
+    if (!p) return -1;
+    int idx = sentinel_category_index(category);
+    if (idx < 0) return -1;
+    p->override_mask &= ~(1u << idx);
+    return 0;
 }
 
 const char *sentinel_category_of(const char *type) {
-    return sentinel_classify(type).category;
+    return sentinel_classify(type)->name;
 }
 
 int sentinel_severity_of(const char *type) {
-    return sentinel_classify(type).severity;
+    return sentinel_classify(type)->severity;
 }
 
 void sentinel_policy_default(SentinelPolicy *p) {
     if (!p) return;
+    memset(p, 0, sizeof *p);
     p->min_confidence = 0.35f;
     p->dedup_window_sec = 5;
     p->neighbor_window_sec = 30;
@@ -84,6 +174,14 @@ static void normalize_policy(SentinelPolicy *p) {
     if (p->neighbor_window_sec <= 0)
         p->neighbor_window_sec = d.neighbor_window_sec;
     if (p->fast_ttl_sec <= 0) p->fast_ttl_sec = d.fast_ttl_sec;
+    for (int i = 0; i < SENTINEL_CATEGORY_COUNT; i++) {
+        if (!(p->override_mask & (1u << i))) continue;
+        SentinelAction a = p->override_action[i];
+        if ((a != SENTINEL_DROP && a != SENTINEL_RECORD &&
+             a != SENTINEL_ESCALATE) ||
+            (k_categories[i].safety_critical && a != SENTINEL_ESCALATE))
+            p->override_mask &= ~(1u << i);
+    }
 }
 
 static void gen_escalation_id(char *out, size_t cap) {
@@ -149,9 +247,10 @@ int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
     root.wall_ms = now;
     if (root.ttl_sec <= 0) root.ttl_sec = SENSOR_EVENT_DEFAULT_TTL_SEC;
 
-    SentinelClass cls = sentinel_classify(root.type);
-    snprintf(result->category, sizeof result->category, "%s", cls.category);
-    result->severity = cls.severity;
+    const SentinelCategoryDef *cls = sentinel_classify(root.type);
+    SentinelAction action = sentinel_policy_action_for(&p, cls->name);
+    snprintf(result->category, sizeof result->category, "%s", cls->name);
+    result->severity = cls->severity;
 
     int idx = sensor_find(reg, root.sensor_id);
     if (idx < 0) {
@@ -167,9 +266,9 @@ int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
         return 0;
     }
     if (!root.zone[0]) snprintf(root.zone, sizeof root.zone, "%s", src->zone);
-    if (cls.action == SENTINEL_DROP) {
+    if (action == SENTINEL_DROP) {
         result->action = SENTINEL_DROP;
-        snprintf(result->reason, sizeof result->reason, "%s", cls.reason);
+        snprintf(result->reason, sizeof result->reason, "%s", cls->reason);
         return 0;
     }
     if (!isfinite(root.confidence) ||
@@ -199,8 +298,8 @@ int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
             result->duplicate = 1;
             break;
         }
-        SentinelClass rc = sentinel_classify(recent[i].type);
-        if (strcmp(rc.category, cls.category) != 0) continue;
+        const SentinelCategoryDef *rc = sentinel_classify(recent[i].type);
+        if (strcmp(rc->name, cls->name) != 0) continue;
         if (strcmp(recent[i].sensor_id, root.sensor_id) != 0 &&
             !sensor_zones_connected(reg, recent[i].zone, root.zone))
             continue;
@@ -223,9 +322,9 @@ int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
     }
     result->recorded = 1;
 
-    if (cls.action == SENTINEL_RECORD) {
+    if (action == SENTINEL_RECORD) {
         result->action = SENTINEL_RECORD;
-        snprintf(result->reason, sizeof result->reason, "%s", cls.reason);
+        snprintf(result->reason, sizeof result->reason, "%s", cls->reason);
         free(recent);
         return 0;
     }
@@ -302,10 +401,10 @@ int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
         snprintf(escalation->root_event_id,
                  sizeof escalation->root_event_id, "%s", root.event_id);
         snprintf(escalation->category, sizeof escalation->category, "%s",
-                 cls.category);
-        escalation->severity = cls.severity;
+                 cls->name);
+        escalation->severity = cls->severity;
         snprintf(escalation->reason, sizeof escalation->reason, "%s",
-                 cls.reason);
+                 cls->reason);
         escalation->neighbor_sensors_checked = result->neighbor_sensors;
         escalation->neighbor_observations = result->neighbor_events;
         escalation->created_ms = now;
@@ -327,7 +426,7 @@ int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
     }
     result->action = SENTINEL_ESCALATE;
     snprintf(result->reason, sizeof result->reason,
-             "%s; %d neighbor observation%s", cls.reason,
+             "%s; %d neighbor observation%s", cls->reason,
              result->neighbor_events,
              result->neighbor_events == 1 ? "" : "s");
     free(pool);

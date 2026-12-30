@@ -14,6 +14,7 @@
 #include "person_store.h"
 #include "presence.h"
 #include "sensor_registry.h"
+#include "sensor_policy.h"
 #include "fast_memory.h"
 #include "voice_profile.h"
 #include "session_log.h"
@@ -382,6 +383,8 @@ static int convert_all_stores(int encrypt, int *changed, char *err,
                            err, cap) != 0 ||
         convert_store_path(sensors_path(), 1u << 20, encrypt, &total, err,
                            cap) != 0 ||
+        convert_store_path(sensor_policy_path(), 1u << 20, encrypt, &total,
+                           err, cap) != 0 ||
         convert_store_path(fast_memory_path(), 2u << 20, encrypt, &total, err,
                            cap) != 0)
         return -1;

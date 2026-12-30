@@ -196,6 +196,9 @@
       "bin": "tests/test_episode_consolidate"
     },
     {
+      "bin": "tests/test_sensor_policy"
+    },
+    {
       "bin": "tests/test_video_capture"
     },
     {

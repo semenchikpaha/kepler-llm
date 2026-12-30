@@ -10,6 +10,7 @@
 #include "kl_json.h"
 #include "kl_util.h"
 #include "session_search.h"
+#include "sensor_policy.h"
 #include "voice_profile.h"
 #include "person_store.h"
 #include <ctype.h>
@@ -366,6 +367,12 @@ static const ChatTool g_agent[] = {
     { "mouse",
       "Mouse: click/double_click/move/scroll.",
       "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"button\":{\"type\":\"string\"},\"amount\":{\"type\":\"integer\"}}}" },
+    { "sensor_policy_get",
+      "Read sensor/sentinel/deliberator/episode policy and allowed safety overrides.",
+      "{\"type\":\"object\",\"properties\":{}}" },
+    { "sensor_policy_set",
+      "Edit sensor policy (needs approval): validated structured fields; cannot downgrade smoke/fire/water/fall/intrusion.",
+      "{\"type\":\"object\",\"properties\":{\"min_confidence\":{\"type\":\"number\"},\"dedup_window_sec\":{\"type\":\"integer\"},\"neighbor_window_sec\":{\"type\":\"integer\"},\"fast_ttl_sec\":{\"type\":\"integer\"},\"owner_name\":{\"type\":\"string\"},\"contact_target\":{\"type\":\"string\"},\"mic_capture_sec\":{\"type\":\"integer\"},\"user_confidence\":{\"type\":\"number\"},\"require_owner_match\":{\"type\":\"boolean\"},\"episode_window_sec\":{\"type\":\"integer\"},\"episode_min_age_sec\":{\"type\":\"integer\"},\"episode_scope\":{\"type\":\"string\"},\"category_actions\":{\"type\":\"string\"},\"clear_category_actions\":{\"type\":\"string\"},\"reset\":{\"type\":\"string\"}}}" },
 };
 
 // Tools that only read: local files, the web, memory, reminders, system
@@ -382,7 +389,7 @@ static int tool_read_only(const char *name) {
         "graph_query",
         "schedule_list", "queue_list", "check_command", "calculate", "system_info",
         "list_processes", "list_windows", "active_window",
-        "clipboard_read", "change_log",
+        "clipboard_read", "change_log", "sensor_policy_get",
     };
     if (!name) return 0;
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -1108,6 +1115,10 @@ char *agent_tool_summary(const char *name, const char *args) {
         free(dev);
         free(text);
         return res;
+    } else if (!strcmp(name, "sensor_policy_get")) {
+        return strdup("sensor_policy_get()");
+    } else if (!strcmp(name, "sensor_policy_set")) {
+        return strdup("sensor_policy_set(...)");
     } else if (!strcmp(name, "calculate")) {
         char *expr = tool_arg_trimmed_dup(args, "expression");
         if (expr && *expr) {
@@ -4442,6 +4453,9 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "list_devices")) return agent_tool_list_devices(args, out);
     if (!strcmp(name, "listen_mic")) return agent_tool_listen_mic(args, out);
     if (!strcmp(name, "speak")) return agent_tool_speak(args, out);
+    if (!strcmp(name, "sensor_policy_get")) return sensor_policy_tool_get(out);
+    if (!strcmp(name, "sensor_policy_set"))
+        return sensor_policy_tool_set(args, out);
     if (!strcmp(name, "find_files")) return tool_find_files(args, out);
     if (!strcmp(name, "search_text")) return tool_search_text(args, out);
     if (!strcmp(name, "table_query")) return tool_table_query(args, out);
@@ -4507,6 +4521,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
                        "volume, player, brightness, notify, system_info, "
                        "list_processes, kill_process, list_windows, window, "
                        "active_window, clipboard_read, clipboard_write, "
-                       "type_text, press_key, mouse.", name);
+                       "type_text, press_key, mouse, sensor_policy_get, "
+                       "sensor_policy_set.", name);
     return -1;
 }
