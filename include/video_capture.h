@@ -10,9 +10,10 @@
 //   v4l2[:DEV]        Linux camera via a child ffmpeg (default /dev/video0)
 //   dshow:NAME        Windows camera via a child ffmpeg
 //   ffmpeg:INPUT      any ffmpeg input specification
-// The default is "synthetic" so opening capture without an explicit source
-// never silently touches a camera. ffmpeg is a runtime option (like arecord
-// for audio); no capture headers or libraries are required at build time.
+// Without KEPLER_VIDEO_SRC the POSIX default is v4l2:/dev/video0 when that
+// device is readable, otherwise synthetic; explicit sources always win.
+// ffmpeg is a runtime option (like arecord for audio); no capture headers or
+// libraries are required at build time.
 #ifndef KLLM_VIDEO_CAPTURE_H
 #define KLLM_VIDEO_CAPTURE_H
 

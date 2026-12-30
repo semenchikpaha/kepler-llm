@@ -929,6 +929,9 @@ static const char *daemon_camera_source(const char *opt) {
     if (opt && *opt) return opt;
     const char *env = getenv("KEPLER_VIDEO_SRC");
     if (env && *env) return env;
+#if !defined(_WIN32)
+    if (kl_file_readable("/dev/video0")) return "v4l2:/dev/video0";
+#endif
     return "synthetic";
 }
 
@@ -1019,7 +1022,7 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
                   "1 fps) that owns the camera and publishes presence.json for\n"
                   "chat and speaker-targeted reminders. The video source is\n"
                   "SOURCE (synthetic, v4l2[:DEV], dshow:NAME or ffmpeg:INPUT),\n"
-                  "else KEPLER_VIDEO_SRC, else synthetic; no raw frame is saved.\n"
+                  "else KEPLER_VIDEO_SRC, else /dev/video0 if readable, else synthetic; no raw frame is saved.\n"
                   "--sensors runs the daemon-owned sensor maintenance tick:\n"
                   "purges expired fast/episodic events and consolidates old\n"
                   "events into compact long-term memory episodes using the\n"

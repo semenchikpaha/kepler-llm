@@ -275,6 +275,37 @@ static int dev_env_has(const char *name) {
     return *v != 0;
 }
 
+int agent_devices_default_video_source(char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    const char *v = getenv("KEPLER_VIDEO_SRC");
+    if (!v) return 0;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
+    if (!*v) return 0;
+    const char *e = v + strlen(v);
+    while (e > v && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' ||
+                     e[-1] == '\n')) e--;
+    if (out && cap) {
+        size_t n = (size_t)(e - v);
+        if (n >= cap) n = cap - 1;
+        memcpy(out, v, n);
+        out[n] = 0;
+    }
+    return 1;
+}
+
+const char *agent_devices_default_camera_source(char *buf, size_t cap) {
+    if (!buf || cap == 0) return "synthetic";
+    buf[0] = 0;
+    if (agent_devices_default_video_source(buf, cap)) return buf;
+#if !defined(_WIN32)
+    if (kl_file_readable("/dev/video0")) {
+        snprintf(buf, cap, "v4l2:/dev/video0");
+        return buf;
+    }
+#endif
+    return "synthetic";
+}
+
 int agent_devices_load(AgentDevice *out, int max) {
     if (!out || max <= 0) return 0;
     const char *spec = getenv("KEPLER_DEVICES");
@@ -305,9 +336,9 @@ int agent_devices_load(AgentDevice *out, int max) {
     memset(&out[0], 0, sizeof out[0]);
     snprintf(out[0].alias, sizeof out[0].alias, "default");
     snprintf(out[0].kind, sizeof out[0].kind, "camera");
-    const char *src = getenv("KEPLER_VIDEO_SRC");
-    snprintf(out[0].source, sizeof out[0].source, "%s",
-             src && *src ? src : "synthetic");
+    char defsrc[512];
+    const char *dsrc = agent_devices_default_camera_source(defsrc, sizeof defsrc);
+    snprintf(out[0].source, sizeof out[0].source, "%s", dsrc ? dsrc : "synthetic");
     snprintf(out[0].caps, sizeof out[0].caps, "view,burst");
     snprintf(out[0].label, sizeof out[0].label, "default");
     return 1;

@@ -264,7 +264,23 @@ VideoCapture *video_capture_open(const char *source, int width, int height,
         return NULL;
     }
     if (!source || !*source) source = getenv("KEPLER_VIDEO_SRC");
-    if (!source || !*source) source = "synthetic";
+    if (!source || !*source) {
+#if !defined(_WIN32)
+        source = kl_file_readable("/dev/video0") ? "v4l2:/dev/video0" : "synthetic";
+#else
+        source = "synthetic";
+#endif
+    }
+    // Treat an explicitly empty KEPLER_VIDEO_SRC the same as unset.
+    while (source && (*source == ' ' || *source == '\t' || *source == '\r' ||
+                      *source == '\n')) source++;
+    if (source && !*source) {
+#if !defined(_WIN32)
+        source = kl_file_readable("/dev/video0") ? "v4l2:/dev/video0" : "synthetic";
+#else
+        source = "synthetic";
+#endif
+    }
 
     VideoCapture *cap = calloc(1, sizeof *cap);
     if (!cap) {

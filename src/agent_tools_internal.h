@@ -50,6 +50,11 @@ typedef struct {
 // Normalize an alias the same way for every device kind (lowercase ASCII and
 // Cyrillic, drop spaces/underscores/dashes).
 void agent_device_norm(const char *in, char *out, size_t cap);
+// Default source for the implicit camera when neither KEPLER_DEVICES nor
+// KEPLER_CAMERAS is set: KEPLER_VIDEO_SRC, else a readable /dev/video0 on
+// POSIX, else synthetic.
+int agent_devices_default_video_source(char *out, size_t cap);
+const char *agent_devices_default_camera_source(char *buf, size_t cap);
 // Load all configured devices. Returns the count (0 when an explicit registry
 // is invalid or nothing is configured).
 int agent_devices_load(AgentDevice *out, int max);

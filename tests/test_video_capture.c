@@ -68,8 +68,10 @@ int main(void) {
     const size_t bytes = (size_t)w * h * 3;
     unsigned char *a = malloc(bytes), *b = malloc(bytes);
     check(a && b, "allocate frame buffers");
+    kl_env_set("KEPLER_VIDEO_SRC", "synthetic");
     VideoCapture *cap = video_capture_open(NULL, w, h, 30);
-    check(cap != NULL, "default source opens as synthetic");
+    check(cap != NULL, "default source follows KEPLER_VIDEO_SRC");
+    kl_env_set("KEPLER_VIDEO_SRC", NULL);
     int gw = 0, gh = 0, gfps = 0;
     check(video_capture_size(cap, &gw, &gh, &gfps) && gw == w && gh == h &&
           gfps == 30, "size reports geometry and fps");

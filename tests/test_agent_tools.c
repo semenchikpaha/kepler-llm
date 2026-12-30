@@ -7152,7 +7152,7 @@ int main(void) {
         kl_env_set("KEPLER_CAMERA_FACES", "0");
         char memdir[700];
         snprintf(memdir, sizeof memdir, "%s/cam-mem", dir);
-        kl_env_set("KEPLER_VIDEO_SRC", NULL);
+        kl_env_set("KEPLER_VIDEO_SRC", "synthetic");
         kl_env_set("KEPLER_CAMERA_COOLDOWN_MS", "0");
         kl_env_set("KEPLER_CAMERA_BUDGET", "30");
         kl_env_set("KEPLER_CAMERA_WINDOW_MS", "3600000");
@@ -7252,7 +7252,7 @@ int main(void) {
               "camera: failed captures do not consume cooldown or budget");
         free(f1);
         free(f2);
-        kl_env_set("KEPLER_VIDEO_SRC", NULL);
+        kl_env_set("KEPLER_VIDEO_SRC", "synthetic");
         char *b1 = NULL, *b2 = NULL;
         int bok1 = agent_tool_run("view_camera", "{}", &b1) == 0;
         int bfail2 = agent_tool_run("view_camera", "{}", &b2) == -1 &&
