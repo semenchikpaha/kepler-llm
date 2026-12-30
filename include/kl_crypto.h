@@ -20,8 +20,26 @@
 // -1 with an error message otherwise.
 int kl_crypto_selftest(char *err, size_t cap);
 
-// 1 when data begins with the at-rest envelope prefix.
+// 1 when data begins with the at-rest file envelope prefix.
 int kl_atrest_is_envelope(const void *data, size_t len);
+
+// Per-line at-rest codec for append-only JSONL journals and escaped-line
+// sidecars. Each encrypted line is self-describing and ends with '\n', so a
+// journal keeps O(1) appends, byte offsets and torn-tail recovery while every
+// record is independently authenticated. Lines share the salt/iteration count
+// of the first encrypted record in the same file (derived key is cached).
+// Average output bound: 1.5x + 512 bytes per line.
+#define KL_ATREST_LINE_MAX(plain_max) ((plain_max) + (plain_max) / 2 + 512)
+int kl_atrest_line_is_envelope(const char *line, size_t len);
+int kl_atrest_line_encrypt(const char *path, const char *template_line,
+                           size_t template_len, const void *plain, size_t len,
+                           char **out, size_t *out_len, char *err, size_t cap);
+// Decrypt one line record. Plaintext lines are copied unchanged with
+// *was_encrypted=0; encrypted lines return the plaintext without the trailing
+// newline. *out is NUL-terminated and malloc'd.
+int kl_atrest_line_decode(const char *path, const char *line, size_t len,
+                          char **out, size_t *out_len, int *was_encrypted,
+                          char *err, size_t cap);
 
 // 1 when a passphrase was supplied explicitly via environment/file.
 int kl_atrest_explicit_configured(void);

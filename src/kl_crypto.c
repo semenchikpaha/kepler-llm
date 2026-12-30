@@ -27,6 +27,8 @@
 
 #define AT_MAGIC "KEPLER-ATREST-V1"
 #define AT_PREFIX "KEPLER-ATREST-"
+#define AT_LINE_MAGIC "KEPLER-ATREST-LINE-V1"
+#define AT_LINE_PREFIX AT_LINE_MAGIC " "
 #define AT_KDF "pbkdf2-sha256"
 #define AT_ITER 210000
 #define AT_ITER_MIN 1000
@@ -945,19 +947,29 @@ static int starts_with(const void *data, size_t len, const char *prefix) {
 }
 
 int kl_atrest_is_envelope(const void *data, size_t len) {
-    return data && starts_with(data, len, AT_PREFIX);
+    if (!data) return 0;
+    size_t m = strlen(AT_MAGIC);
+    if (len < m || memcmp(data, AT_MAGIC, m) != 0) return 0;
+    if (len == m) return 1;
+    const char *p = data;
+    return p[m] == '\n' || p[m] == '\r';
+}
+
+int kl_atrest_line_is_envelope(const char *line, size_t len) {
+    return line && starts_with(line, len, AT_LINE_PREFIX);
 }
 
 int kl_atrest_file_is_encrypted(const char *path) {
     if (!path || !*path) return 0;
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
-    char buf[32];
+    char buf[64];
     size_t n = fread(buf, 1, sizeof buf, f);
     int bad = ferror(f);
     fclose(f);
     if (bad) return -1;
-    return kl_atrest_is_envelope(buf, n);
+    return kl_atrest_is_envelope(buf, n) ||
+           kl_atrest_line_is_envelope(buf, n);
 }
 
 typedef struct {
@@ -1327,6 +1339,256 @@ int kl_atrest_decode(const char *path, const void *in, size_t len,
             snprintf(err, cap,
                      "cannot decrypt %s: wrong passphrase or corrupted data",
                      path && *path ? path : "store");
+        return -1;
+    }
+    plain[plen] = 0;
+    *out = (char *)plain;
+    *out_len = plen;
+    if (was_encrypted) *was_encrypted = 1;
+    return 0;
+}
+
+// ---- per-line records for append-only journals ----------------------------
+
+typedef struct {
+    int iter;
+    unsigned char salt[AT_SALT_LEN];
+    unsigned char nonce[AT_NONCE_LEN];
+    const char *ct_b64;
+    size_t ct_len;
+    size_t aad_len;
+} LineEnv;
+
+static int line_parse_header(const char *line, size_t len, LineEnv *h) {
+    memset(h, 0, sizeof *h);
+    if (!line) return -1;
+    const char *end = line + len;
+    while (end > line &&
+           (end[-1] == '\n' || end[-1] == '\r' ||
+            end[-1] == ' ' || end[-1] == '\t'))
+        end--;
+    size_t m = strlen(AT_LINE_MAGIC);
+    if ((size_t)(end - line) <= m || memcmp(line, AT_LINE_MAGIC, m) != 0 ||
+        line[m] != ' ')
+        return -1;
+    const char *p = line + m + 1;
+    if ((size_t)(end - p) <= 4 || memcmp(p, "kdf=", 4) != 0) return -1;
+    p += 4;
+    const char *q = memchr(p, ' ', (size_t)(end - p));
+    if (!q || (size_t)(q - p) != strlen(AT_KDF) ||
+        memcmp(p, AT_KDF, (size_t)(q - p)) != 0)
+        return -1;
+    p = q + 1;
+    if ((size_t)(end - p) <= 5 || memcmp(p, "iter=", 5) != 0) return -1;
+    p += 5;
+    q = memchr(p, ' ', (size_t)(end - p));
+    if (!q || parse_u64_digits(p, (size_t)(q - p), &h->iter) != 0) return -1;
+    p = q + 1;
+    if ((size_t)(end - p) <= 5 || memcmp(p, "salt=", 5) != 0) return -1;
+    p += 5;
+    q = memchr(p, ' ', (size_t)(end - p));
+    if (!q) return -1;
+    unsigned char *tmp = NULL;
+    size_t tl = 0;
+    if (b64_decode(p, (size_t)(q - p), &tmp, &tl) != 0 ||
+        tl != AT_SALT_LEN) {
+        free(tmp);
+        return -1;
+    }
+    memcpy(h->salt, tmp, AT_SALT_LEN);
+    free(tmp);
+    tmp = NULL;
+    p = q + 1;
+    if ((size_t)(end - p) <= 6 || memcmp(p, "nonce=", 6) != 0) return -1;
+    p += 6;
+    q = memchr(p, ' ', (size_t)(end - p));
+    if (!q) return -1;
+    tl = 0;
+    if (b64_decode(p, (size_t)(q - p), &tmp, &tl) != 0 ||
+        tl != AT_NONCE_LEN) {
+        free(tmp);
+        return -1;
+    }
+    memcpy(h->nonce, tmp, AT_NONCE_LEN);
+    free(tmp);
+    p = q + 1;
+    if ((size_t)(end - p) <= 3 || memcmp(p, "ct=", 3) != 0) return -1;
+    h->aad_len = (size_t)(p - line);
+    h->ct_b64 = p + 3;
+    h->ct_len = (size_t)(end - (p + 3));
+    return h->ct_len ? 0 : -1;
+}
+
+int kl_atrest_line_encrypt(const char *path, const char *template_line,
+                           size_t template_len, const void *plain, size_t len,
+                           char **out, size_t *out_len, char *err, size_t cap) {
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    if (err && cap) err[0] = 0;
+    if (!out || !out_len || (len && !plain)) {
+        set_err(err, cap, "invalid line encryption argument");
+        return -1;
+    }
+    unsigned char salt[AT_SALT_LEN], nonce[AT_NONCE_LEN];
+    int iter = AT_ITER;
+    int have_template = 0;
+    if (template_line && template_len &&
+        kl_atrest_line_is_envelope(template_line, template_len)) {
+        LineEnv th;
+        if (line_parse_header(template_line, template_len, &th) != 0) {
+            set_err(err, cap, "invalid encrypted line template");
+            return -1;
+        }
+        memcpy(salt, th.salt, sizeof salt);
+        iter = th.iter;
+        have_template = 1;
+    }
+    if (!have_template && kl_random_bytes(salt, sizeof salt) != 0) {
+        set_err(err, cap, "cannot obtain random bytes for encryption");
+        return -1;
+    }
+    if (kl_random_bytes(nonce, sizeof nonce) != 0) {
+        set_err(err, cap, "cannot obtain random bytes for encryption");
+        return -1;
+    }
+    char pass[AT_PASS_MAX + 1];
+    if (resolve_pass(0, 1, pass, err, cap) != 0) return -1;
+    unsigned char key[AT_KEY_LEN];
+    if (derive_key(pass, salt, iter, key) != 0) {
+        wipe(pass, sizeof pass);
+        set_err(err, cap, "invalid KDF parameters");
+        return -1;
+    }
+    wipe(pass, sizeof pass);
+    char *salt_b64 = b64_encode(salt, sizeof salt);
+    char *nonce_b64 = b64_encode(nonce, sizeof nonce);
+    if (!salt_b64 || !nonce_b64) {
+        free(salt_b64);
+        free(nonce_b64);
+        wipe(key, sizeof key);
+        set_err(err, cap, "out of memory");
+        return -1;
+    }
+    KlBuf head = {0};
+    int hbad = kl_buf_addf(&head, "%s kdf=%s iter=%d salt=%s nonce=%s ",
+                           AT_LINE_MAGIC, AT_KDF, iter, salt_b64,
+                           nonce_b64) != 0;
+    free(salt_b64);
+    free(nonce_b64);
+    if (hbad || head.n > (1u << 20) || len > SIZE_MAX - AT_TAG_LEN) {
+        kl_buf_free(&head);
+        wipe(key, sizeof key);
+        set_err(err, cap, "out of memory");
+        return -1;
+    }
+    unsigned char *ct = malloc(len + AT_TAG_LEN);
+    if (!ct) {
+        kl_buf_free(&head);
+        wipe(key, sizeof key);
+        set_err(err, cap, "out of memory");
+        return -1;
+    }
+    aead_seal(key, nonce, (const unsigned char *)head.p, head.n,
+              (const unsigned char *)plain, len, ct);
+    wipe(key, sizeof key);
+    char *ct_b64 = b64_encode(ct, len + AT_TAG_LEN);
+    wipe(ct, len + AT_TAG_LEN);
+    free(ct);
+    if (!ct_b64) {
+        kl_buf_free(&head);
+        set_err(err, cap, "out of memory");
+        return -1;
+    }
+    KlBuf env = {0};
+    int bad = kl_buf_add(&env, head.p, head.n) ||
+              kl_buf_s(&env, "ct=") ||
+              kl_buf_s(&env, ct_b64) ||
+              kl_buf_c(&env, '\n');
+    free(ct_b64);
+    kl_buf_free(&head);
+    if (bad) {
+        kl_buf_free(&env);
+        set_err(err, cap, "out of memory");
+        return -1;
+    }
+    (void)path;
+    *out = env.p;
+    *out_len = env.n;
+    return 0;
+}
+
+int kl_atrest_line_decode(const char *path, const char *line, size_t len,
+                          char **out, size_t *out_len, int *was_encrypted,
+                          char *err, size_t cap) {
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    if (was_encrypted) *was_encrypted = 0;
+    if (err && cap) err[0] = 0;
+    if (!out || !out_len || (len && !line)) {
+        set_err(err, cap, "invalid line decryption argument");
+        return -1;
+    }
+    if (!kl_atrest_line_is_envelope(line, len)) {
+        char *copy = malloc(len + 1);
+        if (!copy) {
+            set_err(err, cap, "out of memory");
+            return -1;
+        }
+        if (len) memcpy(copy, line, len);
+        copy[len] = 0;
+        *out = copy;
+        *out_len = len;
+        return 0;
+    }
+    LineEnv h;
+    if (line_parse_header(line, len, &h) != 0) {
+        set_err(err, cap, "invalid encrypted line record");
+        return -1;
+    }
+    unsigned char *ct = NULL;
+    size_t ct_len = 0;
+    if (b64_decode(h.ct_b64, h.ct_len, &ct, &ct_len) != 0 ||
+        ct_len < AT_TAG_LEN) {
+        free(ct);
+        set_err(err, cap, "invalid ciphertext in encrypted line");
+        return -1;
+    }
+    char pass[AT_PASS_MAX + 1];
+    if (resolve_pass(1, 0, pass, err, cap) != 0) {
+        wipe(ct, ct_len);
+        free(ct);
+        return -1;
+    }
+    unsigned char key[AT_KEY_LEN];
+    if (derive_key(pass, h.salt, h.iter, key) != 0) {
+        wipe(pass, sizeof pass);
+        wipe(ct, ct_len);
+        free(ct);
+        set_err(err, cap, "invalid KDF parameters in encrypted line");
+        return -1;
+    }
+    wipe(pass, sizeof pass);
+    size_t plen = ct_len - AT_TAG_LEN;
+    unsigned char *plain = malloc(plen + 1);
+    if (!plain) {
+        wipe(key, sizeof key);
+        wipe(ct, ct_len);
+        free(ct);
+        set_err(err, cap, "out of memory");
+        return -1;
+    }
+    int rc = aead_open(key, h.nonce, (const unsigned char *)line, h.aad_len,
+                       ct, ct_len, plain);
+    wipe(key, sizeof key);
+    wipe(ct, ct_len);
+    free(ct);
+    if (rc != 0) {
+        wipe(plain, plen + 1);
+        free(plain);
+        if (err && cap)
+            snprintf(err, cap,
+                     "cannot decrypt %s: wrong passphrase or corrupted data",
+                     path && *path ? path : "line");
         return -1;
     }
     plain[plen] = 0;

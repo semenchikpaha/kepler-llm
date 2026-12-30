@@ -4,6 +4,7 @@
 #include "kl_platform.h"
 #include "session_tabs.h"
 #include "session_log.h"
+#include "kl_crypto.h"
 #include "kl_util.h"
 
 #include <errno.h>
@@ -24,14 +25,38 @@ static int suffix_path(const char *journal, const char *suffix,
 }
 
 // Same escaping as the chat worker's queue writer: one escaped line per item.
-static void esc_put(FILE *f, const char *s) {
+static int esc_add(KlBuf *b, const char *s) {
     for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
-        if (*p == '\\') fputs("\\\\", f);
-        else if (*p == '\n') fputs("\\n", f);
-        else if (*p == '\r') fputs("\\r", f);
-        else fputc(*p, f);
+        if (*p == '\\') {
+            if (kl_buf_s(b, "\\\\") != 0) return -1;
+        } else if (*p == '\n') {
+            if (kl_buf_s(b, "\\n") != 0) return -1;
+        } else if (*p == '\r') {
+            if (kl_buf_s(b, "\\r") != 0) return -1;
+        } else if (kl_buf_c(b, (char)*p) != 0) {
+            return -1;
+        }
     }
-    fputc('\n', f);
+    return kl_buf_c(b, '\n');
+}
+
+// Split the next line out of an in-memory sidecar (without CR/LF).
+static int mem_next_line(char **pp, char *end, char **line_out) {
+    if (line_out) *line_out = NULL;
+    if (!pp || !*pp || *pp >= end) return 0;
+    char *s = *pp;
+    char *nl = memchr(s, '\n', (size_t)(end - s));
+    char *e = nl ? nl : end;
+    *pp = nl ? nl + 1 : end;
+    while (e > s && e[-1] == '\r') e--;
+    size_t n = (size_t)(e - s);
+    char *line = malloc(n + 1);
+    if (!line) return -1;
+    if (n) memcpy(line, s, n);
+    line[n] = 0;
+    if (line_out) *line_out = line;
+    else free(line);
+    return 1;
 }
 
 static char *esc_get(const char *line) {
@@ -51,11 +76,6 @@ static char *esc_get(const char *line) {
     return out;
 }
 
-static void strip_eol(char *s) {
-    size_t n = s ? strlen(s) : 0;
-    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = 0;
-}
-
 static void lines_free(char **v, int n) {
     if (!v) return;
     for (int i = 0; i < n; i++) free(v[i]);
@@ -68,15 +88,15 @@ static int lines_write(const char *path, char *const *v, int n) {
         if (kl_file_remove(path, NULL, 0) != 0) return -1;
         return 0;
     }
-    char tmp[PATH_MAX + 32];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)kl_process_id()) >=
-        (int)sizeof tmp) return -1;
-    FILE *f = fopen(tmp, "w");
-    if (!f) return -1;
-    for (int i = 0; i < n; i++) esc_put(f, v[i]);
-    if (fclose(f) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
-    if (kl_file_rename(tmp, path) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
-    return 0;
+    KlBuf b = {0};
+    int bad = 0;
+    for (int i = 0; i < n && !bad; i++)
+        if (esc_add(&b, v[i]) != 0) bad = 1;
+    int rc = -1;
+    if (!bad)
+        rc = kl_atrest_write_file(path, b.p ? b.p : "", b.n, 0600, 0, NULL, 0);
+    kl_buf_free(&b);
+    return rc;
 }
 
 // ---- tab registry ----------------------------------------------------------
@@ -144,19 +164,18 @@ int session_tabs_save(const SessionTabSet *s) {
     int active = s->active;
     if (s->n <= 0) active = -1;
     else if (active < 0 || active >= s->n) active = 0;
-    char tmp[PATH_MAX + 32];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", file, (long)kl_process_id()) >=
-        (int)sizeof tmp) return -1;
-    FILE *f = fopen(tmp, "w");
-    if (!f) return -1;
-    fprintf(f, "version=1\nactive=%d\n", active + 1);
-    for (int i = 0; i < s->n; i++) {
-        fputs("tab=", f);
-        esc_put(f, s->tab[i].path);
+    KlBuf b = {0};
+    int bad = kl_buf_addf(&b, "version=1\nactive=%d\n", active + 1) != 0;
+    for (int i = 0; i < s->n && !bad; i++) {
+        if (kl_buf_s(&b, "tab=") != 0 || esc_add(&b, s->tab[i].path) != 0)
+            bad = 1;
     }
-    if (fclose(f) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
-    if (kl_file_rename(tmp, file) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
-    return 0;
+    int rc = -1;
+    if (!bad)
+        rc = kl_atrest_write_file(file, b.p ? b.p : "", b.n, 0600, 0,
+                                  NULL, 0);
+    kl_buf_free(&b);
+    return rc;
 }
 
 int session_tabs_load(SessionTabSet *s) {
@@ -165,29 +184,34 @@ int session_tabs_load(SessionTabSet *s) {
     s->active = -1;
     char file[PATH_MAX];
     if (session_tabs_file(file, sizeof file) != 0) return -1;
-    FILE *f = fopen(file, "r");
-    if (!f) return 0;
+    char *raw = NULL;
+    size_t rlen = 0;
+    int rrc = kl_atrest_read_file(file, 4u << 20, 0, &raw, &rlen, NULL, 0);
+    if (rrc == -2) return 0;
+    if (rrc != 0) return 0;
+    char *cur = raw;
+    char *end = raw + rlen;
     char *line = NULL;
-    size_t cap = 0;
-    long len;
     int active = 0;
-    while ((len = kl_file_getline(&line, &cap, f)) > 0) {
-        strip_eol(line);
-        if (!line[0] || line[0] == '#') continue;
+    while (mem_next_line(&cur, end, &line) > 0) {
+        if (!line[0] || line[0] == '#') { free(line); continue; }
         if (!strncmp(line, "active=", 7)) {
             active = atoi(line + 7);
         } else if (!strncmp(line, "tab=", 4)) {
             char *p = esc_get(line + 4);
-            if (!p) continue;
-            if (s->n < SESSION_TABS_MAX &&
-                strlen(p) < sizeof s->tab[0].path)
-                snprintf(s->tab[s->n++].path, sizeof s->tab[0].path,
-                         "%s", p);
-            free(p);
+            if (p) {
+                if (s->n < SESSION_TABS_MAX &&
+                    strlen(p) < sizeof s->tab[0].path)
+                    snprintf(s->tab[s->n++].path, sizeof s->tab[0].path,
+                             "%s", p);
+                free(p);
+            }
         }
+        free(line);
+        line = NULL;
     }
     free(line);
-    fclose(f);
+    free(raw);
     if (s->n > 0)
         s->active = active >= 1 && active <= s->n ? active - 1 : 0;
     else
@@ -220,21 +244,38 @@ static void tab_label(const char *path, char *out, size_t cap) {
 // compact/reset boundaries), never the whole journal.
 static int tab_first_user(const char *path, char *out, size_t cap) {
     if (!path || !*path || cap == 0) return -1;
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    char line[4096];
-    int found = 0;
-    for (int i = 0; i < 8 && fgets(line, sizeof line, f); i++) {
-        if (strstr(line, "\"role\":\"compact\"") ||
-            strstr(line, "\"role\":\"reset\""))
+    char *line = NULL;
+    size_t lc = 0;
+    char *sel = NULL;
+    for (int i = 0; i < 8; i++) {
+        long got = kl_file_getline(&line, &lc, f);
+        if (got < 0) break;
+        if (got == 0) continue;
+        char *plain = NULL;
+        size_t plen = 0;
+        if (kl_atrest_line_decode(path, line, (size_t)got, &plain, &plen,
+                                  NULL, NULL, 0) != 0) {
+            free(plain);
+            break;
+        }
+        if (strstr(plain, "\"role\":\"compact\"") ||
+            strstr(plain, "\"role\":\"reset\"")) {
+            free(plain);
             continue;
-        found = strstr(line, "\"role\":\"user\"") != NULL;
+        }
+        if (strstr(plain, "\"role\":\"user\""))
+            sel = plain;
+        else
+            free(plain);
         break;
     }
+    free(line);
     fclose(f);
-    if (!found) return -1;
-    const char *p = strstr(line, "\"content\":\"");
-    if (!p) return -1;
+    if (!sel) return -1;
+    const char *p = strstr(sel, "\"content\":\"");
+    if (!p) { free(sel); return -1; }
     p += strlen("\"content\":\"");
     // Copy up to the closing JSON quote, decoding the common escapes.
     char raw[512];
@@ -269,6 +310,7 @@ static int tab_first_user(const char *path, char *out, size_t cap) {
             raw[rn++] = e;
         }
     }
+    free(sel);
     raw[rn] = 0;
     // Collapse whitespace and cap at 16 display characters with an ellipsis.
     size_t o = 0;
@@ -343,17 +385,23 @@ int session_queue_path(const char *journal, char *out, size_t cap) {
 static int load_vec(const char *path, char ***out, int *count) {
     if (out) *out = NULL;
     if (count) *count = 0;
-    FILE *f = path && *path ? fopen(path, "r") : NULL;
-    if (!f) return 0;
+    if (!path || !*path) return 0;
+    char *raw = NULL;
+    size_t rlen = 0;
+    int rrc = kl_atrest_read_file(path, 16u << 20, 0, &raw, &rlen, NULL, 0);
+    if (rrc == -2) return 0;
+    if (rrc != 0) return -1;
     char **v = NULL;
     int n = 0, cap = 0;
-    char *line = NULL;
-    size_t lcap = 0;
     int bad = 0;
-    while (kl_file_getline(&line, &lcap, f) > 0) {
-        strip_eol(line);
-        if (!line[0]) continue;
+    char *cur = raw;
+    char *end = raw + rlen;
+    char *line = NULL;
+    while (mem_next_line(&cur, end, &line) > 0) {
+        if (!line[0]) { free(line); line = NULL; continue; }
         char *s = esc_get(line);
+        free(line);
+        line = NULL;
         if (!s) { bad = 1; break; }
         if (n == cap) {
             int nc = cap ? cap * 2 : 8;
@@ -365,7 +413,7 @@ static int load_vec(const char *path, char ***out, int *count) {
         v[n++] = s;
     }
     free(line);
-    fclose(f);
+    free(raw);
     if (bad) {
         for (int i = 0; i < n; i++) free(v[i]);
         free(v);
@@ -496,20 +544,19 @@ int session_park_save(const char *journal, const SessionPark *p) {
     if (!p || !p->tool[0]) return -1;
     char path[PATH_MAX];
     if (session_park_path(journal, path, sizeof path) != 0) return -1;
-    char tmp[PATH_MAX + 32];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)kl_process_id()) >=
-        (int)sizeof tmp) return -1;
-    FILE *f = fopen(tmp, "w");
-    if (!f) return -1;
-    fputs("tool=", f); esc_put(f, p->tool);
-    fputs("args=", f); esc_put(f, p->args);
-    fputs("message=", f); esc_put(f, p->message);
-    fputs("call_id=", f); esc_put(f, p->call_id);
-    fputs("hash=", f); esc_put(f, p->hash);
-    fprintf(f, "since=%lld\n", p->since);
-    if (fclose(f) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
-    if (kl_file_rename(tmp, path) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
-    return 0;
+    KlBuf b = {0};
+    int bad = kl_buf_s(&b, "tool=") || esc_add(&b, p->tool) ||
+              kl_buf_s(&b, "args=") || esc_add(&b, p->args) ||
+              kl_buf_s(&b, "message=") || esc_add(&b, p->message) ||
+              kl_buf_s(&b, "call_id=") || esc_add(&b, p->call_id) ||
+              kl_buf_s(&b, "hash=") || esc_add(&b, p->hash) ||
+              kl_buf_addf(&b, "since=%lld\n", p->since);
+    int rc = -1;
+    if (!bad)
+        rc = kl_atrest_write_file(path, b.p ? b.p : "", b.n, 0600, 0,
+                                  NULL, 0);
+    kl_buf_free(&b);
+    return rc;
 }
 
 int session_park_load(const char *journal, SessionPark *p) {
@@ -517,12 +564,14 @@ int session_park_load(const char *journal, SessionPark *p) {
     memset(p, 0, sizeof *p);
     char path[PATH_MAX];
     if (session_park_path(journal, path, sizeof path) != 0) return -1;
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
+    char *raw = NULL;
+    size_t rlen = 0;
+    if (kl_atrest_read_file(path, 4u << 20, 0, &raw, &rlen, NULL, 0) != 0)
+        return 0;
+    char *cur = raw;
+    char *end = raw + rlen;
     char *line = NULL;
-    size_t cap = 0;
-    while (kl_file_getline(&line, &cap, f) > 0) {
-        strip_eol(line);
+    while (mem_next_line(&cur, end, &line) > 0) {
         const char *v = NULL;
         int field = 0;
         if (!strncmp(line, "tool=", 5)) { v = line + 5; field = 1; }
@@ -530,19 +579,30 @@ int session_park_load(const char *journal, SessionPark *p) {
         else if (!strncmp(line, "message=", 8)) { v = line + 8; field = 3; }
         else if (!strncmp(line, "call_id=", 8)) { v = line + 8; field = 4; }
         else if (!strncmp(line, "hash=", 5)) { v = line + 5; field = 5; }
-        else if (!strncmp(line, "since=", 6)) { p->since = atoll(line + 6); continue; }
-        else continue;
+        else if (!strncmp(line, "since=", 6)) {
+            p->since = atoll(line + 6);
+            free(line);
+            line = NULL;
+            continue;
+        } else {
+            free(line);
+            line = NULL;
+            continue;
+        }
         char *s = esc_get(v);
-        if (!s) continue;
-        if (field == 1) snprintf(p->tool, sizeof p->tool, "%s", s);
-        else if (field == 2) snprintf(p->args, sizeof p->args, "%s", s);
-        else if (field == 3) snprintf(p->message, sizeof p->message, "%s", s);
-        else if (field == 4) snprintf(p->call_id, sizeof p->call_id, "%s", s);
-        else snprintf(p->hash, sizeof p->hash, "%s", s);
-        free(s);
+        if (s) {
+            if (field == 1) snprintf(p->tool, sizeof p->tool, "%s", s);
+            else if (field == 2) snprintf(p->args, sizeof p->args, "%s", s);
+            else if (field == 3) snprintf(p->message, sizeof p->message, "%s", s);
+            else if (field == 4) snprintf(p->call_id, sizeof p->call_id, "%s", s);
+            else snprintf(p->hash, sizeof p->hash, "%s", s);
+            free(s);
+        }
+        free(line);
+        line = NULL;
     }
     free(line);
-    fclose(f);
+    free(raw);
     return p->tool[0] ? 1 : 0;
 }
 
@@ -572,24 +632,18 @@ int session_park_approve(const char *journal) {
     if (session_park_load(journal, &p) != 1) return 0;
     char path[PATH_MAX];
     if (allow_path(journal, path, sizeof path) != 0) return -1;
-    char tmp[PATH_MAX + 32];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)kl_process_id()) >=
-        (int)sizeof tmp) return -1;
-    FILE *f = fopen(tmp, "w");
-    if (!f) return -1;
-    fputs("tool=", f);
-    esc_put(f, p.tool);
-    if (p.hash[0]) {
-        fputs("\nhash=", f);
-        esc_put(f, p.hash);
-    }
-    if (p.call_id[0]) {
-        fputs("\ncall_id=", f);
-        esc_put(f, p.call_id);
-    }
-    fputc('\n', f);
-    if (fclose(f) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
-    if (kl_file_rename(tmp, path) != 0) { kl_file_remove(tmp, NULL, 0); return -1; }
+    KlBuf b = {0};
+    int bad = kl_buf_s(&b, "tool=") || esc_add(&b, p.tool);
+    if (!bad && p.hash[0])
+        bad = kl_buf_s(&b, "hash=") || esc_add(&b, p.hash);
+    if (!bad && p.call_id[0])
+        bad = kl_buf_s(&b, "call_id=") || esc_add(&b, p.call_id);
+    int rc = -1;
+    if (!bad)
+        rc = kl_atrest_write_file(path, b.p ? b.p : "", b.n, 0600, 0,
+                                  NULL, 0);
+    kl_buf_free(&b);
+    if (rc != 0) return -1;
     session_park_clear(journal);
     return 1;
 }
@@ -612,24 +666,31 @@ int session_allow_take(const char *journal, char *tool, size_t cap) {
     if (tool && cap) tool[0] = 0;
     char path[PATH_MAX];
     if (allow_path(journal, path, sizeof path) != 0) return 0;
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
+    char *raw = NULL;
+    size_t rlen = 0;
+    if (kl_atrest_read_file(path, 4u << 20, 0, &raw, &rlen, NULL, 0) != 0)
+        return 0;
+    char *cur = raw;
+    char *end = raw + rlen;
     char *line = NULL;
-    size_t lcap = 0;
     int got = 0;
-    while (kl_file_getline(&line, &lcap, f) > 0) {
-        strip_eol(line);
-        if (strncmp(line, "tool=", 5)) continue;
-        char *s = esc_get(line + 5);
-        if (s && *s) {
-            if (tool && cap) snprintf(tool, cap, "%s", s);
-            got = 1;
+    while (mem_next_line(&cur, end, &line) > 0) {
+        if (!strncmp(line, "tool=", 5)) {
+            char *s = esc_get(line + 5);
+            if (s && *s) {
+                if (tool && cap) snprintf(tool, cap, "%s", s);
+                got = 1;
+            }
+            free(s);
+            free(line);
+            line = NULL;
+            break;
         }
-        free(s);
-        break;
+        free(line);
+        line = NULL;
     }
     free(line);
-    fclose(f);
+    free(raw);
     session_allow_clear(journal);
     return got;
 }
@@ -640,12 +701,14 @@ static int allow_fields(const char *journal, char *tool, size_t tcap,
     if (hash && hcap) hash[0] = 0;
     char path[PATH_MAX];
     if (allow_path(journal, path, sizeof path) != 0) return 0;
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
+    char *raw = NULL;
+    size_t rlen = 0;
+    if (kl_atrest_read_file(path, 4u << 20, 0, &raw, &rlen, NULL, 0) != 0)
+        return 0;
+    char *cur = raw;
+    char *end = raw + rlen;
     char *line = NULL;
-    size_t lcap = 0;
-    while (kl_file_getline(&line, &lcap, f) > 0) {
-        strip_eol(line);
+    while (mem_next_line(&cur, end, &line) > 0) {
         if (!strncmp(line, "tool=", 5)) {
             char *s = esc_get(line + 5);
             if (s && tool && tcap) snprintf(tool, tcap, "%s", s);
@@ -655,9 +718,11 @@ static int allow_fields(const char *journal, char *tool, size_t tcap,
             if (s && hash && hcap) snprintf(hash, hcap, "%s", s);
             free(s);
         }
+        free(line);
+        line = NULL;
     }
     free(line);
-    fclose(f);
+    free(raw);
     return 1;
 }
 

@@ -149,6 +149,13 @@ int slog_read_offset_ex(const char *path, long long off, char **role,
                         char **text, long long *ts, char **person,
                         char **tool);
 
+// Convert all session journals and their sidecars in the default journal
+// directory (and the overridden main journal) between plaintext and at-rest
+// encrypted form. `encrypt` 1 encrypts (line codec for *.jsonl, envelope for
+// sidecars), 0 decrypts back to plaintext. *changed counts files rewritten.
+// Returns 0 on success or -1 with err filled.
+int slog_convert_atrest(int encrypt, int *changed, char *err, size_t cap);
+
 // Escape a string as JSON (without the surrounding quotes). Used to write the
 // journal and to export it as one JSON document.
 void slog_json_escape(FILE *f, const char *s);

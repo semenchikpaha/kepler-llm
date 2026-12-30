@@ -14,6 +14,7 @@
 #include "person_store.h"
 #include "presence.h"
 #include "voice_profile.h"
+#include "session_log.h"
 #include "../src/agent_tools_internal.h"
 
 #include <stdio.h>
@@ -395,6 +396,9 @@ static int convert_all_stores(int encrypt, int *changed, char *err,
         return -1;
     }
     free(e);
+    total += c;
+    c = 0;
+    if (slog_convert_atrest(encrypt, &c, err, cap) != 0) return -1;
     total += c;
     if (changed) *changed = total;
     return 0;

@@ -1,6 +1,7 @@
 // session_log.c — append-only JSON Lines journal for one chat session.
 #include "kl_platform.h"
 #include "session_log.h"
+#include "kl_crypto.h"
 #include "kl_json.h"
 #include "kl_util.h"
 
@@ -17,6 +18,8 @@ struct SessionLog {
     int n, cap;
     long long end;       // byte just past the last indexed record
     int broken;
+    char *tpl;           // header prefix of the first encrypted record
+    size_t tpl_len;
 };
 
 static int parse_line_ex(const char *line, char **role, char **text,
@@ -40,21 +43,46 @@ int slog_meta_read(const char *journal, SlogMeta *m) {
     m->ctx = -1;
     char *p = meta_path_for(journal);
     if (!p) return -1;
-    FILE *f = fopen(p, "rb");
+    char *raw = NULL;
+    size_t rlen = 0;
+    int rc = kl_atrest_read_file(p, 65536, 0, &raw, &rlen, NULL, 0);
     free(p);
-    if (!f) return -1;
-    char line[PATH_MAX + 48];
-    while (fgets(line, sizeof line, f)) {
-        char *e = line + strlen(line);
-        while (e > line && (e[-1] == '\n' || e[-1] == '\r')) *--e = 0;
-        if (!strncmp(line, "model=", 6))
-            snprintf(m->model, sizeof m->model, "%s", line + 6);
-        else if (!strncmp(line, "ctx=", 4))
-            m->ctx = atoi(line + 4);
-        else if (!strncmp(line, "version=", 8))
-            snprintf(m->version, sizeof m->version, "%s", line + 8);
+    if (rc != 0) return -1;
+    char *cur = raw;
+    char *end = raw + rlen;
+    while (cur < end) {
+        char *nl = memchr(cur, '\n', (size_t)(end - cur));
+        char *le = nl ? nl : end;
+        char *line = cur;
+        char *e = le;
+        while (e > line && (e[-1] == '\n' || e[-1] == '\r')) --e;
+        size_t ln = (size_t)(e - line);
+        if (ln >= 6 && !strncmp(line, "model=", 6)) {
+            char tmp[PATH_MAX];
+            size_t n = ln - 6;
+            if (n >= sizeof tmp) n = sizeof tmp - 1;
+            memcpy(tmp, line + 6, n);
+            tmp[n] = 0;
+            snprintf(m->model, sizeof m->model, "%s", tmp);
+        } else if (ln >= 4 && !strncmp(line, "ctx=", 4)) {
+            char tmp[32];
+            size_t n = ln - 4;
+            if (n >= sizeof tmp) n = sizeof tmp - 1;
+            memcpy(tmp, line + 4, n);
+            tmp[n] = 0;
+            m->ctx = atoi(tmp);
+        } else if (ln >= 8 && !strncmp(line, "version=", 8)) {
+            char tmp[64];
+            size_t n = ln - 8;
+            if (n >= sizeof tmp) n = sizeof tmp - 1;
+            memcpy(tmp, line + 8, n);
+            tmp[n] = 0;
+            snprintf(m->version, sizeof m->version, "%s", tmp);
+        }
+        if (!nl) break;
+        cur = nl + 1;
     }
-    fclose(f);
+    free(raw);
     return 0;
 }
 
@@ -74,7 +102,7 @@ int slog_meta_write(const char *journal, const char *model, int ctx,
         return -1;
     }
     // 0600 from the first byte: the model path can name a private checkpoint.
-    int rc = kl_write_file_atomic_bytes(p, b.p, b.n, 0600, NULL, 0);
+    int rc = kl_atrest_write_file(p, b.p ? b.p : "", b.n, 0600, 0, NULL, 0);
     kl_buf_free(&b);
     free(p);
     return rc;
@@ -118,6 +146,65 @@ int slog_main_path(char *out, size_t cap) {
     if (slog_default_dir(dir, sizeof dir) != 0) return -1;
     if (snprintf(out, cap, "%s/chat-main.jsonl", dir) >= (int)cap) return -1;
     return 0;
+}
+
+// First encrypted line header (<= 256 bytes) is enough to reuse the same salt
+// for every later record in the journal, so the PBKDF2 key stays cached.
+#define SLOG_TPL_MAX 256
+
+static void capture_template(const char *line, size_t got, char **tpl,
+                             size_t *tpl_len) {
+    if (!tpl || *tpl || !line || got == 0) return;
+    size_t n = got < SLOG_TPL_MAX ? got : SLOG_TPL_MAX;
+    char *s = malloc(n + 1);
+    if (!s) return;
+    memcpy(s, line, n);
+    s[n] = 0;
+    *tpl = s;
+    if (tpl_len) *tpl_len = n;
+}
+
+static int decode_journal_line(const char *path, const char *raw, size_t got,
+                               char **plain, size_t *plen, int *was) {
+    return kl_atrest_line_decode(path, raw, got, plain, plen, was,
+                                 NULL, 0);
+}
+
+static int find_journal_template(const char *path, char **tpl,
+                                 size_t *tpl_len) {
+    if (tpl) *tpl = NULL;
+    if (tpl_len) *tpl_len = 0;
+    if (!path || !*path) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char *line = NULL;
+    size_t lc = 0;
+    int rc = 0;
+    for (;;) {
+        long got = kl_file_getline(&line, &lc, f);
+        if (got < 0) break;
+        if (got == 0) continue;
+        if (kl_atrest_line_is_envelope(line, (size_t)got)) {
+            char *plain = NULL;
+            size_t plen = 0;
+            if (decode_journal_line(path, line, (size_t)got, &plain, &plen,
+                                    NULL) != 0) {
+                rc = -1;
+                break;
+            }
+            free(plain);
+            capture_template(line, (size_t)got, tpl, tpl_len);
+            break;
+        }
+        if (line[got - 1] != '\n') break;
+    }
+    free(line);
+    fclose(f);
+    if (rc != 0 && tpl) {
+        free(*tpl);
+        *tpl = NULL;
+    }
+    return rc;
 }
 
 // Cheap role test on an unparsed journal line: service markers are the only
@@ -178,6 +265,7 @@ void slog_close(SessionLog *l) {
     if (!l) return;
     if (l->fp) fclose(l->fp);
     free(l->off);
+    free(l->tpl);
     free(l->path);
     free(l);
 }
@@ -188,15 +276,19 @@ int slog_count(const SessionLog *l) { return l ? l->n : 0; }
 // Record the byte offset of every complete line. A torn final append (no
 // newline) is not indexed: appending after it would glue two records together.
 static int index_scan(FILE *f, long **offp, int *np, long long *complete,
-                      char **first_text, int *visible_n) {
+                      char **first_text, int *visible_n,
+                      char **tplp, size_t *tpl_lenp, int verify_enc) {
     long *off = NULL;
     int n = 0, cap = 0, vis = 0;
     long long end = 0;
     char *line = NULL;
+    char *tpl = NULL;
+    size_t tpl_len = 0;
+    int verified = 0;
     size_t lc = 0;
     for (;;) {
         long long at = kl_file_tell(f);
-        if (at < 0 || at > LONG_MAX) { free(off); free(line); return -1; }
+        if (at < 0 || at > LONG_MAX) goto fail;
         long got = kl_file_getline(&line, &lc, f);
         if (got < 0) break;
         if (got == 0) continue;
@@ -204,12 +296,37 @@ static int index_scan(FILE *f, long **offp, int *np, long long *complete,
         if (n == cap) {
             int nc = cap ? cap * 2 : 64;
             long *p = realloc(off, sizeof *p * (size_t)nc);
-            if (!p) { free(off); free(line); return -1; }
+            if (!p) goto fail;
             off = p;
             cap = nc;
         }
         off[n++] = (long)at;
         end = at + got;
+        int enc = kl_atrest_line_is_envelope(line, (size_t)got);
+        if (enc) {
+            capture_template(line, (size_t)got, &tpl, &tpl_len);
+            int need_plain = visible_n || first_text || (verify_enc && !verified);
+            if (need_plain) {
+                char *plain = NULL;
+                size_t plen = 0;
+                if (decode_journal_line("", line, (size_t)got, &plain, &plen,
+                                        NULL) != 0) {
+                    goto fail;
+                }
+                verified = 1;
+                if (!line_is_internal(plain)) {
+                    vis++;
+                    if (first_text && !*first_text) {
+                        char *r = NULL, *t = NULL;
+                        if (parse_line(plain, &r, &t, NULL) == 0)
+                            *first_text = t;
+                        free(r);
+                    }
+                }
+                free(plain);
+            }
+            continue;
+        }
         if (!line_is_internal(line)) {
             vis++;
             if (first_text && !*first_text) {
@@ -224,7 +341,15 @@ static int index_scan(FILE *f, long **offp, int *np, long long *complete,
     *np = n;
     if (complete) *complete = end;
     if (visible_n) *visible_n = vis;
+    if (tplp) *tplp = tpl;
+    else free(tpl);
+    if (tpl_lenp) *tpl_lenp = tpl_len;
     return 0;
+fail:
+    free(line);
+    free(off);
+    free(tpl);
+    return -1;
 }
 
 SessionLog *slog_open_path(const char *path) {
@@ -234,21 +359,30 @@ SessionLog *slog_open_path(const char *path) {
     long *off = NULL;
     int n = 0;
     long long complete = 0;
-    if (index_scan(rf, &off, &n, &complete, NULL, NULL) != 0) {
+    char *tpl = NULL;
+    size_t tpl_len = 0;
+    if (index_scan(rf, &off, &n, &complete, NULL, NULL,
+                   &tpl, &tpl_len, 1) != 0) {
         fclose(rf);
         free(off);
+        free(tpl);
         return NULL;
     }
     fclose(rf);
     KlFileInfo fi;
-    if (kl_file_info(path, &fi) != 0 || !fi.regular) { free(off); return NULL; }
+    if (kl_file_info(path, &fi) != 0 || !fi.regular) {
+        free(off);
+        free(tpl);
+        return NULL;
+    }
     if (fi.size > (unsigned long long)complete &&
         kl_file_truncate(path, (unsigned long long)complete) != 0) {
         free(off);
+        free(tpl);
         return NULL;
     }
     SessionLog *l = calloc(1, sizeof *l);
-    if (!l) { free(off); return NULL; }
+    if (!l) { free(off); free(tpl); return NULL; }
     l->path = strdup(path);
     char oerr[128] = "";
     l->fp = l->path ? kl_file_open_append(path, 0600, 0, oerr, sizeof oerr)
@@ -256,6 +390,7 @@ SessionLog *slog_open_path(const char *path) {
     if (!l->fp) {
         free(l->path);
         free(off);
+        free(tpl);
         free(l);
         return NULL;
     }
@@ -268,6 +403,8 @@ SessionLog *slog_open_path(const char *path) {
     l->n = n;
     l->cap = n;
     l->end = complete;
+    l->tpl = tpl;
+    l->tpl_len = tpl_len;
     return l;
 }
 
@@ -297,10 +434,13 @@ int slog_peek(const char *path, int *count, char **first_text) {
     if (!f) return -1;
     long *off = NULL;
     int n = 0, vis = 0;
-    int rc = index_scan(f, &off, &n, NULL, first_text, &vis);
+    int rc = index_scan(f, &off, &n, NULL, first_text, &vis, NULL, NULL, 1);
     fclose(f);
     free(off);
-    if (rc != 0) return -1;
+    if (rc != 0) {
+        if (first_text) { free(*first_text); *first_text = NULL; }
+        return -1;
+    }
     if (count) *count = vis;
     return 0;
 }
@@ -336,16 +476,31 @@ int slog_append_path_meta(const char *path, const char *role,
         if (make_dirs(dir) != 0) return -1;
     }
     KlBuf b = {0};
+    char *tpl = NULL, *enc = NULL;
+    size_t tpl_len = 0, enc_len = 0;
     int rc = -1;
     if (record_build(&b, role, text, (long long)time(NULL), person, tool) != 0)
         goto done;
+    const char *payload = b.p;
+    size_t plen = b.n;
+    if (kl_atrest_should_encrypt(path)) {
+        char err[256] = "";
+        if (find_journal_template(path, &tpl, &tpl_len) != 0) goto done;
+        if (kl_atrest_line_encrypt(path, tpl, tpl_len, b.p, b.n - 1,
+                                   &enc, &enc_len, err, sizeof err) != 0)
+            goto done;
+        payload = enc;
+        plen = enc_len;
+    }
     char oerr[128] = "";
     FILE *af = kl_file_open_append(path, 0600, 1, oerr, sizeof oerr);
     if (!af) goto done;
-    size_t wrote = fwrite(b.p, 1, b.n, af);
+    size_t wrote = fwrite(payload, 1, plen, af);
     int close_rc = fclose(af);
-    if (wrote == b.n && close_rc == 0) rc = 0;
+    if (wrote == plen && close_rc == 0) rc = 0;
 done:
+    free(enc);
+    free(tpl);
     kl_buf_free(&b);
     return rc;
 }
@@ -366,9 +521,14 @@ static int refresh_tail(SessionLog *l) {
     long *off = NULL;
     int n = 0;
     long long complete = 0;
-    if (index_scan(rf, &off, &n, &complete, NULL, NULL) != 0) {
+    char *tpl = NULL;
+    size_t tpl_len = 0;
+    int verify = l->tpl == NULL;
+    if (index_scan(rf, &off, &n, &complete, NULL, NULL,
+                   &tpl, &tpl_len, verify) != 0) {
         fclose(rf);
         free(off);
+        free(tpl);
         return -1;
     }
     fclose(rf);
@@ -376,8 +536,15 @@ static int refresh_tail(SessionLog *l) {
         // A torn tail (crashed writer) would glue onto the next record.
         if (kl_file_truncate(l->path, (unsigned long long)complete) != 0) {
             free(off);
+            free(tpl);
             return -1;
         }
+    }
+    if (!l->tpl && tpl) {
+        l->tpl = tpl;
+        l->tpl_len = tpl_len;
+    } else {
+        free(tpl);
     }
     free(l->off);
     l->off = off;
@@ -403,16 +570,37 @@ int slog_append_meta(SessionLog *l, const char *role, const char *text,
         kl_buf_free(&b);
         return -1;
     }
-    size_t wrote = fwrite(b.p, 1, b.n, l->fp);
-    int flush_rc = wrote == b.n ? fflush(l->fp) : -1;
-    if (wrote != b.n || flush_rc != 0) {
+    char *enc = NULL;
+    size_t enc_len = 0;
+    const char *payload = b.p;
+    size_t plen = b.n;
+    if (kl_atrest_should_encrypt(l->path)) {
+        char eerr[256] = "";
+        if (kl_atrest_line_encrypt(l->path, l->tpl, l->tpl_len, b.p, b.n - 1,
+                                   &enc, &enc_len, eerr, sizeof eerr) != 0) {
+            free(enc);
+            kl_buf_free(&b);
+            l->broken = 1;
+            fclose(l->fp);
+            l->fp = NULL;
+            return -1;
+        }
+        payload = enc;
+        plen = enc_len;
+        if (!l->tpl) capture_template(enc, enc_len, &l->tpl, &l->tpl_len);
+    }
+    size_t wrote = fwrite(payload, 1, plen, l->fp);
+    int flush_rc = wrote == plen ? fflush(l->fp) : -1;
+    if (wrote != plen || flush_rc != 0) {
+        free(enc);
         kl_buf_free(&b);
         l->broken = 1;
         fclose(l->fp);
         l->fp = NULL;
         return -1;
     }
-    long long len = (long long)b.n;
+    long long len = (long long)plen;
+    free(enc);
     kl_buf_free(&b);
     unsigned long long sz_after = 0;
     if (kl_file_size(l->path, &sz_after) == 0 &&
@@ -587,8 +775,17 @@ static int compact_matches_journal(const char *journal, int boundary,
         if (got == 0) continue;
         if (line[got - 1] != '\n') break;   // torn tail is not a record
         if (idx == boundary || idx == keep) {
+            char *plain = NULL;
+            size_t plen = 0;
+            if (decode_journal_line(journal, line, (size_t)got, &plain, &plen,
+                                    NULL) != 0) {
+                free(plain);
+                free(line);
+                fclose(f);
+                return 0;
+            }
             char *r = NULL, *t = NULL;
-            if (parse_line(line, &r, &t, NULL) == 0) {
+            if (parse_line(plain, &r, &t, NULL) == 0) {
                 if (idx == boundary && r && !strcmp(r, SLOG_ROLE_COMPACT))
                     ok_boundary = 1;
                 if (idx == keep && !slog_is_internal_role(r))
@@ -596,6 +793,7 @@ static int compact_matches_journal(const char *journal, int boundary,
             }
             free(r);
             free(t);
+            free(plain);
         }
         idx++;
     }
@@ -613,8 +811,17 @@ int slog_compact_append(const char *journal, int boundary, int keep,
     char *sp = summary_path_for(journal);
     if (!sp) return -1;
     if (boundary < 0 || keep < 0) { free(sp); return -1; }
+    char *old = NULL;
+    size_t old_len = 0;
+    int rrc = kl_atrest_read_file(sp, 16u << 20, 0, &old, &old_len, NULL, 0);
+    if (rrc != 0 && rrc != -2) { free(old); free(sp); return -1; }
     KlBuf b = {0};
     int rc = -1;
+    if (old_len > 0) {
+        if (!old || kl_buf_s(&b, old) != 0) goto done;
+        if (b.n && b.p[b.n - 1] != '\n' && kl_buf_c(&b, '\n') != 0)
+            goto done;
+    }
     if (kl_buf_addf(&b, "{\"boundary\":%d,\"keep\":%d,\"compactions\":%d,"
                         "\"ts\":%lld,\"summary\":",
                     boundary, keep, compactions,
@@ -622,13 +829,10 @@ int slog_compact_append(const char *journal, int boundary, int keep,
         kl_json_quote(&b, summary ? summary : "") != 0 ||
         kl_buf_s(&b, "}\n") != 0)
         goto done;
-    char oerr[128] = "";
-    FILE *af = kl_file_open_append(sp, 0600, 1, oerr, sizeof oerr);
-    if (!af) goto done;
-    size_t wrote = fwrite(b.p, 1, b.n, af);
-    int close_rc = fclose(af);
-    if (wrote == b.n && close_rc == 0) rc = 0;
+    if (kl_atrest_write_file(sp, b.p ? b.p : "", b.n, 0600, 0, NULL, 0) == 0)
+        rc = 0;
 done:
+    free(old);
     kl_buf_free(&b);
     free(sp);
     return rc;
@@ -639,21 +843,28 @@ int slog_compact_load(const char *journal, SlogCompact *out) {
     if (!journal || !*journal || !out) return 0;
     char *sp = summary_path_for(journal);
     if (!sp) return 0;
-    FILE *f = fopen(sp, "rb");
+    char *raw = NULL;
+    size_t rlen = 0;
+    int rc = kl_atrest_read_file(sp, 16u << 20, 0, &raw, &rlen, NULL, 0);
     free(sp);
-    if (!f) return 0;
+    if (rc != 0) return 0;
     SlogCompact best;
     memset(&best, 0, sizeof best);
     int have = 0;
-    char *line = NULL;
-    size_t lc = 0;
-    for (;;) {
-        long got = kl_file_getline(&line, &lc, f);
-        if (got < 0) break;
-        if (got == 0) continue;
-        if (line[got - 1] != '\n') break;   // torn final append
+    char *cur = raw;
+    char *end = raw + rlen;
+    while (cur < end) {
+        char *nl = memchr(cur, '\n', (size_t)(end - cur));
+        if (!nl) break;   // torn final append
+        size_t len = (size_t)(nl - cur) + 1;
+        char *line = malloc(len + 1);
+        if (!line) break;
+        memcpy(line, cur, len);
+        line[len] = 0;
+        cur = nl + 1;
         SlogCompact e;
-        if (compact_parse_line(line, &e) != 0) continue;
+        if (compact_parse_line(line, &e) != 0) { free(line); continue; }
+        free(line);
         if (!compact_matches_journal(journal, e.boundary, e.keep)) {
             slog_compact_free(&e);
             continue;
@@ -662,8 +873,7 @@ int slog_compact_load(const char *journal, SlogCompact *out) {
         best = e;
         have = 1;
     }
-    free(line);
-    fclose(f);
+    free(raw);
     if (!have) return 0;
     *out = best;
     return 1;
@@ -687,11 +897,21 @@ int slog_last_role_record(const char *journal, const char *role) {
         if (got < 0) break;
         if (got == 0) continue;
         if (line[got - 1] != '\n') break;
+        char *plain = NULL;
+        size_t plen = 0;
+        if (decode_journal_line(journal, line, (size_t)got, &plain, &plen,
+                                NULL) != 0) {
+            free(plain);
+            free(line);
+            fclose(f);
+            return -1;
+        }
         char *r = NULL, *t = NULL;
-        if (parse_line(line, &r, &t, NULL) == 0 && r && !strcmp(r, role))
+        if (parse_line(plain, &r, &t, NULL) == 0 && r && !strcmp(r, role))
             last = idx;
         free(r);
         free(t);
+        free(plain);
         idx++;
     }
     free(line);
@@ -751,21 +971,31 @@ static int parse_line(const char *line, char **role, char **text,
     return parse_line_ex(line, role, text, ts, NULL, NULL);
 }
 
-static int read_at_ex(FILE *f, long off, char **role, char **text,
-                      long long *ts, char **person, char **tool) {
+static int read_at_ex(FILE *f, const char *path, long off, char **role,
+                      char **text, long long *ts, char **person,
+                      char **tool) {
     char *line = NULL;
     size_t cap = 0;
     if (kl_file_seek(f, off, SEEK_SET) != 0) return -1;
     long got = kl_file_getline(&line, &cap, f);
     if (got < 0) { free(line); return -1; }
-    int rc = parse_line_ex(line, role, text, ts, person, tool);
+    char *plain = NULL;
+    size_t plen = 0;
+    if (decode_journal_line(path, line, (size_t)got, &plain, &plen, NULL) !=
+        0) {
+        free(plain);
+        free(line);
+        return -1;
+    }
+    int rc = parse_line_ex(plain, role, text, ts, person, tool);
+    free(plain);
     free(line);
     return rc;
 }
 
-static int read_at(FILE *f, long off, char **role, char **text,
-                   long long *ts) {
-    return read_at_ex(f, off, role, text, ts, NULL, NULL);
+static int read_at(FILE *f, const char *path, long off, char **role,
+                   char **text, long long *ts) {
+    return read_at_ex(f, path, off, role, text, ts, NULL, NULL);
 }
 
 int slog_visible_back(const SessionLog *l, int back) {
@@ -785,10 +1015,18 @@ int slog_visible_back(const SessionLog *l, int back) {
         if (got < 0) break;
         if (got == 0) continue;
         if (line[got - 1] != '\n') break;
-        if (!line_is_internal(line)) {
+        char *plain = NULL;
+        size_t plen = 0;
+        if (decode_journal_line(l->path, line, (size_t)got, &plain, &plen,
+                                NULL) != 0) {
+            free(plain);
+            break;
+        }
+        if (!line_is_internal(plain)) {
             ring[seen % cap] = idx;
             seen++;
         }
+        free(plain);
         idx++;
     }
     free(line);
@@ -807,7 +1045,7 @@ int slog_read_ts(SessionLog *l, int i, char **role, char **text,
     if (!l || i < 0 || i >= l->n) return -1;
     FILE *f = fopen(l->path, "rb");
     if (!f) return -1;
-    int rc = read_at(f, l->off[i], role, text, ts);
+    int rc = read_at(f, l->path, l->off[i], role, text, ts);
     fclose(f);
     return rc;
 }
@@ -826,7 +1064,10 @@ int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx) {
     int rc = 0;
     for (int i = from; i < to; i++) {
         char *role = NULL, *text = NULL;
-        if (read_at(f, l->off[i], &role, &text, NULL) != 0) { rc = -1; break; }
+        if (read_at(f, l->path, l->off[i], &role, &text, NULL) != 0) {
+            rc = -1;
+            break;
+        }
         int stop = fn(ctx, role, text);
         free(role);
         free(text);
@@ -850,9 +1091,18 @@ int slog_scan_file_ex(const char *path, SlogScanVisitEx fn, void *ctx) {
         if (got < 0) break;
         if (got == 0) continue;
         if (line[got - 1] != '\n') break;   // torn final line: not a record
+        char *plain = NULL;
+        size_t plen = 0;
+        if (decode_journal_line(path, line, (size_t)got, &plain, &plen,
+                                NULL) != 0) {
+            free(plain);
+            rc = -1;
+            break;
+        }
         char *role = NULL, *text = NULL, *person = NULL, *tool = NULL;
         long long ts = 0;
-        int ok = parse_line_ex(line, &role, &text, &ts, &person, &tool) == 0;
+        int ok = parse_line_ex(plain, &role, &text, &ts, &person, &tool) == 0;
+        free(plain);
         int stop = 0;
         if (ok)
             stop = fn(ctx, idx, role, text, ts, (long long)at,
@@ -883,9 +1133,18 @@ int slog_scan_file(const char *path, SlogScanVisit fn, void *ctx) {
         if (got < 0) break;
         if (got == 0) continue;
         if (line[got - 1] != '\n') break;
+        char *plain = NULL;
+        size_t plen = 0;
+        if (decode_journal_line(path, line, (size_t)got, &plain, &plen,
+                                NULL) != 0) {
+            free(plain);
+            rc = -1;
+            break;
+        }
         char *role = NULL, *text = NULL;
         long long ts = 0;
-        int ok = parse_line(line, &role, &text, &ts) == 0;
+        int ok = parse_line(plain, &role, &text, &ts) == 0;
+        free(plain);
         int stop = 0;
         if (ok) stop = fn(ctx, idx, role, text, ts, (long long)at);
         free(role);
@@ -909,7 +1168,7 @@ int slog_read_offset_ex(const char *path, long long off, char **role,
     if (!path || !*path || off < 0 || off > LONG_MAX) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    int rc = read_at_ex(f, (long)off, role, text, ts, person, tool);
+    int rc = read_at_ex(f, path, (long)off, role, text, ts, person, tool);
     fclose(f);
     return rc;
 }
@@ -917,4 +1176,223 @@ int slog_read_offset_ex(const char *path, long long off, char **role,
 int slog_read_offset(const char *path, long long off, char **role,
                      char **text, long long *ts) {
     return slog_read_offset_ex(path, off, role, text, ts, NULL, NULL);
+}
+
+// ---- plaintext <-> at-rest conversion -------------------------------------
+
+static int name_has_suffix(const char *name, const char *suffix) {
+    if (!name || !suffix) return 0;
+    size_t a = strlen(name), b = strlen(suffix);
+    return a >= b && !strcmp(name + a - b, suffix);
+}
+
+static int convert_journal_file(const char *path, int encrypt, int *changed,
+                                char *err, size_t cap) {
+    if (changed) *changed = 0;
+    if (err && cap) err[0] = 0;
+    char *tpl = NULL;
+    size_t tpl_len = 0;
+    if (encrypt && find_journal_template(path, &tpl, &tpl_len) != 0) {
+        if (err && cap)
+            snprintf(err, cap, "%s: cannot decrypt existing journal", path);
+        free(tpl);
+        return -1;
+    }
+    FILE *in = fopen(path, "rb");
+    if (!in) {
+        free(tpl);
+        if (err && cap) snprintf(err, cap, "%s: cannot open", path);
+        return -1;
+    }
+    char tmp[PATH_MAX + 48];
+    if (snprintf(tmp, sizeof tmp, "%s.atrest.%ld.tmp", path,
+                 (long)kl_process_id()) >= (int)sizeof tmp) {
+        fclose(in);
+        free(tpl);
+        if (err && cap) snprintf(err, cap, "%s: path too long", path);
+        return -1;
+    }
+    FILE *out = fopen(tmp, "wb");
+    if (!out) {
+        fclose(in);
+        free(tpl);
+        if (err && cap) snprintf(err, cap, "%s: cannot create temp file", path);
+        return -1;
+    }
+    (void)kl_file_chmod(tmp, 0600);
+    int rc = 0, did_change = 0;
+    char *line = NULL;
+    size_t lc = 0;
+    for (;;) {
+        long got = kl_file_getline(&line, &lc, in);
+        if (got < 0) break;
+        if (got == 0) continue;
+        if (line[got - 1] != '\n') break;   // torn tail is dropped
+        char *plain = NULL;
+        size_t plen = 0;
+        int was = 0;
+        char derr[256] = "";
+        if (kl_atrest_line_decode(path, line, (size_t)got, &plain, &plen,
+                                  &was, derr, sizeof derr) != 0) {
+            if (err && cap) snprintf(err, cap, "%s: %s", path, derr);
+            rc = -1;
+            break;
+        }
+        size_t wlen = plen;
+        if (!was) {
+            while (wlen && (plain[wlen - 1] == '\n' ||
+                            plain[wlen - 1] == '\r'))
+                wlen--;
+        }
+        if (encrypt && !was) {
+            char *enc = NULL;
+            size_t enc_len = 0;
+            if (kl_atrest_line_encrypt(path, tpl, tpl_len, plain, wlen,
+                                       &enc, &enc_len, derr, sizeof derr) != 0) {
+                if (err && cap) snprintf(err, cap, "%s: %s", path, derr);
+                free(enc);
+                free(plain);
+                rc = -1;
+                break;
+            }
+            if (!tpl) capture_template(enc, enc_len, &tpl, &tpl_len);
+            if (fwrite(enc, 1, enc_len, out) != enc_len) {
+                if (err && cap) snprintf(err, cap, "%s: write failed", path);
+                free(enc);
+                free(plain);
+                rc = -1;
+                break;
+            }
+            free(enc);
+            did_change = 1;
+        } else if (!encrypt && was) {
+            if (fwrite(plain, 1, plen, out) != plen ||
+                fputc('\n', out) == EOF) {
+                if (err && cap) snprintf(err, cap, "%s: write failed", path);
+                free(plain);
+                rc = -1;
+                break;
+            }
+            did_change = 1;
+        } else {
+            if (fwrite(line, 1, (size_t)got, out) != (size_t)got) {
+                if (err && cap) snprintf(err, cap, "%s: write failed", path);
+                free(plain);
+                rc = -1;
+                break;
+            }
+            if (encrypt && was && !tpl)
+                capture_template(line, (size_t)got, &tpl, &tpl_len);
+        }
+        free(plain);
+    }
+    free(line);
+    free(tpl);
+    if (fclose(in) != 0 && rc == 0) rc = -1;
+    if (fclose(out) != 0 && rc == 0) rc = -1;
+    if (rc == 0 && !did_change) {
+        kl_file_remove(tmp, NULL, 0);
+        return 0;
+    }
+    if (rc == 0) {
+        (void)kl_file_chmod(tmp, 0600);
+        if (kl_file_rename(tmp, path) != 0) rc = -1;
+    }
+    if (rc != 0) {
+        kl_file_remove(tmp, NULL, 0);
+        if (err && cap && !err[0]) snprintf(err, cap, "%s: rename failed", path);
+        return -1;
+    }
+    if (changed) *changed = did_change;
+    return 0;
+}
+
+static int convert_store_file(const char *path, size_t max, int encrypt,
+                              int *changed, char *err, size_t cap) {
+    int c = 0;
+    char e[256] = "";
+    if (kl_atrest_convert_file(path, encrypt, max, &c, e, sizeof e) != 0) {
+        if (err && cap)
+            snprintf(err, cap, "%s: %s", path, e[0] ? e : "conversion failed");
+        return -1;
+    }
+    if (changed) *changed = c;
+    return 0;
+}
+
+static int convert_named_file(const char *dir, const char *name, int encrypt,
+                              int *changed, char *err, size_t cap) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path) {
+        if (err && cap) snprintf(err, cap, "session path too long");
+        return -1;
+    }
+    int c = 0;
+    int rc;
+    if (name_has_suffix(name, ".jsonl"))
+        rc = convert_journal_file(path, encrypt, &c, err, cap);
+    else if (name_has_suffix(name, ".kv"))
+        rc = convert_store_file(path, 512u << 20, encrypt, &c, err, cap);
+    else
+        rc = convert_store_file(path, 64u << 20, encrypt, &c, err, cap);
+    if (rc != 0) return -1;
+    if (c && changed) (*changed)++;
+    return 0;
+}
+
+int slog_convert_atrest(int encrypt, int *changed, char *err, size_t cap) {
+    if (changed) *changed = 0;
+    if (err && cap) err[0] = 0;
+    char dir[PATH_MAX];
+    if (slog_default_dir(dir, sizeof dir) == 0 && kl_file_exists(dir)) {
+        KlDirList list;
+        char lerr[128] = "";
+        if (kl_dir_list(dir, NULL, 1, &list, lerr, sizeof lerr) != 0) {
+            if (err && cap)
+                snprintf(err, cap, "%s: %s", dir,
+                         lerr[0] ? lerr : "cannot list directory");
+            return -1;
+        }
+        for (size_t i = 0; i < list.count; i++) {
+            const char *name = list.names[i];
+            int relevant = name_has_suffix(name, ".jsonl") ||
+                           name_has_suffix(name, ".summary") ||
+                           name_has_suffix(name, ".meta") ||
+                           name_has_suffix(name, ".queue") ||
+                           name_has_suffix(name, ".park") ||
+                           name_has_suffix(name, ".allow") ||
+                           name_has_suffix(name, ".deny") ||
+                           name_has_suffix(name, ".kv") ||
+                           !strcmp(name, "tabs.state");
+            if (!relevant) continue;
+            if (convert_named_file(dir, name, encrypt, changed, err, cap) != 0) {
+                kl_dir_list_free(&list);
+                return -1;
+            }
+        }
+        kl_dir_list_free(&list);
+    }
+    char mainp[PATH_MAX];
+    if (slog_main_path(mainp, sizeof mainp) == 0 && kl_file_exists(mainp)) {
+        int c = 0;
+        if (convert_journal_file(mainp, encrypt, &c, err, cap) != 0)
+            return -1;
+        if (c && changed) (*changed)++;
+        static const char *const side[] = {
+            ".summary", ".meta", ".queue", ".park", ".allow", ".deny", ".kv",
+        };
+        for (size_t i = 0; i < sizeof side / sizeof side[0]; i++) {
+            char sp[PATH_MAX];
+            if (snprintf(sp, sizeof sp, "%s%s", mainp, side[i]) >=
+                (int)sizeof sp)
+                continue;
+            if (!kl_file_exists(sp)) continue;
+            int sc = 0;
+            size_t max = !strcmp(side[i], ".kv") ? (512u << 20) : (64u << 20);
+            if (convert_store_file(sp, max, encrypt, &sc, err, cap) != 0)
+                return -1;
+            if (sc && changed) (*changed)++;
+        }
+    }
+    return 0;
 }

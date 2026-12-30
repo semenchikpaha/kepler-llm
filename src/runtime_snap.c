@@ -3,6 +3,7 @@
 #include "gpu.h"
 #include "kv_fmt.h"
 #include "qfmt.h"
+#include "kl_crypto.h"
 #include "kl_platform.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -311,6 +312,32 @@ int rt_snapshot_save(const RtSnap *s, const char *path) {
     sc.v2 = v2;
     sc.h = h;
     sc.h2 = h2;
+    if (kl_atrest_should_encrypt(path)) {
+        // Snapshots are key/value caches that can reveal the transcript.
+        // Serialize to an unlinked temp file and write one authenticated
+        // envelope atomically, so no plaintext temp file is left on disk.
+        FILE *tf = tmpfile();
+        if (!tf) return -1;
+        if (snap_write_cb(tf, &sc) != 0 || fseek(tf, 0, SEEK_END) != 0) {
+            fclose(tf);
+            return -1;
+        }
+        long sz = ftell(tf);
+        if (sz <= 0 || fseek(tf, 0, SEEK_SET) != 0) {
+            fclose(tf);
+            return -1;
+        }
+        char *buf = malloc((size_t)sz);
+        if (!buf) { fclose(tf); return -1; }
+        size_t got = fread(buf, 1, (size_t)sz, tf);
+        fclose(tf);
+        int rc = got == (size_t)sz
+                     ? kl_atrest_write_file(path, buf, got, 0600, 0, NULL, 0)
+                     : -1;
+        memset(buf, 0, (size_t)sz);
+        free(buf);
+        return rc;
+    }
     char aerr[128] = "";
     return kl_write_file_atomic_mode(path, snap_write_cb, &sc, 0600,
                                      aerr, sizeof aerr);
@@ -321,7 +348,40 @@ RtSnap *rt_snapshot_load(const Runtime *rt, const char *path) {
     int rt_split = rt->split && rt->mdl->n_stages > 1;
     if (!rt_split && rt->gs && !rt->mdl->g->full_ready) return NULL;
     if (!rt->gs && !rt->st) return NULL;
-    FILE *f = fopen(path, "rb");
+    FILE *f = NULL;
+    int enc = kl_atrest_file_is_encrypted(path);
+    if (enc < 0) return NULL;
+    if (enc == 1) {
+        KlFileInfo fi;
+        if (kl_file_info(path, &fi) != 0 || fi.size == 0 ||
+            fi.size > (uint64_t)(SIZE_MAX / 2 - 4096))
+            return NULL;
+        char *plain = NULL, derr[256] = "";
+        size_t plen = 0;
+        if (kl_atrest_read_file(path, (size_t)fi.size, 0, &plain, &plen,
+                                derr, sizeof derr) != 0)
+            return NULL;
+        f = tmpfile();
+        if (!f) {
+            memset(plain, 0, plen);
+            free(plain);
+            return NULL;
+        }
+        if (plen && fwrite(plain, 1, plen, f) != plen) {
+            memset(plain, 0, plen);
+            free(plain);
+            fclose(f);
+            return NULL;
+        }
+        memset(plain, 0, plen);
+        free(plain);
+        if (fseek(f, 0, SEEK_SET) != 0) {
+            fclose(f);
+            return NULL;
+        }
+    } else {
+        f = fopen(path, "rb");
+    }
     if (!f) return NULL;
     char magic[8];
     uint32_t ver = 0, hb = 0;

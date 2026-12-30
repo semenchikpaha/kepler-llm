@@ -10,6 +10,7 @@
 #include "runtime.h"
 #include "test_model.h"
 #include "chat.h"
+#include "kl_crypto.h"
 #include "kl_platform.h"
 #include "test_util.h"
 #include <stdio.h>
@@ -251,6 +252,36 @@ int main(int argc, char **argv) {
             printf("  disk H=%-4d save=%.1f ms load=%.1f ms (%.2f MB) cos=%.8f\n",
                    h, save_ms, load_ms,
                    (double)rt_snapshot_bytes(snap) / (1024.0 * 1024.0), disk_cos);
+        }
+        // With an at-rest passphrase the .kv cache is a single authenticated
+        // envelope, loads back transparently and refuses a wrong passphrase.
+        if (made) {
+            char etmp[512];
+            etmp[0] = 0;
+            int emade = kl_temp_file_create("kepler-snap-enc", ".bin", etmp,
+                                            sizeof etmp, NULL, 0) == 0;
+            if (emade) kl_file_remove(etmp, NULL, 0);
+            kl_env_set("KEPLER_ATREST_PASSPHRASE", "snap-pass-123");
+            kl_atrest_clear_session();
+            int esv = emade ? rt_snapshot_save(snap, etmp) : -1;
+            int eenc = esv == 0 && kl_atrest_file_is_encrypted(etmp) == 1;
+            RtSnap *eld = eenc ? rt_snapshot_load(rt, etmp) : NULL;
+            int eok = eld && rt_snapshot_len(eld) == h &&
+                      rt_snapshot_bytes(eld) == rt_snapshot_bytes(snap);
+            if (eld) rt_snapshot_free(eld);
+            kl_env_set("KEPLER_ATREST_PASSPHRASE", "wrong snap pass");
+            kl_atrest_clear_session();
+            RtSnap *ebad = eenc ? rt_snapshot_load(rt, etmp) : NULL;
+            if (ebad) { rt_snapshot_free(ebad); eok = 0; }
+            kl_env_set("KEPLER_ATREST_PASSPHRASE", NULL);
+            kl_atrest_clear_session();
+            RtSnap *enoplain = eenc ? rt_snapshot_load(rt, etmp) : NULL;
+            if (enoplain) { rt_snapshot_free(enoplain); eok = 0; }
+            if (emade) kl_file_remove(etmp, NULL, 0);
+            if (!esv || !eenc || !eok) {
+                printf("  FAIL H=%d encrypted snapshot round-trip\n", h);
+                fails++;
+            }
         }
 
         // Restore on a thread that has not issued any forward yet (the

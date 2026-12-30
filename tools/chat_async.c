@@ -10,6 +10,7 @@
 #include "clocksub.h"
 #include "chat_engine.h"
 #include "config.h"
+#include "kl_crypto.h"
 #include "kl_util.h"
 #include "remote.h"
 #include <limits.h>
@@ -89,14 +90,16 @@ static void q_push_front_locked(ChatAsync *a, char *line) {
     a->qn++;
 }
 
-static void q_escape(FILE *f, const char *s) {
+static int q_escape_buf(KlBuf *b, const char *s) {
     for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
-        if (*p == '\\') fputs("\\\\", f);
-        else if (*p == '\n') fputs("\\n", f);
-        else if (*p == '\r') fputs("\\r", f);
-        else fputc(*p, f);
+        int bad;
+        if (*p == '\\') bad = kl_buf_s(b, "\\\\");
+        else if (*p == '\n') bad = kl_buf_s(b, "\\n");
+        else if (*p == '\r') bad = kl_buf_s(b, "\\r");
+        else bad = kl_buf_c(b, (char)*p);
+        if (bad) return -1;
     }
-    fputc('\n', f);
+    return kl_buf_c(b, '\n');
 }
 
 static char *q_unescape(const char *line) {
@@ -124,13 +127,14 @@ static void queue_save(Chat *c) {
     queue_path(c, path, sizeof path);
     if (!path[0]) return;
     if (a->qn == 0) { kl_file_remove(path, NULL, 0); return; }
-    char tmp[PATH_MAX + 24];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return;
-    for (int i = 0; i < a->qn; i++) q_escape(f, a->q[i]);
-    if (fclose(f) == 0) kl_file_rename(tmp, path);
-    else kl_file_remove(tmp, NULL, 0);
+    KlBuf b = {0};
+    int bad = 0;
+    for (int i = 0; i < a->qn && !bad; i++)
+        if (q_escape_buf(&b, a->q[i]) != 0) bad = 1;
+    if (!bad)
+        (void)kl_atrest_write_file(path, b.p ? b.p : "", b.n, 0600, 0,
+                                   NULL, 0);
+    kl_buf_free(&b);
 }
 
 static void queue_load(Chat *c) {
@@ -138,26 +142,38 @@ static void queue_load(Chat *c) {
     char path[PATH_MAX + 16];
     queue_path(c, path, sizeof path);
     if (!path[0]) return;
-    FILE *f = fopen(path, "rb");
-    if (!f) return;
-    char *line = NULL;
-    size_t cap = 0;
-    long n;
-    while ((n = kl_file_getline(&line, &cap, f)) > 0) {
-        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-        if (!n) continue;
-        char *text = q_unescape(line);
-        if (!text) continue;
-        if (a->qn == a->qcap) {
-            int nc = a->qcap ? a->qcap * 2 : 8;
-            char **v = realloc(a->q, sizeof *v * (size_t)nc);
-            if (!v) { free(text); break; }
-            a->q = v; a->qcap = nc;
+    char *raw = NULL;
+    size_t rlen = 0;
+    if (kl_atrest_read_file(path, 32u << 20, 0, &raw, &rlen, NULL, 0) != 0)
+        return;
+    char *cur = raw;
+    char *end = raw + rlen;
+    while (cur < end) {
+        char *nl = memchr(cur, '\n', (size_t)(end - cur));
+        char *e = nl ? nl : end;
+        while (e > cur && e[-1] == '\r') e--;
+        size_t len = (size_t)(e - cur);
+        if (len > 0) {
+            char *line = malloc(len + 1);
+            if (!line) break;
+            memcpy(line, cur, len);
+            line[len] = 0;
+            char *text = q_unescape(line);
+            free(line);
+            if (text) {
+                if (a->qn == a->qcap) {
+                    int nc = a->qcap ? a->qcap * 2 : 8;
+                    char **v = realloc(a->q, sizeof *v * (size_t)nc);
+                    if (!v) { free(text); break; }
+                    a->q = v; a->qcap = nc;
+                }
+                a->q[a->qn++] = text;
+            }
         }
-        a->q[a->qn++] = text;
+        if (!nl) break;
+        cur = nl + 1;
     }
-    free(line);
-    fclose(f);
+    free(raw);
 }
 
 // ---- worker ---------------------------------------------------------------
