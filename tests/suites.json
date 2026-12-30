@@ -190,6 +190,9 @@
       "bin": "tests/test_sentinel"
     },
     {
+      "bin": "tests/test_deliberator"
+    },
+    {
       "bin": "tests/test_video_capture"
     },
     {

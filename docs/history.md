@@ -1918,6 +1918,26 @@
 - Проверки: `tests/test_sentinel`, `tests/test_sensor`, `make test-fast`
   99/99, строгий `-Werror -fsyntax-only`, `git diff --check`.
 
+## 2026-12-30 — deliberator: маршрутизация динамиков, микрофон, контакт
+
+- `deliberator`: детерминированная политика поверх `SentinelEscalation`.
+  `deliberator_decide` ищет пользователя в окне (person/face/presence выше
+  порога, не из приватной/замьюченной зоны) или во свежем
+  `PresenceSnapshot` (лицо/голос), учитывает `owner_name` и
+  `require_owner_match`. Если пользователь найден — ближайший доступный
+  динамик (своя зона → смежная) + прямой захват микрофона на
+  `mic_capture_sec`; без локального аудио — все динамики. Если не найден —
+  все доступные динамики + звонок и сообщение контакту
+  (`contact_target`). Приватные зоны, muted/disabled/offline исключаются.
+- `deliberator_execute` прогоняет план через `DeliberatorHooks`
+  (`speak`/`capture_mic`/`notify`) и отчитывается в `DeliberatorReport`;
+  `deliberator_escalation_note` формирует source-подписанное окно для
+  промпта.
+- `tests/test_deliberator` покрывает маршрутизацию по зонам/смежности,
+  приватные зоны, presence/owner-match, выполнение hooks, ошибки и note.
+- Проверки: `make test-fast` 100/100, строгий `-Werror -fsyntax-only`,
+  `git diff --check`.
+
 ## Как ведётся журнал
 
 - Каждое логическое изменение — один коммит с префиксом
