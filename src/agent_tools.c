@@ -239,6 +239,9 @@ static const ChatTool g_agent[] = {
     { "memory_forget",
       "Delete memory by key/scope or all=true (needs approval). Scoped to the active speaker unless speaker is given.",
       "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\"},\"speaker\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}}}" },
+    { "person_lookup",
+      "Read person profiles (id/name/role/status/aliases/notes) by name or id; omit name to list.",
+      "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}" },
     { "enroll_speaker",
       "Enroll or name the current voice speaker. Unrecognized voices already get a provisional guest-N profile from their voice; calling this with their real name renames/promotes that profile and migrates their facts (otherwise it enrolls recent speech phrases). Confirm name and role with the user first; the first person becomes owner, others join as member/guest and ownership changes only via transfer_owner (needs approval).",
       "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}},\"required\":[\"name\"]}" },
@@ -375,7 +378,8 @@ static int tool_read_only(const char *name) {
         "read_file", "list_dir", "view_image", "list_devices", "find_files",
         "search_text", "table_query",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "memory_extract", "session_search", "session_read", "graph_query",
+        "person_lookup", "memory_extract", "session_search", "session_read",
+        "graph_query",
         "schedule_list", "queue_list", "check_command", "calculate", "system_info",
         "list_processes", "list_windows", "active_window",
         "clipboard_read", "change_log",
@@ -679,6 +683,12 @@ char *agent_tool_summary(const char *name, const char *args) {
         char *ident = tool_mem_ident(args);
         char *r = kl_asprintf("memory_forget(%s)", ident ? ident : "*");
         free(ident);
+        return r;
+    } else if (!strcmp(name, "person_lookup")) {
+        char *who = tool_arg_trimmed_dup(args, "name");
+        char *r = who && *who ? kl_asprintf("person_lookup(%s)", who)
+                              : strdup("person_lookup(all)");
+        free(who);
         return r;
     } else if (!strcmp(name, "enroll_speaker")) {
         char *who = tool_arg_trimmed_dup(args, "name");
@@ -1295,6 +1305,12 @@ char *agent_tool_resource(const char *name, const char *args) {
     if (!strcmp(name, "memory_extract")) {
         char *text = tool_arg_trimmed_dup(args, "text");
         return text ? text : strdup("");
+    }
+    if (!strcmp(name, "person_lookup")) {
+        char *who = tool_arg_trimmed_dup(args, "name");
+        char *r = kl_asprintf("person:%s", who && *who ? who : "*");
+        free(who);
+        return r;
     }
     if (!strcmp(name, "enroll_speaker")) {
         char *who = tool_arg_trimmed_dup(args, "name");
@@ -2716,6 +2732,84 @@ static int tool_memory_forget(const char *args, char **out) {
         return -1;
     }
     free(err);
+    return 0;
+}
+
+static int person_lookup_append(KlBuf *b, const PersonRecord *r) {
+    char aliases[PERSON_ALIAS_MAX * (PERSON_NAME_MAX + 2) + 1] = "";
+    size_t off = 0;
+    for (int i = 0; i < r->nalias && off + 2 < sizeof aliases; i++) {
+        int n = snprintf(aliases + off, sizeof aliases - off, "%s%s",
+                         i ? ", " : "", r->aliases[i]);
+        if (n < 0 || (size_t)n >= sizeof aliases - off) {
+            aliases[sizeof aliases - 1] = 0;
+            break;
+        }
+        off += (size_t)n;
+    }
+    char notes[PERSON_NOTES_MAX];
+    snprintf(notes, sizeof notes, "%s", r->notes);
+    for (char *p = notes; *p; p++)
+        if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
+    char *line = kl_asprintf("- %s (id=%s, role=%s, status=%s%s%s%s%s)\n",
+                             r->name, r->id, r->role, r->status,
+                             aliases[0] ? ", aliases=" : "", aliases,
+                             notes[0] ? "; notes: " : "", notes);
+    if (!line) return -1;
+    int rc = kl_buf_s(b, line);
+    free(line);
+    return rc;
+}
+
+static int tool_person_lookup(const char *args, char **out) {
+    char *name = tool_arg_trimmed_dup(args, "name");
+    int limit = agent_arg_int(args, "limit", 20);
+    if (limit < 1) limit = 1;
+    if (limit > 50) limit = 50;
+    char err[256] = "";
+    PersonBook *book = person_store_load(err, sizeof err);
+    if (!book) {
+        *out = kl_asprintf("ERROR: cannot load person profiles: %s",
+                           err[0] ? err : "unknown error");
+        free(name);
+        return -1;
+    }
+    int total = person_store_count(book);
+    int rc = 0;
+    KlBuf b = {0};
+    if (name && *name) {
+        const PersonRecord *r = person_find(book, name);
+        if (!r) {
+            *out = kl_asprintf("ERROR: person \"%s\" not found.", name);
+            free(name);
+            person_store_free(book);
+            return -1;
+        }
+        if (person_lookup_append(&b, r) != 0) rc = -1;
+    } else if (total == 0) {
+        if (kl_buf_s(&b, "person profiles: (empty)\n") != 0) rc = -1;
+    } else {
+        if (kl_buf_addf(&b, "person profiles (%d):\n", total) != 0) rc = -1;
+        int shown = 0;
+        for (int i = 0; i < total && shown < limit && rc == 0; i++) {
+            const PersonRecord *r = person_store_at(book, i);
+            if (!r) continue;
+            if (person_lookup_append(&b, r) != 0) rc = -1;
+            shown++;
+        }
+        if (rc == 0 && total > shown &&
+            kl_buf_addf(&b, "... (%d more; raise limit or pass name)\n",
+                        total - shown) != 0)
+            rc = -1;
+    }
+    free(name);
+    person_store_free(book);
+    if (rc != 0 || !b.p) {
+        kl_buf_free(&b);
+        *out = strdup("ERROR: out of memory.");
+        return -1;
+    }
+    *out = b.p;
     return 0;
 }
 
@@ -4359,6 +4453,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
     if (!strcmp(name, "memory_recall")) return tool_memory_recall(args, out);
     if (!strcmp(name, "memory_extract")) return tool_memory_extract(args, out);
     if (!strcmp(name, "memory_forget")) return tool_memory_forget(args, out);
+    if (!strcmp(name, "person_lookup")) return tool_person_lookup(args, out);
     if (!strcmp(name, "enroll_speaker")) return tool_enroll_speaker(args, out);
     if (!strcmp(name, "transfer_owner")) return tool_transfer_owner(args, out);
     if (!strcmp(name, "session_search")) return tool_session_search(args, out);
@@ -4402,7 +4497,7 @@ int agent_tool_run(const char *name, const char *args, char **out) {
                        "view_image, view_camera, list_devices, listen_mic, speak, "
                        "find_files, search_text, table_query, fetch_url, web_search, read_page, "
                        "memory_save, memory_recall, memory_extract, memory_forget, "
-                       "enroll_speaker, transfer_owner, "
+                       "person_lookup, enroll_speaker, transfer_owner, "
                        "session_search, session_read, graph_query, graph_link, "
                        "schedule_add, schedule_list, schedule_cancel, "
                        "queue_add, queue_list, queue_cancel, run_subagent, "

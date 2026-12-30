@@ -336,7 +336,8 @@ Salt переиспользуется для существующего файл
 перечисляют/не обходят их при рекурсивном поиске в родительском
 каталоге), а классификация таких вызовов не считает их безопасными без
 подтверждения. Доступ к данным остаётся через собственные API/инструменты
-памяти, персон и присутствия.
+памяти, персон (`person_lookup` поверх `person_store_load`, прозрачно
+расшифровывающего при разблокированной фразе) и присутствия.
 
 Что это защищает и что нет: без парольной фразы содержимое файлов на
 украденном диске/сервере не читается (остаются только метаданные размера и
@@ -617,14 +618,14 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
 | режим | инструменты | что делает |
 |---|---|---|
 | `chat` | нет | обычный диалог, потоковый ответ |
-| `agent` | `read_file`, `list_dir`, `view_image`, `view_camera`, `list_devices`, `listen_mic`, `speak`, `find_files`, `search_text`, `table_query`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `graph_query`, `graph_link`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `run_subagent`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
-| `plan` | `read_file`, `list_dir`, `view_image`, `list_devices`, `find_files`, `search_text`, `table_query`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `memory_extract`, `session_search`, `session_read`, `graph_query`, `schedule_list`, `queue_list`, `check_command`, `change_log`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
+| `agent` | `read_file`, `list_dir`, `view_image`, `view_camera`, `list_devices`, `listen_mic`, `speak`, `find_files`, `search_text`, `table_query`, `fetch_url`, `web_search`, `read_page`, `browser_action`, `memory_save`, `memory_recall`, `memory_extract`, `memory_forget`, `person_lookup`, `enroll_speaker`, `transfer_owner`, `session_search`, `session_read`, `graph_query`, `graph_link`, `schedule_add`, `schedule_list`, `schedule_cancel`, `queue_list`, `queue_add`, `queue_cancel`, `run_subagent`, `write_file`, `write_doc`, `write_report`, `edit_file`, `undo_edit`, `run_command`, `check_command`, `change_log`, `calculate`, `screenshot`, `open`, `volume`, `player`, `brightness`, `notify`, `system_info`, `list_processes`, `kill_process`, `list_windows`, `window`, `active_window`, `clipboard_read`, `clipboard_write`, `type_text`, `press_key`, `mouse` | читает/правит файлы и документы, помнит факты, ищет по журналам сессий, ставит локальные напоминания, управляет фоновой очередью, ищет в сети и локально, читает вкладки браузера и управляет ими, запускает команды и управляет рабочим столом |
+| `plan` | `read_file`, `list_dir`, `view_image`, `list_devices`, `find_files`, `search_text`, `table_query`, `fetch_url`, `web_search`, `read_page`, `memory_recall`, `person_lookup`, `memory_extract`, `session_search`, `session_read`, `graph_query`, `schedule_list`, `queue_list`, `check_command`, `change_log`, `calculate`, `system_info`, `list_processes`, `list_windows`, `active_window`, `clipboard_read` | только чтение (файлы, поиск, веб, память, журналы сессий, напоминания, очередь, безопасные проверки, система, буфер обмена); без записи, команд и управления рабочим столом |
 
 - Промпт режимов `agent`/`plan` короткий и на английском: инструменты
   перечисляются компактными строками `name(param,opt?:type): описание`
   вместо повторения JSON-схем в каждом запросе (полные схемы остаются в
   `ChatTool` для Gemma и OpenAI-совместимого API/облачного шлюза); блок
-  всех 56 инструментов агента занимает ~2k токенов и помещается в ctx
+  всех 58 инструментов агента занимает ~2k токенов и помещается в ctx
   4k вместе с историей и ответом. В начало каждого не-raw пользовательского
   хода подставляется `[Local time: HH:MM, Weekday, YYYY-MM-DD. ...]`, чтобы
   модель отвечала на вопросы о времени/дате без вызова инструментов.
@@ -754,7 +755,7 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   `clipboard_read`), `browser_action` и неизвестные/MCP-инструменты просят
   подтверждение. `--allow-tools` отключает вопросы, `--auto`
   подтверждает только `ask` (но не `deny`). `find_files`, `search_text`,
-  `table_query`, `fetch_url`, `web_search`, `memory_recall`, `memory_extract`, `session_search`,
+  `table_query`, `fetch_url`, `web_search`, `memory_recall`, `person_lookup`, `memory_extract`, `session_search`,
   `session_read`, `graph_query`, `schedule_list`, `queue_list`,
   `active_window`, `list_windows`, `system_info`, `list_processes`,
   `calculate`, `check_command` (только разрешённые read-only проверки) и
@@ -1108,7 +1109,12 @@ RSS 3.16–3.26 ГБ, swap 0 (`KLLM_KEEP_HOST=1` оставляет копии �
   обращается к человеку по имени; незнакомый принятый голос получает провизорный профиль `guest-N`
   и тоже использует персональную память (после названного имени записи
   переносятся на него), а неоднозначный/шумовой голос не приписывается
-  человеку. Профильные факты и материалы (`profile`, `profile,media`)
+  человеку. `person_lookup` даёт модели штатный read-only доступ к профилям
+  персон (`persons.json`): по имени/id/алиасу возвращает id, имя, роль,
+  статус, алиасы и заметки, без имени — список профилей (limit до 50).
+  Это единственный способ прочитать профиль другого человека без прямого
+  доступа к файлу хранилища (прямые файловые инструменты его не читают).
+  Профильные факты и материалы (`profile`, `profile,media`)
   сохраняются в той же памяти и видны в персональной карточке.
   Повторный `memory_save` с тем же `scope`+`key`+`speaker` обновляет запись,
   поднимает версию и сохраняет прежний текст как `old` (вытесняя ещё более

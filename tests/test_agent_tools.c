@@ -1168,12 +1168,13 @@ int main(void) {
     free(dup);
 
     AgentToolSet all = agent_tools(0), plan = agent_tools(1);
-    check(all.n == 57 && plan.n == 25, "tools: agent has 57, plan has 25");
+    check(all.n == 58 && plan.n == 26, "tools: agent has 58, plan has 26");
     static const char *const ro_names[] = {
         "read_file", "list_dir", "view_image", "list_devices", "find_files",
         "search_text", "table_query",
         "fetch_url", "web_search", "read_page", "memory_recall",
-        "memory_extract", "session_search", "session_read", "graph_query",
+        "person_lookup", "memory_extract", "session_search", "session_read",
+        "graph_query",
         "schedule_list", "queue_list", "change_log", "check_command",
         "calculate", "system_info",
         "list_processes", "list_windows", "active_window", "clipboard_read"
@@ -1246,6 +1247,7 @@ int main(void) {
           !agent_tool_needs_approval("queue_list") &&
           !agent_tool_needs_approval("change_log") &&
           !agent_tool_needs_approval("memory_recall") &&
+          !agent_tool_needs_approval("person_lookup") &&
           !agent_tool_needs_approval("schedule_list") &&
           !agent_tool_needs_approval("check_command") &&
           !agent_tool_needs_approval("calculate") &&
@@ -4707,6 +4709,71 @@ int main(void) {
         else kl_env_set("KEPLER_MEMORY_EMBED", NULL);
         free(saved_embed_copy);
         remove_tree(memdir);
+    }
+
+    // ---- person_lookup: sanctioned read-only profile access ----------------
+    {
+        char pl_path[PATH_MAX];
+        snprintf(pl_path, sizeof pl_path, "%s/persons-lookup.json", dir);
+        char *sv_pl = save_env("KEPLER_PERSONS_FILE");
+        kl_env_set("KEPLER_PERSONS_FILE", pl_path);
+        char perr[256] = "";
+        PersonBook *pb = person_store_load(perr, sizeof perr);
+        check(pb != NULL, "person_lookup: empty store loads");
+        if (pb) {
+            PersonRecord *anna = person_ensure(pb, "Анна", "owner", NULL);
+            PersonRecord *boris = person_ensure(pb, "Борис", "member", NULL);
+            check(anna && boris &&
+                      person_set_notes(pb, "Анна", "предпочитает чай\nбез сахара",
+                                       perr, sizeof perr) == 0 &&
+                      person_add_alias(pb, "Анна", "Аня", perr,
+                                       sizeof perr) == 0 &&
+                      person_store_save(pb, perr, sizeof perr) == 0,
+                  "person_lookup: fixture store saved");
+            person_store_free(pb);
+        }
+        char *pres = NULL;
+        check(agent_tool_run("person_lookup", "{\"name\":\"Аня\"}",
+                             &pres) == 0 &&
+                  has(pres, "Анна") && has(pres, "id=p-") &&
+                  has(pres, "role=owner") && has(pres, "aliases=Аня") &&
+                  has(pres, "notes: предпочитает чай без сахара"),
+              "person_lookup: finds a profile by alias and shows notes");
+        free(pres); pres = NULL;
+        check(agent_tool_run("person_lookup", "{}", &pres) == 0 &&
+                  has(pres, "person profiles (2)") && has(pres, "Анна") &&
+                  has(pres, "Борис"),
+              "person_lookup: lists all profiles when name is omitted");
+        free(pres); pres = NULL;
+        check(agent_tool_run("person_lookup", "{\"name\":\"Борис\"}",
+                             &pres) == 0 &&
+                  has(pres, "role=member") && !has(pres, "Анна"),
+              "person_lookup: exact lookup returns only the requested person");
+        free(pres); pres = NULL;
+        check(agent_tool_run("person_lookup", "{\"name\":\"Нет такой\"}",
+                             &pres) == -1 &&
+                  has(pres, "not found"),
+              "person_lookup: unknown person is a concrete error");
+        free(pres); pres = NULL;
+        check(agent_tool_is_read_only("person_lookup",
+                                      "{\"name\":\"Борис\"}") &&
+                  !agent_tool_needs_approval("person_lookup"),
+              "person_lookup: read-only and auto-allowed in plan");
+        char *sm = agent_tool_summary("person_lookup", "{\"name\":\"Анна\"}");
+        check(sm && !strcmp(sm, "person_lookup(Анна)"),
+              "person_lookup: summary names the person");
+        free(sm);
+        sm = agent_tool_resource("person_lookup", "{}");
+        check(sm && !strcmp(sm, "person:*"),
+              "person_lookup: policy resource lists all profiles");
+        free(sm);
+        restore_env("KEPLER_PERSONS_FILE", sv_pl);
+        kl_file_remove(pl_path, NULL, 0);
+        {
+            char plock[PATH_MAX + 8];
+            snprintf(plock, sizeof plock, "%s.lock", pl_path);
+            unlink(plock);
+        }
     }
 
     // ---- dialog speaker enrollment and owner transfer tools ----------------
