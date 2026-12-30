@@ -1,0 +1,81 @@
+// sentinel.h — local, deterministic first-pass filter between cheap sensors
+// and the deliberator (the third processing level in §15.8).
+//
+// The sentinel receives a detector candidate event, applies sensor policy
+// (mute/private/confidence/noise), suppresses duplicates within a short
+// window, records accepted events in fast/episodic memory and, for safety
+// categories (strange sound, water, fall, smoke, intrusion), checks neighbor
+// sensors via the zone graph and freezes an event window for the deliberator.
+// It never calls a large model and degrades to these explicit rules when no
+// model is available.
+#ifndef KLLM_SENTINEL_H
+#define KLLM_SENTINEL_H
+
+#include "fast_memory.h"
+#include "sensor_event.h"
+#include "sensor_registry.h"
+
+#define SENTINEL_WINDOW_MAX 24
+#define SENTINEL_CATEGORY_MAX 32
+#define SENTINEL_REASON_MAX 192
+#define SENTINEL_ESC_ID_MAX 48
+
+typedef enum {
+    SENTINEL_DROP = 0,      // noise, policy block, duplicate or low confidence
+    SENTINEL_RECORD = 1,    // stored in fast memory only
+    SENTINEL_ESCALATE = 2   // frozen event window handed to the deliberator
+} SentinelAction;
+
+typedef struct {
+    float min_confidence;   // default 0.35
+    int dedup_window_sec;   // default 5
+    int neighbor_window_sec;// default 30
+    int fast_ttl_sec;       // default 86400
+} SentinelPolicy;
+
+// A probe asks one neighbor sensor for a short synchronous observation (up to
+// `max` events, filled with sensor_event_init-style envelopes). Return the
+// number of events written, 0 when nothing is seen, or <0 on error.
+typedef int (*SentinelNeighborProbeFn)(const SensorInfo *sensor,
+                                       const SensorRegistry *reg,
+                                       SensorEvent *out, int max,
+                                       long long now_ms, void *ctx);
+
+typedef struct {
+    char escalation_id[SENTINEL_ESC_ID_MAX]; // "esc-..."
+    char root_event_id[SENSOR_EVENT_ID_MAX];
+    char category[SENTINEL_CATEGORY_MAX];
+    int severity;                          // 0 info, 1 warning, 2 critical
+    char reason[SENTINEL_REASON_MAX];
+    int neighbor_sensors_checked;
+    int neighbor_observations;
+    long long created_ms;
+    SensorEvent window[SENTINEL_WINDOW_MAX]; // frozen window, chronological
+    int window_count;
+} SentinelEscalation;
+
+typedef struct {
+    SentinelAction action;
+    char category[SENTINEL_CATEGORY_MAX];
+    int severity;
+    int duplicate;
+    int recorded;
+    int neighbor_sensors;
+    int neighbor_events;
+    char reason[SENTINEL_REASON_MAX];
+} SentinelResult;
+
+void sentinel_policy_default(SentinelPolicy *p);
+
+// Evaluate one candidate event. `now` is candidate->wall_ms when present (and
+// >0), otherwise the wall clock — deterministic simulators set wall_ms.
+// Returns 0 on completed evaluation (including DROP), -1 on invalid arguments
+// or a fast-memory I/O error. `escalation` may be NULL; when non-NULL it is
+// zeroed and filled for ESCALATE results.
+int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
+                      const SentinelPolicy *policy,
+                      SentinelNeighborProbeFn probe, void *ctx,
+                      SentinelEscalation *escalation,
+                      SentinelResult *result, char *err, size_t cap);
+
+#endif // KLLM_SENTINEL_H

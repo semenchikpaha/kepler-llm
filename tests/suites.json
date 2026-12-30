@@ -187,6 +187,9 @@
       "bin": "tests/test_sensor"
     },
     {
+      "bin": "tests/test_sentinel"
+    },
+    {
       "bin": "tests/test_video_capture"
     },
     {

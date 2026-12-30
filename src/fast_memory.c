@@ -153,6 +153,11 @@ done:
 
 int fast_memory_add(const SensorEvent *ev, int ttl_sec, char *err,
                     size_t cap) {
+    return fast_memory_add_at(ev, ttl_sec, 0, err, cap);
+}
+
+int fast_memory_add_at(const SensorEvent *ev, int ttl_sec, long long now_ms,
+                       char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (!ev || !ev->sensor_id[0] || !ev->type[0]) {
         if (err) snprintf(err, cap, "invalid sensor event");
@@ -175,7 +180,7 @@ int fast_memory_add(const SensorEvent *ev, int ttl_sec, char *err,
         free(evs);
         return -1;
     }
-    long long now = kl_real_ms();
+    long long now = now_ms > 0 ? now_ms : kl_real_ms();
     int keep = 0;
     for (int i = 0; i < n; i++) {
         if (sensor_event_expired(&evs[i], now)) continue;

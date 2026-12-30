@@ -24,6 +24,11 @@ const char *fast_memory_path(void);
 // Append one event, purging expired entries and trimming the oldest past the
 // ring limit. `ttl_sec > 0` overrides ev->ttl_sec. Returns 0 on success.
 int fast_memory_add(const SensorEvent *ev, int ttl_sec, char *err, size_t cap);
+// Same, but evaluates expiry against an explicit `now_ms` (<=0 uses the wall
+// clock). Deterministic simulators/sentinel pass the candidate event time so
+// historical or virtual clocks behave identically to live ones.
+int fast_memory_add_at(const SensorEvent *ev, int ttl_sec, long long now_ms,
+                       char *err, size_t cap);
 
 // Copy up to `max` newest non-expired events, oldest first. now_ms <= 0 uses
 // the wall clock. Returns the count (0 for a missing store), or -1 on a
