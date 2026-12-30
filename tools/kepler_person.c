@@ -400,6 +400,24 @@ static int convert_all_stores(int encrypt, int *changed, char *err,
     c = 0;
     if (slog_convert_atrest(encrypt, &c, err, cap) != 0) return -1;
     total += c;
+    e = NULL;
+    c = 0;
+    if (agent_queue_convert_atrest(encrypt, &c, &e) != 0) {
+        snprintf(err, cap, "%s", e ? e : "queue store conversion failed");
+        free(e);
+        return -1;
+    }
+    free(e);
+    total += c;
+    e = NULL;
+    c = 0;
+    if (agent_schedule_convert_atrest(encrypt, &c, &e) != 0) {
+        snprintf(err, cap, "%s", e ? e : "schedule store conversion failed");
+        free(e);
+        return -1;
+    }
+    free(e);
+    total += c;
     if (changed) *changed = total;
     return 0;
 }

@@ -13,6 +13,7 @@ int main(void) {
 #include "kl_platform.h"
 #include "../tools/schedule_cli.h"
 #include "../src/agent_tools_internal.h"
+#include "kl_crypto.h"
 #include "kl_util.h"
 #include "session_log.h"
 
@@ -1142,6 +1143,118 @@ int main(void) {
            has(out, "background worker thread"),
            "daemon: --help mentions queued tasks, worker lock and thread");
         free(out); free(err); out = err = NULL;
+    }
+
+    {   // daemon: encrypted stores unlock once from env and stay encrypted
+        char encq[PATH_MAX], encs[PATH_MAX], encqfile[PATH_MAX],
+             encsfile[PATH_MAX];
+        snprintf(encq, sizeof encq, "%s/encq", root);
+        snprintf(encs, sizeof encs, "%s/encs", root);
+        snprintf(encqfile, sizeof encqfile, "%s/queue.jsonl", encq);
+        snprintf(encsfile, sizeof encsfile, "%s/schedule.jsonl", encs);
+        kl_env_set("KEPLER_QUEUE_DIR", encq);
+        kl_env_set("KEPLER_SCHEDULE_DIR", encs);
+        kl_env_set("KEPLER_ATREST_PASSPHRASE", "daemon-enc-pass-789");
+        kl_atrest_clear_session();
+
+        char escript[PATH_MAX], emarker[PATH_MAX];
+        snprintf(escript, sizeof escript, "%s/enc-task.sh", root);
+        snprintf(emarker, sizeof emarker, "%s/enc-marker", root);
+        ok(make_script(escript, "#!/bin/sh\n"
+                                "printf 'queue-output-secret\\n'\n"
+                                "printf 'ran\\n' > \"$1\"\n") == 0,
+           "daemon-enc: create encrypted task script");
+        long long enow = (long long)time(NULL);
+        char *eargv[] = { escript, emarker };
+        ok(queue_add1(eargv, 2, enow, 2, 5, enow, &id, 0, &out, &err) == 0,
+           "daemon-enc: queue task into encrypted store");
+        free(out); free(err); out = err = NULL;
+        long long erid = 0;
+        ok(agent_schedule_add("encrypted future title", "encrypted future body",
+                              enow + 3600, 0, enow, &erid, 0, &out, &err) == 0,
+           "daemon-enc: add future reminder to encrypted store");
+        free(out); free(err); out = err = NULL;
+
+        char edout[] = "/tmp/kqueue-daemon-enc-XXXXXX";
+        int edofd = mkstemp(edout);
+        ok(edofd >= 0, "daemon-enc: create capture file");
+        if (edofd >= 0) {
+            fflush(stdout);
+            fflush(stderr);
+            pid_t pid = fork();
+            if (pid == 0) {
+                dup2(edofd, STDOUT_FILENO);
+                dup2(edofd, STDERR_FILENO);
+                close(edofd);
+                char *args[] = { "--interval", "1", "--json" };
+                _exit(schedule_daemon_cmd(3, args, 0));
+            }
+            close(edofd);
+            int ran = 0;
+            for (int i = 0; i < 500 && pid > 0; i++) {
+                struct stat st;
+                if (stat(emarker, &st) == 0) { ran = 1; break; }
+                sleep_ms(20);
+            }
+            ok(pid > 0 && ran,
+               "daemon-enc: daemon unlocks env passphrase and runs task");
+            int edone = 0;
+            if (ran) {
+                for (int i = 0; i < 150; i++) {
+                    char *so = NULL, *se = NULL;
+                    if (agent_queue_show(id, 1, &so, &se) == 0 && so &&
+                        strstr(so, "\"status\":\"done\"") &&
+                        strstr(so, "queue-output-secret"))
+                        edone = 1;
+                    free(so); free(se);
+                    if (edone) break;
+                    sleep_ms(20);
+                }
+            }
+            ok(edone, "daemon-enc: task result persists while daemon runs");
+            if (pid > 0) {
+                kill(pid, SIGTERM);
+                int status = 0, waited = 0;
+                for (int i = 0; i < 250; i++) {
+                    pid_t w = waitpid(pid, &status, WNOHANG);
+                    if (w == pid) { waited = 1; break; }
+                    sleep_ms(20);
+                }
+                if (!waited) {
+                    kill(pid, SIGKILL);
+                    waitpid(pid, &status, 0);
+                }
+                ok(waited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                   "daemon-enc: SIGTERM stops daemon with encrypted stores");
+            }
+            unlink(edout);
+        }
+        size_t qlen = 0, slen = 0;
+        char *qraw = read_file_all(encqfile, &qlen);
+        char *sraw = read_file_all(encsfile, &slen);
+        ok(qraw && sraw &&
+           !strncmp(qraw, "KEPLER-ATREST-V1", 16) &&
+           !strncmp(sraw, "KEPLER-ATREST-V1", 16) &&
+           !strstr(qraw, "queue-output-secret") &&
+           !strstr(qraw, escript) &&
+           !strstr(sraw, "encrypted future title"),
+           "daemon-enc: queue and schedule stay encrypted after daemon writes");
+        free(qraw); free(sraw);
+
+        kl_env_set("KEPLER_ATREST_PASSPHRASE", NULL);
+        kl_atrest_clear_session();
+        out = NULL; err = NULL;
+        ok(agent_queue_list(10, NULL, enow, 0, &out, &err) != 0 && err,
+           "daemon-enc: encrypted store refuses reads without passphrase");
+        free(out); free(err); out = err = NULL;
+        kl_env_set("KEPLER_ATREST_PASSPHRASE", "daemon-enc-pass-789");
+        kl_atrest_clear_session();
+        ok(agent_queue_show(id, 0, &out, &err) == 0 && out &&
+           strstr(out, "queue-output-secret") != NULL,
+           "daemon-enc: encrypted store reads with the right passphrase");
+        free(out); free(err); out = err = NULL;
+        kl_env_set("KEPLER_ATREST_PASSPHRASE", NULL);
+        kl_atrest_clear_session();
     }
 
     {   // daemon: a long queued task does not block reminders or shutdown

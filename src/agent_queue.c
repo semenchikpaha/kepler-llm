@@ -12,6 +12,7 @@
 // recovered on the next run.
 #include "kl_platform.h"
 #include "agent_tools_internal.h"
+#include "kl_crypto.h"
 #include "kl_json.h"
 #include "kl_util.h"
 #include "session_log.h"
@@ -502,14 +503,15 @@ static int q_read_file(const char *dir, const char *name, size_t max,
         free(path);
         return q_err(err, "ERROR: %s is not a regular file.", label);
     }
-    if (fi.size > max) {
+    if (fi.size > KL_ATREST_FILE_MAX(max)) {
         free(path);
         return q_err(err, "ERROR: %s is too large (limit %zu MiB).",
                      label, max / (1024u * 1024u));
     }
     char rerr[256] = "";
     size_t size = 0;
-    int rc = kl_file_read_all(path, max, 1, out, &size, rerr, sizeof rerr);
+    int rc = kl_atrest_read_file(path, max, 1, out, &size, rerr,
+                                 sizeof rerr);
     free(path);
     if (rc == -2) return 0;
     if (rc != 0) {
@@ -544,8 +546,8 @@ static int q_write_file(const char *dir, const char *name,
     char *path = kl_asprintf("%s/%s", dir, name);
     if (!path) return q_err(err, "ERROR: out of memory.");
     char werr[256] = "";
-    int rc = kl_write_file_atomic_bytes(path, data, len, 0600, werr,
-                                        sizeof werr);
+    int rc = kl_atrest_write_file(path, data, len, 0600, 0, werr,
+                                  sizeof werr);
     free(path);
     if (rc != 0) {
         if (strstr(werr, "out of memory"))
@@ -2573,6 +2575,26 @@ int agent_queue_path(char **out, char **err) {
         return q_err(err, "ERROR: out of memory.");
     if (out) *out = path;
     else free(path);
+    return 0;
+}
+
+int agent_queue_convert_atrest(int encrypt, int *changed, char **err) {
+    if (changed) *changed = 0;
+    if (err) *err = NULL;
+    char *path = NULL;
+    if (agent_queue_path(&path, err) != 0) return -1;
+    int c = 0;
+    char e[256] = "";
+    int rc = kl_atrest_convert_file(path, encrypt, Q_MAX_STORE, &c, e,
+                                    sizeof e);
+    if (rc != 0) {
+        q_err(err, "ERROR: %s: %s", path,
+              e[0] ? e : "conversion failed");
+        free(path);
+        return -1;
+    }
+    free(path);
+    if (changed) *changed = c;
     return 0;
 }
 

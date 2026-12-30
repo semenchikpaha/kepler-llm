@@ -1,3 +1,30 @@
+## 2026-12-30 — §14.17: at-rest для хранилищ демона и трёхуровневая схема
+
+- Хранилища `kepler daemon` (`queue/queue.jsonl`, `schedule/schedule.jsonl`,
+  `schedule/history.jsonl`) переведены на прозрачный whole-file конверт
+  `KEPLER-ATREST-V1` через `kl_atrest_read_file`/`kl_atrest_write_file`:
+  plaintext-совместимость сохранена, неверная фраза/повреждение/tamper
+  дают явную ошибку, без фразы зашифрованный store не читается и не
+  перезаписывается открытым текстом. Лимиты plaintext-размера проверяются
+  после расшифровки (конверт больше исходника).
+- `agent_queue_convert_atrest`/`agent_schedule_convert_atrest` включены в
+  `kepler person encrypt|decrypt`; конвертация идемпотентна и покрывает
+  оба файла расписания.
+- `kepler daemon` разблокирует at-rest хранилища один раз при старте из
+  env/file (systemd credential), до запуска очереди/камеры; plaintext-режим
+  не требует фразы. Очередь и расписание пишутся зашифрованными, включая
+  результаты фоновых задач и историю напоминаний.
+- Зафиксирована трёхуровневая схема обработки датчиков в `PLAN-DRAFT.md
+  §15.8`: детекторы/захват (рефлекс) → sentinel (малая модель, фильтр и
+  fast-память) → deliberator (большая модель, решение и действие).
+- Тесты: `tests/test_atrest` (roundtrip, wrong pass, tamper, миграция
+  очереди/расписания), `tests/test_queue_cli` (daemon со
+  зашифрованными store, запись остаётся зашифрованной), `tests/test_person_cli`
+  (CLI-конвертация 10 хранилищ). `make test-fast`, строгий `-Werror`,
+  `git diff --check`.
+- Документация: `docs/kepler-cli.md` (at-rest демона), `docs/history.md`,
+  `PLAN-DRAFT.md §14.17`.
+
 ## 2026-12-30 — §14.16: at-rest шифрование журналов сессий и sidecar-файлов
 
 - Журналы сессий (`chat-*.jsonl`, `chat-main.jsonl`) теперь шифруются

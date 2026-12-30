@@ -353,6 +353,7 @@ int agent_schedule_run_ex(long long now, AgentScheduleRunStats *stats, int json,
 int agent_schedule_next(long long *due_out, char **err);
 int agent_schedule_log(int limit, int json, char **out, char **err);
 int agent_schedule_path(char **out, char **err);
+int agent_schedule_convert_atrest(int encrypt, int *changed, char **err);
 // Exclusive non-blocking daemon lock; returns the held token or NULL.
 void *agent_schedule_daemon_lock(char **err);
 
@@ -470,6 +471,7 @@ int agent_queue_show(long long id, int json, char **out, char **err);
 int agent_queue_cancel(long long id, int json, char **out, char **err);
 int agent_queue_clear(int json, char **out, char **err);
 int agent_queue_path(char **out, char **err);
+int agent_queue_convert_atrest(int encrypt, int *changed, char **err);
 int agent_queue_run(long long now, int max_tasks, int json,
                     AgentQueueRunStats *stats, char **out, char **err);
 // Same as agent_queue_run when the caller already holds worker.lock from

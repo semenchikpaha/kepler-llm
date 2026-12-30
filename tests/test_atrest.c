@@ -4,6 +4,7 @@
 #include "kl_crypto.h"
 #include "kl_platform.h"
 #include "kl_util.h"
+#include "agent_tools_internal.h"
 #include "face_profile.h"
 #include "person_store.h"
 #include "presence.h"
@@ -805,6 +806,103 @@ int main(void) {
     free(pr); free(pt);
     if (plain) slog_close(plain);
     check(plain_read, "plaintext journal works after decrypt migration");
+
+    // Daemon stores (queue and schedule/history) share the whole-file
+    // at-rest envelope and convert together with `kepler person encrypt`.
+    char qdir[PATH_MAX], sdir2[PATH_MAX], qpath2[PATH_MAX], spath2[PATH_MAX];
+    snprintf(qdir, sizeof qdir, "%s/queue", root);
+    snprintf(sdir2, sizeof sdir2, "%s/sched", root);
+    snprintf(qpath2, sizeof qpath2, "%s/queue.jsonl", qdir);
+    snprintf(spath2, sizeof spath2, "%s/schedule.jsonl", sdir2);
+    kl_env_set("KEPLER_QUEUE_DIR", qdir);
+    kl_env_set("KEPLER_SCHEDULE_DIR", sdir2);
+    kl_env_set("KEPLER_ATREST_PASSPHRASE", "daemon-pass-789");
+    kl_atrest_clear_session();
+    long long now = 1700000000LL;
+    long long qid = 0, sid = 0;
+    char *oq = NULL, *os = NULL, *eq = NULL, *es = NULL;
+    char *qargv[] = { "true", NULL };
+    int dq_ok = agent_queue_add(qargv, 1, now + 3600, 1, 10, now, &qid, 0,
+                              &oq, &eq) == 0;
+    free(oq); free(eq); oq = eq = NULL;
+    int sok = agent_schedule_add("daemon title secret", "daemon message secret",
+                                 now + 3600, 0, now, &sid, 0, &os, &es) == 0;
+    free(os); free(es); os = es = NULL;
+    char *dqraw = read_raw(qpath2, &jraw_len);
+    char *sraw2 = read_raw(spath2, &jraw_len);
+    check(dq_ok && sok && dqraw && sraw2 &&
+              kl_atrest_is_envelope(dqraw, jraw_len) &&
+              kl_atrest_is_envelope(sraw2, jraw_len) &&
+              !contains(dqraw, jraw_len, "true") &&
+              !contains(sraw2, jraw_len, "daemon title secret"),
+          "daemon queue/schedule stores save encrypted");
+    free(dqraw); free(sraw2);
+
+    oq = os = eq = es = NULL;
+    int qlist = agent_queue_list(10, NULL, now, 0, &oq, &eq) == 0 && oq &&
+                strstr(oq, "true") != NULL;
+    int slist = agent_schedule_list(now, 10, 0, 0, &os, &es) == 0 && os &&
+                strstr(os, "daemon title secret") != NULL;
+    free(oq); free(eq); free(os); free(es); oq = os = eq = es = NULL;
+    check(qlist && slist,
+          "encrypted daemon stores load with the passphrase");
+
+    kl_env_set("KEPLER_ATREST_PASSPHRASE", "wrong daemon pass");
+    kl_atrest_clear_session();
+    oq = os = eq = es = NULL;
+    int qbad = agent_queue_list(10, NULL, now, 0, &oq, &eq) != 0 && eq;
+    free(oq); free(eq); oq = eq = NULL;
+    int sbad = agent_schedule_list(now, 10, 0, 0, &os, &es) != 0 && es;
+    free(os); free(es); os = es = NULL;
+    check(qbad && sbad,
+          "encrypted daemon stores reject the wrong passphrase");
+
+    int cq = 0, cs = 0;
+    char *ce = NULL;
+    kl_env_set("KEPLER_ATREST_PASSPHRASE", "daemon-pass-789");
+    kl_atrest_clear_session();
+    int dcq = agent_queue_convert_atrest(0, &cq, &ce) == 0 && cq == 1;
+    free(ce); ce = NULL;
+    int dcs = agent_schedule_convert_atrest(0, &cs, &ce) == 0 && cs == 1;
+    free(ce); ce = NULL;
+    dqraw = read_raw(qpath2, &jraw_len);
+    int qplain = dqraw && !kl_atrest_is_envelope(dqraw, jraw_len) &&
+                 contains(dqraw, jraw_len, "true");
+    free(dqraw);
+    sraw2 = read_raw(spath2, &jraw_len);
+    int splain = sraw2 && !kl_atrest_is_envelope(sraw2, jraw_len) &&
+                 contains(sraw2, jraw_len, "daemon title secret");
+    free(sraw2);
+    check(dcq && dcs && qplain && splain,
+          "daemon store conversion decrypts queue and schedule to plaintext");
+
+    int ecq = 0, ecs = 0;
+    ce = NULL;
+    int rcq = agent_queue_convert_atrest(1, &ecq, &ce) == 0 && ecq == 1;
+    free(ce); ce = NULL;
+    int rcs = agent_schedule_convert_atrest(1, &ecs, &ce) == 0 && ecs == 1;
+    free(ce); ce = NULL;
+    dqraw = read_raw(qpath2, &jraw_len);
+    sraw2 = read_raw(spath2, &jraw_len);
+    check(rcq && rcs && dqraw && sraw2 &&
+              kl_atrest_is_envelope(dqraw, jraw_len) &&
+              kl_atrest_is_envelope(sraw2, jraw_len) &&
+              !contains(sraw2, jraw_len, "daemon message secret"),
+          "daemon store conversion encrypts queue and schedule");
+    if (dqraw) {
+        char *ct = strstr(dqraw, "ct=");
+        if (ct) ct[3] = ct[3] == 'A' ? 'B' : 'A';
+        char werr3[128] = "";
+        (void)kl_write_file_atomic_bytes(qpath2, dqraw, jraw_len, 0600,
+                                         werr3, sizeof werr3);
+    }
+    free(dqraw); free(sraw2);
+    oq = eq = NULL;
+    int qtamper = agent_queue_list(10, NULL, now, 0, &oq, &eq) != 0 && eq;
+    free(oq); free(eq);
+    check(qtamper, "tampered encrypted daemon store fails authentication");
+    kl_env_set("KEPLER_QUEUE_DIR", NULL);
+    kl_env_set("KEPLER_SCHEDULE_DIR", NULL);
 
     // Clearing the session removes cached keys for the next process/test.
     kl_atrest_clear_session();

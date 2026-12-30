@@ -7,6 +7,7 @@
 #include "schedule_speak.h"
 #include "planner_serve.h"
 #include "../src/agent_tools_internal.h"
+#include "kl_crypto.h"
 #include "kl_util.h"
 #include "perception_worker.h"
 
@@ -899,6 +900,41 @@ static const char *daemon_camera_source(const char *opt) {
     return "synthetic";
 }
 
+// Unlock the daemon's at-rest stores once at startup. Headless runs get the
+// passphrase from KEPLER_ATREST_PASSPHRASE / KEPLER_ATREST_PASSPHRASE_FILE
+// (systemd credential); plaintext-only directories do not require a phrase.
+static int daemon_unlock_atrest(const char *sched_path, char **err) {
+    int need = kl_atrest_explicit_configured();
+    if (!need && sched_path && *sched_path &&
+        kl_atrest_file_is_encrypted(sched_path) == 1)
+        need = 1;
+    char *qpath = NULL;
+    if (agent_queue_path(&qpath, NULL) == 0 && qpath) {
+        if (kl_atrest_file_is_encrypted(qpath) == 1) need = 1;
+        free(qpath);
+    }
+    if (!need && sched_path && *sched_path) {
+        const char *slash = strrchr(sched_path, '/');
+        if (slash) {
+            char *hpath = kl_asprintf("%.*s/history.jsonl",
+                                      (int)(slash - sched_path), sched_path);
+            if (hpath) {
+                if (kl_atrest_file_is_encrypted(hpath) == 1) need = 1;
+                free(hpath);
+            }
+        }
+    }
+    if (!need) return 0;
+    char e[256] = "";
+    if (kl_atrest_unlock(e, sizeof e) != 0) {
+        if (err)
+            *err = kl_asprintf("ERROR: %s",
+                               e[0] ? e : "cannot unlock encrypted stores");
+        return -1;
+    }
+    return 0;
+}
+
 int schedule_daemon_cmd_ex(int argc, char **argv, int json,
                            const PerceptionBackend *camera_backend) {
     long long interval = 30;
@@ -972,6 +1008,14 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
     if (agent_schedule_path(&path, &err) != 0) {
         api_err(err);
         free(err);
+        if (qlock) kl_file_unlock(qlock);
+        kl_file_unlock(lock);
+        return 1;
+    }
+    if (daemon_unlock_atrest(path, &err) != 0) {
+        api_err(err);
+        free(err);
+        free(path);
         if (qlock) kl_file_unlock(qlock);
         kl_file_unlock(lock);
         return 1;

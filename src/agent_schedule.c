@@ -11,6 +11,7 @@
 // CLI/agent edits cannot drop each other's changes.
 #include "kl_platform.h"
 #include "agent_tools_internal.h"
+#include "kl_crypto.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1037,14 +1038,15 @@ static int sched_read_file(const char *dir, const char *name, size_t max,
         free(path);
         return sched_err(err, "ERROR: %s is not a regular file.", label);
     }
-    if (fi.size > max) {
+    if (fi.size > KL_ATREST_FILE_MAX(max)) {
         free(path);
         return sched_err(err, "ERROR: %s is too large (limit %zu MiB).",
                          label, max / (1024u * 1024u));
     }
     char rerr[256] = "";
     size_t size = 0;
-    int rc = kl_file_read_all(path, max, 1, out, &size, rerr, sizeof rerr);
+    int rc = kl_atrest_read_file(path, max, 1, out, &size, rerr,
+                                 sizeof rerr);
     free(path);
     if (rc == -2) return 0;
     if (rc != 0) {
@@ -1079,8 +1081,8 @@ static int sched_write_file(const char *dir, const char *name,
     char *path = kl_asprintf("%s/%s", dir, name);
     if (!path) return sched_err(err, "ERROR: out of memory.");
     char werr[256] = "";
-    int rc = kl_write_file_atomic_bytes(path, data, len, 0600, werr,
-                                        sizeof werr);
+    int rc = kl_atrest_write_file(path, data, len, 0600, 0, werr,
+                                  sizeof werr);
     free(path);
     if (rc != 0) {
         if (strstr(werr, "out of memory"))
@@ -3189,5 +3191,40 @@ int agent_schedule_path(char **out, char **err) {
     if (!path) return sched_err(err, "ERROR: out of memory.");
     if (out) *out = path;
     else free(path);
+    return 0;
+}
+
+int agent_schedule_convert_atrest(int encrypt, int *changed, char **err) {
+    if (changed) *changed = 0;
+    if (err) *err = NULL;
+    char *dir = sched_dir();
+    if (!dir)
+        return sched_err(err, "ERROR: cannot locate schedule directory "
+                              "(set HOME, XDG_DATA_HOME or KEPLER_SCHEDULE_DIR).");
+    static const char *const names[] = { "schedule.jsonl", "history.jsonl" };
+    static const size_t limits[] = { SCHED_MAX_STORE, SCHED_MAX_HIST_FILE };
+    int total = 0;
+    for (int i = 0; i < 2; i++) {
+        char *path = kl_asprintf("%s/%s", dir, names[i]);
+        if (!path) {
+            free(dir);
+            return sched_err(err, "ERROR: out of memory.");
+        }
+        int c = 0;
+        char e[256] = "";
+        int rc = kl_atrest_convert_file(path, encrypt, limits[i], &c, e,
+                                        sizeof e);
+        if (rc != 0) {
+            sched_err(err, "ERROR: %s: %s", path,
+                      e[0] ? e : "conversion failed");
+            free(path);
+            free(dir);
+            return -1;
+        }
+        free(path);
+        total += c;
+    }
+    free(dir);
+    if (changed) *changed = total;
     return 0;
 }

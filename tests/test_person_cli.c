@@ -268,6 +268,7 @@ int main(void) {
     // ---- optional at-rest encryption + explicit migration ------------------
     char mdir[PATH_MAX], prdir[PATH_MAX], memfile[PATH_MAX], vecfile[PATH_MAX],
          graphfile[PATH_MAX], pfile[PATH_MAX], pefile[PATH_MAX];
+    char qdir[PATH_MAX], qfile[PATH_MAX], sdir[PATH_MAX], sfile[PATH_MAX];
     snprintf(mdir, sizeof mdir, "%s/memory", root);
     snprintf(prdir, sizeof prdir, "%s/presence", root);
     snprintf(memfile, sizeof memfile, "%s/memory.jsonl", mdir);
@@ -275,10 +276,18 @@ int main(void) {
     snprintf(graphfile, sizeof graphfile, "%s/knowledge-graph.jsonl", mdir);
     snprintf(pfile, sizeof pfile, "%s/presence.json", prdir);
     snprintf(pefile, sizeof pefile, "%s/presence-events.json", prdir);
+    snprintf(qdir, sizeof qdir, "%s/queue", root);
+    snprintf(qfile, sizeof qfile, "%s/queue.jsonl", qdir);
+    snprintf(sdir, sizeof sdir, "%s/schedule", root);
+    snprintf(sfile, sizeof sfile, "%s/schedule.jsonl", sdir);
     kl_dir_create_p(mdir, 0700, NULL, 0);
     kl_dir_create_p(prdir, 0700, NULL, 0);
+    kl_dir_create_p(qdir, 0700, NULL, 0);
+    kl_dir_create_p(sdir, 0700, NULL, 0);
     kl_env_set("KEPLER_MEMORY_DIR", mdir);
     kl_env_set("KEPLER_PRESENCE_DIR", prdir);
+    kl_env_set("KEPLER_QUEUE_DIR", qdir);
+    kl_env_set("KEPLER_SCHEDULE_DIR", sdir);
     kl_env_set("KEPLER_MEMORY_EMBED", "0");
     kl_env_set("KEPLER_ATREST_PASSPHRASE", NULL);
     kl_env_set("KEPLER_ATREST_PASSPHRASE_FILE", NULL);
@@ -294,6 +303,8 @@ int main(void) {
                "\"name\":\"GraphMarker\"}\n");
     write_text(pfile, "{\"marker\":\"persence marker\"}\n");
     write_text(pefile, "[{\"marker\":\"event marker\"}]\n");
+    write_text(qfile, "{\"argv\":[\"echo\",\"queue marker\"]}\n");
+    write_text(sfile, "{\"title\":\"schedule marker\"}\n");
 
     out = run("%s person encrypt", bin);
     ok(out && out_rc(out) != 0 && strstr(out_body(out), "passphrase"),
@@ -309,18 +320,19 @@ int main(void) {
               bin);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "\"action\":\"encrypt\"") &&
-       strstr(out_body(out), "\"changed\":8"),
+       strstr(out_body(out), "\"changed\":10"),
        "person encrypt converts all personal stores");
     free(out);
 
-    const char *files[8] = { pp, fp, vp, memfile, vecfile, graphfile, pfile,
-                             pefile };
-    const char *leaks[8] = { "lives in Tver", "Alice", "Alice",
-                             "secret fact marker", "vector marker",
-                             "GraphMarker", "persence marker",
-                             "event marker" };
+    const char *files[10] = { pp, fp, vp, memfile, vecfile, graphfile, pfile,
+                              pefile, qfile, sfile };
+    const char *leaks[10] = { "lives in Tver", "Alice", "Alice",
+                              "secret fact marker", "vector marker",
+                              "GraphMarker", "persence marker",
+                              "event marker", "queue marker",
+                              "schedule marker" };
     int all_enc = 1;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 10; i++) {
         char *t = read_text(files[i]);
         if (!t || strncmp(t, "KEPLER-ATREST-V1", 16) != 0 ||
             strstr(t, leaks[i]) != NULL)
@@ -367,11 +379,11 @@ int main(void) {
               bin);
     ok(out && out_rc(out) == 0 &&
        strstr(out_body(out), "\"action\":\"decrypt\"") &&
-       strstr(out_body(out), "\"changed\":8"),
+       strstr(out_body(out), "\"changed\":10"),
        "person decrypt restores all personal stores to plaintext");
     free(out);
     int all_plain = 1;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 10; i++) {
         char *t = read_text(files[i]);
         if (!t || strncmp(t, "KEPLER-ATREST-V1", 16) == 0)
             all_plain = 0;
