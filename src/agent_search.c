@@ -9,8 +9,10 @@
 #include "face_profile.h"
 #include "kl_platform.h"
 #include "kl_util.h"
+#include "fast_memory.h"
 #include "person_store.h"
 #include "presence.h"
+#include "sensor_registry.h"
 #include "session_log.h"
 #include "voice_profile.h"
 
@@ -155,6 +157,10 @@ static void sens_collect(AgentSensRoot *roots, int *n) {
         sens_add(roots, n, presence_path(), 0);
         sens_add(roots, n, presence_events_path(), 0);
     }
+    // Sensor registry and fast/episodic event memory hold source/zones and
+    // recent sensor details; access goes through the registry/event APIs.
+    sens_add(roots, n, sensors_dir(), 1);
+    sens_add(roots, n, fast_memory_dir(), 1);
     char mem[PATH_MAX];
     const char *env = getenv("KEPLER_MEMORY_DIR");
     if (env && *env) {

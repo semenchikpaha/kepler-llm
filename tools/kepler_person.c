@@ -13,6 +13,8 @@
 #include "face_profile.h"
 #include "person_store.h"
 #include "presence.h"
+#include "sensor_registry.h"
+#include "fast_memory.h"
 #include "voice_profile.h"
 #include "session_log.h"
 #include "../src/agent_tools_internal.h"
@@ -377,7 +379,11 @@ static int convert_all_stores(int encrypt, int *changed, char *err,
         convert_store_path(presence_path(), 1u << 20, encrypt, &total, err,
                            cap) != 0 ||
         convert_store_path(presence_events_path(), 1u << 20, encrypt, &total,
-                           err, cap) != 0)
+                           err, cap) != 0 ||
+        convert_store_path(sensors_path(), 1u << 20, encrypt, &total, err,
+                           cap) != 0 ||
+        convert_store_path(fast_memory_path(), 2u << 20, encrypt, &total, err,
+                           cap) != 0)
         return -1;
     char *e = NULL;
     int c = 0;
@@ -467,7 +473,7 @@ static void person_help(FILE *f) {
         "  status NAME|ID confirmed|provisional\n"
         "  note NAME|ID TEXT...           set free-form profile notes\n"
         "  alias NAME|ID ALIAS            add an alias for lookups/merges\n"
-        "  encrypt                        encrypt person/face/voice/memory/presence stores\n"
+        "  encrypt                        encrypt person/face/voice/memory/presence/sensor stores\n"
         "  decrypt                        decrypt the personal stores back to plaintext\n"
         "  help                           this text\n"
         "\n"

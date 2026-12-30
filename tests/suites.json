@@ -184,6 +184,9 @@
       "bin": "tests/test_atrest"
     },
     {
+      "bin": "tests/test_sensor"
+    },
+    {
       "bin": "tests/test_video_capture"
     },
     {

@@ -311,9 +311,12 @@ kepler person decrypt --json    # расшифровать обратно в pla
 (каталог `KLLM_CHAT_LOG_DIR`/`~/.local/share/kepler/sessions`, основной
 журнал `KLLM_CHAT_MAIN_JOURNAL`/`chat-main.jsonl`) и их sidecar-файлы
 (`.summary`, `.meta`, `.queue`, `.park`, `.allow`, `.deny`, `.kv`,
-`tabs.state`), а также хранилища демона `queue/queue.jsonl`,
+`tabs.state`), хранилища демона `queue/queue.jsonl`,
 `schedule/schedule.jsonl` и `schedule/history.jsonl` (каталоги
-переопределяются `KEPLER_QUEUE_DIR`/`KEPLER_SCHEDULE_DIR`). При отсутствии
+переопределяются `KEPLER_QUEUE_DIR`/`KEPLER_SCHEDULE_DIR`), а также
+реестр датчиков `sensors/sensors.json` (`KEPLER_SENSORS_DIR`) и
+fast/episodic-память `fast-memory/events.json` (`KEPLER_FAST_MEMORY_DIR`).
+При отсутствии
 парольной фразы режим остаётся plaintext
 (обратная совместимость). Если фраза задана (env/file) или конкретный
 файл уже зашифрован, все последующие записи в него автоматически
@@ -321,6 +324,50 @@ kepler person decrypt --json    # расшифровать обратно в pla
 правильной фразы возвращает явную ошибку (зашифрованный журнал без фразы
 не открывается и не принимает plaintext). Повторный `encrypt` проверяет
 уже зашифрованные файлы и не меняет их.
+
+### Датчики, зоны и fast/episodic-память
+
+Базовый слой для трёхуровневой обработки (детекторы → sentinel →
+deliberator): реестр датчиков с зонами и графом соседства, единый конверт
+наблюдения/события и ограниченная по времени/размеру быстрая память.
+Хранилища: `~/.local/share/kepler/sensors/sensors.json` (каталог
+переопределяется `KEPLER_SENSORS_DIR`) и
+`~/.local/share/kepler/fast-memory/events.json` (`KEPLER_FAST_MEMORY_DIR`),
+права `0700`/`0600`; оба файла прозрачно шифруются at-rest при активной
+парольной фразе и конвертируются `kepler person encrypt|decrypt`. Прямые
+файловые инструменты агента считают эти каталоги sensitive, как и
+остальные персональные хранилища.
+
+- **Реестр датчиков** (`sensor_registry.h`): у датчика стабильный
+  `sensor_id` (`s-…`, не зависит от `/dev/video0`), `kind` (`camera`,
+  `mic`, `motion`, `door`, `water`, `temperature`, `smoke`, `power`,
+  `screen`, …), `alias`, `zone`, `caps`, `private_zones` (список зон или
+  `*`), `muted`/`disabled` (kill-switch), `raw_ttl_sec` (0 — сырьё не
+  хранится), `health`/`last_seen_ms`. Граф зон задаётся
+  `sensor_zone_link()`; `sensor_neighbors()` возвращает датчики той же и
+  соседних зон (сам датчик исключается, дубликаты убираются). Политики:
+  `sensor_is_muted()` учитывает kill-switch и приватные зоны,
+  `sensor_allows_raw()` дополнительно требует `raw_ttl_sec > 0` и не
+  `offline`.
+- **Конверт события** (`sensor_event.h`): `event_id`, `sensor_id`,
+  `modality`, `type`, `wall_ms` + `mono_ms`, `seq`, `frame_id`,
+  `confidence`, `zone`, краткий `detail`, опциональный `raw_ref` со своим
+  `raw_expires_ms` и `ttl_sec` (по умолчанию 86400 с). Сырые кадры/аудио в
+  конверт не встраиваются; `sensor_event_set_raw()` отказывает приватным,
+  замьюченным датчикам и датчикам без `raw_ttl_sec`.
+  `sensor_event_prompt_note()` даёт модели одну строку с источником:
+  `camera "hall-cam" (hall) [motion] conf=0.90: ...`.
+- **Fast/episodic-память** (`fast_memory.h`): кольцо до 512 событий,
+  `fast_memory_add()` лениво чистит истёкшие TTL и отбрасывает самые
+  старые, `fast_memory_read()` отдаёт до `max` новейших живых событий в
+  хронологическом порядке и очищает истёкшие `raw_ref`, `purge` удаляет
+  истёкшие с диска, `forget` — по `sensor_id`/`type`/`zone`, `clear` —
+  целиком.
+
+Слой пока библиотечный: его API используется тестами и следующими
+срезами (симуляторы детекторов, sentinel-эскалация, интеграция в
+`kepler daemon`), отдельной CLI-команды и подключения к живому демону в
+этом срезе ещё нет.
 
 `kepler daemon` при старте один раз разблокирует at-rest хранилища
 (`queue.jsonl`, `schedule.jsonl`, `history.jsonl`): парольная фраза

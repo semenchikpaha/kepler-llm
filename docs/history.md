@@ -1872,6 +1872,32 @@
   шлюза), `make test-fast`, строгий `-Werror -fsyntax-only`,
   `git diff --check`.
 
+## 2026-12-30 — реестр датчиков, конверт наблюдения и fast/episodic-память
+
+- `sensor_registry`: локальный реестр датчиков `sensors/sensors.json`
+  (`KEPLER_SENSORS_DIR`, at-rest через `kl_atrest_*`) со стабильным
+  `sensor_id`, типом, alias, зоной, возможностями, приватными зонами,
+  kill-switch (`muted`/`disabled`), `raw_ttl_sec`, `health`/`last_seen_ms`
+  и графом соседства зон (`sensor_zone_link`/`sensor_neighbors`).
+- `sensor_event`: единый конверт наблюдения (`event_id`, `sensor_id`,
+  `modality`, `type`, `wall_ms`+`mono_ms`, `seq`, `frame_id`,
+  `confidence`, `zone`, `detail`, `raw_ref`+`raw_expires_ms`, `ttl_sec`),
+  JSON-roundtrip, проверка политики (`sensor_event_allowed`,
+  `sensor_event_set_raw`) и источник-подписанная строка для промпта.
+- `fast_memory`: ограниченное кольцо до 512 событий в
+  `fast-memory/events.json` (`KEPLER_FAST_MEMORY_DIR`, at-rest), ленивая
+  чистка TTL, очистка истёкших `raw_ref`, `read` (новейшие живые в
+  хронологическом порядке), `purge`, `forget` по sensor/type/zone и
+  `clear`.
+- `kepler person encrypt|decrypt` конвертирует и эти два хранилища;
+  `agent_search` считает каталоги датчиков и fast-памяти sensitive;
+  `docs/kepler-cli.md` описывает слой. Интеграция с живым
+  `kepler daemon`/детекторами — следующие срезы.
+- Проверки: `tests/test_sensor` (реестр, зоны/соседи, приватность/mute,
+  конверт, TTL, кольцо, forget, at-rest wrong pass/tamper/plaintext,
+  sensitive-доступ), `tests/test_person_cli` (12 хранилищ), `make
+  test-fast`, строгий `-Werror -fsyntax-only`, `git diff --check`.
+
 ## Как ведётся журнал
 
 - Каждое логическое изменение — один коммит с префиксом
