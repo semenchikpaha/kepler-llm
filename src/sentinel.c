@@ -202,6 +202,43 @@ static int ev_cmp(const void *a, const void *b) {
     return strcmp(x->event_id, y->event_id);
 }
 
+// Model reasons and messages are untrusted text: collapse control bytes and
+// repeated spaces, trim, and truncate on a UTF-8 boundary.
+static void sanitize_model_text(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!in) return;
+    size_t n = 0;
+    int pending_space = 0;
+    for (const unsigned char *p = (const unsigned char *)in;
+         *p && n + 1 < cap; p++) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7f) c = ' ';
+        if (c == ' ') {
+            if (n > 0) pending_space = 1;
+            continue;
+        }
+        if (pending_space && n + 1 < cap) {
+            out[n++] = ' ';
+            pending_space = 0;
+        }
+        out[n++] = (char)c;
+    }
+    out[n] = 0;
+    if (n == cap - 1) {
+        while (n > 0 && ((unsigned char)out[n - 1] & 0xC0) == 0x80) n--;
+        if (n > 0) {
+            unsigned char lead = (unsigned char)out[n - 1];
+            size_t need = lead < 0x80 ? 1 : (lead & 0xE0) == 0xC0 ? 2
+                        : (lead & 0xF0) == 0xE0 ? 3
+                        : (lead & 0xF8) == 0xF0 ? 4 : 1;
+            size_t have = (size_t)(cap - 1) - (n - 1);
+            if (have < need) { n--; }
+        }
+        out[n] = 0;
+    }
+}
+
 static int within_window(long long ev_ms, long long now, int sec) {
     if (ev_ms <= 0) return 0;
     long long diff = now - ev_ms;
@@ -223,11 +260,13 @@ static int add_pool(SensorEvent *pool, int cap, int *n,
     return 1;
 }
 
-int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
-                      const SentinelPolicy *policy,
-                      SentinelNeighborProbeFn probe, void *ctx,
-                      SentinelEscalation *escalation,
-                      SentinelResult *result, char *err, size_t cap) {
+int sentinel_evaluate_ex(const SensorRegistry *reg,
+                         const SensorEvent *candidate,
+                         const SentinelPolicy *policy,
+                         SentinelNeighborProbeFn probe, void *ctx,
+                         SentinelModelFn model, void *model_ctx,
+                         SentinelEscalation *escalation,
+                         SentinelResult *result, char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (escalation) memset(escalation, 0, sizeof *escalation);
     if (!result) {
@@ -316,6 +355,38 @@ int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
         return 0;
     }
 
+    // Optional small-model triage for non-safety categories, after all
+    // deterministic gates (privacy/mute, confidence, policy drop, dedup).
+    // Safety-critical categories always keep the deterministic escalation and
+    // advisory errors fall back to it.
+    char model_reason[SENTINEL_REASON_MAX] = "";
+    int model_used = 0;
+    if (model && !cls->safety_critical && action != SENTINEL_DROP) {
+        SentinelModelAdvice adv;
+        memset(&adv, 0, sizeof adv);
+        SentinelResult base = *result;
+        base.action = action;
+        base.recorded = 0;
+        snprintf(base.reason, sizeof base.reason, "%s", cls->reason);
+        if (model(&root, &p, &base, model_ctx, &adv) == 0 &&
+            (adv.action == SENTINEL_DROP || adv.action == SENTINEL_RECORD ||
+             adv.action == SENTINEL_ESCALATE)) {
+            action = adv.action;
+            model_used = 1;
+            sanitize_model_text(adv.reason, model_reason, sizeof model_reason);
+        }
+    }
+    result->model_used = model_used;
+    if (action == SENTINEL_DROP) {
+        result->action = SENTINEL_DROP;
+        snprintf(result->reason, sizeof result->reason, "%s",
+                 model_reason[0] ? model_reason
+                                 : (model_used ? "model dropped event"
+                                               : cls->reason));
+        free(recent);
+        return 0;
+    }
+
     if (fast_memory_add_at(&root, p.fast_ttl_sec, now, err, cap) != 0) {
         free(recent);
         return -1;
@@ -324,7 +395,8 @@ int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
 
     if (action == SENTINEL_RECORD) {
         result->action = SENTINEL_RECORD;
-        snprintf(result->reason, sizeof result->reason, "%s", cls->reason);
+        snprintf(result->reason, sizeof result->reason, "%s",
+                 model_reason[0] ? model_reason : cls->reason);
         free(recent);
         return 0;
     }
@@ -404,7 +476,7 @@ int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
                  cls->name);
         escalation->severity = cls->severity;
         snprintf(escalation->reason, sizeof escalation->reason, "%s",
-                 cls->reason);
+                 model_reason[0] ? model_reason : cls->reason);
         escalation->neighbor_sensors_checked = result->neighbor_sensors;
         escalation->neighbor_observations = result->neighbor_events;
         escalation->created_ms = now;
@@ -426,10 +498,20 @@ int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
     }
     result->action = SENTINEL_ESCALATE;
     snprintf(result->reason, sizeof result->reason,
-             "%s; %d neighbor observation%s", cls->reason,
+             "%s; %d neighbor observation%s",
+             model_reason[0] ? model_reason : cls->reason,
              result->neighbor_events,
              result->neighbor_events == 1 ? "" : "s");
     free(pool);
     free(recent);
     return 0;
+}
+
+int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
+                      const SentinelPolicy *policy,
+                      SentinelNeighborProbeFn probe, void *ctx,
+                      SentinelEscalation *escalation,
+                      SentinelResult *result, char *err, size_t cap) {
+    return sentinel_evaluate_ex(reg, candidate, policy, probe, ctx, NULL, NULL,
+                                escalation, result, err, cap);
 }

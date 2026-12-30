@@ -29,6 +29,43 @@ static void normalize_policy(DeliberatorPolicy *p) {
         p->user_confidence = d.user_confidence;
 }
 
+// Model text is untrusted: collapse control bytes/spaces, trim and truncate
+// on a UTF-8 boundary.
+static void sanitize_model_message(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!in) return;
+    size_t n = 0;
+    int pending_space = 0;
+    for (const unsigned char *p = (const unsigned char *)in;
+         *p && n + 1 < cap; p++) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7f) c = ' ';
+        if (c == ' ') {
+            if (n > 0) pending_space = 1;
+            continue;
+        }
+        if (pending_space && n + 1 < cap) {
+            out[n++] = ' ';
+            pending_space = 0;
+        }
+        out[n++] = (char)c;
+    }
+    out[n] = 0;
+    if (n == cap - 1) {
+        while (n > 0 && ((unsigned char)out[n - 1] & 0xC0) == 0x80) n--;
+        if (n > 0) {
+            unsigned char lead = (unsigned char)out[n - 1];
+            size_t need = lead < 0x80 ? 1 : (lead & 0xE0) == 0xC0 ? 2
+                        : (lead & 0xF0) == 0xE0 ? 3
+                        : (lead & 0xF8) == 0xF0 ? 4 : 1;
+            size_t have = (size_t)(cap - 1) - (n - 1);
+            if (have < need) { n--; }
+        }
+        out[n] = 0;
+    }
+}
+
 static int kind_is(const SensorInfo *s, const char *kind) {
     return s && !strcasecmp(s->kind, kind);
 }
@@ -167,11 +204,12 @@ static int detect_user_presence(const PresenceSnapshot *ps, long long now,
     return 0;
 }
 
-int deliberator_decide(const SensorRegistry *reg,
-                       const SentinelEscalation *esc,
-                       const PresenceSnapshot *presence, long long now_ms,
-                       const DeliberatorPolicy *policy,
-                       DeliberatorDecision *out, char *err, size_t cap) {
+int deliberator_decide_ex(const SensorRegistry *reg,
+                          const SentinelEscalation *esc,
+                          const PresenceSnapshot *presence, long long now_ms,
+                          const DeliberatorPolicy *policy,
+                          DeliberatorModelFn model, void *model_ctx,
+                          DeliberatorDecision *out, char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (!out) {
         if (err) snprintf(err, cap, "deliberator: decision required");
@@ -254,25 +292,74 @@ int deliberator_decide(const SensorRegistry *reg,
         snprintf(out->contact_target, sizeof out->contact_target, "%s",
                  p.contact_target);
     }
+
+    if (model) {
+        DeliberatorModelAdvice adv;
+        memset(&adv, 0, sizeof adv);
+        adv.notify = -1;
+        if (model(reg, esc, presence, out, model_ctx, &adv) == 0) {
+            char msg[DELIBERATOR_MESSAGE_MAX];
+            sanitize_model_message(adv.message, msg, sizeof msg);
+            int idx = sentinel_category_index(out->category);
+            const SentinelCategoryDef *def =
+                idx >= 0 ? sentinel_category_def(idx) : NULL;
+            int safety = def && def->safety_critical;
+            if (safety) {
+                // Safety-critical alerts stay on and keep the deterministic
+                // message; the model may only append extra context.
+                out->notify = 1;
+                if (msg[0] && strcmp(msg, out->message) != 0) {
+                    size_t cur = strlen(out->message);
+                    if (cur + 2 < sizeof out->message) {
+                        snprintf(out->message + cur,
+                                 sizeof out->message - cur, " %s", msg);
+                        out->model_used = 1;
+                    }
+                }
+            } else {
+                int applied = 0;
+                if (adv.notify == 0 || adv.notify == 1) {
+                    out->notify = adv.notify;
+                    applied = 1;
+                }
+                if (msg[0]) {
+                    snprintf(out->message, sizeof out->message, "%s", msg);
+                    applied = 1;
+                }
+                out->model_used = applied;
+            }
+        }
+    }
     return 0;
 }
 
-int deliberator_execute(const SensorRegistry *reg,
-                        const SentinelEscalation *esc,
-                        const PresenceSnapshot *presence, long long now_ms,
-                        const DeliberatorPolicy *policy,
-                        const DeliberatorHooks *hooks, void *ctx,
-                        DeliberatorDecision *decision, DeliberatorReport *report,
-                        char *err, size_t cap) {
+int deliberator_decide(const SensorRegistry *reg,
+                       const SentinelEscalation *esc,
+                       const PresenceSnapshot *presence, long long now_ms,
+                       const DeliberatorPolicy *policy,
+                       DeliberatorDecision *out, char *err, size_t cap) {
+    return deliberator_decide_ex(reg, esc, presence, now_ms, policy, NULL,
+                                 NULL, out, err, cap);
+}
+
+int deliberator_execute_ex(const SensorRegistry *reg,
+                           const SentinelEscalation *esc,
+                           const PresenceSnapshot *presence, long long now_ms,
+                           const DeliberatorPolicy *policy,
+                           DeliberatorModelFn model, void *model_ctx,
+                           const DeliberatorHooks *hooks, void *ctx,
+                           DeliberatorDecision *decision,
+                           DeliberatorReport *report, char *err, size_t cap) {
     if (err && cap) err[0] = 0;
     if (report) memset(report, 0, sizeof *report);
     if (!decision) {
         if (err) snprintf(err, cap, "deliberator: decision required");
         return -1;
     }
-    if (deliberator_decide(reg, esc, presence, now_ms, policy, decision, err,
-                           cap) != 0)
+    if (deliberator_decide_ex(reg, esc, presence, now_ms, policy, model,
+                              model_ctx, decision, err, cap) != 0)
         return -1;
+    if (!decision->notify) return 0;
     if (!hooks) return 0;
 
     int rc = 0;
@@ -336,6 +423,17 @@ int deliberator_execute(const SensorRegistry *reg,
                                     ? report->error
                                     : "deliberator action failed");
     return rc;
+}
+
+int deliberator_execute(const SensorRegistry *reg,
+                        const SentinelEscalation *esc,
+                        const PresenceSnapshot *presence, long long now_ms,
+                        const DeliberatorPolicy *policy,
+                        const DeliberatorHooks *hooks, void *ctx,
+                        DeliberatorDecision *decision, DeliberatorReport *report,
+                        char *err, size_t cap) {
+    return deliberator_execute_ex(reg, esc, presence, now_ms, policy, NULL,
+                                  NULL, hooks, ctx, decision, report, err, cap);
 }
 
 int deliberator_escalation_note(const SensorRegistry *reg,

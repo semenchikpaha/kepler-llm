@@ -436,6 +436,33 @@ deliberator): реестр датчиков с зонами и графом со
   section/all), отвергает неизвестные ключи/значения/недопустимые
   понижения и при любой ошибке не меняет файл.
 
+- **Модельные советники** (`sensor_model.h`): опциональный слой поверх
+  детерминированных sentinel/deliberator. Модель — только советник:
+  privacy/mute/confidence/policy-гейты, дедупликация, запись в fast-память,
+  маршрутизация (динамики/микрофон/контакт) и safety-инварианты остаются в
+  детерминированном коде. Для sentinel модель вызывается после dedup и до
+  записи только для не-safety категорий (и не для policy-drop); для
+  deliberator — после детерминированного решения, может менять `notify` и
+  `message` только у не-safety эскалаций. У safety-категорий
+  (`smoke`/`fire`/`water`/`fall`/`intrusion`) `notify` принудительно 1,
+  детерминированное сообщение сохраняется как префикс, а текст модели
+  только дописывается. Любая ошибка запуска, таймаут, невалидный JSON или
+  неизвестное действие дают детерминированный fallback; применённый совет
+  отмечается `SentinelResult.model_used`/`DeliberatorDecision.model_used`.
+  `sentinel_evaluate_ex()`/`deliberator_decide_ex()`/`deliberator_execute_ex()`
+  принимают callback-советник, а `*_with_model()` — настроенный
+  `SensorModel`; `deliberator_execute()` не запускает hooks при
+  `notify == 0`. Конфигурация только через env:
+  `KEPLER_SENTINEL_MODEL` (малая модель), `KEPLER_DELIBERATOR_MODEL`
+  (большая), общий fallback `KEPLER_SENSOR_MODEL`, таймауты
+  `KEPLER_SENTINEL_MODEL_TIMEOUT`/`KEPLER_DELIBERATOR_MODEL_TIMEOUT`
+  (секунды, 1..600, по умолчанию 15/60), `KEPLER_CHAT_BIN` (иначе sibling
+  `chat`/PATH). Значения `off`/`0`/`false`/`none`/`disabled` отключают
+  советник. Транспорт — headless `chat --mode chat --format json --greedy`
+  с системным и пользовательским промптом; ответ — строгий JSON внутри
+  `answer` (обёртка ```json допускается). Без env-переменных поведение
+  полностью детерминированное.
+
 Слой библиотечный; `kepler daemon --sensors` периодически выполняет
 `sensor-maintenance` тик: чистит истёкшие fast-события и консолидирует
 старые эпизоды в долгую память по политике из `sensors/policy.json`.

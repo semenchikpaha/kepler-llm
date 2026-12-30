@@ -199,6 +199,9 @@
       "bin": "tests/test_sensor_policy"
     },
     {
+      "bin": "tests/test_sensor_model"
+    },
+    {
       "bin": "tests/test_video_capture"
     },
     {

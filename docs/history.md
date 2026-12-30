@@ -1990,6 +1990,29 @@
   `make test-fast` 101/101, строгий `-Werror -fsyntax-only`,
   `git diff --check`.
 
+## 2026-12-30 — модельные советники sentinel/deliberator с fallback
+
+- `sentinel_evaluate_ex`/`deliberator_decide_ex`/`deliberator_execute_ex`:
+  опциональные callback-советники поверх детерминированных правил.
+  Sentinel вызывает модель после privacy/mute/policy/confidence/dedup и до
+  записи в fast-память только для не-safety категорий; DROP моделью не
+  оставляет событие в памяти. Deliberator маршрутизацию всегда решает
+  детерминированно, модель может менять `notify`/`message` только у
+  не-safety эскалаций; для `smoke/fire/water/fall/intrusion` `notify=1`,
+  детерминированное сообщение остаётся префиксом, текст модели
+  дописывается. `model_used` отмечает применение совета; ошибка/таймаут/
+  невалидный ответ дают детерминированный fallback. `execute` не запускает
+  hooks при `notify == 0`.
+- `sensor_model`: env-конфиг (`KEPLER_SENTINEL_MODEL`,
+  `KEPLER_DELIBERATOR_MODEL`, общий `KEPLER_SENSOR_MODEL`, таймауты,
+  `KEPLER_CHAT_BIN`), вызов headless `chat --format json` через
+  `kl_process_run_capture`, строгий разбор JSON-конверта и ответа
+  (обёртка ```json допускается), санитизация текста модели; `off`/`none`
+  отключают советник. `tests/test_sensor_model` покрывает callback-сценарии,
+  safety-инварианты, fallback, конфиг и fake-chat адаптер.
+- Проверки: `make test-fast` 103/103, строгий `-Werror -fsyntax-only`,
+  `git diff --check`.
+
 ## Как ведётся журнал
 
 - Каждое логическое изменение — один коммит с префиксом

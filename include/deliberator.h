@@ -68,7 +68,25 @@ typedef struct {
     int contact_message;
     char contact_target[DELIBERATOR_TARGET_MAX];
     char message[DELIBERATOR_MESSAGE_MAX];
+    int model_used;                         // 1 when model advice was applied
 } DeliberatorDecision;
+
+// Optional model-backed review (large deliberator model). `notify` is -1
+// when the advisor leaves the deterministic decision unchanged, else 0/1.
+// Routing (speakers, mic, contact target) is always deterministic. For
+// safety-critical categories the advisor cannot suppress the alert or remove
+// the deterministic message: notify stays 1 and a model message is appended.
+typedef struct {
+    int notify;
+    char message[DELIBERATOR_MESSAGE_MAX];
+} DeliberatorModelAdvice;
+
+typedef int (*DeliberatorModelFn)(const SensorRegistry *reg,
+                                  const SentinelEscalation *esc,
+                                  const PresenceSnapshot *presence,
+                                  const DeliberatorDecision *base,
+                                  void *ctx,
+                                  DeliberatorModelAdvice *advice);
 
 // Injected side effects. Each returns 0 on success and <0 on failure.
 typedef struct {
@@ -99,6 +117,13 @@ int deliberator_decide(const SensorRegistry *reg,
                        const DeliberatorPolicy *policy,
                        DeliberatorDecision *out, char *err, size_t cap);
 
+int deliberator_decide_ex(const SensorRegistry *reg,
+                          const SentinelEscalation *esc,
+                          const PresenceSnapshot *presence, long long now_ms,
+                          const DeliberatorPolicy *policy,
+                          DeliberatorModelFn model, void *model_ctx,
+                          DeliberatorDecision *out, char *err, size_t cap);
+
 // Decide and run hooks: speaks the message to selected speakers, opens the
 // direct microphone when a user is present, and sends call/message otherwise.
 // Hooks may be NULL; missing hooks are counted as neither success nor failure
@@ -111,6 +136,15 @@ int deliberator_execute(const SensorRegistry *reg,
                         const DeliberatorHooks *hooks, void *ctx,
                         DeliberatorDecision *decision, DeliberatorReport *report,
                         char *err, size_t cap);
+
+int deliberator_execute_ex(const SensorRegistry *reg,
+                           const SentinelEscalation *esc,
+                           const PresenceSnapshot *presence, long long now_ms,
+                           const DeliberatorPolicy *policy,
+                           DeliberatorModelFn model, void *model_ctx,
+                           const DeliberatorHooks *hooks, void *ctx,
+                           DeliberatorDecision *decision,
+                           DeliberatorReport *report, char *err, size_t cap);
 
 // One concise source-tagged line describing an escalation window, suitable for
 // a deliberator prompt. Returns 1 when written, 0 when empty, -1 on error.

@@ -6,8 +6,9 @@
 // window, records accepted events in fast/episodic memory and, for safety
 // categories (strange sound, water, fall, smoke, intrusion), checks neighbor
 // sensors via the zone graph and freezes an event window for the deliberator.
-// It never calls a large model and degrades to these explicit rules when no
-// model is available.
+// Deterministic by default. An optional small-model advisor (evaluate_ex)
+// may triage non-safety events after these gates; safety categories stay
+// deterministic and any advisor failure falls back to these explicit rules.
 #ifndef KLLM_SENTINEL_H
 #define KLLM_SENTINEL_H
 
@@ -76,8 +77,24 @@ typedef struct {
     int recorded;
     int neighbor_sensors;
     int neighbor_events;
+    int model_used;         // 1 when a model advisor changed/confirmed action
     char reason[SENTINEL_REASON_MAX];
 } SentinelResult;
+
+// Optional model-backed triage (small sentinel model). The deterministic
+// policy, privacy/mute/confidence/dedup gates and safety-critical categories
+// always win; an advisor is never consulted for safety-critical categories
+// and any failure (-1) falls back to the deterministic action.
+typedef struct {
+    SentinelAction action;
+    char reason[SENTINEL_REASON_MAX];
+} SentinelModelAdvice;
+
+typedef int (*SentinelModelFn)(const SensorEvent *candidate,
+                               const SentinelPolicy *policy,
+                               const SentinelResult *base,
+                               void *ctx,
+                               SentinelModelAdvice *advice);
 
 void sentinel_policy_default(SentinelPolicy *p);
 
@@ -111,5 +128,16 @@ int sentinel_evaluate(const SensorRegistry *reg, const SensorEvent *candidate,
                       SentinelNeighborProbeFn probe, void *ctx,
                       SentinelEscalation *escalation,
                       SentinelResult *result, char *err, size_t cap);
+
+// Same as sentinel_evaluate, with an optional model advisor invoked after the
+// deterministic gates for non-safety categories. Passing model == NULL is
+// identical to sentinel_evaluate.
+int sentinel_evaluate_ex(const SensorRegistry *reg,
+                         const SensorEvent *candidate,
+                         const SentinelPolicy *policy,
+                         SentinelNeighborProbeFn probe, void *ctx,
+                         SentinelModelFn model, void *model_ctx,
+                         SentinelEscalation *escalation,
+                         SentinelResult *result, char *err, size_t cap);
 
 #endif // KLLM_SENTINEL_H
