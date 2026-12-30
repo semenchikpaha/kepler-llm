@@ -440,6 +440,37 @@ int main(void) {
     kl_file_remove(slowarec, NULL, 0);
     kl_dir_remove(slowbin, NULL, 0);
 
+    // Async TUI dispatch must arm the per-turn voice context before handing
+    // the phrase to the worker, otherwise voice notes and wake sessions are
+    // silently lost in the full-screen UI.
+    {
+        Chat vc;
+        memset(&vc, 0, sizeof vc);
+        vc.cfg = bgcfg;
+        snprintf(vc.cfg.wake_word, sizeof vc.cfg.wake_word, "кеплер");
+        vc.cfg.wake_ttl = 300;
+        ChatVoiceSpeaker sp;
+        memset(&sp, 0, sizeof sp);
+        hfbg_sync(); kl_mutex_lock(g_hfbg_m);
+        g_hfbg_until = 0;
+        g_hfbg_turn_active = 0;
+        for (int i = 0; i < g_hfbg_qn; i++) free(g_hfbg_q[i].text);
+        g_hfbg_qn = 0;
+        kl_mutex_unlock(g_hfbg_m);
+        hfbg_dispatch(&vc, "какая погода", &sp, 1);
+        check(vc.voice_turn && vc.voice_wake_heard && !vc.voice_skipped &&
+              vc.voice_session_until > (time_t)time(NULL),
+              "async hands-free: dispatch arms voice turn context");
+        hfbg_sync(); kl_mutex_lock(g_hfbg_m);
+        int active = g_hfbg_turn_active;
+        g_hfbg_turn_active = 0;
+        kl_mutex_unlock(g_hfbg_m);
+        check(active == 1, "async hands-free: dispatch marks the turn active");
+        vc.voice_turn = 0;
+        vc.voice_wake_heard = 0;
+        vc.voice_session_until = 0;
+    }
+
     // Spoken scheduler commands: parser execution, store updates, errors and
     // the end-to-end hands-free path.
     char scheddir[PATH_MAX];

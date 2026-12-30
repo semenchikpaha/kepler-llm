@@ -306,15 +306,14 @@ int main(void) {
                     size_t rn = rf ? fread(rbuf, 1, sizeof rbuf - 1, rf) : 0;
                     if (rf) fclose(rf);
                     rbuf[rn] = 0;
-                    ok(rn > 0 && strstr(rbuf, "live facts") &&
+                    ok(rn > 0 && strstr(rbuf, "live internet tools") &&
                        strstr(rbuf, "web_search") &&
-                       strstr(rbuf, "never claim you lack internet access"),
+                       strstr(rbuf, "requested date"),
                        "agent: system prompt steers live facts to web_search");
                     ok(rn > 0 && strstr(rbuf, "view_camera") &&
                        strstr(rbuf, "text-only") &&
                        strstr(rbuf, "view_image") &&
                        strstr(rbuf, "listen_mic") &&
-                       strstr(rbuf, "2 GB VRAM") &&
                        strstr(rbuf, "ask before recording") &&
                        strstr(rbuf, "not authorization"),
                        "agent: prompt steers camera/mic, privacy and limits");

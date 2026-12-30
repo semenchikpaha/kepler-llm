@@ -1031,6 +1031,14 @@ static void hfbg_dispatch(Chat *c, char *request, const ChatVoiceSpeaker *spk,
     }
     if (!ui_on())
         chat_log(ru ? "[hands-free: «%s»]\n" : "[hands-free: \"%s\"]\n", request);
+    time_t projected = 0;
+    if (c->cfg.wake_word[0] && c->cfg.wake_ttl > 0) {
+        time_t now = time(NULL), until = 0;
+        hfbg_sync(); kl_mutex_lock(g_hfbg_m);
+        until = g_hfbg_until;
+        kl_mutex_unlock(g_hfbg_m);
+        if (wake_heard || until > now) projected = now + c->cfg.wake_ttl;
+    }
     char *sched_reply = NULL;
     if (hf_schedule_run(c, request, &sched_reply)) {
         if (ui_on()) ui_user_message(request);
@@ -1039,9 +1047,23 @@ static void hfbg_dispatch(Chat *c, char *request, const ChatVoiceSpeaker *spk,
             if (c->cfg.speak) hf_speak_play_fn(&c->cfg, sched_reply);
             free(sched_reply);
         }
+        if (projected) {
+            hfbg_sync(); kl_mutex_lock(g_hfbg_m);
+            g_hfbg_until = projected;
+            kl_mutex_unlock(g_hfbg_m);
+        }
         return;
     }
     chat_set_voice_speaker(c, spk);
+    // The worker runs run_turn() later; it reads the per-turn voice context
+    // from Chat, so arm it before submitting and keep it until the turn ends.
+    c->voice_turn = 1;
+    c->voice_wake_heard = wake_heard;
+    c->voice_session_until = projected;
+    c->voice_skipped = 0;
+    hfbg_sync(); kl_mutex_lock(g_hfbg_m);
+    g_hfbg_turn_active = 1;
+    kl_mutex_unlock(g_hfbg_m);
     chat_async_submit(c, request);
 }
 

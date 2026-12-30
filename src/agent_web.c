@@ -827,6 +827,58 @@ static const char *skip_raw_element(const char *from, const char *end,
     return end;
 }
 
+static int junk_token(const char *s, size_t n) {
+    static const char *const junk[] = {
+        "nav", "navigation", "navbar", "menu", "submenu", "header", "footer",
+        "sidebar", "banner", "breadcrumb", "breadcrumbs", "cookie", "cookies",
+        "share", "social", "advert", "advertisement", "ads", "promo",
+        "related", "popup", "modal", "topbar", "toolbar", NULL
+    };
+    for (int i = 0; junk[i]; i++) {
+        size_t m = strlen(junk[i]);
+        if (n == m && !strncasecmp(s, junk[i], m)) return 1;
+    }
+    return 0;
+}
+
+// Drop navigation/header/footer/banner blocks by tag or by class/id tokens.
+// Small models otherwise spend their fetch_url budget on menus and logos.
+static int tag_attr_junk(const char *tag, size_t len) {
+    static const char *const attrs[] = { "class", "id", NULL };
+    for (size_t i = 0; i < len; i++) {
+        for (int a = 0; attrs[a]; a++) {
+            size_t al = strlen(attrs[a]);
+            if (i + al > len || strncasecmp(tag + i, attrs[a], al) != 0)
+                continue;
+            if (i > 0 && (isalnum((unsigned char)tag[i - 1]) ||
+                          tag[i - 1] == '-' || tag[i - 1] == '_'))
+                continue;
+            size_t j = i + al;
+            while (j < len && isspace((unsigned char)tag[j])) j++;
+            if (j >= len || tag[j] != '=') continue;
+            j++;
+            while (j < len && isspace((unsigned char)tag[j])) j++;
+            if (j >= len) continue;
+            char quote = tag[j];
+            if (quote != '"' && quote != '\'') { quote = 0; }
+            else j++;
+            size_t vstart = j;
+            while (j < len && (quote ? tag[j] != quote
+                                     : !isspace((unsigned char)tag[j]) &&
+                                       tag[j] != '>')) j++;
+            size_t t0 = vstart;
+            for (size_t k = vstart; k <= j; k++) {
+                int sep = k == j || !(isalnum((unsigned char)tag[k]) ||
+                                      tag[k] == '-' || tag[k] == '_');
+                if (!sep) continue;
+                if (k > t0 && junk_token(tag + t0, k - t0)) return 1;
+                t0 = k + 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int html_to_text(const char *html, size_t len, char **title_out,
                         char **text_out) {
     *title_out = NULL;
@@ -834,6 +886,8 @@ static int html_to_text(const char *html, size_t len, char **title_out,
     WBuf title = {0}, raw = {0};
     const char *p = html, *end = html + len;
     int in_head = 0, in_title = 0;
+    int skip_depth = 0;
+    char skip_tag[16] = "";
     while (p < end) {
         if (*p == '<') {
             if (end - p >= 4 && !memcmp(p, "<!--", 4)) {
@@ -870,7 +924,27 @@ static int html_to_text(const char *html, size_t len, char **title_out,
             }
             if (q > end) q = end;
             int self_close = q >= p + 2 && q[-2] == '/';
+            if (skip_depth > 0) {
+                if (nl && ci_eq(name, nl, skip_tag)) {
+                    if (closing) {
+                        if (--skip_depth == 0) skip_tag[0] = 0;
+                    } else if (!self_close) skip_depth++;
+                }
+                p = q;
+                continue;
+            }
             if (nl) {
+                if (!closing && !self_close && nl < sizeof skip_tag &&
+                    (ci_eq(name, nl, "nav") || ci_eq(name, nl, "header") ||
+                     ci_eq(name, nl, "footer") || ci_eq(name, nl, "aside") ||
+                     tag_attr_junk(p, (size_t)(q - p)))) {
+                    skip_depth = 1;
+                    for (size_t k = 0; k < nl; k++)
+                        skip_tag[k] = (char)tolower((unsigned char)name[k]);
+                    skip_tag[nl] = 0;
+                    p = q;
+                    continue;
+                }
                 if (!closing && ci_eq(name, nl, "title")) {
                     in_title = 1;
                     if (title.n == 0) { /* keep first title */ }
@@ -1169,7 +1243,10 @@ static int format_page(const char *url, const char *title, const char *ctype,
         bad |= (wb_s(&b, is_html ? "(no readable text extracted; the page may require JavaScript or a browser)"
                                  : "(empty response)") != 0);
     }
-    if (truncated) bad |= (wb_s(&b, "\n[truncated]") != 0);
+    if (truncated)
+        bad |= (wb_s(&b, "\n[truncated]"
+                         " (call fetch_url again with a larger max_chars if the "
+                         "answer may be further down)") != 0);
     if (bad || !b.p) {
         wb_free(&b);
         if (err) *err = strdup("ERROR: out of memory");
