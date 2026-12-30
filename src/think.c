@@ -64,3 +64,37 @@ char *think_strip_history(const char *s) {
     }
     return strdup(s);
 }
+
+char *think_strip_empty_history_blocks(const char *s) {
+    if (!s) return strdup("");
+    static const char HDR[] = "<|im_start|>assistant\n";
+    static const char EMPTY[] = THINK_OPEN "\n\n" THINK_CLOSE "\n\n";
+    static const char END[] = "<|im_end|>";
+    const size_t hlen = sizeof(HDR) - 1, elen = sizeof(EMPTY) - 1;
+    char *out = malloc(strlen(s) + 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    const char *p = s;
+    while (*p) {
+        const char *h = strstr(p, HDR);
+        if (!h) {
+            size_t n = strlen(p);
+            memcpy(out + o, p, n);
+            o += n;
+            break;
+        }
+        size_t pre = (size_t)(h - p) + hlen;
+        memcpy(out + o, p, pre);
+        o += pre;
+        const char *c = h + hlen;
+        p = c;
+        if (strncmp(c, EMPTY, elen) != 0) continue;
+        const char *end = strstr(c + elen, END);
+        if (!end) continue;                 // pending generation prompt
+        const char *next = strstr(c + elen, "<|im_start|>");
+        if (next && next < end) continue;   // malformed boundary
+        p = c + elen;
+    }
+    out[o] = 0;
+    return out;
+}

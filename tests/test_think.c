@@ -66,6 +66,46 @@ int main(void) {
     h = think_strip_history(NULL);
     eq_str("history: null", h, ""); free(h);
 
+    // Canonical remote transcript: completed assistant turns lose the exact
+    // no-think generation block; tool-call turns in an older turn do too;
+    // user text, non-empty blocks and a trailing pending generation header
+    // stay intact.
+    const char *transcript =
+        "<|im_start|>user\nhello " THINK_OPEN "\n\n" THINK_CLOSE "\n\n<|im_end|>\n"
+        "<|im_start|>assistant\n"
+        THINK_OPEN "\n\n" THINK_CLOSE "\n\nfirst<|im_end|>\n"
+        "<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n"
+        THINK_OPEN "\n\n" THINK_CLOSE "\n\n<tool_call>\nx\n</tool_call><|im_end|>\n"
+        "<|im_start|>user\n<tool_response>\nok2\n</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n"
+        THINK_OPEN "\n\n" THINK_CLOSE "\n\n"
+        "done<|im_end|>\n"
+        "<|im_start|>user\nnext<|im_end|>\n"
+        "<|im_start|>assistant\n"
+        THINK_OPEN "\n\n" THINK_CLOSE "\n\n";
+    h = think_strip_empty_history_blocks(transcript);
+    is_true("canon: user text kept", h && strstr(h, "hello " THINK_OPEN "\n\n" THINK_CLOSE "\n\n<|im_end|>"));
+    is_true("canon: reply block stripped",
+            h && strstr(h, "<|im_start|>assistant\nfirst<|im_end|>"));
+    is_true("canon: tool call block stripped",
+            h && strstr(h, "<|im_start|>assistant\n<tool_call>\nx\n</tool_call><|im_end|>"));
+    is_true("canon: reply block stripped",
+            h && strstr(h, "<|im_start|>assistant\ndone<|im_end|>"));
+    is_true("canon: trailing generation header kept",
+            h && strstr(h, "next<|im_end|>\n<|im_start|>assistant\n"
+                            THINK_OPEN "\n\n" THINK_CLOSE "\n\n"));
+    free(h);
+    h = think_strip_empty_history_blocks(
+        "<|im_start|>assistant\n" THINK_OPEN "reason" THINK_CLOSE "\n\n"
+        "answer<|im_end|>\n");
+    eq_str("canon: non-empty reasoning kept", h,
+           "<|im_start|>assistant\n" THINK_OPEN "reason" THINK_CLOSE "\n\n"
+           "answer<|im_end|>\n");
+    free(h);
+    h = think_strip_empty_history_blocks(NULL);
+    eq_str("canon: null", h, ""); free(h);
+
     printf("test_think: %d/%d checks\n", checks - fails, checks);
     return fails ? 1 : 0;
 }

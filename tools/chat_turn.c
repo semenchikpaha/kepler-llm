@@ -606,6 +606,7 @@ static int turn_impl_core(Chat *c, const char *line, HeadlessTurn *out) {
         g_headless = old_headless;
         return out && out->failed;
     }
+    if (c->rem) remote_canonicalize_history(c->rem);
     hist_push(c, "user", line);
     ui_user_message(line);
     AgentTask *task = task_begin_turn(c, line);

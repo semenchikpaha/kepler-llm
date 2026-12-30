@@ -42,6 +42,10 @@ void remote_reset(Remote *r);
 // Replace the transcript that is resent as a prompt. Used after compaction
 // or a /reset. Returns the token count, or -1.
 int remote_set_history(Remote *r, const char *prompt);
+// Drop the empty no-think generation block from historical assistant turns in
+// the stored transcript. Call at a real user-turn boundary, before appending
+// the next prompt chunk; active tool-call turns keep their block.
+void remote_canonicalize_history(Remote *r);
 // Replace inline RT_IMG markers already stored in the remote transcript with a
 // short text placeholder. Between turns this keeps old images out of later
 // prompts (and out of the server's vision prefill), while tool rounds inside

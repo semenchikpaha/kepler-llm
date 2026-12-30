@@ -21,4 +21,11 @@ void think_split_final_ex(const char *resp, int assume_open,
 // tag; if a block was opened but never closed, drop its tail.
 char *think_strip_history(const char *s);
 
+// Canonicalize a ChatML transcript for no-think Qwen prompts: every complete
+// assistant turn must drop the generation prompt's exact empty think block
+// (THINK_OPEN "\n\n" THINK_CLOSE "\n\n"), while a trailing generation
+// header with no closing <|im_end|> keeps it. Non-empty blocks and user text
+// are left untouched.
+char *think_strip_empty_history_blocks(const char *s);
+
 #endif

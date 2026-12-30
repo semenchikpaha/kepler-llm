@@ -9,6 +9,7 @@
 #include "runtime.h"
 #include "vision_find.h"
 #include "vision.h"
+#include "think.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -629,7 +630,11 @@ static char *resume_remote_text_inner(Chat *c, const ResumeMsg *m, int keep) {
         if (bad) { kl_buf_free(&b); return NULL; }
         if (is_asst && kl_buf_s(&b, "<|im_end|>")) { kl_buf_free(&b); return NULL; }
     }
-    return b.p ? b.p : strdup("");
+    char *raw = b.p ? b.p : strdup("");
+    if (!raw) return NULL;
+    char *canon = think_strip_empty_history_blocks(raw);
+    free(raw);
+    return canon;
 }
 
 static char *resume_remote_text(Chat *c, const ResumeMsg *m, int keep) {

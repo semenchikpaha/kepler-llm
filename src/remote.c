@@ -1,6 +1,7 @@
 // remote.c — llama.cpp server client (HTTP only, localhost in practice).
 #include "remote.h"
 #include "chat.h"
+#include "think.h"
 #include "runtime.h"
 #include "clocksub.h"
 #include "kl_util.h"
@@ -711,6 +712,22 @@ int remote_token_count(Remote *r, const char *text) {
     return n;
 }
 
+void remote_canonicalize_history(Remote *r) {
+    if (!r || !r->hist || !*r->hist) return;
+    char *canon = think_strip_empty_history_blocks(r->hist);
+    if (!canon) return;
+    size_t n = strlen(canon);
+    if (n == r->hist_n && memcmp(canon, r->hist, n) == 0) {
+        free(canon);
+        return;
+    }
+    free(r->hist);
+    r->hist = canon;
+    r->hist_n = n;
+    r->hist_cap = n + 1;
+    r->pos = -1;
+}
+
 int remote_set_history(Remote *r, const char *prompt) {
     if (!r) return -1;
     size_t n = prompt ? strlen(prompt) : 0;
@@ -718,6 +735,7 @@ int remote_set_history(Remote *r, const char *prompt) {
     if (n) memcpy(r->hist, prompt, n);
     r->hist_n = n;
     r->hist[n] = 0;
+    remote_canonicalize_history(r);
     remote_scrub_images(r);
     int t = remote_token_count(r, r->hist);
     r->pos = t > 0 ? t : 0;
