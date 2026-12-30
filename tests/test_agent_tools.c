@@ -7850,6 +7850,81 @@ int main(void) {
         remove_tree(sroot);
     }
 
+    // ---- direct file tools refuse session journals -------------------------
+    {
+        char jroot[PATH_MAX], jdir[PATH_MAX], jfile[PATH_MAX], jsum[PATH_MAX],
+             jmain[PATH_MAX], jmsum[PATH_MAX], jnorm[PATH_MAX];
+        snprintf(jroot, sizeof jroot, "%s/journals", dir);
+        snprintf(jdir, sizeof jdir, "%s/chats", jroot);
+        snprintf(jfile, sizeof jfile, "%s/chat-1.jsonl", jdir);
+        snprintf(jsum, sizeof jsum, "%s/chat-1.jsonl.summary", jdir);
+        snprintf(jmain, sizeof jmain, "%s/custom.jsonl", jroot);
+        snprintf(jmsum, sizeof jmsum, "%s/custom.jsonl.summary", jroot);
+        snprintf(jnorm, sizeof jnorm, "%s/public.txt", jroot);
+        char *sv_jd = save_env("KLLM_CHAT_LOG_DIR");
+        char *sv_jm = save_env("KLLM_CHAT_MAIN_JOURNAL");
+        kl_env_set("KLLM_CHAT_LOG_DIR", jdir);
+        kl_env_set("KLLM_CHAT_MAIN_JOURNAL", jmain);
+        kl_dir_create_p(jdir, 0700, NULL, 0);
+        const char *jmarker = "JOURNAL_SECRET_MARKER\n";
+        const char *jfiles[4] = { jfile, jsum, jmain, jmsum };
+        for (int i = 0; i < 4; i++) {
+            FILE *jf = fopen(jfiles[i], "wb");
+            if (jf) { fputs(jmarker, jf); fclose(jf); }
+        }
+        FILE *jnf = fopen(jnorm, "wb");
+        if (jnf) { fputs("public journal note OK\n", jnf); fclose(jnf); }
+
+        char jargs[PATH_MAX + 96];
+        char *jres = NULL;
+        snprintf(jargs, sizeof jargs, "{\"path\":\"%s\"}", jfile);
+        check(agent_tool_run("read_file", jargs, &jres) == -1 && jres &&
+                  has(jres, "protected personal data store") &&
+                  !has(jres, jmarker),
+              "journal: read_file refuses a session journal");
+        free(jres); jres = NULL;
+        snprintf(jargs, sizeof jargs, "{\"path\":\"%s\"}", jmsum);
+        check(agent_tool_run("read_file", jargs, &jres) == -1 && jres &&
+                  has(jres, "protected personal data store"),
+              "journal: read_file refuses an explicit journal sidecar");
+        free(jres); jres = NULL;
+        snprintf(jargs, sizeof jargs, "{\"path\":\"%s\"}", jdir);
+        check(agent_tool_run("list_dir", jargs, &jres) == -1 && jres &&
+                  has(jres, "protected personal data store"),
+              "journal: list_dir refuses the sessions directory");
+        free(jres); jres = NULL;
+        snprintf(jargs, sizeof jargs,
+                 "{\"path\":\"%s\",\"query\":\"JOURNAL_SECRET_MARKER\"}",
+                 jroot);
+        check(agent_tool_run("search_text", jargs, &jres) == 0 &&
+                  (!jres || !has(jres, jmarker)),
+              "journal: search_text skips journals and sidecars");
+        free(jres); jres = NULL;
+        snprintf(jargs, sizeof jargs,
+                 "{\"path\":\"%s\",\"query\":\"public journal note\"}",
+                 jroot);
+        check(agent_tool_run("search_text", jargs, &jres) == 0 && jres &&
+                  has(jres, "public.txt"),
+              "journal: search_text still searches ordinary files");
+        free(jres); jres = NULL;
+        snprintf(jargs, sizeof jargs, "{\"command\":\"wc -l %s\"}", jmain);
+        check(agent_tool_run("check_command", jargs, &jres) == -1 && jres &&
+                  has(jres, "protected personal data store"),
+              "journal: check_command refuses an explicit journal path");
+        free(jres); jres = NULL;
+        snprintf(jargs, sizeof jargs, "{\"path\":\"%s\"}", jmsum);
+        check(!agent_tool_is_read_only("read_file", jargs),
+              "journal: journal sidecar is not auto-allowed");
+        check(agent_path_is_sensitive(jfile) == 1 &&
+                  agent_path_is_sensitive(jmsum) == 1 &&
+                  agent_path_is_sensitive(jnorm) == 0,
+              "journal: classifier covers sessions dir and sidecars");
+
+        restore_env("KLLM_CHAT_LOG_DIR", sv_jd);
+        restore_env("KLLM_CHAT_MAIN_JOURNAL", sv_jm);
+        remove_tree(jroot);
+    }
+
     restore_env("KEPLER_EDIT_DIR", saved_edit);
     restore_env("KEPLER_PERSONS_FILE", saved_persons);
     remove_tree(editstate);

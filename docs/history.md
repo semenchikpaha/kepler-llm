@@ -1,3 +1,23 @@
+## 2026-12-30 — §14.15: защита журналов сессий от прямого доступа агента
+
+- После §14.13 прямые файловые инструменты всё ещё могли прочитать журналы
+  сессий (`~/.local/share/kepler/sessions/chat-*.jsonl`,
+  `chat-main.jsonl`, `KLLM_CHAT_LOG_DIR`, `KLLM_CHAT_MAIN_JOURNAL`) и их
+  sidecar `.summary`/`.meta`/`.queue`/`.park`/`.allow`/`.kv` в обход
+  `session_search`/`session_read`. Теперь `agent_search.c` добавляет в
+  sensitive-корни каталог журналов (`slog_default_dir`) и основной журнал с
+  sidecar-файлами (`slog_main_path`, новый тип корня `kind=2`: точный файл
+  + `<journal>.*` в том же каталоге).
+- `read_file`, `list_dir`, `table_query`, `view_image`, `find_files`,
+  `search_text`, `check_command` и классификация read-only не читают такие
+  пути; рекурсивный обход пропускает их, обычные файлы в том же каталоге
+  остаются доступны.
+- Тесты: `tests/test_agent_tools.c` (отказ чтения журнала и sidecar,
+  `list_dir`, пропуск в `search_text`, обычные файлы, отказ `check_command`
+  и классификации). `make test-fast` 97/97, строгий `-Werror`,
+  `git diff --check`.
+- Документация: `docs/kepler-cli.md` (at-rest), `PLAN-DRAFT.md §14.15`.
+
 ## 2026-12-30 — §14.14: `person_lookup` — штатный доступ к профилям персон
 
 - После запрета прямого чтения sensitive-хранилищ модели стал недоступен

@@ -11,6 +11,7 @@
 #include "kl_util.h"
 #include "person_store.h"
 #include "presence.h"
+#include "session_log.h"
 #include "voice_profile.h"
 
 #include <ctype.h>
@@ -34,7 +35,7 @@
 
 typedef struct {
     char path[PATH_MAX];
-    int dir;
+    int kind;   // 0 = exact file, 1 = directory tree, 2 = file + sidecars
 } AgentSensRoot;
 
 static void sens_sep(char *s) {
@@ -111,11 +112,12 @@ static int sens_abs_norm(const char *path, char *out, size_t cap) {
     return 0;
 }
 
-static void sens_add(AgentSensRoot *roots, int *n, const char *path, int dir) {
+static void sens_add(AgentSensRoot *roots, int *n, const char *path,
+                     int kind) {
     if (*n >= SENS_MAX_ROOTS || !path || !*path) return;
     if (sens_abs_norm(path, roots[*n].path, sizeof roots[*n].path) != 0)
         return;
-    roots[*n].dir = dir;
+    roots[*n].kind = kind;
     (*n)++;
 }
 
@@ -168,21 +170,36 @@ static void sens_collect(AgentSensRoot *roots, int *n) {
     if (mem[0]) sens_add(roots, n, mem, 1);
     const char *pf = getenv("KEPLER_ATREST_PASSPHRASE_FILE");
     if (pf && *pf) sens_add(roots, n, pf, 0);
+    // Session journals and their sidecars (summary/meta/queue/park/kv) hold
+    // full conversations; the model reads them via session_search/session_read.
+    char slog_dir[PATH_MAX];
+    if (slog_default_dir(slog_dir, sizeof slog_dir) == 0)
+        sens_add(roots, n, slog_dir, 1);
+    char slog_main[PATH_MAX];
+    if (slog_main_path(slog_main, sizeof slog_main) == 0)
+        sens_add(roots, n, slog_main, 2);
 }
 
-static int sens_inside(const char *root, int isdir, const char *path) {
+static int sens_inside(const char *root, int kind, const char *path) {
     size_t rl = strlen(root), pl = strlen(path);
     if (rl == pl && !memcmp(root, path, rl)) return 1;
-    if (!isdir || pl <= rl) return 0;
+    if (kind == 0 || pl <= rl) return 0;
     if (memcmp(root, path, rl)) return 0;
-    if (rl == 1 && root[0] == '/') return 1;
-    return path[rl] == '/';
+    if (kind == 1) {
+        if (rl == 1 && root[0] == '/') return 1;
+        return path[rl] == '/';
+    }
+    // kind 2: exact journal file plus its dot-suffix sidecars in the same dir.
+    if (path[rl] != '.') return 0;
+    for (const char *q = path + rl + 1; *q; q++)
+        if (*q == '/' || *q == '\\') return 0;
+    return 1;
 }
 
 static int sens_match_in(const AgentSensRoot *roots, int n,
                          const char *abspath) {
     for (int i = 0; i < n; i++)
-        if (sens_inside(roots[i].path, roots[i].dir, abspath)) return 1;
+        if (sens_inside(roots[i].path, roots[i].kind, abspath)) return 1;
     return 0;
 }
 
