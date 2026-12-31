@@ -20,6 +20,8 @@
 #include "sensor_model.h"
 #include "sensor_policy.h"
 #include "sensor_registry.h"
+#include "sensor_detector.h"
+#include "audio_capture.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -878,23 +880,86 @@ static long long watchdog_half_ms(void) {
     return ms;
 }
 
-static void daemon_sleep(long long seconds) {
+typedef void (*DaemonSleepPollFn)(void *ctx);
+
+// Sleep up to `seconds`, keeping chat-state and watchdog handling. When
+// `poll` is set it runs every ~1s inside the sleep so live sensor events are
+// drained without shortening the reminder interval.
+static void daemon_sleep_ex(long long seconds, DaemonSleepPollFn poll,
+                            void *poll_ctx) {
     long long remain_ms = seconds * 1000;
     long long hb_ms = watchdog_half_ms();
+    long long hb_acc = 0;
+    long long poll_acc = 0;
     while (!g_sched_stop && remain_ms > 0) {
-        long long chunk = remain_ms;
-        if (hb_ms > 0 && chunk > hb_ms) chunk = hb_ms;
-        long long waited = 0;
-        while (!g_sched_stop && waited < chunk) {
-            int step = (chunk - waited) > 100 ? 100 : (int)(chunk - waited);
-            if (g_chat_state) daemon_chat_state_poll(g_chat_state, step);
-            else kl_sleep_ms(step);
-            waited += step;
+        long long step = remain_ms > 100 ? 100 : remain_ms;
+        if (g_chat_state) daemon_chat_state_poll(g_chat_state, (int)step);
+        else kl_sleep_ms((int)step);
+        remain_ms -= step;
+        if (hb_ms > 0) {
+            hb_acc += step;
+            if (hb_acc >= hb_ms && remain_ms > 0) {
+                hb_acc = 0;
+                sd_notify_send("WATCHDOG=1", NULL, 0);
+            }
         }
-        if (g_sched_stop) break;
-        remain_ms -= chunk;
-        if (hb_ms > 0 && remain_ms > 0) sd_notify_send("WATCHDOG=1", NULL, 0);
+        if (poll) {
+            poll_acc += step;
+            if (poll_acc >= 1000 && !g_sched_stop) {
+                poll_acc = 0;
+                poll(poll_ctx);
+            }
+        }
     }
+}
+
+static void daemon_sleep(long long seconds) {
+    daemon_sleep_ex(seconds, NULL, NULL);
+}
+
+static int daemon_sensors_drain_with(const SensorRegistry *reg,
+                                     const SensorPolicyConfig *pcfg,
+                                     long long now_ms, SchedSpeakQueue *speakq,
+                                     const SensorModel *model,
+                                     const DeliberatorHooks *hooks,
+                                     void *hooks_ctx, DaemonSensorSinkFn sink,
+                                     void *sink_ctx, SensorIngestBatch *batch,
+                                     char **err) {
+    if (err) *err = NULL;
+    if (batch) memset(batch, 0, sizeof *batch);
+    if (now_ms <= 0) now_ms = kl_real_ms();
+
+    SensorModel local_model;
+    if (!model) {
+        sensor_model_init(&local_model);
+        model = &local_model;
+    }
+    SensorHooksCtx hctx;
+    DeliberatorHooks real_hooks;
+    const DeliberatorHooks *use_hooks = hooks;
+    void *use_ctx = hooks_ctx;
+    if (!use_hooks) {
+        sensor_hooks_init(&real_hooks, &hctx, speakq);
+        use_hooks = &real_hooks;
+        use_ctx = &hctx;
+    }
+    SensorIngestOutcome outcomes[16];
+    memset(outcomes, 0, sizeof outcomes);
+    SensorIngestBatch b;
+    memset(&b, 0, sizeof b);
+    char e[256] = "";
+    if (sensor_ingest_drain(reg, pcfg, now_ms, model, use_hooks, use_ctx,
+                            outcomes, 16, &b, e, sizeof e) < 0) {
+        if (err) *err = kl_asprintf("ERROR: %s",
+                                    e[0] ? e : "sensor inbox drain failed");
+        return -1;
+    }
+    if (sink) {
+        for (int i = 0; i < 16; i++)
+            if (outcomes[i].escalated) sink(&outcomes[i], sink_ctx);
+    }
+    if (batch) *batch = b;
+    return 0;
 }
 
 int schedule_daemon_sensors_tick_ex(long long now_ms, SchedSpeakQueue *speakq,
@@ -922,40 +987,19 @@ int schedule_daemon_sensors_tick_ex(long long now_ms, SchedSpeakQueue *speakq,
         if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "sensor registry load failed");
         return -1;
     }
-
-    SensorModel local_model;
-    if (!model) {
-        sensor_model_init(&local_model);
-        model = &local_model;
-    }
-    SensorHooksCtx hctx;
-    DeliberatorHooks real_hooks;
-    const DeliberatorHooks *use_hooks = hooks;
-    void *use_ctx = hooks_ctx;
-    if (!use_hooks) {
-        sensor_hooks_init(&real_hooks, &hctx, speakq);
-        use_hooks = &real_hooks;
-        use_ctx = &hctx;
-    }
-    SensorIngestOutcome outcomes[16];
-    memset(outcomes, 0, sizeof outcomes);
-    SensorIngestBatch b;
-    memset(&b, 0, sizeof b);
-    if (sensor_ingest_drain(&reg, &pcfg, now_ms, model, use_hooks, use_ctx,
-                            outcomes, 16, &b, e, sizeof e) < 0) {
-        if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "sensor inbox drain failed");
+    char *derr = NULL;
+    if (daemon_sensors_drain_with(&reg, &pcfg, now_ms, speakq, model, hooks,
+                                  hooks_ctx, sink, sink_ctx, batch,
+                                  &derr) != 0) {
+        if (err) *err = derr;
+        else free(derr);
         return -1;
-    }
-    if (sink) {
-        for (int i = 0; i < 16; i++)
-            if (outcomes[i].escalated) sink(&outcomes[i], sink_ctx);
     }
     EpisodeReport rep;
     if (episode_consolidate(&reg, &pcfg.episodes, now_ms, &rep, e, sizeof e) != 0) {
         if (err) *err = kl_asprintf("ERROR: %s", e[0] ? e : "episode consolidation failed");
         return -1;
     }
-    if (batch) *batch = b;
     return 0;
 }
 
@@ -1001,11 +1045,188 @@ static void daemon_sensor_sink(const SensorIngestOutcome *o, void *ctx) {
     kl_mutex_unlock(g_print_mu);
 }
 
+typedef struct {
+    SchedSpeakQueue *speakq;
+    int json;
+    SensorDetectorState det;
+    long long last_err_ms;
+    char last_err[192];
+} DaemonSensorPoller;
+
+static void daemon_poller_note(DaemonSensorPoller *p, const char *msg) {
+    if (!p || !msg || !*msg) return;
+    long long now = kl_real_ms();
+    if (!strcmp(p->last_err, msg) && now - p->last_err_ms < 10000) return;
+    snprintf(p->last_err, sizeof p->last_err, "%s", msg);
+    p->last_err_ms = now;
+    kl_mutex_lock(g_print_mu);
+    fprintf(stderr, "kepler daemon: sensors: %s\n", msg);
+    fflush(stderr);
+    kl_mutex_unlock(g_print_mu);
+}
+
+static void daemon_sensor_poll_once(void *ctx) {
+    DaemonSensorPoller *p = (DaemonSensorPoller *)ctx;
+    if (!p) return;
+    char e[256] = "";
+    SensorPolicyConfig pcfg;
+    if (sensor_policy_load(&pcfg, e, sizeof e) != 0) {
+        daemon_poller_note(p, e[0] ? e : "sensor policy load failed");
+        return;
+    }
+    SensorRegistry reg;
+    memset(&reg, 0, sizeof reg);
+    if (sensors_load(&reg, e, sizeof e) != 0) {
+        daemon_poller_note(p, e[0] ? e : "sensor registry load failed");
+        return;
+    }
+    char perr[192] = "";
+    if (sensor_detector_poll_presence(&reg, &p->det, kl_real_ms(), perr,
+                                      sizeof perr) < 0)
+        daemon_poller_note(p, perr[0] ? perr : "presence detector failed");
+    char *derr = NULL;
+    DaemonSensorSinkCtx sctx = { p->json };
+    if (daemon_sensors_drain_with(&reg, &pcfg, kl_real_ms(), p->speakq, NULL,
+                                  NULL, NULL, daemon_sensor_sink, &sctx, NULL,
+                                  &derr) != 0)
+        daemon_poller_note(p, derr && derr[0] ? derr : "sensor drain failed");
+    free(derr);
+}
+
+static int daemon_ensure_live_sensor(const char *group, const char *kind,
+                                     const char *alias, const char *zone,
+                                     int *created, char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (created) *created = 0;
+    SensorRegistry reg;
+    memset(&reg, 0, sizeof reg);
+    char e[200] = "";
+    if (sensors_load(&reg, e, sizeof e) != 0) {
+        if (err && cap) snprintf(err, cap, "sensor registry: %s",
+                                 e[0] ? e : "load failed");
+        return -1;
+    }
+    if (sensor_detector_find_any(&reg, group) >= 0) return 0;
+    SensorInfo s;
+    memset(&s, 0, sizeof s);
+    snprintf(s.kind, sizeof s.kind, "%s", kind);
+    snprintf(s.alias, sizeof s.alias, "%s", alias);
+    snprintf(s.zone, sizeof s.zone, "%s", zone);
+    if (sensor_add(&reg, &s, e, sizeof e) < 0) {
+        if (err && cap) snprintf(err, cap, "sensor registry: %s",
+                                 e[0] ? e : "add failed");
+        return -1;
+    }
+    if (sensors_save(&reg, e, sizeof e) != 0) {
+        if (err && cap) snprintf(err, cap, "sensor registry: %s",
+                                 e[0] ? e : "save failed");
+        return -1;
+    }
+    if (created) *created = 1;
+    return 0;
+}
+
+#define DAEMON_MIC_RATE 16000
+#define DAEMON_MIC_BLOCK 320 // 20 ms
+
+typedef struct {
+    volatile int stop;
+    KlThread *thread;
+    SensorDetectorState st;
+    int logged;
+} DaemonMicDetector;
+
+static void daemon_mic_log_once(DaemonMicDetector *m, const char *msg) {
+    if (!m || m->logged) return;
+    m->logged = 1;
+    kl_mutex_lock(g_print_mu);
+    fprintf(stderr, "kepler daemon: mic detector: %s\n",
+            msg && *msg ? msg : "capture failed");
+    fflush(stderr);
+    kl_mutex_unlock(g_print_mu);
+}
+
+static void *daemon_mic_worker(void *arg) {
+    DaemonMicDetector *m = (DaemonMicDetector *)arg;
+    AudioCapture *cap = NULL;
+    SensorRegistry reg;
+    memset(&reg, 0, sizeof reg);
+    int have_reg = 0;
+    long long last_load = 0;
+    short buf[DAEMON_MIC_BLOCK];
+    while (!m->stop) {
+        long long now = kl_real_ms();
+        if (now - last_load >= 1000 || !have_reg) {
+            char e[200] = "";
+            have_reg = sensors_load(&reg, e, sizeof e) == 0;
+            last_load = now;
+        }
+        int usable = have_reg && sensor_detector_find_sensor(&reg, "mic") >= 0;
+        if (!usable) {
+            if (cap) {
+                audio_capture_close(cap);
+                cap = NULL;
+            }
+            kl_sleep_ms(m->stop ? 0 : 200);
+            continue;
+        }
+        if (!cap) {
+            cap = audio_capture_open(DAEMON_MIC_RATE);
+            if (!cap) {
+                const char *ae = audio_error();
+                daemon_mic_log_once(m, ae && *ae ? ae : "audio capture unavailable");
+                for (int i = 0; i < 10 && !m->stop; i++) kl_sleep_ms(100);
+                continue;
+            }
+        }
+        int got = audio_capture_read(cap, buf, DAEMON_MIC_BLOCK, 100);
+        if (got < 0) {
+            daemon_mic_log_once(m, "audio capture read failed");
+            audio_capture_close(cap);
+            cap = NULL;
+            kl_sleep_ms(m->stop ? 0 : 500);
+            continue;
+        }
+        if (got == 0) continue;
+        char e[160] = "";
+        if (sensor_detector_feed_pcm(&reg, &m->st, buf, got, DAEMON_MIC_RATE,
+                                     kl_real_ms(), e, sizeof e) != 0)
+            daemon_mic_log_once(m, e[0] ? e : "event submit failed");
+    }
+    if (cap) audio_capture_close(cap);
+    return NULL;
+}
+
+static DaemonMicDetector *daemon_mic_start(void) {
+    DaemonMicDetector *m = calloc(1, sizeof *m);
+    if (!m) return NULL;
+    sensor_detector_state_init(&m->st);
+    char e[128] = "";
+    m->thread = kl_thread_start(daemon_mic_worker, m, e, sizeof e);
+    if (!m->thread) {
+        free(m);
+        return NULL;
+    }
+    return m;
+}
+
+static void daemon_mic_stop(DaemonMicDetector *m) {
+    if (!m) return;
+    m->stop = 1;
+    if (m->thread) {
+        kl_thread_join(m->thread, NULL, 0);
+        kl_thread_free(m->thread);
+        m->thread = NULL;
+    }
+    free(m);
+}
+
 static int daemon_usage_error(const char *msg, const char *arg) {
     if (arg) cli_err("%s: %s", msg, arg);
     else cli_err("%s", msg);
     fputs("usage: kepler daemon [--interval DURATION] [--speak] "
-          "[--camera [--camera-source SOURCE]] [--sensors] [--json]\n", stderr);
+          "[--camera [--camera-source SOURCE]] [--sensors] [--mic] [--json]\n",
+          stderr);
     return 1;
 }
 
@@ -1095,6 +1316,7 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
     int speak = env_flag_on("KEPLER_SCHEDULE_SPEAK");
     int camera = 0;
     int sensors = 0;
+    int mic = 0;
     const char *camera_source_opt = NULL;
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -1102,6 +1324,10 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
         else if (!strcmp(a, "--speak")) speak = 1;
         else if (!strcmp(a, "--camera")) camera = 1;
         else if (!strcmp(a, "--sensors")) sensors = 1;
+        else if (!strcmp(a, "--mic")) {
+            mic = 1;
+            sensors = 1;
+        }
         else if (!strcmp(a, "--camera-source")) {
             if (++i >= argc)
                 return daemon_usage_error("--camera-source needs a value", NULL);
@@ -1111,7 +1337,7 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
             camera = 1;
         } else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
             fputs("usage: kepler daemon [--interval DURATION] [--speak] "
-                  "[--camera [--camera-source SOURCE]] [--sensors] [--json]\n"
+                  "[--camera [--camera-source SOURCE]] [--sensors] [--mic] [--json]\n"
                   "\n"
                   "Runs due reminders and queued tasks in a foreground loop\n"
                   "(default interval 30s, min 1s, max 24h). Queued tasks run\n"
@@ -1131,11 +1357,19 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
                   "SOURCE (synthetic, v4l2[:DEV], dshow:NAME or ffmpeg:INPUT),\n"
                   "else KEPLER_VIDEO_SRC, else /dev/video0 if readable, else synthetic; no raw frame is saved.\n"
                   "--sensors drains detector events from <sensors>/inbox\n"
-                  "(kepler sensor emit) through sentinel -> deliberator using\n"
-                  "the validated sensors/policy.json and real TTS/microphone/\n"
-                  "desktop-notification hooks, then purges expired\n"
-                  "fast/episodic events and consolidates old ones into compact\n"
-                  "long-term memory episodes.\n", stdout);
+                  "(kepler sensor emit plus live camera presence events) through\n"
+                  "sentinel -> deliberator using the validated\n"
+                  "sensors/policy.json and real TTS/microphone/desktop-\n"
+                  "notification hooks, then purges expired fast/episodic events\n"
+                  "and consolidates old ones into compact long-term memory\n"
+                  "episodes. Detector events are polled about once a second.\n"
+                  "--mic (implies --sensors) runs the live microphone detector\n"
+                  "(energy VAD): speech submits `speech` events and unusually\n"
+                  "loud bursts submit `sound_anomaly` (escalated); it registers\n"
+                  "a default `mic` sensor on first use and respects mute/disable.\n"
+                  "--camera with --sensors registers a default `camera` sensor if\n"
+                  "none exists so presence events flow into the sensor pipeline.\n",
+                  stdout);
             return 0;
         } else if (!strcmp(a, "--interval") || !strcmp(a, "-i")) {
             if (++i >= argc) return daemon_usage_error("--interval needs a value", NULL);
@@ -1213,6 +1447,20 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
         return 1;
     }
 
+    if (sensors) {
+        char derr[256] = "";
+        int created = 0;
+        if (camera &&
+            daemon_ensure_live_sensor("camera", "camera", "live-camera",
+                                      "default", &created, derr,
+                                      sizeof derr) != 0)
+            fprintf(stderr, "kepler daemon: camera sensor: %s\n", derr);
+        if (mic &&
+            daemon_ensure_live_sensor("mic", "mic", "live-mic",
+                                      "default", &created, derr,
+                                      sizeof derr) != 0)
+            fprintf(stderr, "kepler daemon: mic sensor: %s\n", derr);
+    }
     const char *camera_source = camera ? daemon_camera_source(camera_source_opt)
                                        : NULL;
     PerceptionWorker *camera_worker = NULL;
@@ -1255,12 +1503,14 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
             json_string(stdout, camera_source);
         }
         if (sensors) fputs(",\"sensors\":true", stdout);
+        if (mic) fputs(",\"mic\":true", stdout);
         fputs("}\n", stdout);
     } else {
         printf("schedule daemon: watching %s every %llds (pid %ld)",
                path ? path : "?", interval, pid);
         if (camera_worker) printf("; camera %s", camera_source);
         if (sensors) printf("; sensors on");
+        if (mic) printf("; mic live");
         fputs("; Ctrl-C to stop\n", stdout);
     }
     fflush(stdout);
@@ -1286,6 +1536,14 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
         }
     }
 
+    DaemonSensorPoller poller;
+    memset(&poller, 0, sizeof poller);
+    poller.speakq = speakq;
+    poller.json = json;
+    if (sensors) sensor_detector_state_init(&poller.det);
+    DaemonMicDetector *mic_det = (sensors && mic) ? daemon_mic_start() : NULL;
+    if (sensors && mic && !mic_det)
+        fprintf(stderr, "kepler daemon: mic detector thread failed\n");
     int rc = 0;
     while (!g_sched_stop) {
         if (camera_worker && !perception_worker_running(camera_worker)) {
@@ -1355,9 +1613,13 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
         }
         if (!g_sched_stop) {
             sd_notify_send("WATCHDOG=1", NULL, 0);
-            daemon_sleep(interval);
+            if (sensors)
+                daemon_sleep_ex(interval, daemon_sensor_poll_once, &poller);
+            else
+                daemon_sleep(interval);
         }
     }
+    daemon_mic_stop(mic_det);
     if (qstarted) {
         kl_mutex_lock(g_queue_mu);
         g_queue_stop = 1;

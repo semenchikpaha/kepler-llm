@@ -50,7 +50,7 @@ PATH установщик не меняет: добавьте `$PREFIX/bin` в `
 ./tools/kepler memory list|search|suggest|set|forget|export|import|path
 ./tools/kepler schedule list|add|cancel|run|log|next|path
 ./tools/kepler queue list|add|show|cancel|clear|run|path
-./tools/kepler daemon [--interval DURATION] [--speak] [--camera [--camera-source SOURCE]] [--sensors]
+./tools/kepler daemon [--interval DURATION] [--speak] [--camera [--camera-source SOURCE]] [--sensors] [--mic]
 ./tools/kepler sensor list|add|remove|link|mute|emit|events|path
 ./tools/kepler chatd start|stop|restart|status|ping|ask|speak|voice
 ./tools/kepler ask TEXT...           # то же, что `chatd ask`
@@ -483,6 +483,23 @@ plaintext-спул, удаляется сразу после обработки)
 демона (человекочитаемо или JSON-событием `sensor_escalation`). После
 inbox тик чистит истёкшие fast-события и консолидирует старые эпизоды в
 долгую память по политике из `sensors/policy.json`.
+
+Живые детекторы (`sensor_detector.h`) подают события в тот же inbox без
+сырого медиа: при `--sensors` демон примерно раз в секунду дочитывает
+`presence-events.json` (курсор по последнему `ts_ms`, первый опрос
+становится на текущий хвост, так что старые события не проигрываются) и
+отправляет `person_entered`/`face_recognized`/`person_left`/`camera_*` как
+`SensorEvent` страны `camera` с `detail` `name=/role=/track=`; `--camera`
+регистрирует датчик `camera` по умолчанию (`live-camera`, зона
+`default`), если такого ещё нет. `--mic` (включает `--sensors`) запускает
+фоновый поток захвата микрофона 16 кГц: энергетический VAD с адаптивным
+порогом шума выдаёт `speech` после `min_speech_ms` активной речи (с
+гистерезисом `hang_ms`) и `sound_anomaly` при аномально громком блоке, не
+чаще раза в `anomaly_cooldown_ms`; регистрируется датчик `mic`
+(`live-mic`). Оба детектора пропускают датчики с `muted`, `disabled` или
+приватной зоной (kill-switch), не хранят PCM/кадры и пишут ошибки в stderr
+не чаще раза в 10 секунд. Опрос детекторов идёт внутри сна демона, поэтому
+не сокращает интервал напоминаний.
 
 Основной `kepler daemon` всегда поднимает локальный сокет-API владения
 журналом/состоянием чата (`KEPLER_DAEMON_SOCKET`, иначе
@@ -1740,8 +1757,8 @@ kepler schedule run [--speak] [--json]       # разово обработать
 kepler schedule log [--limit N] [--json]     # журнал срабатываний
 kepler schedule next [--json]                # ближайший due (0 — пусто)
 kepler schedule path [--json]                # путь к schedule.jsonl
-kepler daemon [--interval DURATION] [--speak] [--camera [--camera-source SOURCE]] [--sensors] [--json]
-                                                      # foreground-цикл доставки/зрения
+kepler daemon [--interval DURATION] [--speak] [--camera [--camera-source SOURCE]] [--sensors] [--mic] [--json]
+                                                      # foreground-цикл доставки/зрения/датчиков
 ```
 
 `add` принимает сообщение позиционно или через `--message`, триггер — ровно
@@ -1853,6 +1870,9 @@ sysfs можно подменить переменной `KEPLER_SYSFS_ROOT` (п
 `interrupted before completion` без расхода попытки. Готовый юнит —
 `contrib/kepler-daemon.service` (`Type=notify`, `WatchdogSec=120`).
 
+`--camera` вместе с `--sensors` использует/создаёт датчик `camera` и подаёт
+события presence в sentinel; без `--sensors` камера только ведёт
+`presence.json`/`presence-events.json` для чата и других инструментов.
 `--camera` (или `--camera-source SOURCE`, который включает камеру и задаёт
 источник) запускает в том же демоне фоновый perception-воркер: захват ~1 fps
 640×480, frame-diff гейт, YuNet по движению/heartbeat, SFace при появлении

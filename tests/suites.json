@@ -211,6 +211,9 @@
       "bin": "tests/test_sensor_cli"
     },
     {
+      "bin": "tests/test_sensor_detector"
+    },
+    {
       "bin": "tests/test_video_capture"
     },
     {
