@@ -132,7 +132,7 @@ SileroEngine *tts_silero_open(OnnxPipeline *base, char *err, size_t cap) {
 
     const char *sp = getenv("KEPLER_TTS_SPEAKER");
     if (!sp || !*sp) sp = manifest_get(&base->mf, "speaker");
-    if (!sp || !*sp) sp = "xenia";
+    if (!sp || !*sp) sp = "eugene";
     s->speaker = speaker_from_string(s->fe, sp);
     if (s->speaker < 0) {
         snprintf(err, cap, "tts: unknown silero speaker '%s'", sp);

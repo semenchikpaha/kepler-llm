@@ -250,6 +250,7 @@ void help(void) {
           "  /model [path]    выбрать модель или перезагрузить путь\n"
           "  /models          список локальных, облачных и сетевых моделей\n"
           "  /ctx <int>       перезапуск с другим размером контекста\n"
+          "  /restart         перезапустить чат с текущей моделью\n"
           "  /lang en|ru      язык интерфейса\n"
           "  /save [path]     сохранить диалог в JSON\n"
           "  /sessions        список сохранённых сессий\n"
@@ -302,6 +303,7 @@ void help(void) {
       "  /model [path]    pick a model, or reload this path\n"
       "  /models          list local, cloud and engine models\n"
       "  /ctx <int>       reload with a different context size\n"
+      "  /restart         restart chat with the current model\n"
       "  /lang en|ru      interface language\n"
       "  /save [path]     write the conversation as JSON\n"
       "  /sessions        list saved sessions\n"
@@ -502,6 +504,17 @@ int handle_cmd(Chat *c, char *line) {
             if (r == 1) reexec_self(c, c->model, v);
         } else {
             chat_log("[usage: /ctx <tokens>]\n");
+        }
+    } else if (!strcmp(cmd, "restart")) {
+        const char *m = c->model && *c->model ? c->model
+                      : (c->cfg.model[0] ? c->cfg.model : NULL);
+        int v = c->ctx > 1 ? c->ctx : c->cfg.ctx;
+        if (!m) {
+            chat_log("[%s]\n", trc("no model selected yet: /model first",
+                                   "модель не выбрана: сначала /model"));
+        } else {
+            chat_log("[%s]\n", trc("restarting chat…", "перезапуск чата…"));
+            reexec_self(c, m, v);
         }
     } else if (!strcmp(cmd, "lang")) {
         if (!strcmp(arg, "en") || !strcmp(arg, "ru")) {

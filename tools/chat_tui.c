@@ -541,6 +541,7 @@ static const CuiCmd g_cmds[] = {
     { "/model",    "pick a model or reload a path", NULL, "выбрать модель или путь" },
     { "/models",   "list local, cloud and engine models", NULL, "список всех моделей" },
     { "/ctx",      "reload with a different context size", NULL, "другой размер контекста" },
+    { "/restart",  "restart chat with the current model", NULL, "перезапустить чат" },
     { "/set",      "change one setting and save it", NULL, "изменить и сохранить настройку" },
     { "/policy",   "show or add tool permission rules", NULL, "правила доступа к инструментам" },
     { "/lang",     "interface language: en or ru", NULL, "язык интерфейса: en или ru" },

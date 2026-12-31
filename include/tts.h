@@ -25,7 +25,7 @@ typedef struct TtsEngine TtsEngine;
 // discovered model is a directory, so its manifest picks the graph and
 // auxiliary files. A missing VITS config means 16 kHz; Silero runs at 48 kHz.
 // KEPLER_TTS_SPEAKER picks the speaker of a multi-speaker graph (default 0
-// for VITS, "xenia" for Silero).
+// for VITS, "eugene" for Silero).
 TtsEngine *tts_open(const char *model, const char *vocab, const char *config,
                     char *err, size_t cap);
 

@@ -129,7 +129,7 @@ static const char k_silero_manifest[] =
     "  \"ngram_graph\": \"ngram_core.onnx\",\n"
     "  \"ngrams\": \"silero_ngrams.tsv\",\n"
     "  \"rate\": 48000,\n"
-    "  \"speaker\": \"xenia\"\n"
+    "  \"speaker\": \"eugene\"\n"
     "}\n";
 
 static const char k_vad_manifest[] =
@@ -840,7 +840,7 @@ static void resolve_tts_at(const char *forced_model, TtsStatus *s) {
             s->rate = manifest_rate;
         char sp[64];
         v = manifest_get(&mf, "speaker");
-        snprintf(sp, sizeof sp, "%s", v && *v ? v : "xenia");
+        snprintf(sp, sizeof sp, "%s", v && *v ? v : "eugene");
         manifest_free(&mf);
         if (!have_file(s->graph, NULL)) {
             snprintf(s->problem, sizeof s->problem, "graph missing: %s",
