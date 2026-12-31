@@ -96,7 +96,9 @@ make tools/check_quant
 ./tests/test_logits <model> /tmp/ref.txt 60 gpu   # tok/s
 KLLM_PROF=1 ./tests/test_logits ...               # время токена
 KLLM_PROF=2 ./tests/test_logits ...               # разбивка по стадиям
-./tools/budget <model>                            # байт на токен
+./tools/budget <model>                            # байт на токен + pre-flight VRAM
+./tools/budget <model> --devices 0,1,2,3         # + layer-split план по картам
+./tools/budget <model> --devices 0,1,2,3 --split 10,21,31  # явные границы слоёв
 ./tools/sweep_model <model>                       # GB/s по реальным формам
 ```
 

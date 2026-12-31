@@ -453,39 +453,10 @@ int rt_gpu_new_split(RtModel *r, const char *dev_env) {
                     fixed[i] >> 20, usable[i] >> 20);
     }
     int il0[GPU_MAX_SLOTS], il1[GPU_MAX_SLOTS];
-    if (ncut > 0) {
-        il0[0] = 0;
-        for (int i = 0; i < nd; i++) {
-            il1[i] = i < ncut ? cuts[i] : n;
-            il0[i + 1] = il1[i];
-        }
-    } else {
-        if (!capsum) {
-            fprintf(stderr, "runtime: layer split: no usable VRAM across %d slots\n", nd);
-            return -1;
-        }
-        // Allocate layer weight roughly in proportion to each slot's capacity.
-        int il = 0;
-        unsigned long long acc_cap = 0, acc_eff = 0;
-        for (int i = 0; i < nd; i++) {
-            il0[i] = il;
-            if (i == nd - 1) { il1[i] = n; il = n; break; }
-            acc_cap += usable[i];
-            unsigned long long target = (unsigned long long)
-                ((long double)total_eff * (long double)acc_cap / (long double)capsum);
-            int max_end = n - (nd - 1 - i);   // leave one layer per later stage
-            int end = i == 0 ? 0 : il;
-            while (end < max_end) {
-                unsigned long long next = acc_eff + eff[end];
-                if (end >= il + 1 && next > target + (eff[end] / 2)) break;
-                acc_eff = next;
-                end++;
-            }
-            if (end <= il) end = il + 1;
-            if (end > max_end) end = max_end;
-            il1[i] = end;
-            il = end;
-        }
+    if (gpu_split_plan(n, eff, usable, nd, ncut > 0 ? cuts : NULL,
+                       il0, il1)) {
+        fprintf(stderr, "runtime: layer split plan does not fit the selected devices\n");
+        return -1;
     }
     // Validate the plan against each slot's usable capacity.
     int bad = 0;

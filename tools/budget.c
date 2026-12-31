@@ -7,6 +7,7 @@
 #include "gpu_model.h"
 #include "gpu.h"
 #include "gpu_pool.h"
+#include "gpu_split.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,10 +29,62 @@ static size_t qt_bytes(const QTensor *t) {
     if (t->fmt < QF_NFMT) by_fmt[t->fmt] += b;
     return b;
 }
+static int parse_dev_list(const char *s, int *out, int max) {
+    if (!s || !*s) return 0;
+    int n = 0;
+    const char *p = s;
+    while (*p && n < max) {
+        if (*p < '0' || *p > '9') return -1;
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end == p || v < 0 || v > 1023) return -1;
+        out[n++] = (int)v;
+        if (*end == ',') p = end + 1;
+        else if (*end == 0) break;
+        else return -1;
+    }
+    return n;
+}
+
+static int parse_cuts(const char *s, int n_layer, int *cuts, int max) {
+    if (!s || !*s) return 0;
+    int n = 0;
+    const char *p = s;
+    while (*p && n < max) {
+        if (*p < '0' || *p > '9') return -1;
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end == p || v <= 0 || v >= n_layer) return -1;
+        if (n > 0 && v <= cuts[n - 1]) return -1;
+        cuts[n++] = (int)v;
+        if (*end == ',') p = end + 1;
+        else if (*end == 0) break;
+        else return -1;
+    }
+    return n;
+}
+
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : getenv("KLLM_MODEL");
+    const char *path = NULL, *devs_arg = NULL, *split_arg = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--devices") && i + 1 < argc) devs_arg = argv[++i];
+        else if (!strcmp(argv[i], "--split") && i + 1 < argc) split_arg = argv[++i];
+        else if (!path) path = argv[i];
+        else { fprintf(stderr, "usage: %s [--devices 0,1,2,3] [--split 10,21,31] MODEL.gguf\n", argv[0]); return 2; }
+    }
+    if (!path) path = getenv("KLLM_MODEL");
     if (!path || !*path) {
-        fprintf(stderr, "usage: %s MODEL.gguf (or set KLLM_MODEL)\n", argv[0]);
+        fprintf(stderr, "usage: %s [--devices 0,1,2,3] [--split 10,21,31] MODEL.gguf (or set KLLM_MODEL)\n", argv[0]);
+        return 2;
+    }
+    int split_devs[GPU_MAX_SLOTS];
+    int nsd = parse_dev_list(devs_arg, split_devs, GPU_MAX_SLOTS);
+    if (nsd < 0 || (devs_arg && nsd < 2)) {
+        fprintf(stderr, "budget: --devices needs at least two comma-separated CUDA device indices\n");
+        return 2;
+    }
+    if (split_arg && !devs_arg) {
+        fprintf(stderr, "budget: --split requires --devices\n");
         return 2;
     }
     QwModel m;
@@ -147,6 +200,64 @@ int main(int argc, char **argv) {
             printf("  gpu%d %-24s total %5lld MB usable %5lld MB free %5lld MB  %s%s\n",
                    d.index, d.name, d.total_mb, d.usable_mb,
                    d.usable_mb - d.used_mb, ok ? "FITS resident" : "NO FIT", why);
+        }
+        if (devs_arg && pool) {
+            // Layer-split pre-flight: same partition planner and byte model as
+            // the runtime, using each card's booked usable budget. Repeated
+            // device indices model virtual slots sharing one card's budget.
+            unsigned long long eff[QW_MAX_LAYER];
+            for (int il = 0; il < h->n_layer; il++) {
+                unsigned long long lb = qw_gpu_layer_bytes(&m, il, ctx_probe);
+                unsigned long long s0 = qw_gpu_state_range_bytes(&m, 0, 0, ctx_probe);
+                unsigned long long s1 = qw_gpu_state_range_bytes(&m, il, il + 1, ctx_probe);
+                eff[il] = lb + (s1 > s0 ? s1 - s0 : 0);
+            }
+            int cuts[GPU_MAX_SLOTS];
+            int ncut = 0;
+            if (split_arg) {
+                ncut = parse_cuts(split_arg, h->n_layer, cuts, GPU_MAX_SLOTS);
+                if (ncut != nsd - 1) {
+                    printf("\nlayer-split pre-flight (devices %s): --split has %d cuts for %d stages\n",
+                           devs_arg, ncut < 0 ? -1 : ncut, nsd);
+                    printf("  NO FIT (need exactly %d strictly increasing cut(s))\n", nsd - 1);
+                    ncut = -1;
+                }
+            }
+            if (ncut >= 0) {
+                unsigned long long cap[GPU_MAX_SLOTS], fixed[GPU_MAX_SLOTS];
+                int il0[GPU_MAX_SLOTS], il1[GPU_MAX_SLOTS];
+                int okdev = 1;
+                for (int i = 0; i < nsd; i++) {
+                    int mult = 0;
+                    for (int j = 0; j < nsd; j++) if (split_devs[j] == split_devs[i]) mult++;
+                    GpuPoolDevice pd;
+                    if (gpu_pool_device(pool, split_devs[i], &pd)) { okdev = 0; break; }
+                    unsigned long long share = (unsigned long long)pd.usable_mb * 1048576ULL;
+                    if (mult > 1) share /= (unsigned long long)mult;
+                    fixed[i] = (unsigned long long)qw_gpu_stage_shared_bytes(&m, ctx_probe, i == nsd - 1)
+                             + (64ULL << 20);
+                    cap[i] = share > fixed[i] ? share - fixed[i] : 0;
+                }
+                printf("\nlayer-split pre-flight (devices %s, max_t=%d):\n", devs_arg, ctx_probe);
+                if (!okdev) {
+                    printf("  NO FIT (device index not found)\n");
+                } else if (gpu_split_plan(h->n_layer, eff, cap, nsd,
+                                          split_arg ? cuts : NULL, il0, il1) != 0) {
+                    for (int i = 0; i < nsd; i++)
+                        printf("  stage %d gpu%-2d cap %8.1f MB\n", i, split_devs[i],
+                               cap[i] / 1048576.0);
+                    printf("  NO FIT (no layer partition fits the selected devices; try smaller ctx/quant or another split)\n");
+                } else {
+                    for (int i = 0; i < nsd; i++) {
+                        unsigned long long need = 0;
+                        for (int il = il0[i]; il < il1[i]; il++) need += eff[il];
+                        printf("  stage %d gpu%-2d layers [%d,%d) need %8.1f MB / cap %8.1f MB  %s\n",
+                               i, split_devs[i], il0[i], il1[i], need / 1048576.0,
+                               cap[i] / 1048576.0, need <= cap[i] ? "FITS" : "NO FIT");
+                    }
+                    printf("  layer-split verdict: FITS\n");
+                }
+            }
         }
     } else {
         printf("  no CUDA devices to budget against (pre-flight skipped)\n");

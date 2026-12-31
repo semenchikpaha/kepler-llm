@@ -1,6 +1,7 @@
 // test_gpu_pool — per-device VRAM lease ledger for multi-GPU groups; no cards.
 #include "gpu_pool.h"
 #include "gpu.h"
+#include "gpu_split.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -183,6 +184,47 @@ int main(void) {
     }
 
     gpu_pool_destroy(p);
+
+    // Pure layer-split planner shared by runtime and the budget pre-flight.
+    {
+        unsigned long long eff[40], cap[4];
+        int il0[4], il1[4], cuts[4];
+        for (int i = 0; i < 40; i++) eff[i] = 100;
+        for (int i = 0; i < 4; i++) cap[i] = 1000;
+        check(gpu_split_plan(40, eff, cap, 4, NULL, il0, il1) == 0 &&
+              il0[0] == 0 && il1[0] == 10 && il0[1] == 10 && il1[1] == 20 &&
+              il0[2] == 20 && il1[2] == 30 && il0[3] == 30 && il1[3] == 40,
+              "split planner partitions equally sized stages proportionally");
+        cap[0] = 500; cap[1] = 1500; cap[2] = 1000; cap[3] = 1000;
+        int ok = gpu_split_plan(40, eff, cap, 4, NULL, il0, il1) == 0 &&
+                 il0[0] == 0 && il1[3] == 40;
+        for (int i = 0; ok && i < 4; i++) {
+            unsigned long long need = (unsigned long long)(il1[i] - il0[i]) * 100;
+            if (il0[i] != (i ? il1[i - 1] : 0) || need > cap[i] || il1[i] <= il0[i]) ok = 0;
+        }
+        check(ok, "skewed capacities get a fitting contiguous plan");
+        cuts[0] = 4; cuts[1] = 8; cuts[2] = 12;
+        unsigned long long fitcap[4] = { 500, 500, 500, 3000 };
+        check(gpu_split_plan(40, eff, fitcap, 4, cuts, il0, il1) == 0 &&
+              il0[0] == 0 && il1[0] == 4 && il0[1] == 4 && il1[1] == 8 &&
+              il0[2] == 8 && il1[2] == 12 && il0[3] == 12 && il1[3] == 40,
+              "explicit cuts are applied verbatim");
+        cuts[1] = 4;
+        check(gpu_split_plan(40, eff, fitcap, 4, cuts, il0, il1) == -1,
+              "duplicate cuts are rejected");
+        cuts[1] = 8; cuts[2] = 40;
+        check(gpu_split_plan(40, eff, fitcap, 4, cuts, il0, il1) == -1,
+              "a cut at the layer count is rejected");
+        cuts[2] = 12; fitcap[3] = 100;
+        check(gpu_split_plan(40, eff, fitcap, 4, cuts, il0, il1) == -1,
+              "explicit cuts that overflow a stage are rejected");
+        for (int i = 0; i < 4; i++) cap[i] = 100;
+        check(gpu_split_plan(40, eff, cap, 4, NULL, il0, il1) == -1,
+              "planner refuses a partition that does not fit");
+        check(gpu_split_plan(3, eff, cap, 4, NULL, il0, il1) == -1,
+              "more stages than layers are rejected");
+    }
+
     printf(fails ? "test_gpu_pool: %d FAILED\n" : "test_gpu_pool: all checks passed\n", fails);
     return fails ? 1 : 0;
 }

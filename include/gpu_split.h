@@ -12,6 +12,17 @@
 
 typedef struct GpuSplit GpuSplit;
 
+// Pure layer-partition planner shared by the runtime layer split and the
+// pre-flight budget tool. `eff[il]` is the per-layer device bytes (weights plus
+// that layer's slice of session state), `stage_cap[i]` is the usable device
+// budget of stage i after its fixed shared/scratch bytes, and `cuts` holds
+// n_stages-1 explicit layer boundaries or NULL to size stages proportionally
+// to their capacity. Returns 0 and fills il0/il1 (half-open ranges) when valid;
+// -1 on bad shapes, invalid cuts or when no automatic partition fits.
+int gpu_split_plan(int n_layer, const unsigned long long *eff,
+                   const unsigned long long *stage_cap, int n_stages,
+                   const int *cuts, int *il0, int *il1);
+
 // Borrows the stage weight handles and session states; the caller owns those.
 // `stages[0..n-1]` and `states[0..n-1]` must cover contiguous layer ranges in
 // order, with `stages[i]->dev_slot` distinct per concurrently running stage.

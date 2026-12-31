@@ -23,6 +23,65 @@ static int split_chunk(void) {
     return c;
 }
 
+int gpu_split_plan(int n_layer, const unsigned long long *eff,
+                   const unsigned long long *stage_cap, int n_stages,
+                   const int *cuts, int *il0, int *il1) {
+    if (n_layer <= 0 || n_stages < 2 || n_stages > GPU_MAX_SLOTS ||
+        !eff || !stage_cap || !il0 || !il1 || n_stages > n_layer)
+        return -1;
+    if (cuts) {
+        int prev = 0;
+        for (int i = 0; i < n_stages; i++) {
+            int end = i == n_stages - 1 ? n_layer : cuts[i];
+            if (end <= prev || end > n_layer) return -1;
+            il0[i] = prev;
+            il1[i] = end;
+            prev = end;
+        }
+        for (int i = 0; i < n_stages; i++) {
+            unsigned long long need = 0;
+            for (int l = il0[i]; l < il1[i]; l++) need += eff[l];
+            if (need > stage_cap[i]) return -1;
+        }
+        return 0;
+    }
+    unsigned long long total_eff = 0, capsum = 0;
+    for (int il = 0; il < n_layer; il++) total_eff += eff[il];
+    for (int i = 0; i < n_stages; i++) capsum += stage_cap[i];
+    if (!capsum) return -1;
+    // Size each stage's layer range in proportion to its share of the total
+    // usable capacity, leaving at least one layer for every later stage.
+    int il = 0;
+    unsigned long long acc_cap = 0, acc_eff = 0;
+    for (int i = 0; i < n_stages; i++) {
+        il0[i] = il;
+        if (i == n_stages - 1) { il1[i] = n_layer; il = n_layer; break; }
+        acc_cap += stage_cap[i];
+        unsigned long long target = (unsigned long long)
+            ((long double)total_eff * (long double)acc_cap / (long double)capsum);
+        int max_end = n_layer - (n_stages - 1 - i);
+        int end = i == 0 ? 0 : il;
+        while (end < max_end) {
+            unsigned long long next = acc_eff + eff[end];
+            if (end >= il + 1 && next > target + (eff[end] / 2)) break;
+            acc_eff = next;
+            end++;
+        }
+        if (end <= il) end = il + 1;
+        if (end > max_end) end = max_end;
+        il1[i] = end;
+        il = end;
+    }
+    for (int i = 0; i < n_stages; i++) {
+        unsigned long long need = 0;
+        int a = il0[i], b = il1[i];
+        if (b <= a || a < 0 || b > n_layer) return -1;
+        for (int l = a; l < b; l++) need += eff[l];
+        if (need > stage_cap[i]) return -1;
+    }
+    return 0;
+}
+
 struct GpuSplit {
     const QwModel *m;
     int n_stages;
