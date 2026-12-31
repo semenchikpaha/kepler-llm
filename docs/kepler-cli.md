@@ -620,14 +620,18 @@ kepler debug tuning --json
 
 - `kepler serve start [model]` поднимает резидентный движок; необязательное
   имя модели сразу загружает её через control API (`--port N`, `--host H`,
-  `--ctx N`, `--idle SEC`, `--workers N`, `--devices 0,1`, `--max-models N`,
+  `--ctx N`, `--idle SEC`, `--workers N`, `--devices 0,1`,
+  `--group-devices 0,1,2,3` + `--split 10,21,31`, `--max-models N`,
   `--foreground/-f`;
   `--foreground` модель не предзагружает и оставляет процесс в переднем плане
   для systemd). `--workers N` (1..8, env `KEPLER_ENGINE_WORKERS`) поднимает
   N HTTP-реплик `serve`, загружая модель во все параллельно; `--devices LIST`
   (env `KEPLER_ENGINE_DEVICES`, например `0,1`) пиннит воркеры round-robin
   через `KLLM_DEVICE` (и убирает `KLLM_DEVICES` у потомка); при `--devices`
-  без `--workers` число воркеров равно числу устройств. Без `--devices`
+  без `--workers` число воркеров равно числу устройств. `--group-devices L`
+  вместо реплик поднимает один воркер с раскладкой слоёв на все карты списка
+  (`KLLM_DEVICES=L`, плюс `KLLM_SPLIT` из `--split`), несовместим с
+  `--devices` и `--workers > 1`. Без `--devices`
   пиннинга нет. Каждый запрос получает наименее занятую реплику
   (`worker_active`), idle-таймер общий; `serve stop` мягко гасит все реплики.
   Старый `kepler start [опции]` — алиас. Движок держит порт и грузит модель

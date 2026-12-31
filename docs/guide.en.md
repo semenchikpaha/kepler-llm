@@ -246,7 +246,10 @@ the loaded model), `kepler serve start [model]` starts the resident engine
 while the engine keeps running, and `kepler serve stop` stops the engine
 itself. On a multi-GPU host `kepler serve start --workers N --devices 0,1`
 keeps N HTTP `serve` replicas of the model (each pinned to its card via
-`KLLM_DEVICE`) and routes every request to the least busy one. The old
+`KLLM_DEVICE`) and routes every request to the least busy one. For one model
+across all cards, `kepler serve start --group-devices 0,1,2,3` starts a single
+layer-split worker (mutually exclusive with `--devices` and `--workers > 1`;
+`--split 10,21,31` sets explicit layer boundaries). The old
 `kepler start` is an alias for `kepler serve start`; the
 engine control API (`/api/kepler/status`, `/api/kepler/load`,
 `/api/kepler/unload`, `/api/kepler/default`,
@@ -710,7 +713,8 @@ On a multi-GPU host `kepler doctor` lists every CUDA device and marks the one
 (round-robin pin via `KLLM_DEVICE`) and routes each request to the least busy
 worker; `kepler serve status` reports `workers`/`worker_pids`/`worker_ports`
 and `serve stop` gracefully stops all replicas. For one model across several
-cards there is **layer split / pipeline**: `KLLM_DEVICES=0,1` partitions layers over
+cards there is **layer split / pipeline**: `KLLM_DEVICES=0,1` (or
+`kepler serve start --group-devices 0,1`) partitions layers over
 the listed devices (one CUDA context per slot), `KLLM_SPLIT=8,16` sets layer
 boundaries explicitly, and without `KLLM_SPLIT` the plan is sized in
 proportion to each card's free VRAM (works for mixed card sets). There is no
@@ -802,6 +806,7 @@ rules and the checklist are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 | `KEPLER_PLACE=auto\|voice_gpu\|voice_cpu\|llm_cpu\|sequential` | LLM/ASR/TTS device placement |
 | `KEPLER_RAM_BUDGET_MB=N`, `KEPLER_VRAM_BUDGET_MB=N` | `serve` resident-pool budgets |
 | `KEPLER_ENGINE_WORKERS=N`, `KEPLER_ENGINE_DEVICES=0,1` | engine replica count (1..8) and CUDA device list for round-robin pinning (default one unpinned worker; `--devices` without `--workers` sets workers to the number of entries) |
+| `KEPLER_ENGINE_GROUP_DEVICES=0,1,2,3`, `KEPLER_ENGINE_GROUP_SPLIT=10,21,31` | one layer-split worker across all listed cards with optional explicit layer cuts (same as `--group-devices`/`--split`) |
 | `KLLM_CHAT_CONFIG=FILE`, `KLLM_CHAT_LOG_DIR=DIR` | chat config path and session journal directory |
 | `KEPLER_TABS_DIR=DIR` | where `tabs.state` lives (default: beside the session journals) |
 | `KEPLER_CHAT_BIN=PATH` | `chat` executable for background queue tasks and the session worker (default: sibling `chat`) |

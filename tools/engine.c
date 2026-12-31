@@ -93,6 +93,10 @@ static int   g_want_workers = 1;  // configured replica count per model
 static int   g_max_models = 2;    // resident model slots
 static int   g_devices[ENG_MAX_WORKERS];
 static int   g_ndevices;
+// Layer-split group: one worker spans all listed devices (KLLM_DEVICES) with
+// optional explicit layer cuts (KLLM_SPLIT). Empty when replicas are used.
+static char  g_group_devices[96];
+static char  g_group_split[64];
 static int   g_idle = 300;
 static char  g_default_model[512];
 static KlAtomicInt g_cancel_load;
@@ -716,7 +720,8 @@ static int pick_worker_port(const int *used, int nused) {
 // `m`; returns 0 when every worker answers, -1 otherwise (started children
 // are stopped and the slot is released). Caller holds g_ctl_mtx.
 static int backend_start(EngModel *m, const char *path, int ctx) {
-    int want = g_want_workers;
+    int group = g_group_devices[0] != 0;
+    int want = group ? 1 : g_want_workers;
     if (want < 1) want = 1;
     if (want > ENG_MAX_WORKERS) want = ENG_MAX_WORKERS;
 
@@ -739,16 +744,32 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
         }
         char port_s[16];
         snprintf(port_s, sizeof port_s, "%d", port);
-        const char *env_set[3];
+        const char *env_set[6];
         int ne = 0;
         if (kc_backend_cpu(&g_kc)) env_set[ne++] = "KLLM_CPU=1";
-        const char *env_unset[2] = { NULL, NULL };
+        const char *env_unset[4] = { NULL, NULL, NULL, NULL };
+        int nu = 0;
         char device_env[32] = "";
-        if (g_ndevices > 0) {
+        char group_env[128] = "";
+        char split_env[96] = "";
+        if (group) {
+            snprintf(group_env, sizeof group_env, "KLLM_DEVICES=%s",
+                     g_group_devices);
+            env_set[ne++] = group_env;
+            if (g_group_split[0]) {
+                snprintf(split_env, sizeof split_env, "KLLM_SPLIT=%s",
+                         g_group_split);
+                env_set[ne++] = split_env;
+            }
+            // A group worker must not inherit a single-card pin or stale cuts.
+            env_unset[nu++] = "KLLM_DEVICE";
+            env_unset[nu++] = "KLLM_SPLIT";
+        } else if (g_ndevices > 0) {
             snprintf(device_env, sizeof device_env, "KLLM_DEVICE=%d",
                      g_devices[i % g_ndevices]);
             env_set[ne++] = device_env;
-            env_unset[0] = "KLLM_DEVICES";
+            env_unset[nu++] = "KLLM_DEVICES";
+            env_unset[nu++] = "KLLM_SPLIT";
         }
         env_set[ne] = NULL;
         char *args[] = { bin, "--model", (char *)path, "--port", port_s,
@@ -784,8 +805,14 @@ static int backend_start(EngModel *m, const char *path, int ctx) {
     kl_cond_broadcast(state_cv());
     kl_mutex_unlock(state_mtx());
 
-    fprintf(stderr, "engine: loading %s (%d ctx) with %d worker(s), first :%d (pid %ld)\n",
-            path, ctx, np, ports[0], pids[0]);
+    if (group)
+        fprintf(stderr, "engine: loading %s (%d ctx) as layer-split group [%s]%s%s, first :%d (pid %ld)\n",
+                path, ctx, g_group_devices,
+                g_group_split[0] ? " cuts " : "",
+                g_group_split[0] ? g_group_split : "", ports[0], pids[0]);
+    else
+        fprintf(stderr, "engine: loading %s (%d ctx) with %d worker(s), first :%d (pid %ld)\n",
+                path, ctx, np, ports[0], pids[0]);
     int ready[ENG_MAX_WORKERS] = {0};
     int nready = 0;
     int cancelled = 0;
@@ -1514,6 +1541,26 @@ static int try_idle_unload(void) {
 
 // Parse a comma-separated CUDA device list ("0,1,0"). Returns the count, 0
 // for an empty string, or -1 on malformed input / too many entries.
+// Comma-separated strictly positive integers (layer boundaries, KLLM_SPLIT).
+static int valid_split_list(const char *s) {
+    if (!s || !*s) return 0;
+    const char *p = s;
+    for (;;) {
+        if (*p < '0' || *p > '9') return 0;
+        const char *d = p;
+        while (*p >= '0' && *p <= '9') p++;
+        if (p - d > 6) return 0;
+        long v = strtol(d, NULL, 10);
+        if (v <= 0) return 0;
+        if (*p == ',') {
+            p++;
+            if (!*p) return 0;
+            continue;
+        }
+        return *p == 0;
+    }
+}
+
 static int parse_device_list(const char *text, int *out, int max) {
     if (!text || !*text) return 0;
     const char *p = text;
@@ -1566,6 +1613,23 @@ int main(int argc, char **argv) {
         g_ndevices = n;
         if (!workers_set) g_want_workers = n;
     }
+    const char *egd = getenv("KEPLER_ENGINE_GROUP_DEVICES");
+    if (egd && *egd) {
+        int tmp[ENG_MAX_WORKERS];
+        if (parse_device_list(egd, tmp, ENG_MAX_WORKERS) < 2) {
+            fprintf(stderr, "engine: KEPLER_ENGINE_GROUP_DEVICES must list at least two CUDA devices\n");
+            return 1;
+        }
+        snprintf(g_group_devices, sizeof g_group_devices, "%s", egd);
+    }
+    const char *egs = getenv("KEPLER_ENGINE_GROUP_SPLIT");
+    if (egs && *egs) {
+        if (!valid_split_list(egs)) {
+            fprintf(stderr, "engine: KEPLER_ENGINE_GROUP_SPLIT must be a comma-separated list of layer counts\n");
+            return 1;
+        }
+        snprintf(g_group_split, sizeof g_group_split, "%s", egs);
+    }
     const char *emm = getenv("KEPLER_ENGINE_MAX_MODELS");
     if (emm && *emm) {
         char *e = NULL;
@@ -1576,6 +1640,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             printf("usage: engine [--host H] [--port N] [--ctx N] [--idle SEC]"
                    " [--max-models N] [--workers N] [--devices LIST]"
+                   " [--group-devices LIST] [--split LIST]"
                    " [--config F]\n");
             return 0;
         }
@@ -1609,10 +1674,41 @@ int main(int argc, char **argv) {
             }
             g_ndevices = n;
             if (!workers_set) g_want_workers = n;
+        } else if (!strcmp(argv[i], "--group-devices") && i + 1 < argc) {
+            int tmp[ENG_MAX_WORKERS];
+            const char *gl = argv[++i];
+            int n = parse_device_list(gl, tmp, ENG_MAX_WORKERS);
+            if (n < 2) {
+                fprintf(stderr, "engine: --group-devices needs at least two CUDA devices\n");
+                return 1;
+            }
+            snprintf(g_group_devices, sizeof g_group_devices, "%s", gl);
+        } else if (!strcmp(argv[i], "--split") && i + 1 < argc) {
+            const char *sl = argv[++i];
+            if (!valid_split_list(sl)) {
+                fprintf(stderr, "engine: --split must be a comma-separated list of layer counts\n");
+                return 1;
+            }
+            snprintf(g_group_split, sizeof g_group_split, "%s", sl);
         }
         else if (!strcmp(argv[i], "--config") && i + 1 < argc) i++;
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) { /* handled by kepler */ i++; }
         else { fprintf(stderr, "engine: unknown arg %s\n", argv[i]); return 1; }
+    }
+
+    if (g_group_devices[0]) {
+        if (g_ndevices > 0) {
+            fprintf(stderr, "engine: --group-devices cannot be combined with --devices\n");
+            return 1;
+        }
+        if (g_want_workers > 1) {
+            fprintf(stderr, "engine: --group-devices uses one group worker; do not combine with --workers > 1\n");
+            return 1;
+        }
+        g_want_workers = 1;
+    } else if (g_group_split[0]) {
+        fprintf(stderr, "engine: --split requires --group-devices\n");
+        return 1;
     }
 
     if (kl_platform_self_exe(g_self_exe, sizeof g_self_exe) != 0) {
@@ -1644,8 +1740,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     write_registry();
-    fprintf(stderr, "engine: listening on %s:%d, model dir %s, idle %ds, workers %d, max models %d\n",
-            g_host, g_kc.port, g_kc.model_dir, g_idle, g_want_workers, g_max_models);
+    char grp_msg[128] = "";
+    if (g_group_devices[0])
+        snprintf(grp_msg, sizeof grp_msg, " (group %s)", g_group_devices);
+    fprintf(stderr, "engine: listening on %s:%d, model dir %s, idle %ds, workers %d%s, max models %d\n",
+            g_host, g_kc.port, g_kc.model_dir, g_idle, g_want_workers,
+            grp_msg, g_max_models);
     if (getenv("NOTIFY_SOCKET")) {
         char nerr[256] = "";
         if (sd_notify_send("READY=1", nerr, sizeof nerr) != 0)

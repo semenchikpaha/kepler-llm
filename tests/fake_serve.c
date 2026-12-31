@@ -45,12 +45,16 @@ int main(int argc, char **argv) {
     if (port <= 0) return 2;
     const char *dev = getenv("KLLM_DEVICE");
     if (!dev || !*dev) dev = "-";
+    const char *group = getenv("KLLM_DEVICES");
+    if (!group || !*group) group = "-";
+    const char *split = getenv("KLLM_SPLIT");
+    if (!split || !*split) split = "-";
     const char *logp = getenv("KEPLER_TEST_FAKE_SERVE_LOG");
     if (logp && *logp) {
         FILE *f = fopen(logp, "a");
         if (f) {
-            fprintf(f, "pid=%d port=%d device=%s ctx=%d model=%s\n",
-                    (int)getpid(), port, dev, ctx, model);
+            fprintf(f, "pid=%d port=%d device=%s group=%s split=%s ctx=%d model=%s\n",
+                    (int)getpid(), port, dev, group, split, ctx, model);
             fclose(f);
         }
     }

@@ -244,7 +244,9 @@ kepler pull --list            # встроенный список
 останавливает движок целиком. На многокарточной машине `kepler serve start
 --workers N --devices 0,1` держит N HTTP-реплик `serve` одной модели (каждая
 пиннится к своей карте через `KLLM_DEVICE`), а запросы идут на наименее
-занятую реплику. Старый `kepler start` — алиас
+занятую реплику. Для одной модели на всех картах `kepler serve start --group-devices 0,1,2,3`
+поднимает один воркер с раскладкой слоёв (несовместимо с `--devices` и `--workers > 1`;
+`--split 10,21,31` задаёт границы слоёв явно). Старый `kepler start` — алиас
 `kepler serve start`; контрольный API движка (`/api/kepler/status`,
 `/api/kepler/load`, `/api/kepler/unload`, `/api/kepler/default`,
 `/api/kepler/snapshot/save|load`) описан в `docs/kepler-cli.md`. `kepler debug paths|config|agents|tuning|formats|ops|providers|manifest|resolve`
@@ -720,7 +722,8 @@ NVIDIA через `libcuda` и PTX; провайдерный шов
 каждый запрос на наименее занятый воркер; `kepler serve status` показывает
 `workers`/`worker_pids`/`worker_ports`, а `serve stop` мягко гасит все реплики.
 Для одной модели на нескольких картах есть **layer split / pipeline**:
-`KLLM_DEVICES=0,1` делит слои между перечисленными устройствами (по одному
+`KLLM_DEVICES=0,1` (или `kepler serve start --group-devices 0,1`) делит слои
+между перечисленными устройствами (по одному
 CUDA-контексту на слот), `KLLM_SPLIT=8,16` задаёт границы слоёв явно, а без
 `KLLM_SPLIT` план раскладывается пропорционально свободной VRAM карт
 (подходит для смешанного набора). Тензорного параллелизма (TP) нет — на
@@ -812,6 +815,7 @@ NPU, Mac) и модели до исправления ошибки, оптими
 | `KEPLER_PLACE=auto\|voice_gpu\|voice_cpu\|llm_cpu\|sequential` | раскладка LLM/ASR/TTS |
 | `KEPLER_RAM_BUDGET_MB=N`, `KEPLER_VRAM_BUDGET_MB=N` | бюджеты пула резидентов `serve` |
 | `KEPLER_ENGINE_WORKERS=N`, `KEPLER_ENGINE_DEVICES=0,1` | число реплик-воркеров движка (1..8) и список карт для round-robin пина (по умолчанию один воркер без пина; `--devices` без `--workers` задаёт число воркеров по числу карт) |
+| `KEPLER_ENGINE_GROUP_DEVICES=0,1,2,3`, `KEPLER_ENGINE_GROUP_SPLIT=10,21,31` | один воркер с layer-split по всем перечисленным картам и необязательными явными границами слоёв (то же, что `--group-devices`/`--split`) |
 | `KLLM_CHAT_CONFIG=FILE`, `KLLM_CHAT_LOG_DIR=DIR` | путь `chat.conf` и каталог журналов сессий |
 | `KEPLER_TABS_DIR=DIR` | где лежит `tabs.state` (по умолчанию рядом с журналами сессий) |
 | `KEPLER_CHAT_BIN=PATH` | исполняемый файл `chat` для фоновых задач очереди и session worker (по умолчанию соседний `chat`) |

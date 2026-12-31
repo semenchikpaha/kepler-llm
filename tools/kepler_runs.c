@@ -757,9 +757,36 @@ static int valid_device_list(const char *s) {
     }
 }
 
+static int valid_split_list(const char *s) {
+    if (!s || !*s) return 0;
+    const char *p = s;
+    for (;;) {
+        if (*p < '0' || *p > '9') return 0;
+        const char *d = p;
+        while (*p >= '0' && *p <= '9') p++;
+        if (p - d > 6) return 0;
+        long v = strtol(d, NULL, 10);
+        if (v <= 0) return 0;
+        if (*p == ',') {
+            p++;
+            if (!*p) return 0;
+            continue;
+        }
+        return *p == 0;
+    }
+}
+
+static int device_list_count(const char *s) {
+    if (!valid_device_list(s)) return 0;
+    int n = 0;
+    for (const char *p = s; *p; p++) if (*p == ',') n++;
+    return n + 1;
+}
+
 int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
     int fg = 0, idle = 300, port = c->port, ctx = c->ctx, workers = 0, max_models = 0;
     const char *model_arg = NULL, *host = NULL, *devices = NULL;
+    const char *group_devices = NULL, *split = NULL;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
@@ -790,6 +817,21 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
                 return 1;
             }
         }
+        else if (!strcmp(argv[i], "--group-devices") && i + 1 < argc) {
+            group_devices = argv[++i];
+            if (!valid_device_list(group_devices) ||
+                device_list_count(group_devices) < 2) {
+                fprintf(stderr, "kepler: --group-devices must list at least two CUDA devices\n");
+                return 1;
+            }
+        }
+        else if (!strcmp(argv[i], "--split") && i + 1 < argc) {
+            split = argv[++i];
+            if (!valid_split_list(split)) {
+                fprintf(stderr, "kepler: --split must be a comma-separated list of layer counts\n");
+                return 1;
+            }
+        }
         else if (!strcmp(argv[i], "--foreground") || !strcmp(argv[i], "-f")) fg = 1;
         else if (!strcmp(argv[i], "--config") && i + 1 < argc) i++;
         else if (argv[i][0] != '-') {
@@ -800,6 +842,18 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
     if (fg && model_arg) {
         fprintf(stderr, "kepler: --foreground cannot preload a model; start the engine, "
                         "then use `kepler serve start <model>`\n");
+        return 1;
+    }
+    if (group_devices && devices) {
+        fprintf(stderr, "kepler: --group-devices cannot be combined with --devices\n");
+        return 1;
+    }
+    if (group_devices && workers > 1) {
+        fprintf(stderr, "kepler: --group-devices uses one group worker; do not combine with --workers > 1\n");
+        return 1;
+    }
+    if (split && !group_devices) {
+        fprintf(stderr, "kepler: --split requires --group-devices\n");
         return 1;
     }
 
@@ -828,7 +882,7 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
         char log[700];
         snprintf(log, sizeof log, "%s/engine.log", g_dir);
 
-        char *args[20];
+        char *args[26];
         int na = 0;
         args[na++] = binpath;
         args[na++] = "--port"; args[na++] = port_s;
@@ -837,6 +891,8 @@ int kepler_cmd_start(KeplerConfig *c, int argc, char **argv) {
         if (host) { args[na++] = "--host"; args[na++] = (char *)host; }
         if (workers > 0) { args[na++] = "--workers"; args[na++] = workers_s; }
         if (devices) { args[na++] = "--devices"; args[na++] = (char *)devices; }
+        if (group_devices) { args[na++] = "--group-devices"; args[na++] = (char *)group_devices; }
+        if (split) { args[na++] = "--split"; args[na++] = (char *)split; }
         if (max_models > 0) { args[na++] = "--max-models"; args[na++] = maxm_s; }
         args[na] = NULL;
         if (fg) {

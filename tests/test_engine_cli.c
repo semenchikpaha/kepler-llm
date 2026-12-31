@@ -631,6 +631,68 @@ int main(void) {
            "engine is stopped after the pool test");
         free(out);
 
+        // ---- layer-split group worker (one worker across several GPUs) ---
+        unlink(plog);
+        int gport = free_port();
+        ok(gport > 0, "group engine port picked");
+        snprintf(cmd, sizeof cmd, "%s serve start --group-devices 0 --port %d", pbin, gport);
+        out = run(cmd, &rc);
+        ok(rc != 0, "serve start rejects --group-devices with one device");
+        free(out);
+        snprintf(cmd, sizeof cmd, "%s serve start --group-devices 0,x --port %d", pbin, gport);
+        out = run(cmd, &rc);
+        ok(rc != 0, "serve start rejects malformed --group-devices");
+        free(out);
+        snprintf(cmd, sizeof cmd, "%s serve start --split 12 --port %d", pbin, gport);
+        out = run(cmd, &rc);
+        ok(rc != 0, "serve start rejects --split without --group-devices");
+        free(out);
+        snprintf(cmd, sizeof cmd, "%s serve start --group-devices 0,1 --devices 0 --port %d", pbin, gport);
+        out = run(cmd, &rc);
+        ok(rc != 0, "serve start rejects --group-devices with --devices");
+        free(out);
+        snprintf(cmd, sizeof cmd, "%s serve start --group-devices 0,1 --workers 2 --port %d", pbin, gport);
+        out = run(cmd, &rc);
+        ok(rc != 0, "serve start rejects --group-devices with --workers > 1");
+        free(out);
+
+        if (gport > 0) {
+            snprintf(cmd, sizeof cmd,
+                     "%s serve start --port %d --idle 60 --group-devices 0,0 --split 12",
+                     pbin, gport);
+            out = run(cmd, &rc);
+            ok(rc == 0 && out && strstr(out, "engine started"),
+               "serve start accepts --group-devices and --split");
+            free(out);
+            hn = http_call(gport, "POST", "/api/kepler/load", "{\"model\":\"model-a\"}",
+                           resp, sizeof resp);
+            ok(hn > 0 && strstr(resp, "HTTP/1.1 200") && strstr(resp, "\"status\":\"loaded\""),
+               "engine loads the layer-split group worker");
+            char gbuf[2048] = "";
+            FILE *gf = fopen(plog, "r");
+            if (gf) { size_t gn = fread(gbuf, 1, sizeof gbuf - 1, gf); gbuf[gn] = 0; fclose(gf); }
+            int glines = 0;
+            for (const char *lp = gbuf; *lp; ) {
+                const char *eol = strchr(lp, '\n');
+                glines++;
+                if (!eol) break;
+                lp = eol + 1;
+            }
+            ok(glines == 1 && strstr(gbuf, "device=-") &&
+               strstr(gbuf, "group=0,0") && strstr(gbuf, "split=12"),
+               "group worker gets KLLM_DEVICES/KLLM_SPLIT and no single-card pin");
+            snprintf(cmd, sizeof cmd, "%s serve stop", pbin);
+            out = run(cmd, &rc);
+            ok(rc == 0 && out && strstr(out, "stopped engine"),
+               "serve stop stops the group engine");
+            free(out);
+            snprintf(cmd, sizeof cmd, "%s serve status --json", pbin);
+            out = run(cmd, &rc);
+            ok(rc == 0 && out && strstr(out, "\"engine\":\"stopped\""),
+               "engine is stopped after the group test");
+            free(out);
+        }
+
         kl_env_set("KEPLER_TEST_FAKE_SERVE_LOG", NULL);
     }
 
