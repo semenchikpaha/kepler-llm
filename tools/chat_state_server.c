@@ -370,6 +370,32 @@ static char *cs_handle_peek(const char *path) {
     return reply_ok_done(&b);
 }
 
+static char *cs_handle_read_offset(const char *line, const char *path) {
+    long long off = -1;
+    if (!cs_reply_ll_get(line, "off", &off) || off < 0)
+        return reply_error("journal_read_offset needs a valid off");
+    char *role = NULL, *text = NULL, *person = NULL, *tool = NULL;
+    long long ts = 0;
+    int rc = slog_read_offset_ex(path, off, &role, &text, &ts, &person, &tool);
+    if (rc != 0) {
+        free(role); free(text); free(person); free(tool);
+        return reply_error("cannot read the main chat journal at that offset");
+    }
+    KlBuf b = {0};
+    int first = 1;
+    if (!reply_ok_begin(&b, &first)) {
+        free(role); free(text); free(person); free(tool);
+        return reply_error("out of memory");
+    }
+    kv_str(&b, &first, "role", role ? role : "");
+    kv_str(&b, &first, "text", text ? text : "");
+    kv_ll(&b, &first, "ts", ts);
+    kv_str(&b, &first, "person", person ? person : "");
+    kv_str(&b, &first, "tool", tool ? tool : "");
+    free(role); free(text); free(person); free(tool);
+    return reply_ok_done(&b);
+}
+
 static char *cs_handle_meta_read(const char *path) {
     SlogMeta m;
     if (slog_meta_read(path, &m) != 0)
@@ -484,6 +510,8 @@ static char *cs_handle_request(DaemonChatState *s, const char *line) {
         reply = cs_handle_last_role(s, line, path);
     } else if (!strcmp(op, "journal_peek")) {
         reply = cs_handle_peek(path);
+    } else if (!strcmp(op, "journal_read_offset")) {
+        reply = cs_handle_read_offset(line, path);
     } else if (!strcmp(op, "meta_read")) {
         reply = cs_handle_meta_read(path);
     } else if (!strcmp(op, "meta_write")) {
@@ -605,6 +633,64 @@ static void cs_handle_sidecar_read(DaemonChatState *s, KlSocket c,
     }
 }
 
+typedef struct {
+    KlSocket c;
+    int failed;
+} CsScanStream;
+
+static int cs_scan_visit(void *v, int index, const char *role,
+                         const char *text, long long ts, long long off,
+                         const char *person, const char *tool) {
+    CsScanStream *x = v;
+    KlBuf b = {0};
+    int first = 1;
+    if (!reply_ok_begin(&b, &first)) {
+        x->failed = 1;
+        return 1;
+    }
+    kv_ll(&b, &first, "index", index);
+    kv_str(&b, &first, "role", role ? role : "");
+    kv_str(&b, &first, "text", text ? text : "");
+    kv_ll(&b, &first, "ts", ts);
+    kv_ll(&b, &first, "off", off);
+    kv_str(&b, &first, "person", person ? person : "");
+    kv_str(&b, &first, "tool", tool ? tool : "");
+    char *line = reply_ok_done(&b);
+    int rc = cs_send_line(x->c, line);
+    free(line);
+    if (rc != 0) {
+        x->failed = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static void cs_handle_scan(KlSocket c, const char *path) {
+    CsScanStream x;
+    x.c = c;
+    x.failed = 0;
+    int rc = slog_scan_file_ex(path, cs_scan_visit, &x);
+    if (x.failed) return;
+    if (rc != 0) {
+        char *e = reply_error("cannot scan the main chat journal");
+        cs_send_line(c, e);
+        free(e);
+        return;
+    }
+    KlBuf b = {0};
+    int first = 1;
+    if (!reply_ok_begin(&b, &first)) {
+        char *e = reply_error("out of memory");
+        cs_send_line(c, e);
+        free(e);
+        return;
+    }
+    kv_bool(&b, &first, "done", 1);
+    char *end = reply_ok_done(&b);
+    cs_send_line(c, end);
+    free(end);
+}
+
 static void cs_serve_conn(DaemonChatState *s, KlSocket c) {
     CsLineReader r;
     cs_reader_init(&r);
@@ -628,6 +714,18 @@ static void cs_serve_conn(DaemonChatState *s, KlSocket c) {
     char *op = cs_reply_str(line, "op");
     char *path = cs_reply_str(line, "path");
     const char *sfx = path ? cs_sidecar_allowed(path) : NULL;
+    if (op && !strcmp(op, "journal_scan")) {
+        if (!path || !cs_path_allowed(path)) {
+            char *e = reply_error("path is not the daemon-owned main chat journal");
+            cs_send_line(c, e);
+            free(e);
+        } else {
+            cs_handle_scan(c, path);
+        }
+        slog_set_local_mode(old);
+        free(op); free(path); free(line);
+        return;
+    }
     if (op && !strcmp(op, "sidecar_write")) {
         if (!path || !sfx) {
             char *e = reply_error("path is not a daemon-owned chat sidecar");

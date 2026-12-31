@@ -503,8 +503,12 @@ visible_back/last_role, meta, compact и ping; сокет обслуживает
 `sidecar_remove`; сервер принимает только эти суффиксы от пути главного
 журнала, лимит `.kv` — 512 МБ, tab-sidecars — 16 МБ; клиент без passphrase
 читает/пишет зашифрованные sidecars, а при превышении `max` получает `-2`.
-Напрямую локально остаются `slog_scan_file*`/`slog_read_offset*`, `.run.lock`
-и `tabs.state`. Демон при старте проверяет на at-rest главный журнал и его
+Прокси sidecars для `.kv`-снапшотов (`runtime_snap.c`) вынесен в core
+`chat_sidecars.c`, чтобы libkepler/`serve` могли сохранять снапшоты без
+зависимости от frontend-журнала. Сканирование и чтение по байтовому смещению
+(`journal_scan` потоком строк с `done`, `journal_read_offset`) тоже идут через
+сокет, так что поиск по зашифрованному журналу работает без фразы у
+клиента. Напрямую локально остаются `.run.lock` и `tabs.state`. Демон при старте проверяет на at-rest главный журнал и его
 `.meta`/`.summary`/`.kv` sidecars.
 
 `kepler daemon` при старте один раз разблокирует at-rest хранилища

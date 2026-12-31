@@ -1,3 +1,36 @@
+## 2026-12-31 — fix: прокси sidecars вынесен в core `chat_sidecars.c`
+
+- `src/runtime_snap.c` входит в `SRC_MODEL` (libkepler и `tools/serve`,
+  `tools/bench`, `tools/vision_probe`, MinGW/MSVC), а `slog_sidecar_*` жили
+  во frontend-модуле `session_log.c`; из-за этого сборка baseline/Windows
+  падала на линковке `tools/serve`, `tools/bench`, `tools/vision_probe`
+  (`undefined reference to slog_sidecar_write/read`).
+- Добавлены `include/chat_sidecars.h` и `src/chat_sidecars.c` в `SRC_CORE`:
+  `chat_main_journal_path`, общий флаг local-mode, `chat_sidecar_read/write/remove`
+  (прокси через сокет демона с fallback на прямой `kl_atrest_*`).
+  `slog_sidecar_*`/`slog_main_path`/`slog_set_local_mode` в `session_log.c`
+  стали тонкими обёртками, `runtime_snap.c` использует core-функции.
+- Проверено: `make all` (все инструменты, включая serve/bench/vision_probe),
+  `make lib`, `make test-fast` 106/106, strict syntax-check, `git diff --check`.
+
+## 2026-12-31 — §15.5 п.3: сканирование и чтение по смещению через демон (срез 3)
+
+- Протокол и сервер: `journal_scan` (потоковый ответ — по JSON-строке на
+  запись с `index/role/text/ts/off/person/tool`, в конце `{"ok":true,
+  "done":true}`; при обрыве клиента сервер прекращает сканирование) и
+  `journal_read_offset` (`off` → поля записи). Добавлен билдер
+  `cs_req_journal_offset`; путь по-прежнему только главный журнал.
+- `src/session_log.c`: `slog_scan_file*` и `slog_read_offset*` для главного
+  журнала идут через демон (клиент без passphrase сканирует и читает
+  зашифрованный журнал, `person`/`tool` сохраняются); при недоступном
+  демоне — fallback на локальный файл, ошибка демона — отказ. Сервер
+  сканирует в local mode, поэтому `session_search` и листинг сессий больше
+  не требуют фразы у клиента.
+- Тест `tests/test_daemon_chat_state`: `slog_scan_file_ex`/`slog_scan_file`
+  (включая раннюю остановку), `slog_read_offset_ex` по смещению записи,
+  fallback без демона и зашифрованный журнал без passphrase. `make
+  test-fast`, strict syntax-check, `git diff --check`.
+
 ## 2026-12-31 — §15.5 п.3: sidecars главного журнала во владении `kepler daemon` (срез 2)
 
 - Протокол `include/chat_state_proto.h` расширен бинарным blob-каналом поверх

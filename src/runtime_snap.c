@@ -5,7 +5,7 @@
 #include "qfmt.h"
 #include "kl_crypto.h"
 #include "kl_platform.h"
-#include "session_log.h"
+#include "chat_sidecars.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -332,7 +332,7 @@ int rt_snapshot_save(const RtSnap *s, const char *path) {
         if (!buf) { fclose(tf); return -1; }
         size_t got = fread(buf, 1, (size_t)sz, tf);
         fclose(tf);
-        int rc = got == (size_t)sz ? slog_sidecar_write(path, buf, got)
+        int rc = got == (size_t)sz ? chat_sidecar_write(path, buf, got)
                                    : -1;
         memset(buf, 0, (size_t)sz);
         free(buf);
@@ -358,7 +358,7 @@ RtSnap *rt_snapshot_load(const Runtime *rt, const char *path) {
             return NULL;
         char *plain = NULL;
         size_t plen = 0;
-        if (slog_sidecar_read(path, (size_t)fi.size, &plain, &plen) != 0)
+        if (chat_sidecar_read(path, (size_t)fi.size, &plain, &plen) != 0)
             return NULL;
         f = tmpfile();
         if (!f) {

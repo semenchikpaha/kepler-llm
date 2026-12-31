@@ -5,6 +5,7 @@
 #include "kl_json.h"
 #include "kl_util.h"
 #include "chat_state_proto.h"
+#include "chat_sidecars.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -24,17 +25,12 @@ struct SessionLog {
     int remote;          // 1 = main journal proxied through kepler daemon
 };
 
-static int g_slog_local_mode;
-
-void slog_set_local_mode(int on) { g_slog_local_mode = on ? 1 : 0; }
-int slog_local_mode(void) { return g_slog_local_mode; }
-
 // The daemon owns the persistent main chat journal. Every direct slog_*
 // operation on that exact path is routed through its local socket when the
 // daemon is reachable; if it is not, callers fall back to the historical
 // local-file path below. A per-run/child journal is never proxied.
 static int slog_proxy_path(const char *path) {
-    if (g_slog_local_mode || !path || !*path) return 0;
+    if (slog_local_mode() || !path || !*path) return 0;
     char mainp[PATH_MAX];
     if (slog_main_path(mainp, sizeof mainp) != 0) return 0;
     return strcmp(path, mainp) == 0;
@@ -51,89 +47,16 @@ static int slog_proxy_call(const char *req, char **reply, int *ok) {
     return rc;
 }
 
-static const char *slog_sidecar_suffix(const char *path) {
-    static const char *const ext[] = {
-        ".kv", ".queue", ".park", ".allow", ".deny",
-    };
-    if (!path || !*path) return NULL;
-    char mainp[PATH_MAX];
-    if (slog_main_path(mainp, sizeof mainp) != 0) return NULL;
-    size_t n = strlen(mainp);
-    if (strncmp(path, mainp, n) != 0) return NULL;
-    const char *sfx = path + n;
-    for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++)
-        if (!strcmp(sfx, ext[i])) return ext[i];
-    return NULL;
-}
-
-static int slog_proxy_sidecar(const char *path) {
-    return !g_slog_local_mode && slog_sidecar_suffix(path) != NULL;
-}
-
 int slog_sidecar_read(const char *path, size_t max, char **out, size_t *len) {
-    if (out) *out = NULL;
-    if (len) *len = 0;
-    if (!path || !*path) return -1;
-    if (slog_proxy_sidecar(path)) {
-        char *req = cs_req_sidecar_read(path, max);
-        if (!req) return -1;
-        char *buf = NULL;
-        size_t n = 0;
-        int too_large = 0;
-        char err[256] = "";
-        int rc = chat_state_blob_read(req, max, &buf, &n, &too_large, err,
-                                      sizeof err);
-        free(req);
-        if (rc == 0) {
-            if (out) *out = buf;
-            else free(buf);
-            if (len) *len = n;
-            return 0;
-        }
-        if (rc == -1) return too_large ? -2 : -1;
-        /* daemon unavailable: use the direct file path below */
-    }
-    char lerr[160] = "";
-    int rc = kl_atrest_read_file(path, max, 0, out, len, lerr, sizeof lerr);
-    if (rc != 0 && (rc == -2 || strstr(lerr, "too large"))) return -2;
-    return rc;
+    return chat_sidecar_read(path, max, out, len);
 }
 
 int slog_sidecar_write(const char *path, const char *data, size_t len) {
-    if (!path || !*path) return -1;
-    if (slog_proxy_sidecar(path)) {
-        char *req = cs_req_sidecar_write(path, len);
-        if (req) {
-            int ok = 0;
-            char *reply = NULL;
-            char err[256] = "";
-            int rc = chat_state_blob_write(req, data ? data : "", len, &ok,
-                                           &reply, err, sizeof err);
-            free(req);
-            free(reply);
-            if (rc != 1) return (rc == 0 && ok) ? 0 : -1;
-        }
-    }
-    return kl_atrest_write_file(path, data ? data : "", len, 0600, 0,
-                                NULL, 0);
+    return chat_sidecar_write(path, data, len);
 }
 
 int slog_sidecar_remove(const char *path) {
-    if (!path || !*path) return -1;
-    if (slog_proxy_sidecar(path)) {
-        char *req = cs_req_journal_path("sidecar_remove", path);
-        if (req) {
-            char *reply = NULL;
-            int ok = 0;
-            char err[256] = "";
-            int rc = chat_state_call(req, &reply, &ok, err, sizeof err);
-            free(req);
-            free(reply);
-            if (rc != 1) return (rc == 0 && ok) ? 0 : -1;
-        }
-    }
-    if (kl_file_remove(path, NULL, 0) == 0) return 0;
-    return kl_file_exists(path) ? -1 : 0;
+    return chat_sidecar_remove(path);
 }
 
 static int parse_line_ex(const char *line, char **role, char **text,
@@ -293,16 +216,7 @@ int slog_main_enabled(void) {
 }
 
 int slog_main_path(char *out, size_t cap) {
-    if (!out || cap == 0) return -1;
-    const char *p = getenv("KLLM_CHAT_MAIN_JOURNAL");
-    if (p && *p) {
-        if (snprintf(out, cap, "%s", p) >= (int)cap) return -1;
-        return 0;
-    }
-    char dir[PATH_MAX];
-    if (slog_default_dir(dir, sizeof dir) != 0) return -1;
-    if (snprintf(out, cap, "%s/chat-main.jsonl", dir) >= (int)cap) return -1;
-    return 0;
+    return chat_main_journal_path(out, cap);
 }
 
 // First encrypted line header (<= 256 bytes) is enough to reuse the same salt
@@ -1534,8 +1448,97 @@ int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx) {
     return rc;
 }
 
+// Stream records of the daemon-owned main journal over the socket. Returns 0
+// on success, 1 when no daemon could be contacted (caller falls back to the
+// direct file), -1 on a transport or daemon error.
+static int slog_proxy_scan_ex(const char *path, SlogScanVisitEx fn, void *ctx) {
+    char sock[PATH_MAX];
+    if (chat_state_default_socket(NULL, sock, sizeof sock) != 0) return 1;
+    char err[256] = "";
+    KlSocket fd = KL_SOCKET_INVALID;
+    if (kl_socket_local_connect(&fd, sock, 0, err, sizeof err) != 0)
+        return 1;
+    char *req = cs_req_journal_path("journal_scan", path);
+    if (!req) {
+        kl_socket_close(fd);
+        return -1;
+    }
+    size_t rn = strlen(req);
+    int wrc = cs_send_all(fd, req, rn, err, sizeof err);
+    free(req);
+    if (wrc != 0) {
+        kl_socket_close(fd);
+        return -1;
+    }
+    CsLineReader r;
+    cs_reader_init(&r);
+    int rc = 0;
+    for (;;) {
+        char *line = NULL;
+        int rr = cs_read_line(fd, &r, &line, 30000, err, sizeof err);
+        if (rr != 1) {
+            free(line);
+            rc = -1;
+            break;
+        }
+        if (!cs_reply_ok(line)) {
+            free(line);
+            rc = -1;
+            break;
+        }
+        if (cs_reply_bool(line, "done", 0)) {
+            free(line);
+            break;
+        }
+        long long idx = 0, ts = 0, off = 0;
+        if (!cs_reply_ll_get(line, "index", &idx) ||
+            !cs_reply_ll_get(line, "ts", &ts) ||
+            !cs_reply_ll_get(line, "off", &off) || idx < 0 ||
+            idx > INT_MAX || off < 0) {
+            free(line);
+            rc = -1;
+            break;
+        }
+        char *role = cs_reply_str(line, "role");
+        char *text = cs_reply_str(line, "text");
+        char *person = cs_reply_str(line, "person");
+        char *tool = cs_reply_str(line, "tool");
+        if (!role || !text || !person || !tool) {
+            free(role); free(text); free(person); free(tool);
+            free(line);
+            rc = -1;
+            break;
+        }
+        int stop = fn(ctx, (int)idx, role, text, ts, off, person, tool);
+        free(role); free(text); free(person); free(tool);
+        free(line);
+        if (stop) break;
+    }
+    cs_reader_free(&r);
+    kl_socket_close(fd);
+    return rc;
+}
+
+typedef struct {
+    SlogScanVisit fn;
+    void *ctx;
+} ScanNoEx;
+
+static int scan_noex_visit(void *v, int index, const char *role,
+                           const char *text, long long ts, long long off,
+                           const char *person, const char *tool) {
+    ScanNoEx *w = v;
+    (void)person;
+    (void)tool;
+    return w->fn(w->ctx, index, role, text, ts, off);
+}
+
 int slog_scan_file_ex(const char *path, SlogScanVisitEx fn, void *ctx) {
     if (!path || !*path || !fn) return -1;
+    if (slog_proxy_path(path)) {
+        int prc = slog_proxy_scan_ex(path, fn, ctx);
+        if (prc != 1) return prc;
+    }
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     char *line = NULL;
@@ -1578,6 +1581,13 @@ int slog_scan_file_ex(const char *path, SlogScanVisitEx fn, void *ctx) {
 
 int slog_scan_file(const char *path, SlogScanVisit fn, void *ctx) {
     if (!path || !*path || !fn) return -1;
+    if (slog_proxy_path(path)) {
+        ScanNoEx w;
+        w.fn = fn;
+        w.ctx = ctx;
+        int prc = slog_proxy_scan_ex(path, scan_noex_visit, &w);
+        if (prc != 1) return prc;
+    }
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     char *line = NULL;
@@ -1623,6 +1633,48 @@ int slog_read_offset_ex(const char *path, long long off, char **role,
     if (person) *person = NULL;
     if (tool) *tool = NULL;
     if (!path || !*path || off < 0 || off > LONG_MAX) return -1;
+    if (slog_proxy_path(path)) {
+        char *req = cs_req_journal_offset(path, off);
+        if (!req) return -1;
+        char *reply = NULL;
+        int ok = 0;
+        int pc = slog_proxy_call(req, &reply, &ok);
+        free(req);
+        if (pc == 0) {
+            if (!ok) {
+                free(reply);
+                return -1;
+            }
+            char *r = cs_reply_str(reply, "role");
+            char *t = cs_reply_str(reply, "text");
+            char *pp = cs_reply_str(reply, "person");
+            char *tl = cs_reply_str(reply, "tool");
+            long long stamp = 0;
+            int have_ts = cs_reply_ll_get(reply, "ts", &stamp);
+            free(reply);
+            if (!r || !t) {
+                free(r); free(t); free(pp); free(tl);
+                return -1;
+            }
+            if (!pp && !(pp = strdup(""))) {
+                free(r); free(t); free(tl);
+                return -1;
+            }
+            if (!tl && !(tl = strdup(""))) {
+                free(r); free(t); free(pp);
+                return -1;
+            }
+            if (role) *role = r; else free(r);
+            if (text) *text = t; else free(t);
+            if (ts) *ts = have_ts ? stamp : 0;
+            if (person) *person = pp; else free(pp);
+            if (tool) *tool = tl; else free(tl);
+            return 0;
+        }
+        free(reply);
+        if (pc != 1) return -1;
+        /* daemon unavailable: fall back to the direct file path below */
+    }
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     int rc = read_at_ex(f, path, (long)off, role, text, ts, person, tool);

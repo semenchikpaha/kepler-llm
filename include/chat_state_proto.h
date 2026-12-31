@@ -109,6 +109,17 @@ static inline char *cs_req_journal_index(const char *op, const char *path,
     return b.p;
 }
 
+static inline char *cs_req_journal_offset(const char *path, long long off) {
+    KlBuf b = {0};
+    if (kl_buf_s(&b, "{\"op\":\"journal_read_offset\",\"path\":") ||
+        kl_json_quote(&b, path ? path : "") ||
+        kl_buf_addf(&b, ",\"off\":%lld}\n", off)) {
+        kl_buf_free(&b);
+        return NULL;
+    }
+    return b.p;
+}
+
 static inline char *cs_req_journal_back(const char *path, int back) {
     KlBuf b = {0};
     if (kl_buf_s(&b, "{\"op\":\"journal_visible_back\",\"path\":") ||

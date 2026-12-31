@@ -41,6 +41,48 @@ static int count_visit(void *ctx, const char *role, const char *text) {
     return 0;
 }
 
+typedef struct {
+    int n;
+    int last_idx;
+    long long last_ts;
+    long long last_off;
+    char last_role[32];
+    char last_text[128];
+    char last_person[32];
+    char last_tool[32];
+} ScanRec;
+
+static int stop_visit(void *ctx, int index, const char *role,
+                      const char *text, long long ts, long long off) {
+    (void)index; (void)role; (void)text; (void)ts; (void)off;
+    (*(int *)ctx)++;
+    return 1;
+}
+
+static int scan_rec_cb(void *ctx, int index, const char *role,
+                       const char *text, long long ts, long long off,
+                       const char *person, const char *tool) {
+    ScanRec *r = ctx;
+    r->n++;
+    r->last_idx = index;
+    r->last_ts = ts;
+    r->last_off = off;
+    snprintf(r->last_role, sizeof r->last_role, "%s", role ? role : "");
+    snprintf(r->last_text, sizeof r->last_text, "%s", text ? text : "");
+    snprintf(r->last_person, sizeof r->last_person, "%s", person ? person : "");
+    snprintf(r->last_tool, sizeof r->last_tool, "%s", tool ? tool : "");
+    return 0;
+}
+
+static int scan_stop_cb(void *ctx, int index, const char *role,
+                        const char *text, long long ts, long long off,
+                        const char *person, const char *tool) {
+    (void)index; (void)role; (void)text; (void)ts; (void)off;
+    (void)person; (void)tool;
+    (*(int *)ctx)++;
+    return 1;
+}
+
 static int fails;
 static void ok(int cond, const char *what) {
     printf("%-72s %s\n", what, cond ? "OK" : "FAIL");
@@ -342,6 +384,26 @@ int main(void) {
        visited == slog_count(a),
        "proxy: slog_each visits every record through the daemon");
 
+    ScanRec sr;
+    memset(&sr, 0, sizeof sr);
+    ok(slog_scan_file_ex(mainp, scan_rec_cb, &sr) == 0 &&
+       sr.n == slog_count(a) && sr.last_idx == slog_count(a) - 1 &&
+       sr.last_off > 0 && !strcmp(sr.last_role, "tool") &&
+       sr.last_ts > 0,
+       "proxy: scan streams every record through the daemon");
+    role = text = NULL;
+    long long rts = 0;
+    char *rperson = NULL, *rtool = NULL;
+    ok(slog_read_offset_ex(mainp, sr.last_off, &role, &text, &rts,
+                           &rperson, &rtool) == 0 &&
+       role && !strcmp(role, "tool") && text && strlen(text) == 200000 &&
+       rts == sr.last_ts && rperson && rtool && !rperson[0] && !rtool[0],
+       "proxy: read_offset reads the scanned byte offset via daemon");
+    free(role); free(text); free(rperson); free(rtool);
+    int stopped = 0;
+    ok(slog_scan_file(mainp, stop_visit, &stopped) == 0 && stopped == 1,
+       "proxy: scan stops early when the callback returns non-zero");
+
     slog_close(a);
     slog_close(b);
     stop_child(child);
@@ -368,6 +430,18 @@ int main(void) {
     free(fqbuf);
     ok(slog_sidecar_remove(fq) == 0 && !kl_file_exists(fq),
        "fallback: sidecar remove uses the local file");
+    ScanRec fsr;
+    memset(&fsr, 0, sizeof fsr);
+    ok(slog_scan_file_ex(mainp, scan_rec_cb, &fsr) == 0 && fsr.n > 0 &&
+       !strcmp(fsr.last_text, "fallback append"),
+       "fallback: scan reads the local journal when no daemon runs");
+    role = text = NULL;
+    ok(slog_read_offset_ex(mainp, fsr.last_off, &role, &text, &rts,
+                           NULL, NULL) == 0 &&
+       role && !strcmp(role, "user") && text &&
+       !strcmp(text, "fallback append"),
+       "fallback: read_offset reads the local journal when no daemon runs");
+    free(role); free(text);
     // ---- encrypted: passphrase stays inside the daemon -------------------
     char enc_main[PATH_MAX], enc_sock[PATH_MAX];
     snprintf(enc_main, sizeof enc_main, "%s/enc/chat-main.jsonl", root);
@@ -416,6 +490,21 @@ int main(void) {
     ok(kl_atrest_file_is_encrypted(enc_main) == 1 &&
        !file_contains(enc_main, "client secret reply"),
        "encrypted: daemon re-encrypts the appended record");
+    ScanRec esr;
+    memset(&esr, 0, sizeof esr);
+    ok(slog_scan_file_ex(enc_main, scan_rec_cb, &esr) == 0 && esr.n == 2 &&
+       esr.last_idx == 1 && esr.last_off > 0 &&
+       !strcmp(esr.last_role, "assistant") &&
+       !strcmp(esr.last_text, "client secret reply"),
+       "encrypted: scan decrypts through daemon without passphrase");
+    role = text = NULL; rperson = NULL; rtool = NULL;
+    rts = 0;
+    ok(slog_read_offset_ex(enc_main, esr.last_off, &role, &text, &rts,
+                           &rperson, &rtool) == 0 &&
+       role && !strcmp(role, "assistant") && text &&
+       !strcmp(text, "client secret reply") && rperson && rtool,
+       "encrypted: read_offset decrypts through daemon without passphrase");
+    free(role); free(text); free(rperson); free(rtool);
     SlogMeta em;
     ok(slog_meta_read(enc_main, &em) == 0 && !strcmp(em.model, "enc-model") &&
        em.ctx == 8192,
