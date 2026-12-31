@@ -9,6 +9,8 @@
 #include "../src/agent_tools_internal.h"
 #include "kl_crypto.h"
 #include "kl_util.h"
+#include "daemon_chat_state.h"
+#include "session_log.h"
 #include "perception_worker.h"
 #include "episode_consolidate.h"
 #include "fast_memory.h"
@@ -775,6 +777,7 @@ int schedule_cmd(int argc, char **argv, int json) {
 // ---- foreground daemon -----------------------------------------------------
 
 static volatile sig_atomic_t g_sched_stop;
+static DaemonChatState *g_chat_state;
 static KlMutex *g_print_mu;
 static KlMutex *g_queue_mu;
 static KlCond *g_queue_cv;
@@ -883,7 +886,8 @@ static void daemon_sleep(long long seconds) {
         long long waited = 0;
         while (!g_sched_stop && waited < chunk) {
             int step = (chunk - waited) > 100 ? 100 : (int)(chunk - waited);
-            kl_sleep_ms(step);
+            if (g_chat_state) daemon_chat_state_poll(g_chat_state, step);
+            else kl_sleep_ms(step);
             waited += step;
         }
         if (g_sched_stop) break;
@@ -1050,6 +1054,23 @@ static int daemon_unlock_atrest(const char *sched_path, char **err) {
         free(mpath);
         free(merr);
     }
+    if (!need) {
+        char mainp[PATH_MAX];
+        if (slog_main_path(mainp, sizeof mainp) == 0) {
+            if (kl_atrest_file_is_encrypted(mainp) == 1) need = 1;
+            static const char *const side[] = {
+                ".meta", ".summary", ".kv",
+            };
+            for (size_t i = 0; !need && i < sizeof side / sizeof side[0];
+                 i++) {
+                char sp[PATH_MAX];
+                if (snprintf(sp, sizeof sp, "%s%s", mainp, side[i]) <
+                        (int)sizeof sp &&
+                    kl_atrest_file_is_encrypted(sp) == 1)
+                    need = 1;
+            }
+        }
+    }
     if (!need) return 0;
     char e[256] = "";
     if (kl_atrest_unlock(e, sizeof e) != 0) {
@@ -1205,6 +1226,17 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
             return 1;
         }
     }
+    DaemonChatState *chat_state = NULL;
+    {
+        char cserr[256] = "";
+        chat_state = daemon_chat_state_start(NULL, cserr, sizeof cserr);
+        if (!chat_state)
+            fprintf(stderr, "kepler daemon: chat state socket disabled: %s\n",
+                    cserr[0] ? cserr : "cannot start the local socket");
+        g_chat_state = chat_state;
+    }
+    int old_local_mode = slog_local_mode();
+    slog_set_local_mode(1);
     long pid = kl_process_id();
     if (json) {
         printf("{\"format\":\"kepler-schedule-daemon\",\"version\":1,"
@@ -1335,6 +1367,9 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
     }
     if (camera_worker) perception_worker_stop(camera_worker);
     schedule_speak_queue_free(speakq);
+    g_chat_state = NULL;
+    daemon_chat_state_stop(chat_state);
+    slog_set_local_mode(old_local_mode);
     sd_notify_send("STOPPING=1", NULL, 0);
     free(path);
     free(err);

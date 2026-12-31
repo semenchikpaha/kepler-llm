@@ -78,7 +78,7 @@ CHATD_CLI_OBJ := tools/chatd_cli.o
 # `kepler memory` editor/exporter over agent_memory.o; frontend-only.
 MEMORY_CLI_OBJ := tools/memory_cli.o
 # `kepler schedule`/`kepler daemon` frontend over agent_schedule.o; frontend-only.
-SCHEDULE_CLI_OBJ := tools/schedule_cli.o tools/sensor_cli.o tools/sensor_hooks.o
+SCHEDULE_CLI_OBJ := tools/schedule_cli.o tools/sensor_cli.o tools/sensor_hooks.o tools/chat_state_server.o
 # Loopback web UI for `kepler planner --serve`; frontend-only.
 PLANNER_SERVE_OBJ := tools/planner_serve.o
 # `kepler queue` frontend over agent_queue.o; frontend-only.
@@ -282,7 +282,9 @@ tools/sessions_cli.o: tools/sessions_cli.c tools/sessions_cli.h include/session_
 tools/memory_cli.o: tools/memory_cli.c tools/memory_cli.h src/agent_tools_internal.h src/kl_json.h include/kl_util.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-tools/schedule_cli.o: tools/schedule_cli.c tools/schedule_cli.h tools/schedule_speak.h tools/planner_serve.h src/agent_tools_internal.h include/kl_util.h include/perception_worker.h include/perception_engine.h
+tools/schedule_cli.o: tools/schedule_cli.c tools/schedule_cli.h tools/schedule_speak.h tools/planner_serve.h src/agent_tools_internal.h include/kl_util.h include/perception_worker.h include/perception_engine.h include/daemon_chat_state.h include/session_log.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+tools/chat_state_server.o: tools/chat_state_server.c include/daemon_chat_state.h include/chat_state_proto.h include/session_log.h include/kl_crypto.h include/kl_platform.h include/kl_util.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 tools/sensor_hooks.o: tools/sensor_hooks.c tools/sensor_hooks.h include/deliberator.h include/audio_capture.h include/kl_platform.h include/kl_util.h

@@ -4,6 +4,7 @@
 #include "kl_crypto.h"
 #include "kl_json.h"
 #include "kl_util.h"
+#include "chat_state_proto.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -20,12 +21,41 @@ struct SessionLog {
     int broken;
     char *tpl;           // header prefix of the first encrypted record
     size_t tpl_len;
+    int remote;          // 1 = main journal proxied through kepler daemon
 };
+
+static int g_slog_local_mode;
+
+void slog_set_local_mode(int on) { g_slog_local_mode = on ? 1 : 0; }
+int slog_local_mode(void) { return g_slog_local_mode; }
+
+// The daemon owns the persistent main chat journal. Every direct slog_*
+// operation on that exact path is routed through its local socket when the
+// daemon is reachable; if it is not, callers fall back to the historical
+// local-file path below. A per-run/child journal is never proxied.
+static int slog_proxy_path(const char *path) {
+    if (g_slog_local_mode || !path || !*path) return 0;
+    char mainp[PATH_MAX];
+    if (slog_main_path(mainp, sizeof mainp) != 0) return 0;
+    return strcmp(path, mainp) == 0;
+}
+
+// Returns 0 for a reply (in *reply, ok flag in *ok), 1 when the daemon is not
+// reachable (caller may use the local path), -1 for a broken request.
+static int slog_proxy_call(const char *req, char **reply, int *ok) {
+    if (reply) *reply = NULL;
+    if (ok) *ok = 0;
+    if (!req) return -1;
+    char err[256] = "";
+    int rc = chat_state_call(req, reply, ok, err, sizeof err);
+    return rc;
+}
 
 static int parse_line_ex(const char *line, char **role, char **text,
                          long long *ts, char **person, char **tool);
 static int parse_line(const char *line, char **role, char **text,
                       long long *ts);
+static int refresh_tail(SessionLog *l);
 
 void slog_json_escape(FILE *f, const char *s) { kl_json_fput(f, s); }
 
@@ -41,6 +71,35 @@ int slog_meta_read(const char *journal, SlogMeta *m) {
     if (!m) return -1;
     memset(m, 0, sizeof *m);
     m->ctx = -1;
+    if (slog_proxy_path(journal)) {
+        char *req = cs_req_journal_path("meta_read", journal);
+        if (!req) return -1;
+        char *reply = NULL;
+        int ok = 0;
+        int pc = slog_proxy_call(req, &reply, &ok);
+        free(req);
+        if (pc == 1) {
+            /* daemon unavailable: fall back to the direct file path */
+        } else {
+            if (pc != 0 || !ok) {
+                free(reply);
+                return -1;
+            }
+            char *model = cs_reply_str(reply, "model");
+            char *version = cs_reply_str(reply, "version");
+            if (model)
+                snprintf(m->model, sizeof m->model, "%s", model);
+            if (version)
+                snprintf(m->version, sizeof m->version, "%s", version);
+            free(model);
+            free(version);
+            long long ctx = -1;
+            if (cs_reply_ll_get(reply, "ctx", &ctx))
+                m->ctx = (int)ctx;
+            free(reply);
+            return 0;
+        }
+    }
     char *p = meta_path_for(journal);
     if (!p) return -1;
     char *raw = NULL;
@@ -88,6 +147,19 @@ int slog_meta_read(const char *journal, SlogMeta *m) {
 
 int slog_meta_write(const char *journal, const char *model, int ctx,
                     const char *version) {
+    if (slog_proxy_path(journal)) {
+        char *req = cs_req_meta_write(journal, model, ctx, version);
+        if (!req) return -1;
+        char *reply = NULL;
+        int ok = 0;
+        int pc = slog_proxy_call(req, &reply, &ok);
+        free(req);
+        if (pc != 1) {
+            int rc = (pc == 0 && ok) ? 0 : -1;
+            free(reply);
+            return rc;
+        }
+    }
     char *p = meta_path_for(journal);
     if (!p) return -1;
     char vm[PATH_MAX], vv[sizeof ((SlogMeta*)0)->version];
@@ -271,7 +343,39 @@ void slog_close(SessionLog *l) {
 }
 
 const char *slog_path(const SessionLog *l) { return l ? l->path : NULL; }
-int slog_count(const SessionLog *l) { return l ? l->n : 0; }
+
+int slog_count(const SessionLog *l) {
+    if (!l) return 0;
+    if (l->remote) {
+        char *req = cs_req_journal_path("journal_count", l->path);
+        if (req) {
+            char *reply = NULL;
+            int ok = 0;
+            int pc = slog_proxy_call(req, &reply, &ok);
+            free(req);
+            if (pc == 0 && ok) {
+                long long n = 0;
+                if (cs_reply_ll_get(reply, "count", &n) && n >= 0)
+                    ((SessionLog *)l)->n = (int)n;
+            }
+            free(reply);
+        }
+    }
+    return l->n;
+}
+
+int slog_refresh(SessionLog *l) {
+    if (!l || l->remote) return -1;
+    return refresh_tail(l);
+}
+
+// Switch a proxied SessionLog to a direct local file handle after the daemon
+// went away. The the caller retries the operation locally only when the
+// request never reached the daemon (connect failure), so no append is lost or
+// duplicated. Returns 0 on success.
+static int slog_remote_to_local(SessionLog *l);
+static SessionLog *slog_open_path_local(const char *path);
+static SessionLog *slog_open_path_create_local(const char *path);
 
 // Record the byte offset of every complete line. A torn final append (no
 // newline) is not indexed: appending after it would glue two records together.
@@ -352,7 +456,7 @@ fail:
     return -1;
 }
 
-SessionLog *slog_open_path(const char *path) {
+static SessionLog *slog_open_path_local(const char *path) {
     if (!path || !*path) return NULL;
     FILE *rf = fopen(path, "rb");
     if (!rf) return NULL;
@@ -408,7 +512,7 @@ SessionLog *slog_open_path(const char *path) {
     return l;
 }
 
-SessionLog *slog_open_path_create(const char *path) {
+static SessionLog *slog_open_path_create_local(const char *path) {
     if (!path || !*path) return NULL;
     const char *slash = strrchr(path, '/');
     if (slash && slash != path) {
@@ -423,13 +527,114 @@ SessionLog *slog_open_path_create(const char *path) {
     FILE *create = kl_file_open_append(path, 0600, 1, oerr, sizeof oerr);
     if (!create) return NULL;
     fclose(create);
-    return slog_open_path(path);
+    return slog_open_path_local(path);
+}
+
+SessionLog *slog_open_path(const char *path) {
+    if (!path || !*path) return NULL;
+    if (slog_proxy_path(path)) {
+        char *req = cs_req_journal_open(path, 0);
+        if (req) {
+            char *reply = NULL;
+            int ok = 0;
+            int pc = slog_proxy_call(req, &reply, &ok);
+            free(req);
+            if (pc != 1) {
+                if (pc != 0 || !ok) {
+                    free(reply);
+                    return NULL;
+                }
+                long long count = 0;
+                cs_reply_ll_get(reply, "count", &count);
+                free(reply);
+                SessionLog *l = calloc(1, sizeof *l);
+                if (!l) return NULL;
+                l->path = strdup(path);
+                if (!l->path) {
+                    free(l);
+                    return NULL;
+                }
+                l->remote = 1;
+                l->n = (int)count;
+                l->cap = l->n;
+                return l;
+            }
+            free(reply);
+        }
+    }
+    return slog_open_path_local(path);
+}
+
+SessionLog *slog_open_path_create(const char *path) {
+    if (!path || !*path) return NULL;
+    if (slog_proxy_path(path)) {
+        char *req = cs_req_journal_open(path, 1);
+        if (req) {
+            char *reply = NULL;
+            int ok = 0;
+            int pc = slog_proxy_call(req, &reply, &ok);
+            free(req);
+            if (pc != 1) {
+                if (pc != 0 || !ok) {
+                    free(reply);
+                    return NULL;
+                }
+                long long count = 0;
+                cs_reply_ll_get(reply, "count", &count);
+                free(reply);
+                SessionLog *l = calloc(1, sizeof *l);
+                if (!l) return NULL;
+                l->path = strdup(path);
+                if (!l->path) {
+                    free(l);
+                    return NULL;
+                }
+                l->remote = 1;
+                l->n = (int)count;
+                l->cap = l->n;
+                return l;
+            }
+            free(reply);
+        }
+    }
+    return slog_open_path_create_local(path);
+}
+
+static int slog_remote_to_local(SessionLog *l) {
+    if (!l || !l->remote) return 0;
+    SessionLog *nl = slog_open_path_local(l->path);
+    if (!nl) return -1;
+    free(l->path);
+    *l = *nl;
+    free(nl);
+    return 0;
 }
 
 int slog_peek(const char *path, int *count, char **first_text) {
     if (count) *count = 0;
     if (first_text) *first_text = NULL;
     if (!path || !*path) return -1;
+    if (slog_proxy_path(path)) {
+        char *req = cs_req_journal_path("journal_peek", path);
+        if (!req) return -1;
+        char *reply = NULL;
+        int ok = 0;
+        int pc = slog_proxy_call(req, &reply, &ok);
+        free(req);
+        if (pc != 1) {
+            if (pc != 0 || !ok) {
+                free(reply);
+                return -1;
+            }
+            long long n = 0;
+            if (cs_reply_ll_get(reply, "count", &n) && count)
+                *count = (int)n;
+            if (first_text) *first_text = cs_reply_str(reply, "first");
+            free(reply);
+            return 0;
+        }
+        free(reply);
+    }
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     long *off = NULL;
@@ -466,6 +671,20 @@ int slog_append_path_meta(const char *path, const char *role,
                           const char *text, const char *person,
                           const char *tool) {
     if (!path || !*path) return -1;
+    if (slog_proxy_path(path)) {
+        char *req = cs_req_append(path, role, text, person, tool);
+        if (!req) return -1;
+        char *reply = NULL;
+        int ok = 0;
+        int pc = slog_proxy_call(req, &reply, &ok);
+        free(req);
+        if (pc != 1) {
+            int rc = (pc == 0 && ok) ? 0 : -1;
+            free(reply);
+            return rc;
+        }
+        free(reply);
+    }
     const char *slash = strrchr(path, '/');
     if (slash && slash != path) {
         char dir[PATH_MAX];
@@ -556,6 +775,27 @@ static int refresh_tail(SessionLog *l) {
 
 int slog_append_meta(SessionLog *l, const char *role, const char *text,
                      const char *person, const char *tool) {
+    if (l && l->remote) {
+        char *req = cs_req_append(l->path, role, text, person, tool);
+        if (!req) return -1;
+        char *reply = NULL;
+        int ok = 0;
+        int pc = slog_proxy_call(req, &reply, &ok);
+        free(req);
+        if (pc == 0) {
+            if (!ok) {
+                free(reply);
+                return -1;
+            }
+            long long n = 0;
+            if (cs_reply_ll_get(reply, "count", &n) && n >= 0)
+                l->n = (int)n;
+            free(reply);
+            return 0;
+        }
+        free(reply);
+        if (pc != 1 || slog_remote_to_local(l) != 0) return -1;
+    }
     if (!l || l->broken || !l->fp) return -1;
     if (refresh_tail(l) != 0) {
         l->broken = 1;
@@ -808,6 +1048,21 @@ static int compact_matches_journal(const char *journal, int boundary,
 
 int slog_compact_append(const char *journal, int boundary, int keep,
                         int compactions, const char *summary) {
+    if (slog_proxy_path(journal)) {
+        char *req = cs_req_compact_append(journal, boundary, keep, compactions,
+                                          summary);
+        if (!req) return -1;
+        char *reply = NULL;
+        int ok = 0;
+        int pc = slog_proxy_call(req, &reply, &ok);
+        free(req);
+        if (pc != 1) {
+            int rc = (pc == 0 && ok) ? 0 : -1;
+            free(reply);
+            return rc;
+        }
+        free(reply);
+    }
     char *sp = summary_path_for(journal);
     if (!sp) return -1;
     if (boundary < 0 || keep < 0) { free(sp); return -1; }
@@ -841,6 +1096,35 @@ done:
 int slog_compact_load(const char *journal, SlogCompact *out) {
     if (out) memset(out, 0, sizeof *out);
     if (!journal || !*journal || !out) return 0;
+    if (slog_proxy_path(journal)) {
+        char *req = cs_req_journal_path("compact_load", journal);
+        if (!req) return 0;
+        char *reply = NULL;
+        int ok = 0;
+        int pc = slog_proxy_call(req, &reply, &ok);
+        free(req);
+        if (pc != 1) {
+            if (pc != 0 || !ok || !cs_reply_bool(reply, "found", 0)) {
+                free(reply);
+                return 0;
+            }
+            long long boundary = 0, keep = 0, compactions = 0, ts = 0;
+            cs_reply_ll_get(reply, "boundary", &boundary);
+            cs_reply_ll_get(reply, "keep", &keep);
+            cs_reply_ll_get(reply, "compactions", &compactions);
+            cs_reply_ll_get(reply, "ts", &ts);
+            char *summary = cs_reply_str(reply, "summary");
+            out->boundary = (int)boundary;
+            out->keep = (int)keep;
+            out->compactions = (int)compactions;
+            out->ts = ts;
+            out->summary = summary ? summary : strdup("");
+            free(reply);
+            if (!out->summary) return 0;
+            return 1;
+        }
+        free(reply);
+    }
     char *sp = summary_path_for(journal);
     if (!sp) return 0;
     char *raw = NULL;
@@ -887,6 +1171,25 @@ void slog_compact_free(SlogCompact *e) {
 
 int slog_last_role_record(const char *journal, const char *role) {
     if (!journal || !*journal || !role) return -1;
+    if (slog_proxy_path(journal)) {
+        char *req = cs_req_last_role(journal, role);
+        if (!req) return -1;
+        char *reply = NULL;
+        int ok = 0;
+        int pc = slog_proxy_call(req, &reply, &ok);
+        free(req);
+        if (pc != 1) {
+            if (pc != 0 || !ok) {
+                free(reply);
+                return -1;
+            }
+            long long idx = -1;
+            cs_reply_ll_get(reply, "index", &idx);
+            free(reply);
+            return (int)idx;
+        }
+        free(reply);
+    }
     FILE *f = fopen(journal, "rb");
     if (!f) return -1;
     char *line = NULL;
@@ -999,7 +1302,28 @@ static int read_at(FILE *f, const char *path, long off, char **role,
 }
 
 int slog_visible_back(const SessionLog *l, int back) {
-    if (!l || !l->path || back < 0 || l->n <= 0) return -1;
+    if (!l || !l->path || back < 0) return -1;
+    if (l->remote) {
+        char *req = cs_req_journal_back(l->path, back);
+        if (!req) return -1;
+        char *reply = NULL;
+        int ok = 0;
+        int pc = slog_proxy_call(req, &reply, &ok);
+        free(req);
+        if (pc == 0) {
+            if (!ok) {
+                free(reply);
+                return -1;
+            }
+            long long idx = -1;
+            cs_reply_ll_get(reply, "index", &idx);
+            free(reply);
+            return (int)idx;
+        }
+        free(reply);
+        if (pc != 1 || slog_remote_to_local((SessionLog *)l) != 0) return -1;
+    }
+    if (l->n <= 0) return -1;
     FILE *f = fopen(l->path, "rb");
     if (!f) return -1;
     int cap = back + 1;
@@ -1042,6 +1366,36 @@ int slog_read_ts(SessionLog *l, int i, char **role, char **text,
     if (role) *role = NULL;
     if (text) *text = NULL;
     if (ts) *ts = 0;
+    if (l && l->remote) {
+        if (i < 0) return -1;
+        char *req = cs_req_journal_index("journal_read", l->path, i);
+        if (!req) return -1;
+        char *reply = NULL;
+        int ok = 0;
+        int pc = slog_proxy_call(req, &reply, &ok);
+        free(req);
+        if (pc == 0) {
+            if (!ok) {
+                free(reply);
+                return -1;
+            }
+            char *r = cs_reply_str(reply, "role");
+            char *t = cs_reply_str(reply, "text");
+            if (!r || !t) {
+                free(r); free(t); free(reply);
+                return -1;
+            }
+            long long stamp = 0;
+            cs_reply_ll_get(reply, "ts", &stamp);
+            if (role) *role = r; else free(r);
+            if (text) *text = t; else free(t);
+            if (ts) *ts = stamp;
+            free(reply);
+            return 0;
+        }
+        free(reply);
+        if (pc != 1 || slog_remote_to_local(l) != 0) return -1;
+    }
     if (!l || i < 0 || i >= l->n) return -1;
     FILE *f = fopen(l->path, "rb");
     if (!f) return -1;
@@ -1056,6 +1410,24 @@ int slog_read(SessionLog *l, int i, char **role, char **text) {
 
 int slog_each(SessionLog *l, int from, int to, SlogVisit fn, void *ctx) {
     if (!l || !fn) return -1;
+    if (l->remote) {
+        if (from < 0) from = 0;
+        int n = slog_count(l);
+        if (to < 0 || to > n) to = n;
+        if (from >= to) return 0;
+        for (int i = from; i < to; i++) {
+            char *role = NULL, *text = NULL;
+            if (slog_read_ts(l, i, &role, &text, NULL) != 0) {
+                free(role); free(text);
+                return -1;
+            }
+            int stop = fn(ctx, role, text);
+            free(role);
+            free(text);
+            if (stop) break;
+        }
+        return 0;
+    }
     if (from < 0) from = 0;
     if (to < 0 || to > l->n) to = l->n;
     if (from >= to) return 0;

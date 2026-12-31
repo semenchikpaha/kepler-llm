@@ -1,3 +1,33 @@
+## 2026-12-31 — §15.5 п.3: журнал чата во владении `kepler daemon` (срез 1)
+
+- Добавлен header-only протокол `include/chat_state_proto.h` (newline-JSON
+  через `kl_socket_*`, путь `KEPLER_DAEMON_SOCKET` →
+  `$XDG_RUNTIME_DIR/kepler/daemon.sock` → `/tmp/kepler-daemon-<uid>.sock`,
+  таймаут ожидания ответа 10 с, лимит строки 16 МБ) и сервер
+  `include/daemon_chat_state.h` + `tools/chat_state_server.c` в составе
+  `SCHEDULE_CLI_OBJ`. Демон создаёт сокет всегда при старте (права `0600`,
+  проверка uid пира `SO_PEERCRED`, отказ перехватить живой сокет),
+  обрабатывает запросы в главном потоке и удаляет сокет при выходе.
+- Операции API: `ping`, `journal_open/append/count/read/visible_back/
+  last_role/peek`, `meta_read/write`, `compact_load/append`; разрешён
+  только точный путь главного журнала (`slog_main_path()`), чужие пути
+  отклоняются без записи.
+- `src/session_log.c` прозрачно проксирует `slog_*` для главного журнала
+  через сокет (`slog_set_local_mode`/`slog_refresh` в `session_log.h`).
+  Демон включает local mode на процесс и временно вокруг обработчика;
+  если сокет недоступен (connect failure) — fallback на прямой файл, если
+  демон ответил ошибкой — операция неуспешна без fallback. В первом срезе
+  `.kv`-снапшоты, `slog_scan_file*`/`slog_read_offset*` и tab-sidecars
+  остаются локальными. `daemon_unlock_atrest` проверяет также главный
+  журнал и его `.meta`/`.summary`/`.kv`.
+- Тест `tests/test_daemon_chat_state` (POSIX): сокет `0600`, roundtrip
+  всех операций (включая большие записи и `slog_each`), общий доступ двух
+  клиентов, изоляция путей, fallback без демона, зашифрованный журнал и
+  sidecars при passphrase только в демоне, запуск реального
+  `./tools/kepler daemon` и отказ без фразы. Обновлены `docs/kepler-cli.md`,
+  `tests/suites.json`; `make test-fast`, strict syntax-check, `git diff
+  --check`.
+
 ## 2026-12-30 — §15.9 срез 5: валидируемая политика датчиков и «руки» модели
 
 - Добавлен `sensor_policy` (`include/sensor_policy.h`, `src/sensor_policy.c`):

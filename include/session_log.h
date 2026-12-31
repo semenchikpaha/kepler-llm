@@ -43,6 +43,17 @@ SessionLog *slog_open_path(const char *path);
 SessionLog *slog_open_path_create(const char *path);
 void slog_close(SessionLog *l);
 
+// Re-scan the tail of a locally opened journal so appends made by another
+// process are indexed before the next read/append. Used by the daemon's
+// persistent journal handle; returns 0 on success.
+int slog_refresh(SessionLog *l);
+
+// When non-zero, slog_* functions bypass the kepler-daemon socket proxy and
+// operate on files directly. The daemon sets this in its own process (and
+// around its server handler) so it never proxies to itself.
+void slog_set_local_mode(int on);
+int slog_local_mode(void);
+
 const char *slog_path(const SessionLog *l);
 int slog_count(const SessionLog *l);
 

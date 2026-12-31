@@ -142,6 +142,9 @@
       "bin": "tests/test_session_log"
     },
     {
+      "bin": "tests/test_daemon_chat_state"
+    },
+    {
       "bin": "tests/test_session_search"
     },
     {
