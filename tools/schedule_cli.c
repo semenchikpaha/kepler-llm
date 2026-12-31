@@ -11,6 +11,7 @@
 #include "kl_util.h"
 #include "daemon_chat_state.h"
 #include "session_log.h"
+#include "chat_sidecars.h"
 #include "perception_worker.h"
 #include "episode_consolidate.h"
 #include "fast_memory.h"
@@ -1070,6 +1071,12 @@ static int daemon_unlock_atrest(const char *sched_path, char **err) {
                     need = 1;
             }
         }
+    }
+    if (!need) {
+        char tabs[PATH_MAX];
+        if (chat_tabs_state_path(tabs, sizeof tabs) == 0 &&
+            kl_atrest_file_is_encrypted(tabs) == 1)
+            need = 1;
     }
     if (!need) return 0;
     char e[256] = "";

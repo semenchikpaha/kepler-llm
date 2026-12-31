@@ -458,11 +458,19 @@ int session_worker_run(Chat *c) {
     if (!c || !c->session_worker[0]) return 0;
     const char *journal = c->session_worker;
     void *lock = NULL;
-    const char *lf = getenv("KEPLER_SESSION_LOCK_FD");
-    if (lf && *lf) {
-        int fd = atoi(lf);
-        kl_env_set("KEPLER_SESSION_LOCK_FD", NULL);
-        lock = kl_file_lock_adopt(fd);
+    const char *rem = getenv("KEPLER_SESSION_LOCK_REMOTE");
+    if (rem && *rem) {
+        long long tok = atoll(rem);
+        kl_env_set("KEPLER_SESSION_LOCK_REMOTE", NULL);
+        lock = session_lock_adopt_remote(tok);
+    }
+    if (!lock) {
+        const char *lf = getenv("KEPLER_SESSION_LOCK_FD");
+        if (lf && *lf) {
+            int fd = atoi(lf);
+            kl_env_set("KEPLER_SESSION_LOCK_FD", NULL);
+            lock = session_lock_adopt_fd(fd);
+        }
     }
     if (!lock) lock = session_lock_try(journal);
     if (!lock) return 0;         // another worker or an attached TUI owns it

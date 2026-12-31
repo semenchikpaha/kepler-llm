@@ -4,6 +4,8 @@
 #include "kl_platform.h"
 #include "session_tabs.h"
 #include "session_log.h"
+#include "chat_sidecars.h"
+#include "chat_state_proto.h"
 #include "kl_crypto.h"
 #include "kl_util.h"
 
@@ -112,10 +114,7 @@ int session_tabs_dir(char *out, size_t cap) {
 }
 
 int session_tabs_file(char *out, size_t cap) {
-    char dir[PATH_MAX];
-    if (session_tabs_dir(dir, sizeof dir) != 0) return -1;
-    if (snprintf(out, cap, "%s/tabs.state", dir) >= (int)cap) return -1;
-    return 0;
+    return chat_tabs_state_path(out, cap);
 }
 
 int session_tabs_find(const SessionTabSet *s, const char *path) {
@@ -239,82 +238,30 @@ static void tab_label(const char *path, char *out, size_t cap) {
 }
 
 // Read the first visible record of a journal and turn a user message into a
-// short one-line tab label. Only the leading records are read (skipping bare
-// compact/reset boundaries), never the whole journal.
-static int tab_first_user(const char *path, char *out, size_t cap) {
-    if (!path || !*path || cap == 0) return -1;
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    char *line = NULL;
-    size_t lc = 0;
-    char *sel = NULL;
-    for (int i = 0; i < 8; i++) {
-        long got = kl_file_getline(&line, &lc, f);
-        if (got < 0) break;
-        if (got == 0) continue;
-        char *plain = NULL;
-        size_t plen = 0;
-        if (kl_atrest_line_decode(path, line, (size_t)got, &plain, &plen,
-                                  NULL, NULL, 0) != 0) {
-            free(plain);
-            break;
-        }
-        if (strstr(plain, "\"role\":\"compact\"") ||
-            strstr(plain, "\"role\":\"reset\"")) {
-            free(plain);
-            continue;
-        }
-        if (strstr(plain, "\"role\":\"user\""))
-            sel = plain;
-        else
-            free(plain);
-        break;
-    }
-    free(line);
-    fclose(f);
-    if (!sel) return -1;
-    const char *p = strstr(sel, "\"content\":\"");
-    if (!p) { free(sel); return -1; }
-    p += strlen("\"content\":\"");
-    // Copy up to the closing JSON quote, decoding the common escapes.
-    char raw[512];
-    size_t rn = 0;
-    while (*p && *p != '"' && rn + 1 < sizeof raw) {
-        unsigned char c = (unsigned char)*p++;
-        if (c != '\\' || !*p) { raw[rn++] = (char)c; continue; }
-        char e = *p++;
-        if (e == 'n' || e == 'r' || e == 't') raw[rn++] = ' ';
-        else if (e == 'u') {
-            unsigned cp = 0;
-            int k = 0;
-            for (; k < 4 && *p; k++) {
-                unsigned char d = (unsigned char)*p;
-                if (d >= '0' && d <= '9') cp = cp * 16 + (unsigned)(d - '0');
-                else if (d >= 'a' && d <= 'f') cp = cp * 16 + (unsigned)(d - 'a' + 10);
-                else if (d >= 'A' && d <= 'F') cp = cp * 16 + (unsigned)(d - 'A' + 10);
-                else break;
-                p++;
-            }
-            if (k < 4) continue;
-            if (cp < 0x80 && rn + 1 < sizeof raw) raw[rn++] = (char)cp;
-            else if (cp < 0x800 && rn + 2 < sizeof raw) {
-                raw[rn++] = (char)(0xC0 | (cp >> 6));
-                raw[rn++] = (char)(0x80 | (cp & 0x3F));
-            } else if (rn + 3 < sizeof raw) {
-                raw[rn++] = (char)(0xE0 | (cp >> 12));
-                raw[rn++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                raw[rn++] = (char)(0x80 | (cp & 0x3F));
-            }
-        } else {
-            raw[rn++] = e;
-        }
-    }
-    free(sel);
-    raw[rn] = 0;
-    // Collapse whitespace and cap at 16 display characters with an ellipsis.
+// short one-line tab label. Goes through slog_scan_file_ex so the daemon
+// decrypts the main journal for labels without the client passphrase; the
+// callback stops after the first non-boundary record.
+typedef struct {
+    char *text;
+} TabFirstCtx;
+
+static int tab_first_visit(void *vp, int index, const char *role,
+                           const char *text, long long ts, long long off,
+                           const char *person, const char *tool) {
+    (void)index; (void)ts; (void)off; (void)person; (void)tool;
+    TabFirstCtx *c = vp;
+    if (role && (!strcmp(role, SLOG_ROLE_COMPACT) ||
+                 !strcmp(role, SLOG_ROLE_RESET)))
+        return 0;
+    if (role && !strcmp(role, "user") && text)
+        c->text = strdup(text);
+    return 1;
+}
+
+static void tab_label_collapse(const char *raw, char *out, size_t cap) {
     size_t o = 0;
     int chars = 0, pending_space = 0;
-    for (const unsigned char *q = (const unsigned char *)raw; *q; ) {
+    for (const unsigned char *q = (const unsigned char *)(raw ? raw : ""); *q; ) {
         unsigned char c = *q;
         if (c <= ' ' || c == 0xC2) {   // ASCII whitespace or NBSP lead byte
             if (c == 0xC2 && q[1] == 0xA0) q++;
@@ -341,7 +288,16 @@ static int tab_first_user(const char *path, char *out, size_t cap) {
     }
     while (o > 0 && out[o - 1] == ' ') o--;
     out[o] = 0;
-    return o > 0 ? 0 : -1;
+}
+
+static int tab_first_user(const char *path, char *out, size_t cap) {
+    if (!path || !*path || cap == 0) return -1;
+    TabFirstCtx ctx = { NULL };
+    if (slog_scan_file_ex(path, tab_first_visit, &ctx) != 0 || !ctx.text)
+        return -1;
+    tab_label_collapse(ctx.text, out, cap);
+    free(ctx.text);
+    return out[0] ? 0 : -1;
 }
 
 void session_tabs_refresh_labels(SessionTabSet *s) {
@@ -796,16 +752,133 @@ int session_deny_check(const char *journal, const char *digest) {
 }
 
 // ---- per-journal lock ------------------------------------------------------
+//
+// The daemon owns the lock file of the main journal: clients acquire leases
+// over the socket and the daemon holds the real flock/open-file lock, so a
+// worker crash is reaped by pid liveness. Other per-run journals keep the
+// local advisory lock.
+
+typedef struct {
+    int remote;
+    int transferred;   // handed to a spawned worker
+    void *local;
+    long long token;
+    char sock[PATH_MAX];
+} SessionLock;
+
+// Returns 1 = acquired, 0 = busy, -1 = not applicable / daemon unavailable.
+static int remote_lock_try(const char *journal, void **out) {
+    *out = NULL;
+    if (slog_local_mode()) return -1;
+    char mainp[PATH_MAX], lockp[PATH_MAX], sock[PATH_MAX];
+    if (chat_main_journal_path(mainp, sizeof mainp) != 0 ||
+        strcmp(journal, mainp) != 0)
+        return -1;
+    if (suffix_path(journal, ".run.lock", lockp, sizeof lockp) != 0) return -1;
+    if (chat_state_default_socket(NULL, sock, sizeof sock) != 0) return -1;
+    long self = kl_process_id();
+    char *req = cs_req_lock_try(lockp, (long long)self,
+                                kl_process_start_id(self));
+    if (!req) return -1;
+    char *reply = NULL;
+    int ok = 0;
+    char err[256] = "";
+    int rc = chat_state_call(req, &reply, &ok, err, sizeof err);
+    free(req);
+    if (rc == 1) { free(reply); return -1; }
+    if (rc == 0 && ok) {
+        int locked = cs_reply_bool(reply, "locked", 0);
+        long long tok = -1;
+        (void)cs_reply_ll_get(reply, "token", &tok);
+        free(reply);
+        if (!locked) return 0;
+        if (tok <= 0) return 0;
+        SessionLock *sl = calloc(1, sizeof *sl);
+        if (!sl) return 0;
+        sl->remote = 1;
+        sl->token = tok;
+        snprintf(sl->sock, sizeof sl->sock, "%s", sock);
+        *out = sl;
+        return 1;
+    }
+    int not_owner = rc == 0 && !ok && reply &&
+                    cs_reply_bool(reply, "not_owner", 0);
+    free(reply);
+    return not_owner || rc == -1 ? -1 : 0;
+}
 
 void *session_lock_try(const char *journal) {
     char path[PATH_MAX];
     if (suffix_path(journal, ".run.lock", path, sizeof path) != 0) return NULL;
+    void *remote = NULL;
+    int rst = remote_lock_try(journal, &remote);
+    if (rst == 1) return remote;
+    if (rst == 0) return NULL;
     char err[128] = "";
-    return kl_file_lock(path, 1, 1, err, sizeof err);
+    void *lk = kl_file_lock(path, 1, 1, err, sizeof err);
+    if (!lk) return NULL;
+    SessionLock *sl = calloc(1, sizeof *sl);
+    if (!sl) { kl_file_unlock(lk); return NULL; }
+    sl->local = lk;
+    return sl;
+}
+
+void *session_lock_adopt_fd(int fd) {
+    void *lk = kl_file_lock_adopt(fd);
+    if (!lk) return NULL;
+    SessionLock *sl = calloc(1, sizeof *sl);
+    if (!sl) { kl_file_unlock(lk); return NULL; }
+    sl->local = lk;
+    return sl;
+}
+
+void *session_lock_adopt_remote(long long token) {
+    if (token <= 0) return NULL;
+    char sock[PATH_MAX];
+    if (chat_state_default_socket(NULL, sock, sizeof sock) != 0) return NULL;
+    SessionLock *sl = calloc(1, sizeof *sl);
+    if (!sl) return NULL;
+    sl->remote = 1;
+    sl->token = token;
+    snprintf(sl->sock, sizeof sl->sock, "%s", sock);
+    return sl;
+}
+
+static int remote_lock_transfer(SessionLock *sl, long pid) {
+    if (!sl || !sl->remote) return 0;
+    char *req = cs_req_lock_transfer(sl->token, (long long)pid,
+                                     kl_process_start_id(pid));
+    if (!req) return -1;
+    char *reply = NULL;
+    int ok = 0;
+    char err[256] = "";
+    int rc = chat_state_call(req, &reply, &ok, err, sizeof err);
+    free(req);
+    free(reply);
+    if (rc != 0 || !ok) return -1;
+    sl->transferred = 1;
+    return 0;
 }
 
 void session_lock_release(void *lock) {
-    kl_file_unlock(lock);
+    SessionLock *sl = lock;
+    if (!sl) return;
+    if (sl->remote) {
+        if (!sl->transferred && sl->token > 0) {
+            char *req = cs_req_lock_release(sl->token);
+            if (req) {
+                char *reply = NULL;
+                int ok = 0;
+                char err[128] = "";
+                (void)chat_state_call(req, &reply, &ok, err, sizeof err);
+                free(reply);
+                free(req);
+            }
+        }
+    } else if (sl->local) {
+        kl_file_unlock(sl->local);
+    }
+    free(sl);
 }
 
 // ---- background session runtime --------------------------------------------
@@ -833,16 +906,24 @@ static int spawn_detached(const char *journal, void *lock) {
     argv[n++] = "--session-worker";
     argv[n++] = journal;
     argv[n] = NULL;
-    int lock_fd = kl_file_lock_fd(lock);
+    SessionLock *sl = lock;
     const char *env_set[2] = { NULL, NULL };
-    char fbv[32] = "";
-    if (lock_fd >= 0) {
-        snprintf(fbv, sizeof fbv, "KEPLER_SESSION_LOCK_FD=%d", lock_fd);
-        env_set[0] = fbv;
+    char tokv[64] = "", fbv[32] = "";
+    int lock_fd = -1;
+    if (sl && sl->remote) {
+        snprintf(tokv, sizeof tokv, "KEPLER_SESSION_LOCK_REMOTE=%lld",
+                 sl->token);
+        env_set[0] = tokv;
+    } else if (sl && sl->local) {
+        lock_fd = kl_file_lock_fd(sl->local);
+        if (lock_fd >= 0) {
+            snprintf(fbv, sizeof fbv, "KEPLER_SESSION_LOCK_FD=%d", lock_fd);
+            env_set[0] = fbv;
+        }
     }
     KlSpawnSpec spec = { 0 };
     spec.argv = argv;
-    spec.env_set = lock_fd >= 0 ? env_set : NULL;
+    spec.env_set = env_set[0] ? env_set : NULL;
     spec.inherit_fd = lock_fd;
     long dpid = 0;
     char derr[128] = "";
@@ -850,6 +931,11 @@ static int spawn_detached(const char *journal, void *lock) {
     if (rc != 0)
         fprintf(stderr, "session worker: %s\n",
                 derr[0] ? derr : "cannot start");
+    if (rc == 0 && sl && sl->remote && dpid > 0 &&
+        remote_lock_transfer(sl, dpid) != 0) {
+        kl_process_terminate(dpid, 1);
+        rc = -1;
+    }
     free(bin);
     return rc;
 }

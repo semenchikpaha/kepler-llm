@@ -12,6 +12,11 @@
 // (KLLM_CHAT_MAIN_JOURNAL, else <app data>/kepler/sessions/chat-main.jsonl).
 int chat_main_journal_path(char *out, size_t cap);
 
+// Resolve the shared tabs registry path (KEPLER_TABS_DIR or
+// <sessions dir>/tabs.state). The daemon owns this file beside the main
+// journal so tabs persist without the client holding the passphrase.
+int chat_tabs_state_path(char *out, size_t cap);
+
 // Local-mode switch shared with session_log.c: while set, sidecar and
 // journal operations bypass the daemon socket and hit the local files.
 void slog_set_local_mode(int on);

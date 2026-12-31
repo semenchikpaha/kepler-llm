@@ -11,6 +11,7 @@
 #include "kl_platform.h"
 #include "daemon_chat_state.h"
 #include "chat_state_proto.h"
+#include "chat_sidecars.h"
 #include "session_log.h"
 #include "kl_crypto.h"
 #include "kl_util.h"
@@ -27,11 +28,24 @@
 #include <unistd.h>
 #endif
 
+#define CS_MAX_LEASES 64
+
+typedef struct {
+    char path[PATH_MAX];
+    void *lock;
+    long long token;
+    long pid;
+    unsigned long long start_id;
+} CsLockLease;
+
 struct DaemonChatState {
     KlSocket listen_fd;
     char path[PATH_MAX];
     SessionLog *log;
     char log_path[PATH_MAX];
+    CsLockLease leases[CS_MAX_LEASES];
+    int nleases;
+    long long next_token;
 };
 
 static void cs_err(char *err, size_t cap, const char *msg) {
@@ -161,16 +175,64 @@ static const char *cs_sidecar_allowed(const char *path) {
     if (!path || !*path || cs_main_path(mainp, sizeof mainp) != 0)
         return NULL;
     size_t n = strlen(mainp);
-    if (strncmp(path, mainp, n) != 0) return NULL;
-    const char *sfx = path + n;
-    for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++)
-        if (!strcmp(sfx, ext[i])) return ext[i];
+    if (strncmp(path, mainp, n) == 0) {
+        const char *sfx = path + n;
+        for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++)
+            if (!strcmp(sfx, ext[i])) return ext[i];
+    }
+    char tabs[PATH_MAX];
+    if (chat_tabs_state_path(tabs, sizeof tabs) == 0 &&
+        strcmp(path, tabs) == 0)
+        return "tabs.state";
     return NULL;
 }
 
 static size_t cs_sidecar_limit(const char *suffix) {
     return suffix && !strcmp(suffix, ".kv") ? (size_t)CHAT_STATE_SIDECAR_MAX
                                             : (16u << 20);
+}
+
+static int cs_lock_path_allowed(const char *path) {
+    char mainp[PATH_MAX], lockp[PATH_MAX];
+    if (!path || !*path || cs_main_path(mainp, sizeof mainp) != 0) return 0;
+    if (snprintf(lockp, sizeof lockp, "%s.run.lock", mainp) >=
+        (int)sizeof lockp)
+        return 0;
+    return strcmp(path, lockp) == 0;
+}
+
+static int cs_lock_stale(const CsLockLease *l) {
+    if (l->pid <= 0 || !kl_process_exists(l->pid)) return 1;
+    if (l->start_id) {
+        unsigned long long sid = kl_process_start_id(l->pid);
+        if (sid && sid != l->start_id) return 1;
+    }
+    return 0;
+}
+
+static void cs_lock_drop(DaemonChatState *s, int idx) {
+    if (!s || idx < 0 || idx >= s->nleases) return;
+    if (s->leases[idx].lock) kl_file_unlock(s->leases[idx].lock);
+    if (idx + 1 < s->nleases)
+        memmove(&s->leases[idx], &s->leases[idx + 1],
+                sizeof s->leases[0] * (size_t)(s->nleases - idx - 1));
+    s->nleases--;
+    memset(&s->leases[s->nleases], 0, sizeof s->leases[0]);
+}
+
+static void cs_lock_reap(DaemonChatState *s) {
+    if (!s) return;
+    for (int i = 0; i < s->nleases; ) {
+        if (cs_lock_stale(&s->leases[i])) cs_lock_drop(s, i);
+        else i++;
+    }
+}
+
+static CsLockLease *cs_lock_find(DaemonChatState *s, long long token) {
+    if (!s) return NULL;
+    for (int i = 0; i < s->nleases; i++)
+        if (s->leases[i].token == token) return &s->leases[i];
+    return NULL;
 }
 
 static int cs_send_line(KlSocket c, const char *line) {
@@ -478,6 +540,90 @@ static char *cs_handle_compact_load(const char *path) {
     return reply_ok_done(&b);
 }
 
+static char *cs_reply_lock(int locked, long long token) {
+    KlBuf b = {0};
+    int first = 1;
+    if (!reply_ok_begin(&b, &first)) return reply_error("out of memory");
+    kv_bool(&b, &first, "locked", locked);
+    if (locked) kv_ll(&b, &first, "token", token);
+    return reply_ok_done(&b);
+}
+
+static char *cs_handle_lock_try(DaemonChatState *s, const char *line) {
+    char *path = cs_req_str(line, "path");
+    long long pid = 0;
+    long long start = 0;
+    if (!path || !cs_lock_path_allowed(path)) {
+        free(path);
+        return reply_not_owner("path is not the daemon-owned journal lock");
+    }
+    if (!cs_reply_ll_get(line, "pid", &pid) || pid <= 0 ||
+        !cs_reply_ll_get(line, "start", &start) || start < 0) {
+        free(path);
+        return reply_error("lock_try needs pid and start");
+    }
+    cs_lock_reap(s);
+    for (int i = 0; i < s->nleases; i++) {
+        if (!strcmp(s->leases[i].path, path)) {
+            free(path);
+            return cs_reply_lock(0, 0);
+        }
+    }
+    if (s->nleases >= CS_MAX_LEASES) {
+        free(path);
+        return reply_error("too many journal locks");
+    }
+    char err[256] = "";
+    void *lk = kl_file_lock(path, 1, 1, err, sizeof err);
+    if (!lk) {
+        int busy = strstr(err, "locked") != NULL ||
+                   strstr(err, "lock violation") != NULL;
+        free(path);
+        return busy ? cs_reply_lock(0, 0) : reply_error("cannot lock the journal");
+    }
+    CsLockLease *l = &s->leases[s->nleases++];
+    memset(l, 0, sizeof *l);
+    snprintf(l->path, sizeof l->path, "%s", path);
+    free(path);
+    l->lock = lk;
+    l->token = ++s->next_token;
+    l->pid = (long)pid;
+    l->start_id = (unsigned long long)start;
+    return cs_reply_lock(1, l->token);
+}
+
+static char *cs_handle_lock_release(DaemonChatState *s, const char *line) {
+    long long token = 0;
+    if (!cs_reply_ll_get(line, "token", &token) || token <= 0)
+        return reply_error("lock_release needs token");
+    for (int i = 0; i < s->nleases; i++) {
+        if (s->leases[i].token == token) {
+            cs_lock_drop(s, i);
+            break;
+        }
+    }
+    KlBuf b = {0};
+    int first = 1;
+    if (!reply_ok_begin(&b, &first)) return reply_error("out of memory");
+    return reply_ok_done(&b);
+}
+
+static char *cs_handle_lock_transfer(DaemonChatState *s, const char *line) {
+    long long token = 0, pid = 0, start = 0;
+    if (!cs_reply_ll_get(line, "token", &token) || token <= 0 ||
+        !cs_reply_ll_get(line, "pid", &pid) || pid <= 0 ||
+        !cs_reply_ll_get(line, "start", &start) || start < 0)
+        return reply_error("lock_transfer needs token, pid and start");
+    CsLockLease *l = cs_lock_find(s, token);
+    if (!l) return reply_error("unknown journal lock");
+    l->pid = (long)pid;
+    l->start_id = (unsigned long long)start;
+    KlBuf b = {0};
+    int first = 1;
+    if (!reply_ok_begin(&b, &first)) return reply_error("out of memory");
+    return reply_ok_done(&b);
+}
+
 static char *cs_handle_request(DaemonChatState *s, const char *line) {
     char *op = cs_req_str(line, "op");
     if (!op || !*op) {
@@ -490,6 +636,18 @@ static char *cs_handle_request(DaemonChatState *s, const char *line) {
         return cs_handle_ping();
     }
     char *path = cs_req_str(line, "path");
+    if (op && !strcmp(op, "lock_try")) {
+        free(op); free(path);
+        return cs_handle_lock_try(s, line);
+    }
+    if (op && !strcmp(op, "lock_release")) {
+        free(op); free(path);
+        return cs_handle_lock_release(s, line);
+    }
+    if (op && !strcmp(op, "lock_transfer")) {
+        free(op); free(path);
+        return cs_handle_lock_transfer(s, line);
+    }
     if (op && !strcmp(op, "sidecar_remove")) {
         free(op);
         if (!path || !cs_sidecar_allowed(path)) {
@@ -811,6 +969,7 @@ DaemonChatState *daemon_chat_state_start(const char *sock_path,
 }
 
 void daemon_chat_state_poll(DaemonChatState *s, int timeout_ms) {
+    cs_lock_reap(s);
     if (!s || s->listen_fd == KL_SOCKET_INVALID) {
         if (timeout_ms > 0) kl_sleep_ms(timeout_ms);
         return;
@@ -844,6 +1003,7 @@ void daemon_chat_state_stop(DaemonChatState *s) {
     if (s->path[0]) kl_file_remove(s->path, NULL, 0);
     if (s->log) slog_close(s->log);
     s->log = NULL;
+    while (s->nleases > 0) cs_lock_drop(s, s->nleases - 1);
     free(s);
 }
 

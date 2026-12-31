@@ -1,3 +1,35 @@
+## 2026-12-31 — §15.5 п.3: tabs.state и .run.lock во владении демона (срез 4)
+
+- `tabs.state` добавлен в core `chat_sidecars.c/h` (`chat_tabs_state_path`:
+  `KEPLER_TABS_DIR` или каталог сессий) и в разрешённые sidecars сервера
+  (точный путь, лимит 16 МБ); `session_tabs_file` делегирует core-функции.
+  Blob-хелперы `chat_state_blob_read/write_ex` получили out-параметр
+  `not_owner`; при чужом главном журнале sidecar-прокси откатывается на
+  локальный файл (как обычные `slog_*`), а ошибка демона остаётся отказом.
+- `tab_first_user` в `src/session_tabs.c` переведён на `slog_scan_file_ex`
+  с остановкой на первой не-boundary записи, поэтому подписи вкладок
+  зашифрованного главного журнала читаются через демон без passphrase.
+  `cap`-память и UTF-8-обрезка сохранены в `tab_label_collapse`.
+- `tools/chat_async.c`: `queue_save/queue_load` переведены с прямого
+  `kl_atrest_*` на `slog_sidecar_write/read/remove` (очередь вкладки в
+  зашифрованном режиме без passphrase у клиента).
+- `.run.lock` главного журнала теперь арендуется у демона: операции
+  `lock_try` (`pid` + `start_id`), `lock_transfer` и `lock_release`,
+  токен-аренда, проверка liveness/start-id на каждом poll и снятие
+  мёртвых аренд; файл блокирует сам демон через `kl_file_lock`.
+  `session_lock_try` использует демон для главного журнала (остальные
+  журналы — локальный `kl_file_lock`), `spawn_detached` передаёт токен
+  воркеру через `KEPLER_SESSION_LOCK_REMOTE`, `chat_tabs.c` усыновляет
+  аренду (`session_lock_adopt_remote`); локальный путь через
+  `KEPLER_SESSION_LOCK_FD` сохранён.
+- `daemon_unlock_atrest` в `tools/schedule_cli.c` проверяет и зашифрованный
+  `tabs.state` при старте демона.
+- Тест `tests/test_daemon_chat_state`: tabs.state roundtrip и шифрование
+  через демон без passphrase, подпись вкладки по зашифрованному журналу,
+  аренда/занятость/освобождение `.run.lock` и reap аренды упавшего
+  воркера, аренда в зашифрованном режиме. `make test-fast` 106/106,
+  strict syntax-check, `git diff --check`.
+
 ## 2026-12-31 — fix: прокси sidecars вынесен в core `chat_sidecars.c`
 
 - `src/runtime_snap.c` входит в `SRC_MODEL` (libkepler и `tools/serve`,

@@ -331,6 +331,58 @@ int main(void) {
        "sidecar: read reports -2 when the blob exceeds max");
     ok(slog_sidecar_remove(kvp) == 0 && !kl_file_exists(kvp),
        "sidecar: remove deletes the kv sidecar through daemon");
+    // tabs.state is daemon-owned beside the main journal.
+    SessionTabSet tset;
+    memset(&tset, 0, sizeof tset);
+    tset.active = -1;
+    ok(session_tabs_open(&tset, mainp) == 0 &&
+       session_tabs_save(&tset) == 0,
+       "sidecar: tabs.state saves through the daemon");
+    char tabsp[PATH_MAX];
+    ok(session_tabs_file(tabsp, sizeof tabsp) == 0 && kl_file_exists(tabsp),
+       "sidecar: tabs.state is written beside the sessions dir");
+    SessionTabSet tload;
+    ok(session_tabs_load(&tload) == 0 && tload.n == 1 &&
+       !strcmp(tload.tab[0].path, mainp) && tload.active == 0,
+       "sidecar: tabs.state restores through the daemon");
+    // The per-journal lock is a daemon lease for the main journal.
+    void *lk1 = session_lock_try(mainp);
+    ok(lk1 != NULL, "lock: main journal lock is acquired through the daemon");
+    ok(session_lock_try(mainp) == NULL,
+       "lock: a second acquire reports busy through the daemon");
+    session_lock_release(lk1);
+    void *lk2 = session_lock_try(mainp);
+    ok(lk2 != NULL, "lock: release makes the lock available again");
+    session_lock_release(lk2);
+    int lpipe[2];
+    int have_pipe = pipe(lpipe) == 0;
+    pid_t lc = have_pipe ? fork() : -1;
+    if (lc == 0) {
+        close(lpipe[0]);
+        void *cl = session_lock_try(mainp);
+        char b = cl ? '1' : '0';
+        ssize_t wr = write(lpipe[1], &b, 1);
+        (void)wr;
+        close(lpipe[1]);
+        if (cl) sleep_ms(900);
+        _exit(cl ? 0 : 2);
+    }
+    if (lc > 0) {
+        close(lpipe[1]);
+        char b = 0;
+        ssize_t rd = read(lpipe[0], &b, 1);
+        close(lpipe[0]);
+        ok(rd == 1 && b == '1' && session_lock_try(mainp) == NULL,
+           "lock: lease held by another live worker reports busy");
+        int lst = 0;
+        waitpid(lc, &lst, 0);
+        void *lk3 = session_lock_try(mainp);
+        ok(lk3 != NULL,
+           "lock: lease of a crashed worker is reaped by the daemon");
+        session_lock_release(lk3);
+    } else {
+        ok(0, "lock: could not fork the lease worker");
+    }
     // A request for anything other than the configured main journal must be
     // rejected and must not create the other file.
     char *req = cs_req_journal_open(other, 1);
@@ -594,6 +646,28 @@ int main(void) {
     free(sb);
     ok(slog_sidecar_remove(ekv) == 0 && !kl_file_exists(ekv),
        "encrypted: kv snapshot removal works through daemon");
+    void *elk = session_lock_try(enc_main);
+    ok(elk != NULL,
+       "encrypted: main journal lock is leased by daemon without passphrase");
+    session_lock_release(elk);
+    SessionTabSet etabs;
+    memset(&etabs, 0, sizeof etabs);
+    etabs.active = -1;
+    ok(session_tabs_open(&etabs, enc_main) == 0 &&
+       session_tabs_save(&etabs) == 0,
+       "encrypted: tabs.state saves through daemon without passphrase");
+    char etabsp[PATH_MAX];
+    ok(session_tabs_file(etabsp, sizeof etabsp) == 0 &&
+       kl_atrest_file_is_encrypted(etabsp) == 1 &&
+       !file_contains(etabsp, enc_main),
+       "encrypted: tabs.state stays encrypted at rest");
+    SessionTabSet etload;
+    ok(session_tabs_load(&etload) == 0 && etload.n == 1 &&
+       !strcmp(etload.tab[0].path, enc_main),
+       "encrypted: tabs.state restores through daemon without passphrase");
+    session_tabs_refresh_labels(&etload);
+    ok(!strcmp(etload.tab[0].label, "secret opening"),
+       "encrypted: tab label is read through daemon scan");
     slog_close(p);
     stop_child(echild);
 
@@ -619,6 +693,9 @@ int main(void) {
     setenv("KEPLER_SCHEDULE_DIR", sched, 1);
     setenv("KEPLER_DAEMON_SOCKET", csock, 1);
     setenv("KLLM_CHAT_MAIN_JOURNAL", cli_main, 1);
+    char clitabs[PATH_MAX];
+    snprintf(clitabs, sizeof clitabs, "%s/cli", root);
+    setenv("KEPLER_TABS_DIR", clitabs, 1);
     unset_all_atrest();
 
     const char *kepler = getenv("KLLM_KEPLER_BIN");

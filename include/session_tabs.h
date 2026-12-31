@@ -94,6 +94,10 @@ int  session_deny_check(const char *journal, const char *digest);
 // One worker per journal. The lock is held while a worker runs or owns a tab.
 void *session_lock_try(const char *journal);      // opaque lock or NULL
 void  session_lock_release(void *lock);
+// Inputs for a background worker: adopt the lock descriptor or daemon lease
+// handed over by the parent.
+void *session_lock_adopt_fd(int fd);
+void *session_lock_adopt_remote(long long token);
 
 // Background runtime: runs queued turns for open tabs through
 // `chat --session-worker <journal>` (KEPLER_CHAT_BIN overrides the binary).

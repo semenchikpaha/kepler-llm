@@ -6,6 +6,7 @@
 // language/voice toggles and Esc//stop stay responsive meanwhile. Without a
 // TTY (tests, one-shot, piped stdin) the worker is never started.
 #include "chat_internal.h"
+#include "session_log.h"
 #include "../src/agent_tools_internal.h"
 #include "clocksub.h"
 #include "chat_engine.h"
@@ -126,14 +127,13 @@ static void queue_save(Chat *c) {
     char path[PATH_MAX + 16];
     queue_path(c, path, sizeof path);
     if (!path[0]) return;
-    if (a->qn == 0) { kl_file_remove(path, NULL, 0); return; }
+    if (a->qn == 0) { (void)slog_sidecar_remove(path); return; }
     KlBuf b = {0};
     int bad = 0;
     for (int i = 0; i < a->qn && !bad; i++)
         if (q_escape_buf(&b, a->q[i]) != 0) bad = 1;
     if (!bad)
-        (void)kl_atrest_write_file(path, b.p ? b.p : "", b.n, 0600, 0,
-                                   NULL, 0);
+        (void)slog_sidecar_write(path, b.p ? b.p : "", b.n);
     kl_buf_free(&b);
 }
 
@@ -144,7 +144,7 @@ static void queue_load(Chat *c) {
     if (!path[0]) return;
     char *raw = NULL;
     size_t rlen = 0;
-    if (kl_atrest_read_file(path, 32u << 20, 0, &raw, &rlen, NULL, 0) != 0)
+    if (slog_sidecar_read(path, 32u << 20, &raw, &rlen) != 0)
         return;
     char *cur = raw;
     char *end = raw + rlen;

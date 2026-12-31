@@ -171,6 +171,41 @@ static inline char *cs_req_sidecar_write(const char *path, size_t size) {
     return b.p;
 }
 
+static inline char *cs_req_lock_try(const char *path, long long pid,
+                                    unsigned long long start_id) {
+    KlBuf b = {0};
+    if (kl_buf_s(&b, "{\"op\":\"lock_try\",\"path\":") ||
+        kl_json_quote(&b, path ? path : "") ||
+        kl_buf_addf(&b, ",\"pid\":%lld,\"start\":%llu}\n", pid,
+                    (unsigned long long)start_id)) {
+        kl_buf_free(&b);
+        return NULL;
+    }
+    return b.p;
+}
+
+static inline char *cs_req_lock_transfer(long long token, long long pid,
+                                         unsigned long long start_id) {
+    KlBuf b = {0};
+    if (kl_buf_addf(&b, "{\"op\":\"lock_transfer\",\"token\":%lld,"
+                        "\"pid\":%lld,\"start\":%llu}\n",
+                    token, pid, (unsigned long long)start_id)) {
+        kl_buf_free(&b);
+        return NULL;
+    }
+    return b.p;
+}
+
+static inline char *cs_req_lock_release(long long token) {
+    KlBuf b = {0};
+    if (kl_buf_addf(&b, "{\"op\":\"lock_release\",\"token\":%lld}\n",
+                    token)) {
+        kl_buf_free(&b);
+        return NULL;
+    }
+    return b.p;
+}
+
 static inline char *cs_req_append(const char *path, const char *role,
                                   const char *text, const char *person,
                                   const char *tool) {
@@ -466,10 +501,12 @@ static inline int cs_read_exact(KlSocket fd, char *buf, size_t n,
 static inline int cs_blob_read_at(const char *socket_path,
                                   const char *req_line, size_t max,
                                   char **out, size_t *out_len, int *too_large,
-                                  char *err, size_t errcap, int timeout_ms) {
+                                  int *not_owner, char *err, size_t errcap,
+                                  int timeout_ms) {
     if (out) *out = NULL;
     if (out_len) *out_len = 0;
     if (too_large) *too_large = 0;
+    if (not_owner) *not_owner = 0;
     if (err && errcap) err[0] = 0;
     if (!socket_path || !*socket_path) return 1;
     KlSocket fd = KL_SOCKET_INVALID;
@@ -497,7 +534,7 @@ static inline int cs_blob_read_at(const char *socket_path,
     }
     int ok = cs_reply_ok(line);
     if (!ok) {
-        int not_owner = cs_reply_bool(line, "not_owner", 0);
+        int is_not_owner = cs_reply_bool(line, "not_owner", 0);
         if (too_large && cs_reply_bool(line, "too_large", 0))
             *too_large = 1;
         char *e = cs_reply_str(line, "error");
@@ -507,7 +544,7 @@ static inline int cs_blob_read_at(const char *socket_path,
         free(line);
         cs_reader_free(&r);
         kl_socket_close(fd);
-        (void)not_owner;
+        if (not_owner) *not_owner = is_not_owner;
         return -1;
     }
     long long sz = -1;
@@ -563,9 +600,11 @@ static inline int cs_blob_read_at(const char *socket_path,
 static inline int cs_blob_write_at(const char *socket_path,
                                    const char *req_line, const char *data,
                                    size_t len, int *ok, char **reply,
-                                   char *err, size_t errcap, int timeout_ms) {
+                                   int *not_owner, char *err, size_t errcap,
+                                   int timeout_ms) {
     if (ok) *ok = 0;
     if (reply) *reply = NULL;
+    if (not_owner) *not_owner = 0;
     if (err && errcap) err[0] = 0;
     if (!socket_path || !*socket_path) return 1;
     KlSocket fd = KL_SOCKET_INVALID;
@@ -583,7 +622,7 @@ static inline int cs_blob_write_at(const char *socket_path,
     char *line = NULL;
     int rr = cs_read_line(fd, &r, &line, timeout_ms, err, errcap);
     if (rr != 1 || !cs_reply_ok(line)) {
-        int not_owner = rr == 1 && cs_reply_bool(line, "not_owner", 0);
+        int is_not_owner = rr == 1 && cs_reply_bool(line, "not_owner", 0);
         if (rr == 1) {
             char *e = cs_reply_str(line, "error");
             if (err && errcap)
@@ -595,7 +634,7 @@ static inline int cs_blob_write_at(const char *socket_path,
         kl_socket_close(fd);
         if (rr != 1 && err && errcap && !*err)
             snprintf(err, errcap, "kepler daemon closed the connection");
-        (void)not_owner;
+        if (not_owner) *not_owner = is_not_owner;
         return -1;
     }
     free(line);
@@ -622,28 +661,39 @@ static inline int cs_blob_write_at(const char *socket_path,
 
 static inline int chat_state_blob_read(const char *req_line, size_t max,
                                        char **out, size_t *out_len,
-                                       int *too_large, char *err,
-                                       size_t errcap) {
+                                       int *too_large, int *not_owner,
+                                       char *err, size_t errcap) {
     char sock[PATH_MAX];
+    if (not_owner) *not_owner = 0;
     if (chat_state_default_socket(NULL, sock, sizeof sock) != 0) {
         if (err && errcap) snprintf(err, errcap, "socket path too long");
         return 1;
     }
     return cs_blob_read_at(sock, req_line, max, out, out_len, too_large,
-                           err, errcap, 30000);
+                           not_owner, err, errcap, 30000);
+}
+
+static inline int chat_state_blob_write_ex(const char *req_line,
+                                           const char *data, size_t len,
+                                           int *ok, char **reply,
+                                           int *not_owner, char *err,
+                                           size_t errcap) {
+    char sock[PATH_MAX];
+    if (not_owner) *not_owner = 0;
+    if (chat_state_default_socket(NULL, sock, sizeof sock) != 0) {
+        if (err && errcap) snprintf(err, errcap, "socket path too long");
+        return 1;
+    }
+    return cs_blob_write_at(sock, req_line, data, len, ok, reply, not_owner,
+                            err, errcap, 60000);
 }
 
 static inline int chat_state_blob_write(const char *req_line,
                                         const char *data, size_t len,
                                         int *ok, char **reply, char *err,
                                         size_t errcap) {
-    char sock[PATH_MAX];
-    if (chat_state_default_socket(NULL, sock, sizeof sock) != 0) {
-        if (err && errcap) snprintf(err, errcap, "socket path too long");
-        return 1;
-    }
-    return cs_blob_write_at(sock, req_line, data, len, ok, reply, err, errcap,
-                            60000);
+    return chat_state_blob_write_ex(req_line, data, len, ok, reply, NULL, err,
+                                    errcap);
 }
 
 #endif // KLLM_CHAT_STATE_PROTO_H
