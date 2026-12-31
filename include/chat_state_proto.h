@@ -497,6 +497,7 @@ static inline int cs_blob_read_at(const char *socket_path,
     }
     int ok = cs_reply_ok(line);
     if (!ok) {
+        int not_owner = cs_reply_bool(line, "not_owner", 0);
         if (too_large && cs_reply_bool(line, "too_large", 0))
             *too_large = 1;
         char *e = cs_reply_str(line, "error");
@@ -506,6 +507,7 @@ static inline int cs_blob_read_at(const char *socket_path,
         free(line);
         cs_reader_free(&r);
         kl_socket_close(fd);
+        (void)not_owner;
         return -1;
     }
     long long sz = -1;
@@ -581,6 +583,7 @@ static inline int cs_blob_write_at(const char *socket_path,
     char *line = NULL;
     int rr = cs_read_line(fd, &r, &line, timeout_ms, err, errcap);
     if (rr != 1 || !cs_reply_ok(line)) {
+        int not_owner = rr == 1 && cs_reply_bool(line, "not_owner", 0);
         if (rr == 1) {
             char *e = cs_reply_str(line, "error");
             if (err && errcap)
@@ -592,6 +595,7 @@ static inline int cs_blob_write_at(const char *socket_path,
         kl_socket_close(fd);
         if (rr != 1 && err && errcap && !*err)
             snprintf(err, errcap, "kepler daemon closed the connection");
+        (void)not_owner;
         return -1;
     }
     free(line);

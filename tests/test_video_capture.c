@@ -146,8 +146,14 @@ int main(void) {
           "fast source yields a newer frame after sleeping");
     check(rc == 1 && f2.seq >= seen,
           "latest-frame ring drops intermediate frames instead of queuing");
-    rc = video_capture_wait(cap, f2.seq, fast, bytes, &f2, 0);
-    check(rc == 0, "non-blocking wait reports no newer frame");
+    // At 200 fps the producer may publish a frame between the snapshot above
+    // and this non-blocking call; the invariant is that it never returns a
+    // stale frame (rc 0, or a strictly newer frame).
+    unsigned long long before = f2.seq;
+    rc = video_capture_wait(cap, before, fast, bytes, &f2, 0);
+    check(rc == 0 || (rc == 1 && f2.seq > before &&
+                      marker_matches(fast, f2.seq)),
+          "non-blocking wait returns nothing or a strictly newer frame");
     video_capture_close(cap);
     free(fast);
 

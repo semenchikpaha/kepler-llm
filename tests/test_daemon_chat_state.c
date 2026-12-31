@@ -367,6 +367,26 @@ int main(void) {
     free(req);
     ok(prc == 0 && !call_ok, "daemon: rejects sidecar remove for other paths");
     free(reply);
+    // A client pointed at a different main journal while a daemon owns
+    // another one must not be refused forever: the daemon says not_owner and
+    // the client falls back to its own local journal (daemon path untouched).
+    setenv("KLLM_CHAT_MAIN_JOURNAL", other, 1);
+    SessionLog *o = slog_open_path_create(other);
+    int ook = o && slog_append(o, "user", "other journal") == 0;
+    if (o) slog_close(o);
+    setenv("KLLM_CHAT_MAIN_JOURNAL", mainp, 1);
+    ok(ook && file_contains(other, "other journal") &&
+       !file_contains(mainp, "other journal"),
+       "proxy: foreign daemon socket falls back to the client's local journal");
+    char oq[PATH_MAX];
+    snprintf(oq, sizeof oq, "%s.queue", other);
+    ok(slog_sidecar_write(oq, "local side\n", 11) == 0 &&
+       file_contains(oq, "local side"),
+       "proxy: foreign daemon socket falls back for sidecars too");
+    ok(slog_sidecar_read(oq, 64, &sb, &sbn) == 0 && sb && sbn == 11 &&
+       !memcmp(sb, "local side\n", 11),
+       "proxy: foreign daemon socket reads the local sidecar");
+    free(sb); sb = NULL;
     // Large payload through the JSON line protocol.
     size_t big_n = 200000;
     char *big = malloc(big_n + 1);

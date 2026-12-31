@@ -84,6 +84,17 @@ static char *reply_error_flag(const char *msg, int too_large) {
     return b.p;
 }
 
+static char *reply_not_owner(const char *msg) {
+    KlBuf b = {0};
+    if (kl_buf_s(&b, "{\"ok\":false,\"not_owner\":true,\"error\":") ||
+        kl_json_quote(&b, msg ? msg : "path is not daemon-owned") ||
+        kl_buf_s(&b, "}")) {
+        kl_buf_free(&b);
+        return strdup("{\"ok\":false,\"error\":\"out of memory\"}");
+    }
+    return b.p;
+}
+
 static void kv_str(KlBuf *b, int *first, const char *key, const char *val) {
     if (*first) kl_buf_s(b, ",");
     *first = 1;
@@ -483,7 +494,7 @@ static char *cs_handle_request(DaemonChatState *s, const char *line) {
         free(op);
         if (!path || !cs_sidecar_allowed(path)) {
             free(path);
-            return reply_error("path is not a daemon-owned chat sidecar");
+            return reply_not_owner("path is not a daemon-owned chat sidecar");
         }
         int rrc = kl_file_remove(path, NULL, 0);
         int missing = rrc != 0 && !kl_file_exists(path);
@@ -494,7 +505,7 @@ static char *cs_handle_request(DaemonChatState *s, const char *line) {
     }
     if (!path || !cs_path_allowed(path)) {
         free(op); free(path);
-        return reply_error("path is not the daemon-owned main chat journal");
+        return reply_not_owner("path is not the daemon-owned main chat journal");
     }
     if (!strcmp(op, "journal_open")) {
         reply = cs_handle_open(s, line, path);
@@ -716,7 +727,7 @@ static void cs_serve_conn(DaemonChatState *s, KlSocket c) {
     const char *sfx = path ? cs_sidecar_allowed(path) : NULL;
     if (op && !strcmp(op, "journal_scan")) {
         if (!path || !cs_path_allowed(path)) {
-            char *e = reply_error("path is not the daemon-owned main chat journal");
+            char *e = reply_not_owner("path is not the daemon-owned main chat journal");
             cs_send_line(c, e);
             free(e);
         } else {
@@ -728,7 +739,7 @@ static void cs_serve_conn(DaemonChatState *s, KlSocket c) {
     }
     if (op && !strcmp(op, "sidecar_write")) {
         if (!path || !sfx) {
-            char *e = reply_error("path is not a daemon-owned chat sidecar");
+            char *e = reply_not_owner("path is not a daemon-owned chat sidecar");
             cs_send_line(c, e);
             free(e);
         } else {
@@ -740,7 +751,7 @@ static void cs_serve_conn(DaemonChatState *s, KlSocket c) {
     }
     if (op && !strcmp(op, "sidecar_read")) {
         if (!path || !sfx) {
-            char *e = reply_error("path is not a daemon-owned chat sidecar");
+            char *e = reply_not_owner("path is not a daemon-owned chat sidecar");
             cs_send_line(c, e);
             free(e);
         } else {

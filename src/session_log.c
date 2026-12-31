@@ -44,6 +44,14 @@ static int slog_proxy_call(const char *req, char **reply, int *ok) {
     if (!req) return -1;
     char err[256] = "";
     int rc = chat_state_call(req, reply, ok, err, sizeof err);
+    if (rc == 0 && ok && !*ok && reply && *reply &&
+        cs_reply_bool(*reply, "not_owner", 0)) {
+        /* The daemon owns a different main journal: this path is a
+           non-daemon journal, so let the caller use the local file. */
+        free(*reply);
+        *reply = NULL;
+        return 1;
+    }
     return rc;
 }
 
@@ -1482,8 +1490,9 @@ static int slog_proxy_scan_ex(const char *path, SlogScanVisitEx fn, void *ctx) {
             break;
         }
         if (!cs_reply_ok(line)) {
+            if (cs_reply_bool(line, "not_owner", 0)) rc = 1;
+            else rc = -1;
             free(line);
-            rc = -1;
             break;
         }
         if (cs_reply_bool(line, "done", 0)) {

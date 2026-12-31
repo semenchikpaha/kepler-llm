@@ -119,9 +119,12 @@ int chat_sidecar_remove(const char *path) {
             int ok = 0;
             char err[256] = "";
             int rc = chat_state_call(req, &reply, &ok, err, sizeof err);
+            int not_owner = rc == 0 && !ok && reply &&
+                            cs_reply_bool(reply, "not_owner", 0);
             free(req);
             free(reply);
-            if (rc != 1) return (rc == 0 && ok) ? 0 : -1;
+            if (rc != 1 && !not_owner)
+                return (rc == 0 && ok) ? 0 : -1;
         }
     }
     if (kl_file_remove(path, NULL, 0) == 0) return 0;

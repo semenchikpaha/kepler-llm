@@ -391,6 +391,9 @@ int main(void) {
     char tmpl[] = "/tmp/kepler-schedule-cli-XXXXXX";
     char *dir = mkdtemp(tmpl);
     if (!dir) { perror("mkdtemp"); return 1; }
+    char isolsock[PATH_MAX];
+    snprintf(isolsock, sizeof isolsock, "%s/daemon.sock", dir);
+    setenv("KEPLER_DAEMON_SOCKET", isolsock, 1);
     char coredir[PATH_MAX], clidir[PATH_MAX], daemondir[PATH_MAX];
     char rundir[PATH_MAX], rundir2[PATH_MAX], rundir3[PATH_MAX];
     char daemon2[PATH_MAX], db[PATH_MAX], faildb[PATH_MAX], emptybin[PATH_MAX];
