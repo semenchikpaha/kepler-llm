@@ -21,6 +21,7 @@
 #include "sensor_policy.h"
 #include "sensor_registry.h"
 #include "sensor_detector.h"
+#include "event_dispatcher.h"
 #include "audio_capture.h"
 
 #include <ctype.h>
@@ -1010,11 +1011,98 @@ int schedule_daemon_sensors_tick(long long now_ms, char **err) {
 
 typedef struct {
     int json;
+    EventDispatcher *disp;
 } DaemonSensorSinkCtx;
+
+static int daemon_dispatch_enqueue(void *ctx, const char *task_id,
+                                   const char *prompt,
+                                   const DispatchBudget *budget,
+                                   long long *queue_id_out, char *err,
+                                   size_t cap) {
+    (void)ctx;
+    if (err && cap) err[0] = 0;
+    if (!task_id || !prompt || !budget) {
+        if (err && cap) snprintf(err, cap, "agent queue: invalid task");
+        return -1;
+    }
+    const char *rules[EVENT_DISPATCH_AUTONOMOUS_POLICY_MAX];
+    int nrules = event_dispatcher_autonomous_policy(
+        rules, EVENT_DISPATCH_AUTONOMOUS_POLICY_MAX);
+    AgentQueueAgentSpec spec;
+    memset(&spec, 0, sizeof spec);
+    spec.prompt = prompt;
+    spec.mode = "agent";
+    spec.max_steps = budget->max_steps;
+    spec.policy = (const char *const *)rules;
+    spec.npolicy = nrules;
+    spec.allow_tools = 1;
+    spec.auto_approve = 0;
+    spec.task_id = task_id;
+    char mainp[PATH_MAX];
+    if (slog_main_path(mainp, sizeof mainp) == 0 && mainp[0])
+        spec.parent_session = mainp;
+    long long now = (long long)time(NULL);
+    long long timeout = budget->max_ms / 1000;
+    if (timeout < 1) timeout = 1;
+    char *e = NULL;
+    long long id = 0;
+    int rc = agent_queue_add_agent(&spec, now, 1, timeout, now, &id, 0, NULL,
+                                   &e);
+    if (rc != 0) {
+        if (err && cap)
+            snprintf(err, cap, "%s", e && *e ? e : "agent queue add failed");
+        free(e);
+        return -1;
+    }
+    free(e);
+    if (queue_id_out) *queue_id_out = id;
+    return 0;
+}
+
+static int daemon_category_is_safety(const char *cat) {
+    if (!cat) return 0;
+    return !strcmp(cat, "smoke") || !strcmp(cat, "fire") ||
+           !strcmp(cat, "water") || !strcmp(cat, "fall") ||
+           !strcmp(cat, "intrusion");
+}
 
 static void daemon_sensor_sink(const SensorIngestOutcome *o, void *ctx) {
     if (!o) return;
-    int json = ctx ? ((DaemonSensorSinkCtx *)ctx)->json : 0;
+    DaemonSensorSinkCtx *sc = (DaemonSensorSinkCtx *)ctx;
+    int json = sc ? sc->json : 0;
+    DispatchResult dr;
+    memset(&dr, 0, sizeof dr);
+    int have_dr = 0;
+    char derr[192] = "";
+    if (sc && sc->disp) {
+        const SensorEvent *root = NULL;
+        for (int i = 0; i < o->escalation.window_count; i++) {
+            if (!strcmp(o->escalation.window[i].event_id,
+                        o->escalation.root_event_id)) {
+                root = &o->escalation.window[i];
+                break;
+            }
+        }
+        if (!root && o->escalation.window_count > 0)
+            root = &o->escalation.window[0];
+        DispatchEvent ev;
+        memset(&ev, 0, sizeof ev);
+        ev.source = EVENT_SRC_SENSOR;
+        ev.type = o->escalation.category;
+        ev.zone = root ? root->zone : NULL;
+        ev.sensor_id = root ? root->sensor_id : NULL;
+        char detail[400] = "";
+        if (root && root->detail[0])
+            snprintf(detail, sizeof detail, "%s", root->detail);
+        if (!detail[0] && o->decision.message[0])
+            snprintf(detail, sizeof detail, "%s", o->decision.message);
+        ev.text = detail;
+        ev.safety_critical = daemon_category_is_safety(o->escalation.category);
+        ev.wall_ms = kl_real_ms();
+        if (event_dispatcher_dispatch(sc->disp, &ev, ev.wall_ms, &dr, derr,
+                                      sizeof derr) == 0)
+            have_dr = 1;
+    }
     kl_mutex_lock(g_print_mu);
     if (json) {
         fputs("{\"format\":\"kepler-schedule-daemon\",\"version\":1,"
@@ -1026,20 +1114,40 @@ static void daemon_sensor_sink(const SensorIngestOutcome *o, void *ctx) {
                o->decision.notify ? 1 : 0, o->model_used ? 1 : 0);
         json_string(stdout, o->decision.message);
         printf(",\"spoken\":%d,\"mic_started\":%d,\"messages\":%d,"
-               "\"calls\":%d,\"hook_failures\":%d}\n",
+               "\"calls\":%d,\"hook_failures\":%d",
                o->deliberator.spoken, o->deliberator.mic_started,
                o->deliberator.messages, o->deliberator.calls,
                o->deliberator.failures);
+        if (have_dr) {
+            fputs(",\"dispatch\":", stdout);
+            json_string(stdout, dispatch_action_name(dr.plan.action));
+            if (dr.suppressed) fputs(",\"dispatch_suppressed\":1", stdout);
+            if (dr.queue_id) printf(",\"dispatch_queue_id\":%lld", dr.queue_id);
+            if (dr.task_id[0]) {
+                fputs(",\"dispatch_task_id\":", stdout);
+                json_string(stdout, dr.task_id);
+            }
+        }
+        fputs("}\n", stdout);
     } else {
-        printf("sensor escalation: %s (spoken=%d mic=%d msg=%d call=%d failed=%d)\n",
+        printf("sensor escalation: %s (spoken=%d mic=%d msg=%d call=%d failed=%d",
                o->decision.message[0] ? o->decision.message : o->escalation.reason,
                o->deliberator.spoken, o->deliberator.mic_started,
                o->deliberator.messages, o->deliberator.calls,
                o->deliberator.failures);
+        if (have_dr) {
+            printf(" dispatch=%s", dispatch_action_name(dr.plan.action));
+            if (dr.suppressed) printf(" suppressed");
+            if (dr.queue_id) printf(" queue=#%lld", dr.queue_id);
+            if (dr.task_id[0]) printf(" task=%s", dr.task_id);
+        }
+        printf(")\n");
     }
     if (o->deliberator.failures > 0)
         fprintf(stderr, "kepler daemon: sensor hooks: %s\n",
                 o->deliberator.error[0] ? o->deliberator.error : "action failed");
+    if (derr[0])
+        fprintf(stderr, "kepler daemon: dispatch: %s\n", derr);
     fflush(stdout);
     fflush(stderr);
     kl_mutex_unlock(g_print_mu);
@@ -1049,6 +1157,7 @@ typedef struct {
     SchedSpeakQueue *speakq;
     int json;
     SensorDetectorState det;
+    EventDispatcher disp;
     long long last_err_ms;
     char last_err[192];
 } DaemonSensorPoller;
@@ -1085,7 +1194,7 @@ static void daemon_sensor_poll_once(void *ctx) {
                                       sizeof perr) < 0)
         daemon_poller_note(p, perr[0] ? perr : "presence detector failed");
     char *derr = NULL;
-    DaemonSensorSinkCtx sctx = { p->json };
+    DaemonSensorSinkCtx sctx = { p->json, &p->disp };
     if (daemon_sensors_drain_with(&reg, &pcfg, kl_real_ms(), p->speakq, NULL,
                                   NULL, NULL, daemon_sensor_sink, &sctx, NULL,
                                   &derr) != 0)
@@ -1540,7 +1649,14 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
     memset(&poller, 0, sizeof poller);
     poller.speakq = speakq;
     poller.json = json;
-    if (sensors) sensor_detector_state_init(&poller.det);
+    if (sensors) {
+        sensor_detector_state_init(&poller.det);
+        EventDispatcherConfig dcfg;
+        event_dispatcher_config_default(&dcfg);
+        (void)event_dispatcher_config_from_env(&dcfg);
+        EventDispatcherOps dops = { daemon_dispatch_enqueue, NULL };
+        event_dispatcher_init(&poller.disp, &dcfg, &dops, NULL);
+    }
     DaemonMicDetector *mic_det = (sensors && mic) ? daemon_mic_start() : NULL;
     if (sensors && mic && !mic_det)
         fprintf(stderr, "kepler daemon: mic detector thread failed\n");
@@ -1598,7 +1714,7 @@ int schedule_daemon_cmd_ex(int argc, char **argv, int json,
         }
         if (sensors && !g_sched_stop) {
             char *serr = NULL;
-            DaemonSensorSinkCtx sctx = { json };
+            DaemonSensorSinkCtx sctx = { json, &poller.disp };
             if (schedule_daemon_sensors_tick_ex(kl_real_ms(), speakq, NULL,
                                                 NULL, NULL, daemon_sensor_sink,
                                                 &sctx, NULL, &serr) != 0) {
