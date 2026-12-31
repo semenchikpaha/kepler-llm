@@ -17,6 +17,7 @@ int main(void) {
 #include "chat_state_proto.h"
 #include "daemon_chat_state.h"
 #include "session_log.h"
+#include "session_tabs.h"
 #include "kl_crypto.h"
 #include "kl_platform.h"
 #include "kl_util.h"
@@ -224,6 +225,70 @@ int main(void) {
        "proxy: peek returns count and first text via daemon");
     free(first);
 
+    // Tab-sidecars (queue/park/allow/deny) go through the daemon too.
+    ok(session_queue_push_back(mainp, "queued one") == 0 &&
+       session_queue_count(mainp) == 1,
+       "sidecar: queue push/count works through daemon");
+    char *qmsg = NULL;
+    ok(session_queue_peek(mainp, &qmsg) == 1 && qmsg &&
+       !strcmp(qmsg, "queued one"),
+       "sidecar: queue peek returns the queued message");
+    free(qmsg);
+    qmsg = NULL;
+    ok(session_queue_pop(mainp, &qmsg) == 1 && qmsg &&
+       !strcmp(qmsg, "queued one") && session_queue_count(mainp) == 0,
+       "sidecar: queue pop clears the sidecar");
+    free(qmsg);
+    SessionPark pk;
+    memset(&pk, 0, sizeof pk);
+    snprintf(pk.tool, sizeof pk.tool, "shell");
+    snprintf(pk.args, sizeof pk.args, "{\"cmd\":\"ls\"}");
+    snprintf(pk.message, sizeof pk.message, "need approval");
+    snprintf(pk.call_id, sizeof pk.call_id, "call-1");
+    snprintf(pk.hash, sizeof pk.hash, "feedface");
+    ok(session_park_save(mainp, &pk) == 0 && session_park_pending(mainp),
+       "sidecar: park save is visible through daemon");
+    SessionPark lp;
+    ok(session_park_load(mainp, &lp) == 1 && !strcmp(lp.tool, "shell") &&
+       !strcmp(lp.hash, "feedface"),
+       "sidecar: park load returns the saved approval request");
+    ok(session_park_approve(mainp) == 1 && session_allow_pending(mainp) &&
+       !session_park_pending(mainp),
+       "sidecar: park approve moves the request to allow");
+    char allow_tool[SESSION_PARK_TOOL] = "";
+    ok(session_allow_take(mainp, allow_tool, sizeof allow_tool) == 1 &&
+       !strcmp(allow_tool, "shell") && !session_allow_pending(mainp),
+       "sidecar: allow take consumes the one-shot approval");
+    ok(session_deny_add(mainp, "deadbeef") == 0 &&
+       session_deny_check(mainp, "deadbeef") == 1,
+       "sidecar: deny digest round-trips through daemon");
+    ok(session_queue_push_back(mainp, "dangerous") == 0, "sidecar: queue for deny");
+    memset(&pk, 0, sizeof pk);
+    snprintf(pk.tool, sizeof pk.tool, "shell");
+    snprintf(pk.message, sizeof pk.message, "dangerous");
+    snprintf(pk.hash, sizeof pk.hash, "cafebabe");
+    ok(session_park_save(mainp, &pk) == 0 && session_park_deny(mainp) == 1 &&
+       session_queue_count(mainp) == 0 &&
+       session_deny_check(mainp, "cafebabe") == 1,
+       "sidecar: park deny drops the queue item and records deny");
+
+    // Raw sidecar reads/writes preserve binary data (KV snapshots).
+    unsigned char bin[4096];
+    for (size_t i = 0; i < sizeof bin; i++) bin[i] = (unsigned char)(i * 37u + 11u);
+    char kvp[PATH_MAX];
+    snprintf(kvp, sizeof kvp, "%s.kv", mainp);
+    ok(slog_sidecar_write(kvp, (const char *)bin, sizeof bin) == 0,
+       "sidecar: raw kv write succeeds through daemon");
+    char *sb = NULL;
+    size_t sbn = 0;
+    ok(slog_sidecar_read(kvp, sizeof bin + 16, &sb, &sbn) == 0 &&
+       sbn == sizeof bin && sb && !memcmp(sb, bin, sizeof bin),
+       "sidecar: raw kv read returns identical binary bytes");
+    free(sb);
+    ok(slog_sidecar_read(kvp, 1024, &sb, &sbn) == -2 && sb == NULL,
+       "sidecar: read reports -2 when the blob exceeds max");
+    ok(slog_sidecar_remove(kvp) == 0 && !kl_file_exists(kvp),
+       "sidecar: remove deletes the kv sidecar through daemon");
     // A request for anything other than the configured main journal must be
     // rejected and must not create the other file.
     char *req = cs_req_journal_open(other, 1);
@@ -233,7 +298,33 @@ int main(void) {
     ok(prc == 0 && !call_ok && !kl_file_exists(other),
        "daemon: rejects requests for non-main paths");
     free(reply);
-
+    char otherq[PATH_MAX];
+    snprintf(otherq, sizeof otherq, "%s.queue", other);
+    req = cs_req_sidecar_write(otherq, 4);
+    int wok = 1;
+    reply = NULL;
+    prc = chat_state_blob_write(req, "evil", 4, &wok, &reply, err, sizeof err);
+    free(req);
+    ok(prc == -1 && !wok && !kl_file_exists(otherq),
+       "daemon: rejects sidecar requests for non-main paths");
+    free(reply);
+    char evilp[PATH_MAX];
+    snprintf(evilp, sizeof evilp, "%s.evil", mainp);
+    req = cs_req_sidecar_write(evilp, 4);
+    wok = 1;
+    reply = NULL;
+    prc = chat_state_blob_write(req, "evil", 4, &wok, &reply, err, sizeof err);
+    free(req);
+    ok(prc == -1 && !wok && !kl_file_exists(evilp),
+       "daemon: rejects unknown sidecar suffixes of the main journal");
+    free(reply);
+    req = cs_req_journal_path("sidecar_remove", otherq);
+    reply = NULL;
+    call_ok = 0;
+    prc = chat_state_call(req, &reply, &call_ok, err, sizeof err);
+    free(req);
+    ok(prc == 0 && !call_ok, "daemon: rejects sidecar remove for other paths");
+    free(reply);
     // Large payload through the JSON line protocol.
     size_t big_n = 200000;
     char *big = malloc(big_n + 1);
@@ -264,7 +355,19 @@ int main(void) {
        file_contains(mainp, "fallback append"),
        "fallback: append goes directly to the local journal");
     slog_close(f);
-
+    char fq[PATH_MAX];
+    snprintf(fq, sizeof fq, "%s.queue", mainp);
+    ok(slog_sidecar_write(fq, "local queue\n", 12) == 0 &&
+       file_contains(fq, "local queue"),
+       "fallback: sidecar write uses the local file when no daemon runs");
+    char *fqbuf = NULL;
+    size_t fqn = 0;
+    ok(slog_sidecar_read(fq, 1024, &fqbuf, &fqn) == 0 && fqbuf &&
+       fqn == 12 && !memcmp(fqbuf, "local queue\n", 12),
+       "fallback: sidecar read uses the local file when no daemon runs");
+    free(fqbuf);
+    ok(slog_sidecar_remove(fq) == 0 && !kl_file_exists(fq),
+       "fallback: sidecar remove uses the local file");
     // ---- encrypted: passphrase stays inside the daemon -------------------
     char enc_main[PATH_MAX], enc_sock[PATH_MAX];
     snprintf(enc_main, sizeof enc_main, "%s/enc/chat-main.jsonl", root);
@@ -331,6 +434,57 @@ int main(void) {
     ok(kl_atrest_file_is_encrypted(sump) == 1 &&
        !file_contains(sump, "private digest"),
        "encrypted: compaction sidecar stays encrypted on disk");
+
+    // Sidecars of the encrypted journal: the client has no passphrase, the
+    // daemon decrypts/encrypts queue, approval and KV state on its behalf.
+    ok(session_queue_push_back(enc_main, "encrypted queue item") == 0 &&
+       session_queue_count(enc_main) == 1,
+       "encrypted: queue sidecar works through daemon without passphrase");
+    char eq[PATH_MAX];
+    snprintf(eq, sizeof eq, "%s.queue", enc_main);
+    ok(kl_atrest_file_is_encrypted(eq) == 1 &&
+       !file_contains(eq, "encrypted queue item"),
+       "encrypted: queue sidecar stays encrypted at rest");
+    qmsg = NULL;
+    ok(session_queue_pop(enc_main, &qmsg) == 1 && qmsg &&
+       !strcmp(qmsg, "encrypted queue item"),
+       "encrypted: queue pop returns plaintext through daemon");
+    free(qmsg);
+    memset(&pk, 0, sizeof pk);
+    snprintf(pk.tool, sizeof pk.tool, "edit");
+    snprintf(pk.args, sizeof pk.args, "{}");
+    snprintf(pk.message, sizeof pk.message, "approve encrypted edit");
+    snprintf(pk.hash, sizeof pk.hash, "1234abcd");
+    ok(session_park_save(enc_main, &pk) == 0 &&
+       session_park_approve(enc_main) == 1 &&
+       session_allow_pending(enc_main),
+       "encrypted: park/approve sidecars work through daemon");
+    char ep[PATH_MAX];
+    snprintf(ep, sizeof ep, "%s.allow", enc_main);
+    ok(kl_atrest_file_is_encrypted(ep) == 1 &&
+       !file_contains(ep, "approve encrypted edit"),
+       "encrypted: allow sidecar stays encrypted at rest");
+    ok(session_allow_check_call(enc_main, "edit", "1234abcd") == 1 &&
+       !session_allow_pending(enc_main),
+       "encrypted: one-shot allow consumes via daemon");
+    ok(session_deny_add(enc_main, "feedcafe") == 0 &&
+       session_deny_check(enc_main, "feedcafe") == 1,
+       "encrypted: deny list survives at rest through daemon");
+    char ekv[PATH_MAX];
+    snprintf(ekv, sizeof ekv, "%s.kv", enc_main);
+    unsigned char kbin[8192];
+    for (size_t i = 0; i < sizeof kbin; i++) kbin[i] = (unsigned char)(i * 53u + 7u);
+    ok(slog_sidecar_write(ekv, (const char *)kbin, sizeof kbin) == 0 &&
+       kl_atrest_file_is_encrypted(ekv) == 1,
+       "encrypted: kv snapshot is written and encrypted by daemon");
+    sb = NULL;
+    sbn = 0;
+    ok(slog_sidecar_read(ekv, 8192, &sb, &sbn) == 0 && sb &&
+       sbn == sizeof kbin && !memcmp(sb, kbin, sizeof kbin),
+       "encrypted: kv snapshot round-trips through daemon without passphrase");
+    free(sb);
+    ok(slog_sidecar_remove(ekv) == 0 && !kl_file_exists(ekv),
+       "encrypted: kv snapshot removal works through daemon");
     slog_close(p);
     stop_child(echild);
 

@@ -51,6 +51,91 @@ static int slog_proxy_call(const char *req, char **reply, int *ok) {
     return rc;
 }
 
+static const char *slog_sidecar_suffix(const char *path) {
+    static const char *const ext[] = {
+        ".kv", ".queue", ".park", ".allow", ".deny",
+    };
+    if (!path || !*path) return NULL;
+    char mainp[PATH_MAX];
+    if (slog_main_path(mainp, sizeof mainp) != 0) return NULL;
+    size_t n = strlen(mainp);
+    if (strncmp(path, mainp, n) != 0) return NULL;
+    const char *sfx = path + n;
+    for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++)
+        if (!strcmp(sfx, ext[i])) return ext[i];
+    return NULL;
+}
+
+static int slog_proxy_sidecar(const char *path) {
+    return !g_slog_local_mode && slog_sidecar_suffix(path) != NULL;
+}
+
+int slog_sidecar_read(const char *path, size_t max, char **out, size_t *len) {
+    if (out) *out = NULL;
+    if (len) *len = 0;
+    if (!path || !*path) return -1;
+    if (slog_proxy_sidecar(path)) {
+        char *req = cs_req_sidecar_read(path, max);
+        if (!req) return -1;
+        char *buf = NULL;
+        size_t n = 0;
+        int too_large = 0;
+        char err[256] = "";
+        int rc = chat_state_blob_read(req, max, &buf, &n, &too_large, err,
+                                      sizeof err);
+        free(req);
+        if (rc == 0) {
+            if (out) *out = buf;
+            else free(buf);
+            if (len) *len = n;
+            return 0;
+        }
+        if (rc == -1) return too_large ? -2 : -1;
+        /* daemon unavailable: use the direct file path below */
+    }
+    char lerr[160] = "";
+    int rc = kl_atrest_read_file(path, max, 0, out, len, lerr, sizeof lerr);
+    if (rc != 0 && (rc == -2 || strstr(lerr, "too large"))) return -2;
+    return rc;
+}
+
+int slog_sidecar_write(const char *path, const char *data, size_t len) {
+    if (!path || !*path) return -1;
+    if (slog_proxy_sidecar(path)) {
+        char *req = cs_req_sidecar_write(path, len);
+        if (req) {
+            int ok = 0;
+            char *reply = NULL;
+            char err[256] = "";
+            int rc = chat_state_blob_write(req, data ? data : "", len, &ok,
+                                           &reply, err, sizeof err);
+            free(req);
+            free(reply);
+            if (rc != 1) return (rc == 0 && ok) ? 0 : -1;
+        }
+    }
+    return kl_atrest_write_file(path, data ? data : "", len, 0600, 0,
+                                NULL, 0);
+}
+
+int slog_sidecar_remove(const char *path) {
+    if (!path || !*path) return -1;
+    if (slog_proxy_sidecar(path)) {
+        char *req = cs_req_journal_path("sidecar_remove", path);
+        if (req) {
+            char *reply = NULL;
+            int ok = 0;
+            char err[256] = "";
+            int rc = chat_state_call(req, &reply, &ok, err, sizeof err);
+            free(req);
+            free(reply);
+            if (rc != 1) return (rc == 0 && ok) ? 0 : -1;
+        }
+    }
+    if (kl_file_remove(path, NULL, 0) == 0) return 0;
+    return kl_file_exists(path) ? -1 : 0;
+}
+
 static int parse_line_ex(const char *line, char **role, char **text,
                          long long *ts, char **person, char **tool);
 static int parse_line(const char *line, char **role, char **text,

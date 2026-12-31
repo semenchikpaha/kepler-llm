@@ -85,7 +85,7 @@ static void lines_free(char **v, int n) {
 static int lines_write(const char *path, char *const *v, int n) {
     if (!path || !*path) return -1;
     if (n <= 0) {
-        if (kl_file_remove(path, NULL, 0) != 0) return -1;
+        if (slog_sidecar_remove(path) != 0) return -1;
         return 0;
     }
     KlBuf b = {0};
@@ -94,7 +94,7 @@ static int lines_write(const char *path, char *const *v, int n) {
         if (esc_add(&b, v[i]) != 0) bad = 1;
     int rc = -1;
     if (!bad)
-        rc = kl_atrest_write_file(path, b.p ? b.p : "", b.n, 0600, 0, NULL, 0);
+        rc = slog_sidecar_write(path, b.p ? b.p : "", b.n);
     kl_buf_free(&b);
     return rc;
 }
@@ -172,8 +172,7 @@ int session_tabs_save(const SessionTabSet *s) {
     }
     int rc = -1;
     if (!bad)
-        rc = kl_atrest_write_file(file, b.p ? b.p : "", b.n, 0600, 0,
-                                  NULL, 0);
+        rc = slog_sidecar_write(file, b.p ? b.p : "", b.n);
     kl_buf_free(&b);
     return rc;
 }
@@ -186,7 +185,7 @@ int session_tabs_load(SessionTabSet *s) {
     if (session_tabs_file(file, sizeof file) != 0) return -1;
     char *raw = NULL;
     size_t rlen = 0;
-    int rrc = kl_atrest_read_file(file, 4u << 20, 0, &raw, &rlen, NULL, 0);
+    int rrc = slog_sidecar_read(file, 4u << 20, &raw, &rlen);
     if (rrc == -2) return 0;
     if (rrc != 0) return 0;
     char *cur = raw;
@@ -388,7 +387,7 @@ static int load_vec(const char *path, char ***out, int *count) {
     if (!path || !*path) return 0;
     char *raw = NULL;
     size_t rlen = 0;
-    int rrc = kl_atrest_read_file(path, 16u << 20, 0, &raw, &rlen, NULL, 0);
+    int rrc = slog_sidecar_read(path, 16u << 20, &raw, &rlen);
     if (rrc == -2) return 0;
     if (rrc != 0) return -1;
     char **v = NULL;
@@ -553,8 +552,7 @@ int session_park_save(const char *journal, const SessionPark *p) {
               kl_buf_addf(&b, "since=%lld\n", p->since);
     int rc = -1;
     if (!bad)
-        rc = kl_atrest_write_file(path, b.p ? b.p : "", b.n, 0600, 0,
-                                  NULL, 0);
+        rc = slog_sidecar_write(path, b.p ? b.p : "", b.n);
     kl_buf_free(&b);
     return rc;
 }
@@ -566,7 +564,7 @@ int session_park_load(const char *journal, SessionPark *p) {
     if (session_park_path(journal, path, sizeof path) != 0) return -1;
     char *raw = NULL;
     size_t rlen = 0;
-    if (kl_atrest_read_file(path, 4u << 20, 0, &raw, &rlen, NULL, 0) != 0)
+    if (slog_sidecar_read(path, 4u << 20, &raw, &rlen) != 0)
         return 0;
     char *cur = raw;
     char *end = raw + rlen;
@@ -609,7 +607,7 @@ int session_park_load(const char *journal, SessionPark *p) {
 int session_park_clear(const char *journal) {
     char path[PATH_MAX];
     if (session_park_path(journal, path, sizeof path) != 0) return -1;
-    if (kl_file_remove(path, NULL, 0) != 0) return -1;
+    if (slog_sidecar_remove(path) != 0) return -1;
     return 0;
 }
 
@@ -623,7 +621,7 @@ int session_allow_pending(const char *journal) {
 int session_allow_clear(const char *journal) {
     char path[PATH_MAX];
     if (allow_path(journal, path, sizeof path) != 0) return -1;
-    if (kl_file_remove(path, NULL, 0) != 0) return -1;
+    if (slog_sidecar_remove(path) != 0) return -1;
     return 0;
 }
 
@@ -640,8 +638,7 @@ int session_park_approve(const char *journal) {
         bad = kl_buf_s(&b, "call_id=") || esc_add(&b, p.call_id);
     int rc = -1;
     if (!bad)
-        rc = kl_atrest_write_file(path, b.p ? b.p : "", b.n, 0600, 0,
-                                  NULL, 0);
+        rc = slog_sidecar_write(path, b.p ? b.p : "", b.n);
     kl_buf_free(&b);
     if (rc != 0) return -1;
     session_park_clear(journal);
@@ -668,7 +665,7 @@ int session_allow_take(const char *journal, char *tool, size_t cap) {
     if (allow_path(journal, path, sizeof path) != 0) return 0;
     char *raw = NULL;
     size_t rlen = 0;
-    if (kl_atrest_read_file(path, 4u << 20, 0, &raw, &rlen, NULL, 0) != 0)
+    if (slog_sidecar_read(path, 4u << 20, &raw, &rlen) != 0)
         return 0;
     char *cur = raw;
     char *end = raw + rlen;
@@ -703,7 +700,7 @@ static int allow_fields(const char *journal, char *tool, size_t tcap,
     if (allow_path(journal, path, sizeof path) != 0) return 0;
     char *raw = NULL;
     size_t rlen = 0;
-    if (kl_atrest_read_file(path, 4u << 20, 0, &raw, &rlen, NULL, 0) != 0)
+    if (slog_sidecar_read(path, 4u << 20, &raw, &rlen) != 0)
         return 0;
     char *cur = raw;
     char *end = raw + rlen;

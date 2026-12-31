@@ -519,7 +519,7 @@ void snapshot_maybe_save(Chat *c) {
 
 void snapshot_forget(Chat *c) {
     char *p = c->log ? snap_path_for(slog_path(c->log)) : NULL;
-    if (p) remove(p);
+    if (p) (void)slog_sidecar_remove(p);
     free(p);
 }
 

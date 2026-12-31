@@ -25,6 +25,9 @@
 
 #define CHAT_STATE_PROTO_VERSION 1
 #define CHAT_STATE_LINE_MAX (16 * 1024 * 1024)
+// Upper bound for raw sidecar blobs (KV snapshots); tab/approval sidecars
+// are smaller and capped separately by the server.
+#define CHAT_STATE_SIDECAR_MAX (512u * 1024u * 1024u)
 
 // Resolve the daemon control socket: explicit path, KEPLER_DAEMON_SOCKET,
 // $XDG_RUNTIME_DIR/kepler/daemon.sock, then /tmp/kepler-daemon-<uid>.sock.
@@ -123,6 +126,34 @@ static inline char *cs_req_last_role(const char *path, const char *role) {
         kl_json_quote(&b, path ? path : "") ||
         kl_buf_s(&b, ",\"role\":") || kl_json_quote(&b, role ? role : "") ||
         kl_buf_s(&b, "}\n")) {
+        kl_buf_free(&b);
+        return NULL;
+    }
+    return b.p;
+}
+
+static inline char *cs_req_sidecar_read(const char *path, size_t max) {
+    KlBuf b = {0};
+    char scratch[64];
+    snprintf(scratch, sizeof scratch, ",\"max\":%llu}\n",
+             (unsigned long long)(max > (size_t)CHAT_STATE_SIDECAR_MAX
+                                      ? (size_t)CHAT_STATE_SIDECAR_MAX
+                                      : max));
+    if (kl_buf_s(&b, "{\"op\":\"sidecar_read\",\"path\":") ||
+        kl_json_quote(&b, path ? path : "") || kl_buf_s(&b, scratch)) {
+        kl_buf_free(&b);
+        return NULL;
+    }
+    return b.p;
+}
+
+static inline char *cs_req_sidecar_write(const char *path, size_t size) {
+    KlBuf b = {0};
+    char scratch[64];
+    snprintf(scratch, sizeof scratch, ",\"size\":%llu}\n",
+             (unsigned long long)size);
+    if (kl_buf_s(&b, "{\"op\":\"sidecar_write\",\"path\":") ||
+        kl_json_quote(&b, path ? path : "") || kl_buf_s(&b, scratch)) {
         kl_buf_free(&b);
         return NULL;
     }
@@ -398,6 +429,206 @@ static inline int chat_state_call(const char *req_line, char **reply, int *ok,
         return 1;
     }
     return cs_call_at(sock, req_line, 10000, reply, ok, err, errcap);
+}
+
+static inline int cs_read_exact(KlSocket fd, char *buf, size_t n,
+                                char *err, size_t errcap) {
+    while (n) {
+        char rerr[128] = "";
+        long got = kl_socket_read(fd, buf, n, rerr, sizeof rerr);
+        if (got <= 0) {
+            if (err && errcap)
+                snprintf(err, errcap, "%s", got < 0 && rerr[0]
+                         ? rerr : "connection closed mid-payload");
+            return -1;
+        }
+        buf += got;
+        n -= (size_t)got;
+    }
+    return 0;
+}
+
+// Read a sidecar blob: request line -> JSON reply line with "size" -> raw
+// bytes on the same connection. Returns 0 (reply received, *out/*out_len
+// set on success), 1 when no daemon could be contacted, -1 on error.
+// `too_large` is set when the server or transport limit rejects the size.
+static inline int cs_blob_read_at(const char *socket_path,
+                                  const char *req_line, size_t max,
+                                  char **out, size_t *out_len, int *too_large,
+                                  char *err, size_t errcap, int timeout_ms) {
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    if (too_large) *too_large = 0;
+    if (err && errcap) err[0] = 0;
+    if (!socket_path || !*socket_path) return 1;
+    KlSocket fd = KL_SOCKET_INVALID;
+    if (kl_socket_local_connect(&fd, socket_path, 0, err, errcap) != 0)
+        return 1;
+    size_t rn = req_line ? strlen(req_line) : 0;
+    int need_nl = rn == 0 || req_line[rn - 1] != '\n';
+    if (cs_send_all(fd, req_line ? req_line : "", rn, err, errcap) != 0 ||
+        (need_nl && cs_send_all(fd, "\n", 1, err, errcap) != 0)) {
+        kl_socket_close(fd);
+        return -1;
+    }
+    CsLineReader r;
+    cs_reader_init(&r);
+    char *line = NULL;
+    int rr = cs_read_line(fd, &r, &line, timeout_ms, err, errcap);
+    if (rr != 1) {
+        cs_reader_free(&r);
+        kl_socket_close(fd);
+        if (rr == -3 && err && errcap)
+            snprintf(err, errcap, "timed out waiting for kepler daemon");
+        else if (rr == 0 && err && errcap)
+            snprintf(err, errcap, "kepler daemon closed the connection");
+        return -1;
+    }
+    int ok = cs_reply_ok(line);
+    if (!ok) {
+        if (too_large && cs_reply_bool(line, "too_large", 0))
+            *too_large = 1;
+        char *e = cs_reply_str(line, "error");
+        if (err && errcap)
+            snprintf(err, errcap, "%s", e ? e : "sidecar request failed");
+        free(e);
+        free(line);
+        cs_reader_free(&r);
+        kl_socket_close(fd);
+        return -1;
+    }
+    long long sz = -1;
+    if (!cs_reply_ll_get(line, "size", &sz) || sz < 0) {
+        free(line);
+        cs_reader_free(&r);
+        kl_socket_close(fd);
+        if (err && errcap) snprintf(err, errcap, "bad sidecar reply");
+        return -1;
+    }
+    free(line);
+    if ((unsigned long long)sz > (unsigned long long)max ||
+        (unsigned long long)sz > (unsigned long long)CHAT_STATE_SIDECAR_MAX) {
+        if (too_large) *too_large = 1;
+        if (err && errcap) snprintf(err, errcap, "sidecar too large");
+        cs_reader_free(&r);
+        kl_socket_close(fd);
+        return -1;
+    }
+    size_t n = (size_t)sz;
+    char *buf = n ? malloc(n) : NULL;
+    if (n && !buf) {
+        if (err && errcap) snprintf(err, errcap, "out of memory");
+        cs_reader_free(&r);
+        kl_socket_close(fd);
+        return -1;
+    }
+    size_t got = 0;
+    if (r.n) {
+        size_t take = r.n < n ? r.n : n;
+        if (buf && take) memcpy(buf, r.buf, take);
+        got = take;
+    }
+    if (got < n) {
+        if (cs_read_exact(fd, buf + got, n - got, err, errcap) != 0) {
+            free(buf);
+            cs_reader_free(&r);
+            kl_socket_close(fd);
+            return -1;
+        }
+    }
+    cs_reader_free(&r);
+    kl_socket_close(fd);
+    if (out) *out = buf;
+    else free(buf);
+    if (out_len) *out_len = n;
+    return 0;
+}
+
+// Write a sidecar blob: request line (with size) -> ack line -> raw bytes ->
+// final JSON reply line. Returns 0 (final reply stored/parsed), 1 when the
+// daemon was not reachable, -1 on transport or daemon error.
+static inline int cs_blob_write_at(const char *socket_path,
+                                   const char *req_line, const char *data,
+                                   size_t len, int *ok, char **reply,
+                                   char *err, size_t errcap, int timeout_ms) {
+    if (ok) *ok = 0;
+    if (reply) *reply = NULL;
+    if (err && errcap) err[0] = 0;
+    if (!socket_path || !*socket_path) return 1;
+    KlSocket fd = KL_SOCKET_INVALID;
+    if (kl_socket_local_connect(&fd, socket_path, 0, err, errcap) != 0)
+        return 1;
+    size_t rn = req_line ? strlen(req_line) : 0;
+    int need_nl = rn == 0 || req_line[rn - 1] != '\n';
+    if (cs_send_all(fd, req_line ? req_line : "", rn, err, errcap) != 0 ||
+        (need_nl && cs_send_all(fd, "\n", 1, err, errcap) != 0)) {
+        kl_socket_close(fd);
+        return -1;
+    }
+    CsLineReader r;
+    cs_reader_init(&r);
+    char *line = NULL;
+    int rr = cs_read_line(fd, &r, &line, timeout_ms, err, errcap);
+    if (rr != 1 || !cs_reply_ok(line)) {
+        if (rr == 1) {
+            char *e = cs_reply_str(line, "error");
+            if (err && errcap)
+                snprintf(err, errcap, "%s", e ? e : "sidecar write refused");
+            free(e);
+        }
+        free(line);
+        cs_reader_free(&r);
+        kl_socket_close(fd);
+        if (rr != 1 && err && errcap && !*err)
+            snprintf(err, errcap, "kepler daemon closed the connection");
+        return -1;
+    }
+    free(line);
+    line = NULL;
+    if (len && cs_send_all(fd, data ? data : "", len, err, errcap) != 0) {
+        cs_reader_free(&r);
+        kl_socket_close(fd);
+        return -1;
+    }
+    rr = cs_read_line(fd, &r, &line, timeout_ms, err, errcap);
+    cs_reader_free(&r);
+    kl_socket_close(fd);
+    if (rr != 1) {
+        if (err && errcap && !*err)
+            snprintf(err, errcap, "kepler daemon closed the connection");
+        return -1;
+    }
+    int good = cs_reply_ok(line);
+    if (ok) *ok = good;
+    if (reply) *reply = line;
+    else free(line);
+    return 0;
+}
+
+static inline int chat_state_blob_read(const char *req_line, size_t max,
+                                       char **out, size_t *out_len,
+                                       int *too_large, char *err,
+                                       size_t errcap) {
+    char sock[PATH_MAX];
+    if (chat_state_default_socket(NULL, sock, sizeof sock) != 0) {
+        if (err && errcap) snprintf(err, errcap, "socket path too long");
+        return 1;
+    }
+    return cs_blob_read_at(sock, req_line, max, out, out_len, too_large,
+                           err, errcap, 30000);
+}
+
+static inline int chat_state_blob_write(const char *req_line,
+                                        const char *data, size_t len,
+                                        int *ok, char **reply, char *err,
+                                        size_t errcap) {
+    char sock[PATH_MAX];
+    if (chat_state_default_socket(NULL, sock, sizeof sock) != 0) {
+        if (err && errcap) snprintf(err, errcap, "socket path too long");
+        return 1;
+    }
+    return cs_blob_write_at(sock, req_line, data, len, ok, reply, err, errcap,
+                            60000);
 }
 
 #endif // KLLM_CHAT_STATE_PROTO_H

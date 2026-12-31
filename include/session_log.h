@@ -54,6 +54,16 @@ int slog_refresh(SessionLog *l);
 void slog_set_local_mode(int on);
 int slog_local_mode(void);
 
+// Sidecars of the main journal (.kv, .queue, .park, .allow, .deny) are
+// stored through the daemon when it is reachable, so clients without the
+// at-rest passphrase can still save KV snapshots and queue/approval state.
+// They fall back to the direct at-rest file path when the daemon is not
+// running. Return values match kl_atrest_read_file / kl_atrest_write_file
+// (read also returns -2 when the sidecar exceeds `max`).
+int slog_sidecar_read(const char *path, size_t max, char **out, size_t *len);
+int slog_sidecar_write(const char *path, const char *data, size_t len);
+int slog_sidecar_remove(const char *path);
+
 const char *slog_path(const SessionLog *l);
 int slog_count(const SessionLog *l);
 

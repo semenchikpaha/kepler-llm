@@ -497,10 +497,15 @@ visible_back/last_role, meta, compact и ping; сокет обслуживает
 шифрует записи. Если демон не запущен (соединение не установлено), клиент
 прозрачно работает с файлом напрямую, как раньше; если демон ответил
 ошибкой, операция честно завершается ошибкой без fallback (чтобы не
-дублировать append и не просить фразу у клиента). В первом срезе напрямую
-локально остаются `.kv`-снапшоты, `slog_scan_file*`/`slog_read_offset*` и
-tab-sidecars (`.queue`/`.park`/`.allow`/`.deny`). Демон при старте проверяет
-на at-rest главный журнал и его `.meta`/`.summary`/`.kv` sidecars.
+дублировать append и не просить фразу у клиента). Sidecars главного журнала (`.kv`,
+`.queue`, `.park`, `.allow`, `.deny`) тоже идут через сокет: бинарный blob
+передаётся после JSON-строки (`sidecar_read`/`sidecar_write`), удаление —
+`sidecar_remove`; сервер принимает только эти суффиксы от пути главного
+журнала, лимит `.kv` — 512 МБ, tab-sidecars — 16 МБ; клиент без passphrase
+читает/пишет зашифрованные sidecars, а при превышении `max` получает `-2`.
+Напрямую локально остаются `slog_scan_file*`/`slog_read_offset*`, `.run.lock`
+и `tabs.state`. Демон при старте проверяет на at-rest главный журнал и его
+`.meta`/`.summary`/`.kv` sidecars.
 
 `kepler daemon` при старте один раз разблокирует at-rest хранилища
 (`queue.jsonl`, `schedule.jsonl`, `history.jsonl`, а также sensors/fast/

@@ -1,3 +1,29 @@
+## 2026-12-31 — §15.5 п.3: sidecars главного журнала во владении `kepler daemon` (срез 2)
+
+- Протокол `include/chat_state_proto.h` расширен бинарным blob-каналом поверх
+  newline-JSON: `sidecar_read` (ответ-строка с `size` + сырые байты на том же
+  соединении) и `sidecar_write` (строка с `size` → `ready` → сырые байты →
+  финальный JSON), плюс `sidecar_remove`; лимит `.kv` —
+  `CHAT_STATE_SIDECAR_MAX` (512 МБ), tab-sidecars — 16 МБ. Добавлены
+  `cs_blob_read_at`/`cs_blob_write_at`/`chat_state_blob_read/write`.
+- Сервер принимает только точные суффиксы `.kv`, `.queue`, `.park`, `.allow`,
+  `.deny` от главного журнала; чужие пути и неизвестные суффиксы отклоняются
+  без записи. Чтение/запись идут через `kl_atrest_*` в главном потоке демона,
+  буферы затираются; превышение `max`/лимита возвращает `too_large` (клиент
+  видит `-2` как у локального at-rest чтения).
+- `session_log.h`: `slog_sidecar_read/write/remove` — проксируют sidecars
+  главного журнала через демон (клиент без passphrase работает с
+  зашифрованными `.kv`/`.queue`/`.park`/`.allow`/`.deny`); при недоступном
+  демоне — прямой локальный путь, при ошибке демона — отказ. На них
+  переведены `src/runtime_snap.c` (`rt_snapshot_save/load`),
+  `tools/chat_resume.c` (`snapshot_forget`), `src/session_tabs.c`
+  (`.queue/.park/.allow/.deny`, списки, `lines_write`).
+- Тест `tests/test_daemon_chat_state` расширен: tab-sidecars через демон,
+  сырой бинарный `.kv` roundtrip и `-2` при превышении `max`, отказы для
+  чужих путей/суффиксов, fallback без демона, зашифрованные `.queue`,
+  `.allow`, `.deny`, `.kv` при passphrase только в демоне. `make test-fast`
+  106/106, strict syntax-check, `git diff --check`.
+
 ## 2026-12-31 — §15.5 п.3: журнал чата во владении `kepler daemon` (срез 1)
 
 - Добавлен header-only протокол `include/chat_state_proto.h` (newline-JSON

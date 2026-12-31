@@ -72,6 +72,18 @@ static char *reply_error(const char *msg) {
     return b.p;
 }
 
+static char *reply_error_flag(const char *msg, int too_large) {
+    if (!too_large) return reply_error(msg);
+    KlBuf b = {0};
+    if (kl_buf_s(&b, "{\"ok\":false,\"error\":") ||
+        kl_json_quote(&b, msg ? msg : "error") ||
+        kl_buf_s(&b, ",\"too_large\":true}")) {
+        kl_buf_free(&b);
+        return strdup("{\"ok\":false,\"error\":\"out of memory\"}");
+    }
+    return b.p;
+}
+
 static void kv_str(KlBuf *b, int *first, const char *key, const char *val) {
     if (*first) kl_buf_s(b, ",");
     *first = 1;
@@ -125,6 +137,53 @@ static int cs_path_allowed(const char *path) {
     if (!path || !*path) return 0;
     if (cs_main_path(mainp, sizeof mainp) != 0) return 0;
     return strcmp(path, mainp) == 0;
+}
+
+// Sidecars the daemon owns beside the main chat journal. The daemon must
+// never become a generic file server, so only these exact suffixes of the
+// configured main journal are accepted.
+static const char *cs_sidecar_allowed(const char *path) {
+    static const char *const ext[] = {
+        ".kv", ".queue", ".park", ".allow", ".deny",
+    };
+    char mainp[PATH_MAX];
+    if (!path || !*path || cs_main_path(mainp, sizeof mainp) != 0)
+        return NULL;
+    size_t n = strlen(mainp);
+    if (strncmp(path, mainp, n) != 0) return NULL;
+    const char *sfx = path + n;
+    for (size_t i = 0; i < sizeof ext / sizeof ext[0]; i++)
+        if (!strcmp(sfx, ext[i])) return ext[i];
+    return NULL;
+}
+
+static size_t cs_sidecar_limit(const char *suffix) {
+    return suffix && !strcmp(suffix, ".kv") ? (size_t)CHAT_STATE_SIDECAR_MAX
+                                            : (16u << 20);
+}
+
+static int cs_send_line(KlSocket c, const char *line) {
+    char werr[128] = "";
+    size_t n = line ? strlen(line) : 0;
+    char *out = malloc(n + 2);
+    if (!out) return -1;
+    if (n) memcpy(out, line, n);
+    out[n] = '\n';
+    out[n + 1] = 0;
+    int rc = cs_send_all(c, out, n + 1, werr, sizeof werr);
+    free(out);
+    return rc;
+}
+
+static int cs_read_payload(KlSocket c, char *buf, size_t n) {
+    while (n) {
+        char rerr[128] = "";
+        long got = kl_socket_read(c, buf, n, rerr, sizeof rerr);
+        if (got <= 0) return -1;
+        buf += got;
+        n -= (size_t)got;
+    }
+    return 0;
 }
 
 static int cs_ensure_log(DaemonChatState *s, int create, char *err,
@@ -394,6 +453,19 @@ static char *cs_handle_request(DaemonChatState *s, const char *line) {
         return cs_handle_ping();
     }
     char *path = cs_req_str(line, "path");
+    if (op && !strcmp(op, "sidecar_remove")) {
+        free(op);
+        if (!path || !cs_sidecar_allowed(path)) {
+            free(path);
+            return reply_error("path is not a daemon-owned chat sidecar");
+        }
+        int rrc = kl_file_remove(path, NULL, 0);
+        int missing = rrc != 0 && !kl_file_exists(path);
+        free(path);
+        if (rrc != 0 && !missing)
+            return reply_error("cannot remove the chat sidecar");
+        return strdup("{\"ok\":true}");
+    }
     if (!path || !cs_path_allowed(path)) {
         free(op); free(path);
         return reply_error("path is not the daemon-owned main chat journal");
@@ -430,6 +502,109 @@ static char *cs_handle_request(DaemonChatState *s, const char *line) {
 
 // ---- server lifecycle -----------------------------------------------------
 
+static void cs_handle_sidecar_write(DaemonChatState *s, KlSocket c,
+                                    const char *line, const char *path,
+                                    const char *suffix) {
+    (void)s;
+    long long sz = -1;
+    if (!cs_reply_ll_get(line, "size", &sz) || sz < 0) {
+        char *e = reply_error("sidecar_write needs a size");
+        cs_send_line(c, e);
+        free(e);
+        return;
+    }
+    size_t limit = cs_sidecar_limit(suffix);
+    if ((unsigned long long)sz > (unsigned long long)limit) {
+        char *e = reply_error_flag("sidecar too large", 1);
+        cs_send_line(c, e);
+        free(e);
+        return;
+    }
+    size_t n = (size_t)sz;
+    if (cs_send_line(c, "{\"ok\":true,\"ready\":true}") != 0) return;
+    char *buf = n ? malloc(n) : NULL;
+    if (n && !buf) {
+        char *e = reply_error("out of memory");
+        cs_send_line(c, e);
+        free(e);
+        return;
+    }
+    if (n && cs_read_payload(c, buf, n) != 0) {
+        free(buf);
+        char *e = reply_error("connection closed mid-payload");
+        cs_send_line(c, e);
+        free(e);
+        return;
+    }
+    int rc = kl_atrest_write_file(path, buf ? buf : "", n, 0600, 0, NULL,
+                                  0);
+    if (buf) {
+        memset(buf, 0, n);
+        free(buf);
+    }
+    char *e = rc == 0 ? strdup("{\"ok\":true}")
+                      : reply_error("cannot write the chat sidecar");
+    if (!e) e = reply_error("out of memory");
+    cs_send_line(c, e);
+    free(e);
+}
+
+static void cs_handle_sidecar_read(DaemonChatState *s, KlSocket c,
+                                    const char *line, const char *path,
+                                    const char *suffix) {
+    (void)s;
+    long long mx = -1;
+    size_t limit = cs_sidecar_limit(suffix);
+    if (cs_reply_ll_get(line, "max", &mx)) {
+        if (mx < 0) {
+            char *e = reply_error("sidecar_read max is invalid");
+            cs_send_line(c, e);
+            free(e);
+            return;
+        }
+        if ((unsigned long long)mx < (unsigned long long)limit)
+            limit = (size_t)mx;
+    }
+    char *blob = NULL;
+    size_t len = 0;
+    char derr[160] = "";
+    int rc = kl_atrest_read_file(path, limit, 0, &blob, &len, derr,
+                                 sizeof derr);
+    if (rc == -2 || (rc != 0 && strstr(derr, "too large"))) {
+        char *e = reply_error_flag("sidecar too large", 1);
+        cs_send_line(c, e);
+        free(e);
+        return;
+    }
+    if (rc != 0) {
+        free(blob);
+        char *e = reply_error("cannot read the chat sidecar");
+        cs_send_line(c, e);
+        free(e);
+        return;
+    }
+    KlBuf b = {0};
+    int first = 1;
+    if (!reply_ok_begin(&b, &first)) {
+        free(blob);
+        char *e = reply_error("out of memory");
+        cs_send_line(c, e);
+        free(e);
+        return;
+    }
+    kv_ll(&b, &first, "size", (long long)len);
+    char *hdr = reply_ok_done(&b);
+    if (cs_send_line(c, hdr) == 0 && len && blob) {
+        char werr[128] = "";
+        (void)cs_send_all(c, blob, len, werr, sizeof werr);
+    }
+    free(hdr);
+    if (blob) {
+        memset(blob, 0, len);
+        free(blob);
+    }
+}
+
 static void cs_serve_conn(DaemonChatState *s, KlSocket c) {
     CsLineReader r;
     cs_reader_init(&r);
@@ -437,34 +612,52 @@ static void cs_serve_conn(DaemonChatState *s, KlSocket c) {
     char *line = NULL;
     int rr = cs_read_line(c, &r, &line, 5000, err, sizeof err);
     cs_reader_free(&r);
-    char *reply = NULL;
-    if (rr == 1) {
-        int old = slog_local_mode();
-        slog_set_local_mode(1);
-        reply = cs_handle_request(s, line);
-        slog_set_local_mode(old);
+    if (rr != 1) {
+        char *reply = rr == 0 ? reply_error("empty request")
+                    : rr == -2 ? reply_error("request line too long")
+                    : rr == -3 ? reply_error("timed out reading request")
+                               : reply_error("cannot read request");
+        if (!reply) reply = reply_error("out of memory");
+        cs_send_line(c, reply);
+        free(reply);
         free(line);
-    } else if (rr == 0) {
-        reply = reply_error("empty request");
-    } else if (rr == -2) {
-        reply = reply_error("request line too long");
-    } else if (rr == -3) {
-        reply = reply_error("timed out reading request");
-    } else {
-        reply = reply_error("cannot read request");
+        return;
     }
+    int old = slog_local_mode();
+    slog_set_local_mode(1);
+    char *op = cs_reply_str(line, "op");
+    char *path = cs_reply_str(line, "path");
+    const char *sfx = path ? cs_sidecar_allowed(path) : NULL;
+    if (op && !strcmp(op, "sidecar_write")) {
+        if (!path || !sfx) {
+            char *e = reply_error("path is not a daemon-owned chat sidecar");
+            cs_send_line(c, e);
+            free(e);
+        } else {
+            cs_handle_sidecar_write(s, c, line, path, sfx);
+        }
+        slog_set_local_mode(old);
+        free(op); free(path); free(line);
+        return;
+    }
+    if (op && !strcmp(op, "sidecar_read")) {
+        if (!path || !sfx) {
+            char *e = reply_error("path is not a daemon-owned chat sidecar");
+            cs_send_line(c, e);
+            free(e);
+        } else {
+            cs_handle_sidecar_read(s, c, line, path, sfx);
+        }
+        slog_set_local_mode(old);
+        free(op); free(path); free(line);
+        return;
+    }
+    char *reply = cs_handle_request(s, line);
+    slog_set_local_mode(old);
     if (!reply) reply = reply_error("out of memory");
-    size_t n = strlen(reply);
-    char werr[128] = "";
-    char *out = malloc(n + 2);
-    if (out) {
-        memcpy(out, reply, n);
-        out[n] = '\n';
-        out[n + 1] = 0;
-        (void)cs_send_all(c, out, n + 1, werr, sizeof werr);
-        free(out);
-    }
+    cs_send_line(c, reply);
     free(reply);
+    free(op); free(path); free(line);
 }
 
 DaemonChatState *daemon_chat_state_start(const char *sock_path,
